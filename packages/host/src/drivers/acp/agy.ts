@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +9,7 @@ import { AgySideRunner } from "./agy-side.js";
 import type { AcpConnection } from "./connection.js";
 import { AcpDriver, type AcpAgentSpec, type AcpLaunchCandidate, type AcpSessionState } from "./driver.js";
 import { toConfigOptions, type SourcedConfigOption } from "./mapper.js";
+import { isExecutable } from "../binary-fingerprint.js";
 
 const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const;
 const EFFORT_LABELS: Record<string, string> = {
@@ -152,15 +153,6 @@ export function parseAgyModelsOutput(raw: string): AgyModelCatalog {
     defaultModel: models[0]?.value,
     effortsByModel,
   };
-}
-
-function isExecutable(filePath: string): boolean {
-  try {
-    accessSync(filePath, process.platform === "win32" ? constants.F_OK : constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function agySpec(env: NodeJS.ProcessEnv = process.env): AcpAgentSpec {

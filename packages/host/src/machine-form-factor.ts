@@ -8,7 +8,7 @@ const run = promisify(execFile);
 const opts = { timeout: 2_500, maxBuffer: 128 * 1024, windowsHide: true, encoding: "utf8" as const };
 
 /** SMBIOS enclosure types. Not every PC is a tower; a tablet, dock or unknown code proves nothing. */
-export function enclosureFormFactor(values: readonly number[]): MachineFormFactor | undefined {
+function enclosureFormFactor(values: readonly number[]): MachineFormFactor | undefined {
   if (values.some((n) => [8, 9, 10, 14, 31, 32].includes(n))) return "notebook";
   if (values.includes(13)) return "all-in-one";
   if (values.some((n) => n === 6 || n === 7)) return "tower";

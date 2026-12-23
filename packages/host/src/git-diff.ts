@@ -103,7 +103,7 @@ function isInsideRoot(realRoot: string, candidate: string): boolean {
  * parent directories via `realpathSync` so symlinked subdirectories cannot
  * escape the repository root.
  */
-export function resolveRepoPath(realRoot: string, rawPath: string): { fullPath: string; repoPath: string } {
+function resolveRepoPath(realRoot: string, rawPath: string): { fullPath: string; repoPath: string } {
   if (!rawPath || rawPath.includes("\0")) {
     throw RpcError.app("invalid_params", "文件路径无效");
   }
@@ -534,7 +534,7 @@ function splitLines(text: string): string[] {
   return lines;
 }
 
-export function countLineChanges(oldText: string, newText: string): { additions: number; deletions: number } {
+function countLineChanges(oldText: string, newText: string): { additions: number; deletions: number } {
   if (oldText === newText) return { additions: 0, deletions: 0 };
   const oldLines = splitLines(oldText);
   const newLines = splitLines(newText);
@@ -598,7 +598,7 @@ interface RawChange {
   status: GitDiffFileStatus;
 }
 
-export function parsePorcelainZ(buffer: Buffer, includeUntracked: boolean, hasHead: boolean): RawChange[] {
+function parsePorcelainZ(buffer: Buffer, includeUntracked: boolean, hasHead: boolean): RawChange[] {
   const tokens = buffer.toString("utf8").split("\0");
   if (tokens[tokens.length - 1] === "") tokens.pop();
   const changes: RawChange[] = [];
@@ -640,7 +640,7 @@ export function parsePorcelainZ(buffer: Buffer, includeUntracked: boolean, hasHe
   return changes;
 }
 
-export function parseNameStatusZ(buffer: Buffer): RawChange[] {
+function parseNameStatusZ(buffer: Buffer): RawChange[] {
   const tokens = buffer.toString("utf8").split("\0");
   if (tokens[tokens.length - 1] === "") tokens.pop();
   const changes: RawChange[] = [];

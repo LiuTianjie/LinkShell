@@ -7,24 +7,24 @@ import { connect, createServer, type Server, type TLSSocket } from "node:tls";
  * apps/desktop/src/main/fusion/wire.ts is the same code for the desktop's local side (the
  * desktop's main process has no runtime dependencies to share it through).
  */
-export const FUSION_PSK_IDENTITY = "linkshell-fusion-v1";
-export const FUSION_PSK_LABEL = "linkshell-fusion-psk-v1";
-export const FUSION_MAX_FRAME = 16 << 20;
+const FUSION_PSK_IDENTITY = "linkshell-fusion-v1";
+const FUSION_PSK_LABEL = "linkshell-fusion-psk-v1";
+const FUSION_MAX_FRAME = 16 << 20;
 /**
  * Pre-shared-key suites, best first. Electron's BoringSSL (the desktop app on Windows) has no
  * PSK-AES-GCM, so the ones every end has lead; the ECDHE ones add forward secrecy. Checked on
  * 2026-11-15: Network.framework, OpenSSL 3.5 and Electron 44 each negotiate every pair here.
  */
-export const FUSION_CIPHER = "ECDHE-PSK-CHACHA20-POLY1305:ECDHE-PSK-AES128-CBC-SHA:PSK-AES128-GCM-SHA256:PSK-AES128-CBC-SHA";
+const FUSION_CIPHER = "ECDHE-PSK-CHACHA20-POLY1305:ECDHE-PSK-AES128-CBC-SHA:PSK-AES128-GCM-SHA256:PSK-AES128-CBC-SHA";
 
 export type FusionMessage = Record<string, unknown> & { t?: string };
 
-export function fusionPsk(token: string): Buffer {
+function fusionPsk(token: string): Buffer {
   return createHmac("sha256", token).update(FUSION_PSK_LABEL).digest();
 }
 
 /** Splits a byte stream into frames; a frame too large closes the connection (`protocol`). */
-export class FusionFramer {
+class FusionFramer {
   private buffer: Buffer = Buffer.alloc(0);
   push(chunk: Buffer, emit: (message: FusionMessage) => void): string | undefined {
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
@@ -45,7 +45,7 @@ export class FusionFramer {
   }
 }
 
-export function fusionFrame(message: FusionMessage): Buffer {
+function fusionFrame(message: FusionMessage): Buffer {
   const body = Buffer.from(JSON.stringify(message), "utf8");
   const header = Buffer.alloc(4);
   header.writeUInt32BE(body.length, 0);

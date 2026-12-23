@@ -13,7 +13,7 @@ import { join } from "node:path";
 export type OpenFiles = (paths: string[]) => Promise<Set<string> | undefined>;
 
 /** `lsof` (macOS, Linux): one call for all the files. It exits 1 when one of them is open nowhere. */
-export const lsofOpen: OpenFiles = (paths) =>
+const lsofOpen: OpenFiles = (paths) =>
   new Promise((resolve) => {
     if (process.platform === "win32" || paths.length === 0) return resolve(process.platform === "win32" ? undefined : new Set());
     execFile("lsof", ["-F", "n", "--", ...paths], { timeout: 5_000, maxBuffer: 1024 * 1024 }, (error, stdout) => {

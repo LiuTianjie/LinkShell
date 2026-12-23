@@ -35,7 +35,7 @@ function dedupeWindowsPaths(paths: readonly string[]): string[] {
 }
 
 /** Resolves the bundled CLI executable inside a Microsoft Store / MSIX Codex package root. */
-export function windowsStoreCodexExecutables(packageRoots: readonly string[]): string[] {
+function windowsStoreCodexExecutables(packageRoots: readonly string[]): string[] {
   const found: { command: string; modified: number }[] = [];
   for (const root of packageRoots) {
     if (!root || !isAbsolute(root)) continue;

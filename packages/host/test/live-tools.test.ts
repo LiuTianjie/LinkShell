@@ -13,7 +13,6 @@ import {
   executeLiveTool,
   findClosestMacApps,
   formatSafeToolArgs,
-  LIVE_TOOLS,
   parseDuckDuckGoHtml,
   resolveCanvasAnchor,
   resolveMacAppName,
@@ -31,7 +30,6 @@ function makeToolCtx(overrides: Partial<LiveToolContext> = {}) {
   const opened: string[][] = [];
   const execCalls: LiveAction[][] = [];
   const windowCalls: Array<{ action: string; app?: string }> = [];
-  let activeSketches: LiveOverlayItem[] = [];
 
   const ctx: LiveToolContext = {
     mode: () => "copilot",
@@ -40,10 +38,6 @@ function makeToolCtx(overrides: Partial<LiveToolContext> = {}) {
     axDelta: new AxDeltaEncoder(),
     guard: new LiveActionGuard(1.5, "gemini-live", "models/gemini-4-live"),
     hasSpokenInTurn: () => false,
-    getActiveSketches: () => activeSketches,
-    setSketchOverlay: (items) => {
-      activeSketches = items;
-    },
     execActions: async (actions, epoch): Promise<ExecResult> => {
       execCalls.push(actions);
       return { ok: true, epoch, completed: actions.length, visualChanged: true, visualDiff: 14.2 };
@@ -63,7 +57,7 @@ function makeToolCtx(overrides: Partial<LiveToolContext> = {}) {
     installedAppsProvider: () => ["Google Chrome", "WeChat", "Feishu", "Safari", "Cursor", "Finder", "System Settings"],
     ...overrides,
   };
-  return { ctx, overlays, transcripts, recordedFacts, opened, execCalls, windowCalls, getSketches: () => activeSketches };
+  return { ctx, overlays, transcripts, recordedFacts, opened, execCalls, windowCalls };
 }
 
 describe("Live tools: SVG sanitizer, app aliases, gui_batch, pixel diff, and L0/L3 tools", () => {
@@ -121,38 +115,6 @@ describe("Live tools: SVG sanitizer, app aliases, gui_batch, pixel diff, and L0/
 
     expect(sanitizeSvgOverlay("")).toBeUndefined();
     expect(sanitizeSvgOverlay("not svg at all")).toBeUndefined();
-  });
-
-  it("renders stroke-by-stroke SVG overlay with replace, append, and empty-string clear", async () => {
-    const { ctx, overlays, getSketches } = makeToolCtx();
-    const res1 = await executeLiveTool(
-      {
-        id: "svg1",
-        name: "render_svg_overlay",
-        args: { svg: '<svg viewBox="0 0 1000 1000"><circle cx="500" cy="500" r="150" stroke="#f97316" fill="#fed7aa"/></svg>', ttl: 15000 },
-      },
-      ctx,
-    );
-    expect(res1.result).toMatchObject({ ok: true, layers: 1, animatedStrokeByStroke: true });
-    expect(overlays.at(-1)?.[0]).toMatchObject({ k: "svg", ttl: 15000 });
-    expect("append" in (overlays.at(-1)?.[0] ?? {})).toBe(false);
-
-    const res2 = await executeLiveTool(
-      {
-        id: "svg2",
-        name: "render_svg_overlay",
-        args: { svg: '<path d="M400 450 Q500 560 600 450" stroke="#18181b" stroke-width="6" fill="none"/>', append: true },
-      },
-      ctx,
-    );
-    expect(res2.result).toMatchObject({ ok: true, layers: 2 });
-    expect(overlays.at(-1)?.[0]).toMatchObject({ k: "svg", append: true });
-    expect(getSketches()).toHaveLength(2);
-
-    const res3 = await executeLiveTool({ id: "svg3", name: "render_svg_overlay", args: { svg: "" } }, ctx);
-    expect(res3.result).toMatchObject({ ok: true, cleared: true });
-    expect(overlays.at(-1)).toEqual([]);
-    expect(getSketches()).toEqual([]);
   });
 
   it("resolves Chinese/English app aliases and pulls opened apps onto the active display truthfully", async () => {
@@ -266,7 +228,6 @@ describe("Live tools: SVG sanitizer, app aliases, gui_batch, pixel diff, and L0/
     expect(formatSafeToolArgs("type_text", { text: "my-secret-password" })).toBe("text=<18c>");
     expect(formatSafeToolArgs("write_file", { path: "/tmp/scene.py", content: "import bpy\n" })).toBe("path=/tmp/scene.py bytes=11");
     expect(formatSafeToolArgs("open_url", { url: "https://x.com?key=AIzaSy1234567890abcdefghijk" })).toContain("[REDACTED]");
-    expect(LIVE_TOOLS.length).toBeLessThanOrEqual(24);
     expect(ACTION_TOOLS.length).toBeLessThanOrEqual(12);
 
     // desktop_canvas & end_session
@@ -648,20 +609,15 @@ describe("Live tools: SVG sanitizer, app aliases, gui_batch, pixel diff, and L0/
 
   it("ensures ACTION_TOOLS canvas/pointer_action/shell parity with anchor placement, scoreboard cards, and get_svg", async () => {
     const actionCanvas = ACTION_TOOLS.find((t) => t.name === "canvas");
-    const liveCanvas = LIVE_TOOLS.find((t) => t.name === "desktop_canvas");
     const actionPointer = ACTION_TOOLS.find((t) => t.name === "pointer_action");
     const actionShell = ACTION_TOOLS.find((t) => t.name === "shell");
     const actionSystem = ACTION_TOOLS.find((t) => t.name === "system");
     expect(actionCanvas).toBeDefined();
-    expect(liveCanvas).toBeDefined();
     expect(ACTION_TOOLS.length).toBeLessThanOrEqual(12);
 
     const acProps = (actionCanvas!.parameters as { properties: Record<string, { enum?: string[] }> }).properties;
-    const lcProps = (liveCanvas!.parameters as { properties: Record<string, { enum?: string[] }> }).properties;
     expect(acProps.anchor?.enum).toEqual([...CANVAS_ANCHORS]);
-    expect(lcProps.anchor?.enum).toEqual([...CANVAS_ANCHORS]);
     expect(acProps.action?.enum).toEqual(["svg", "move", "patch_svg", "get_svg", "annotate_text", "card", "remove", "clear", "list"]);
-    expect(lcProps.action?.enum).toContain("get_svg");
     for (const prop of [
       "anchor", "widget", "home", "away", "homeScore", "awayScore", "clock", "badge",
       "seconds", "style", "color", "label", "find", "replace", "append", "svg", "rect", "x", "y", "w", "h",
@@ -966,9 +922,7 @@ describe("Live tools: SVG sanitizer, app aliases, gui_batch, pixel diff, and L0/
 
   it("synthesizes missing SVG from say/prompt, ignores bogus pixel geometry on anchored svg, and supports AI patch_svg", async () => {
     const actionCanvas = ACTION_TOOLS.find((t) => t.name === "canvas");
-    const liveCanvas = LIVE_TOOLS.find((t) => t.name === "desktop_canvas");
     expect((actionCanvas!.parameters as { properties: Record<string, unknown> }).properties).toHaveProperty("prompt");
-    expect((liveCanvas!.parameters as { properties: Record<string, unknown> }).properties).toHaveProperty("prompt");
 
     const canvasCalls: Array<Record<string, unknown>> = [];
     const svgGenCalls: Array<{ mode: "create" | "patch"; prompt: string; existingSvg?: string }> = [];

@@ -8,7 +8,7 @@ import type { AgentDriver, DiscoveredSession, DriverHost, ForkOptions } from "..
 import type { DriverBehavior } from "../src/drivers/behavior.js";
 import { SessionHub } from "../src/hub.js";
 import { HostStore } from "../src/store.js";
-import { createWorktree, gitBranch, gitInfo, probeWorktreeState, removeWorktree, slug, worktreeState } from "../src/worktrees.js";
+import { createWorktree, gitBranch, gitInfo, probeWorktreeState, removeWorktree, slug } from "../src/worktrees.js";
 
 // Sessions in git worktrees, and forks: against a real repository.
 
@@ -67,12 +67,11 @@ describe("worktrees", () => {
     expect(git(made.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe(made.branch);
     expect(git(repo, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
 
-    expect(await worktreeState(made.path, made.base)).toEqual({ dirty: false, ahead: 0 });
+    expect(await probeWorktreeState(made.path, made.base)).toEqual({ status: "clean", dirty: false, ahead: 0 });
     writeFileSync(join(made.cwd, "new.ts"), "x");
-    expect(await worktreeState(made.path, made.base)).toEqual({ dirty: true, ahead: 0 });
+    expect(await probeWorktreeState(made.path, made.base)).toEqual({ status: "dirty", dirty: true, ahead: 0 });
     git(made.path, "add", "-A");
     git(made.path, "commit", "-q", "-m", "work");
-    expect(await worktreeState(made.path, made.base)).toEqual({ dirty: false, ahead: 1 });
     expect(await probeWorktreeState(made.path, made.base)).toEqual({ status: "dirty", dirty: false, ahead: 1 });
 
     // Non-force removal refuses to delete an unmerged branch (`git branch -d`).

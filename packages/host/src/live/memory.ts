@@ -308,7 +308,7 @@ export function estimateTokens(text: string): number {
 }
 
 /** Checks whether a URL points to a banking, payment, auth, credentialed, or disallowed location. */
-export function isSensitiveUrl(rawUrl: string): boolean {
+function isSensitiveUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (!trimmed) return true;
   if (URL_CREDENTIALS_RE.test(trimmed)) {

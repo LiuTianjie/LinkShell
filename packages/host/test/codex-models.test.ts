@@ -7,7 +7,7 @@ afterEach(() => vi.restoreAllMocks());
 
 const model = (id: string): CodexModel => ({ id, model: id, displayName: id });
 function driverWithRpc() {
-  const driver = new CodexDriver({ socketPath: "/unused", hostVersion: "test", desktopBusPath: false, sharedSocketPath: false });
+  const driver = new CodexDriver({ socketPath: "/unused", hostVersion: "test", sharedSocketPath: false });
   const rpc = vi.spyOn(driver as unknown as { rpc: (method: string, params: Record<string, unknown>) => Promise<unknown> }, "rpc");
   return { driver, rpc };
 }

@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -38,6 +38,7 @@ import {
   readBoundedResponseText,
   verifySqliteTableColumns,
 } from "../private-boundary.js";
+import { isExecutable } from "../binary-fingerprint.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -184,15 +185,6 @@ export interface ResolvedAntigravityDesktop {
   languageServerPath?: string;
   logPath?: string;
   version: string;
-}
-
-function isExecutable(filePath: string): boolean {
-  try {
-    accessSync(filePath, process.platform === "win32" ? constants.F_OK : constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function findOnPath(names: string[], env: NodeJS.ProcessEnv): string | undefined {
@@ -430,7 +422,7 @@ let desktopCache: { key: string; at: number; value: ResolvedAntigravityDesktop }
  * Resolves an installed Antigravity Desktop app (macOS, Windows, or Linux)
  * and its conversation store (`~/.gemini/antigravity`).
  */
-export function resolveAntigravityDesktop(env: NodeJS.ProcessEnv = process.env): ResolvedAntigravityDesktop | undefined {
+function resolveAntigravityDesktop(env: NodeJS.ProcessEnv = process.env): ResolvedAntigravityDesktop | undefined {
   if (env.PATH === "" && !env.ANTIGRAVITY_APP_DATA_DIR) return undefined;
   const key = [
     process.platform,
@@ -1547,7 +1539,7 @@ export function newTranscriptParseState(): TranscriptParseState {
  * haven't been written yet are `in_progress`; their outputs arrive later as
  * `tool_call_update`s.
  */
-export function parseTranscriptSteps(
+function parseTranscriptSteps(
   parsed: { index: number; step: TranscriptStep }[],
   state: TranscriptParseState,
 ): { items: HistoryItem[]; pendingAskQuestion?: PendingDesktopAskQuestion } {
@@ -2203,13 +2195,13 @@ type DesktopPendingAction = DesktopPendingQuestionAction | DesktopPendingPermiss
 
 export type AntigravityDesktopMode = "request-review" | "auto" | "turbo";
 
-export const ANTIGRAVITY_DESKTOP_MODES: { value: AntigravityDesktopMode; name: string; description: string }[] = [
+const ANTIGRAVITY_DESKTOP_MODES: { value: AntigravityDesktopMode; name: string; description: string }[] = [
   { value: "request-review", name: "Request Review", description: "沙箱内自动执行，敏感操作前先确认" },
   { value: "auto", name: "Auto", description: "自动判断安全命令，高风险操作前先确认" },
   { value: "turbo", name: "Turbo", description: "无限制全自动执行，所有操作不再询问" },
 ];
 
-export function parseAntigravityDesktopMode(value: string | undefined): AntigravityDesktopMode | undefined {
+function parseAntigravityDesktopMode(value: string | undefined): AntigravityDesktopMode | undefined {
   if (!value) return undefined;
   const normalized = value.trim().toLowerCase();
   if (normalized === "request-review" || normalized === "auto" || normalized === "turbo") {

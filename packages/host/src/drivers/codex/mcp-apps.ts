@@ -1,18 +1,13 @@
 import { RpcError, type McpApp, type MethodParams, type MethodResult, type ToolDetail } from "@linkshell/wire";
 import type { McpAppsSupport } from "../types.js";
 import { connectorOf, descriptorPage, isPageUri, itemHasPage, mcpPage, type McpToolDescriptor, type McpToolLookup } from "./mapper.js";
+import { arr, obj, str, type Json } from "../../json.js";
 
 // MCP Apps in Codex: tools with a `ui://` page of their own (StupidMirror's
 // phone viewer, Figma). Codex lists them in `mcpServerStatus/list`, reads their
 // pages with `mcpServer/resource/read` and lets a page call its server's tools
 // with `mcpServer/tool/call`.
 
-type Json = Record<string, unknown>;
-
-const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
-const obj = (value: unknown): Json | undefined =>
-  value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : undefined;
-const arr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
 /** Where Codex's connectors (Figma, GitHub, …) are served from: one server, each connector's tools under its own namespace. */
 const CONNECTORS = "codex_apps";

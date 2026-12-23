@@ -6,8 +6,8 @@ import { Worker } from "node:worker_threads";
 import { editSuggestionSchema, RpcError, type AcpAgentSettings, type EditorRequest, type EditorResult, type EditSuggestion, type TextPosition } from "@linkshell/wire";
 import type { AcpAgentCapabilities } from "./connection.js";
 import { scopedPath, type AcpScope } from "./client-services.js";
+import type { Json } from "../../json.js";
 
-type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 const invalid = (message: string) => RpcError.app("invalid_params", message);
 type Encoding = "utf-8" | "utf-16" | "utf-32";

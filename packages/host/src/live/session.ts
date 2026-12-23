@@ -78,8 +78,6 @@ import {
   ACTION_TOOLS,
   executeLiveTool,
   formatSafeToolArgs,
-  LIVE_SYSTEM_INSTRUCTION,
-  LIVE_TOOLS,
   type AppMenuResult,
   type CanvasCommandResult,
   type CanvasObjectMeta,
@@ -361,7 +359,6 @@ interface ActiveLiveSession {
   svgSynthGen: Map<string, number>;
   pendingAxContextText?: string;
   ownerKey?: unknown;
-  activeSketchItems: LiveOverlayItem[];
   transcriptSeq: number;
   turnSeq: number;
   activeTurn?: ActiveTurnTrace;
@@ -878,7 +875,6 @@ export class LiveSessionManager {
       recentFinalizedUserCompactTexts: [],
       svgSynthGen: new Map(),
       ownerKey,
-      activeSketchItems: [],
       transcriptSeq: 0,
       turnSeq: 0,
       openTranscript: {},
@@ -942,11 +938,7 @@ export class LiveSessionManager {
       // Build L0 personal memory + <30ms L2 workspace/session snapshot once for systemInstruction.
       const l2Snapshot = await this.collectStartupL2Snapshot(session);
       const memoryBlock = this.memory.getPromptContext(l2Snapshot).trim();
-      const systemInstruction = buildEngineSystemInstruction(
-        session.enginePolicy,
-        LIVE_SYSTEM_INSTRUCTION,
-        memoryBlock,
-      );
+      const systemInstruction = buildEngineSystemInstruction(session.enginePolicy, memoryBlock);
 
       this.log(
         `[live] start id=${session.id} mode=${session.mode} display=${session.displayId} engine=${session.enginePolicy.kind} model=${profile.model} memChars=${memoryBlock.length}`,
@@ -968,7 +960,7 @@ export class LiveSessionManager {
           apiKey: secret.apiKey,
           model: profile.model,
           systemInstruction,
-          tools: session.enginePolicy.useSlimActionTools ? ACTION_TOOLS : LIVE_TOOLS,
+          tools: ACTION_TOOLS,
           voiceEnabled: params.voiceEnabled !== false,
           voice: profile.voice,
           region: profile.region,
@@ -993,9 +985,7 @@ export class LiveSessionManager {
                 session.lastSentFrameAx = { seq: axNow.seq, bundle: axNow.frontApp.bundle };
               }
               session.adapter.sendVideoFrame(session.latestVideoFrame.payload, false);
-              if (session.enginePolicy.chargesContinuousMedia) {
-                session.guard.recordFrame(HIGH_RES_FRAME_TOKENS);
-              }
+              session.guard.recordFrame(HIGH_RES_FRAME_TOKENS);
             }
             const connectMs = Math.max(0, session.readyAtMs - session.startedAtMs);
             const firstFrameMs = session.firstFrameAtMs !== undefined ? Math.max(0, session.firstFrameAtMs - session.startedAtMs) : undefined;
@@ -1391,9 +1381,7 @@ export class LiveSessionManager {
     if (pcm16Base64) {
       const pcm = Buffer.from(pcm16Base64, "base64");
       if (pcm.length > 0) {
-        if (session.enginePolicy.chargesContinuousMedia) {
-          session.guard.recordAudioInMs((pcm.length / 2 / sampleRate) * 1000);
-        }
+        session.guard.recordAudioInMs((pcm.length / 2 / sampleRate) * 1000);
         session.audioSentSinceStreamEnd = true;
         if (isRunningState(session.state)) {
           session.suppressCurrentTurnAudio = false;
@@ -1601,12 +1589,6 @@ export class LiveSessionManager {
       session.lastFrameSentAt = 0;
       this.options.helper.sendLive(session.id, { t: "live.captureNow" });
     }
-    if (session.adapter.isFullDuplex || session.enginePolicy.isFullDuplex) {
-      // Full-duplex models (e.g. `gemini-live-duplex-1`) keep a continuous timeline with zero-PCM
-      // keepalive; mobile 260ms VAD gaps must NOT trigger hard turn cutoffs or stale state resets!
-      session.wasVoiceActive = false;
-      return;
-    }
     // Avoid splitting an active assistant spoken turn into duplicate trace records when a
     // trailing passive handsfree VAD gap arrives right after the AI began speaking.
     if (!session.activeTurn || !session.activeTurn.outputText || isExplicitPtt) {
@@ -1615,14 +1597,10 @@ export class LiveSessionManager {
     this.log(`[live] speechEnd id=${session.id} ptt=${String(isExplicitPtt)}`);
     // Passive handsfree VAD gaps do NOT fire `audioStreamEnd` on `gemini-bidi` (prevents chopping
     // Chinese sentences mid-flight); explicit PTT release ALWAYS forwards `sendAudioStreamEnd()`.
-    const shouldSendStreamEnd =
-      session.enginePolicy.sendClientSpeechEnd ||
-      (isExplicitPtt && session.enginePolicy.kind === "gemini-bidi");
-    if (shouldSendStreamEnd) {
+    if (isExplicitPtt && session.enginePolicy.kind === "gemini-bidi") {
       session.adapter.sendAudioStreamEnd();
     }
     if (
-      session.enginePolicy.enterThinkingOnSpeechEnd &&
       !session.privacyReason &&
       isRunningState(session.state) &&
       session.inFlightToolIds.size === 0 &&
@@ -1799,9 +1777,7 @@ export class LiveSessionManager {
     if (role === "user") {
       session.modelUserTranscriptInTurn = true;
     }
-    const replaceTranscript =
-      role === "user" &&
-      (session.enginePolicy.cumulativeUserTranscript || session.openTranscript.user?.fromShadow === true);
+    const replaceTranscript = role === "user" && session.openTranscript.user?.fromShadow === true;
     if (final) {
       const id = open?.id ?? `${role}_${++session.transcriptSeq}`;
       const merged = replaceTranscript
@@ -2002,9 +1978,8 @@ export class LiveSessionManager {
     }
 
     this.log(`[live] bargeIn id=${session.id} source=${source} reason=${reason} epoch=${session.bargeInEpoch}`);
-    // Preserve sketches/annotations on casual touch/mouse barge-ins; clear strictly on privacy/stop.
+    // Preserve annotations on casual touch/mouse barge-ins; clear strictly on privacy/stop.
     if (reason === "privacy" || reason === "stop" || reason === "emergency_stop") {
-      session.activeSketchItems = [];
       this.pushOverlay(session, []);
     }
     if (session.speakingIdleTimer) {
@@ -2134,9 +2109,7 @@ export class LiveSessionManager {
         }
       }
       session.adapter.sendVideoFrame(frame.payload, isRoi);
-      if (session.enginePolicy.chargesContinuousMedia) {
-        session.guard.recordFrame(isRoi ? ROI_FRAME_TOKENS : HIGH_RES_FRAME_TOKENS);
-      }
+      session.guard.recordFrame(isRoi ? ROI_FRAME_TOKENS : HIGH_RES_FRAME_TOKENS);
       if (isRoi && session.roiWaiters.size > 0) {
         const waiters = [...session.roiWaiters];
         session.roiWaiters.clear();
@@ -2177,9 +2150,7 @@ export class LiveSessionManager {
       session.wasVoiceActive = voiceActive && !speechEnd;
 
       if (frame.payload.length > 0) {
-        if (session.enginePolicy.chargesContinuousMedia) {
-          session.guard.recordAudioInMs((frame.payload.length / 2 / sampleRate) * 1000);
-        }
+        session.guard.recordAudioInMs((frame.payload.length / 2 / sampleRate) * 1000);
         session.audioSentSinceStreamEnd = true;
         session.adapter.sendAudio(frame.payload, sampleRate);
         this.feedShadowEarAudio(session, frame.payload, sampleRate);
@@ -2605,13 +2576,11 @@ export class LiveSessionManager {
       // toolResponse whenever a visual-mutating action finished and the model is about to plan/reply.
       const hasVisualMutation = calls.some((c) => VISUAL_MUTATING_TOOLS.has(c.name));
       const needsPostActionFrame =
-        session.enginePolicy.syncPostActionFrame &&
         hasVisualMutation &&
         !session.privacyReason &&
         session.latestVideoFrame !== undefined &&
         session.inFlightToolIds.size === 0 &&
-        (session.enginePolicy.expectsPostToolContinuation ||
-          adjusted.some((r) => r.scheduling !== "SILENT" || r.result.visualChanged === false || r.result.ok === false));
+        adjusted.some((r) => r.scheduling !== "SILENT" || r.result.visualChanged === false || r.result.ok === false);
       if (needsPostActionFrame && session.lastFrameSentAt === 0 && this.postActionFrameWaitMs > 0) {
         await this.waitForPostActionFrame(session, this.postActionFrameWaitMs);
         if (this.active !== session) return;
@@ -2643,8 +2612,7 @@ export class LiveSessionManager {
       }
 
       if (isRunningState(currentState) && session.inFlightToolIds.size === 0 && !session.speakingIdleTimer) {
-        const expectsModelReply =
-          session.enginePolicy.expectsPostToolContinuation || adjusted.some((r) => r.scheduling !== "SILENT");
+        const expectsModelReply = adjusted.some((r) => r.scheduling !== "SILENT");
         if (expectsModelReply) {
           this.enterThinking(session);
         } else {
@@ -2984,13 +2952,8 @@ export class LiveSessionManager {
       guard: session.guard,
       hub: this.options.hub,
       hasSpokenInTurn: () => spokeAtCallStart || session.spokeSinceUserTurn,
-      getActiveSketches: () => session.activeSketchItems,
-      setSketchOverlay: (items: LiveOverlayItem[]) => {
-        session.activeSketchItems = items;
-      },
       clearConfirmOverlay: () => {
-        // Restore active sketches instead of blanking the whole overlay after confirmation closes.
-        this.pushOverlay(session, session.activeSketchItems);
+        this.pushOverlay(session, []);
       },
       execActions: (actions: LiveAction[], epoch: number, verifyAxMs?: number) =>
         this.execOnHelper(session, actions, epoch, verifyAxMs),
@@ -3629,7 +3592,7 @@ export class LiveSessionManager {
 
   private pushOverlay(session: ActiveLiveSession, items: LiveOverlayItem[]): void {
     session.overlaySeq += 1;
-    // Allow the next captured desktop frame straight through so Dive sees its own sketches/overlays immediately.
+    // Allow the next captured desktop frame straight through so Dive sees its own overlays immediately.
     session.lastFrameSentAt = 0;
     const payload = { liveId: session.id, epoch: session.bargeInEpoch, seq: session.overlaySeq, items };
     this.options.helper.sendLive(session.id, { t: "live.overlay", epoch: payload.epoch, seq: payload.seq, items });

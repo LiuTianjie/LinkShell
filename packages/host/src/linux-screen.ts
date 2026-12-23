@@ -538,7 +538,7 @@ export function buildWaylandWfRecorderArgs(
 }
 
 /** Builds `ffmpeg` transcoding args for a piped Wayland `nut` stream into Annex-B H.264 with AUD markers. */
-export function buildWaylandFfmpegTranscodeArgs(profile: StreamProfile): string[] {
+function buildWaylandFfmpegTranscodeArgs(profile: StreamProfile): string[] {
   const rate = (bits: number) => `${Math.round(bits / 1000)}k`;
   return [
     "-hide_banner",

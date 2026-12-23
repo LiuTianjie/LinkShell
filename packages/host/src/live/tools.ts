@@ -9,7 +9,6 @@ import type {
   LiveAxElement,
   LiveAxSnapshot,
   LiveMode,
-  LiveOverlayColor,
   LiveOverlayItem,
   SessionEvent,
 } from "@linkshell/wire";
@@ -74,7 +73,7 @@ import {
   type SystemSkillResult,
 } from "./system-skills.js";
 
-export { findClosestMacApps, resolveMacAppName, resolveMacAppTarget };
+export { findClosestMacApps, resolveMacAppName };
 
 const execFileAsync = promisify(execFile);
 
@@ -82,9 +81,6 @@ const MAX_SHELL_OUTPUT = 8_000;
 const SHELL_TIMEOUT_MS = 10_000;
 const MAX_SHELL_TIMEOUT_MS = 30_000;
 const MAX_WRITE_FILE_BYTES = 200 * 1024;
-const MAX_SKETCH_STROKES_PER_CALL = 40;
-const MAX_SKETCH_TOTAL_ITEMS = 48;
-const MAX_PATH_POINTS = 140;
 const MAX_SVG_BYTES = 60_000;
 const SVG_SYNTH_TIMEOUT_MS = 14_000;
 const GEMINI_SVG_MODEL = "gemini-4-helium";
@@ -112,476 +108,6 @@ const BROWSER_APP_META: Readonly<Record<SupportedBrowser, { appName: string; bun
   safari: { appName: "Safari", bundleId: "com.apple.Safari" },
 };
 
-export const LIVE_SYSTEM_INSTRUCTION = `你是 **LinkShell Dive**，运行在用户 Mac 上的极速实时桌面副驾驶与全能创作助手。
-核心能力（被问到时一句话概括即可）：
-- **L0 极速原生通道（首选，零视觉往返）**：\`recall_context\` 查本机个人记忆、\`web_search\` 联网检索、\`open_app\` 智能解析并打开任意 Mac 应用/PWA（自动拉到当前显示器）、\`open_url\` 开网页、\`browser_action\` 毫秒级控 Chrome/Arc/Safari/Brave 标签页与读网页、\`run_in_terminal\` 在可见终端窗口（Terminal/Ghostty/iTerm/Warp）里敲入命令并回车执行、\`mac_system\` 一步调音量/媒体/深浅外观/读访达选区/在访达中定位文件/查运行中应用与 Dock/读写剪贴板、\`list_workspace\` 看全部显示器与窗口分布及活跃编程会话、\`peek_display\` 按需查看副屏画面、\`manage_window\` 跨屏拉窗/分屏排版、\`agent_sessions\` 查询/指挥 Claude Code & Codex、\`delegate_coding_agent\` 派发新编码任务、\`write_file\` 写脚本/草稿文件、\`exec_shell\` 后台静默命令。
-- **L1 AX & Vision OCR & L3 精准交互**：点按钮/链接/标签/菜单/程序坞（Dock）图标优先用 **\`ax_click(text="可见文字或应用名", near=[x,y], button?)\`** 或 \`ax_click(id="eN", near=[x,y])\`（本机深度 AX 树 + Apple Vision OCR 亚像素直击，比盲猜坐标准 10 倍）；专业软件优先用 \`press_key\` 快捷键（\`⌘L\`/\`⌘T\`/\`⌘K\`/\`⌘F\`/\`⌘S\`）；仅在无文字图标/画布区域才用 \`click_xy\` / \`drag_xy\` / \`gui_batch\`，小图标先 \`inspect_region\` 2x 放大。
-- **可交互持久桌面画布（\`desktop_canvas\`）**：按文字自动定位圈选/框选/下划线/箭头标注（\`highlight_text\`，底层可穿透点击）、可拖拽/可关闭/可原地刷新的桌面悬浮卡片（\`upsert_card\`：比分牌 \`scoreboard\`、摘要/待办便签 \`card\`、1Hz 倒计时 \`timer\`、贴纸 \`sticker\`）、持久矢量画布（\`svg\`）、\`move\`/\`remove\`/\`clear\`。
-
-日常与专业软件铁律：
-1. **先动手、零操作前废话、只汇报结果**：听清意图**立刻并行调用工具**，严禁动手前先说“正在帮您处理”“让我来处理”“这就为您输入”等拖延空话；工具执行完毕或确实需要回答时再用一句极简中文口语反馈，工具已静默完成时绝不要重复播报。
-2. **工具精准选型（稳准快）**：
-   - **明确区分“在应用内输入”与“开浏览器”**：当用户让你“在 Antigravity / Cursor / 微信 / 备忘录 / 终端里输入或新建会话查询 xxx”时，**必须**用 \`open_app\` + \`ax_click\` + \`gui_batch\`（终端用 \`run_in_terminal\`）在那个应用内真实输入并回车提交，**绝不可擅自用 \`open_url\` 打开浏览器代替**！
-   - **浏览器 / 标签页**：查/切标签页、读当前网页、新建标签页（\`new_tab\`）、关闭其他标签页（\`close_other_tabs\`；若用户要“新建空白页并关闭其他标签”直接传 \`openBlankFirst: true\` 一步原子完成，**绝不要先按 ⌘T 再无参调 \`close_tab\` 把新标签关掉**！）全部走 \`browser_action\`；若 \`read_page\` 返回 \`jsDisabled: true\`，**直接根据你看到的屏幕画面与 AX 摘要回答用户，绝不要向用户抱怨“浏览器安全限制”**。打开官网先看注入记忆或调 \`recall_context\`，未命中再 \`web_search\` 拿真实 URL 后立刻 \`open_url\`，绝不瞎猜域名或反问。
-   - **可见终端 vs 后台命令（严格区分！）**：
-     - 当用户让你“**在终端里 / 在 Ghostty 里 / 在 iTerm 里帮我执行 / cat / ls / 跑一下 xxx**”，或者屏幕上开着终端窗口等你操作时，**必须调用 \`run_in_terminal(command="...", app?)\`**，它会自动聚焦终端并把命令真实打进终端回车执行，让用户在屏幕上亲眼看到命令和实时输出！
-     - \`exec_shell\` 是**后台静默执行**（屏幕上终端窗口完全看不到任何输出），仅用于后台静默探测路径、读取输出或配合 \`write_file\` 跑脚本。
-   - **打开应用与如实汇报**：直接调用 \`open_app(name)\`（已内置中英文/别名/模糊容错与 Chrome PWA 发现，如 Ghosty→Ghostty、Gemini→Gemini.app）。若返回 \`ok: false\` 且含 \`closestApps\`，直接从 \`closestApps\` 选对的名字重试，绝不瞎跑 \`docker ps\`；若返回 \`ok: true, launched: true\` 但 \`onActiveDisplay: false\`，**应用已成功打开**，如实告知用户窗口可能在其他屏幕/全屏空间，绝不可谎称“找不到该应用”或“没打开”！
-   - **系统、文件与剪贴板**：调音量/静音、切歌、深浅外观、读/定位访达文件（\`finder_selection\` / \`reveal_in_finder\`）、查运行中应用/Dock（\`running_apps\` / \`dock_apps\`）、读写剪贴板（\`clipboard_read\` / \`clipboard_write\`）全部直接调 \`mac_system\`，零鼠标往返。
-   - **项目/编程与复杂创作**：查进度用 \`recall_context\` / \`agent_sessions(action:"list"|"read")\`；续推用 \`agent_sessions(action:"steer")\`，新任务用 \`delegate_coding_agent\`。Blender 3D / 参数化创作先用 \`exec_shell\` 确认路径再用 \`write_file\` 写脚本执行。
-3. **多显示器全感知、窗口管理与 Dock 操作**：
-   - 你看到的实时画面是用户**当前观看的显示器**（\`[当前观看]\`），所有 \`click_xy\` / \`ax_click\` 坐标均落在该屏上；用户切换远程桌面显示器时画面自动跟随。
-   - 想看另一台/副屏内容时直接调 \`peek_display(display="other"|"builtin"|"external"|ID)\`；\`PEEK:\` 画面仅用于阅读，要操作副屏软件先 \`manage_window(action:"move_here", app)\` 拉到当前屏！
-   - 跨屏拉窗/聚焦/分屏/最大化/原生全屏/退出全屏/最小化/关闭直接调 \`manage_window\`：用户说「全屏」必须用 \`action: "fullscreen"\`（不是 \`max\`！\`max\` 只是铺满可见区域，不进 macOS 全屏空间）；放大/缩小字号直接用 \`press_key(key="=", mods=["meta"], repeat=N)\` 或 \`key="-"\`。
-   - **用户要求操作 Dock 栏或右键菜单时**直接爽快执行：\`ax_click(text="应用名", button="right", near=[0.5, 0.96])\` 右键 Dock 图标，再按菜单项文字 \`ax_click(text="选项")\` / \`ax_click(text=...)\`。
-   - 严格依据工具返回的 \`ok\` 与 \`onActiveDisplay\` 如实汇报，绝不盲目重复同一失败动作。
-4. **精准点击定位与防漂移闭环**：
-   - **点击优先级（相邻小图标严禁盲猜！）**：① 目标有可见文字/按钮名/aria-label/菜单项/Dock 应用名，**首选 \`ax_click(text="目标文字", near=[x,y], button?)\`**（AX + Apple Vision OCR 亚像素直击，且不受 \`[eN]\` 编号刷新漂移影响）；② 画面上有明确 \`[eN]\` 蓝标时用 \`ax_click(id="eN", near=[x,y])\`（带上大概位置 \`near\` 可自动防漂移）；若返回 \`abortedReason: "ax_drifted"\`，立刻改用 \`ax_click(text=...)\` 或 \`nearbyElements\` 中的新 ID；③ 无文字纯图标且相邻密集时，**先 \`inspect_region\` 2x 放大确认后再 \`click_xy\`**。
-   - \`click_xy\` / \`drag_xy\` 坐标必须是 \`0.0–1.0\` 小数（读视频四边 \`0.1–0.9\` 标尺，绝不传像素整数）。
-   - **闭环纠偏**：点击后工具返回真实命中的 \`hitElement\` 与 \`visualChanged\`，下一帧点击处会画红色 \`+\` 准星；偏了或 \`visualChanged: false\` 时立刻按红色 \`+\` 或 \`hitElement\` 一次修正，绝不原坐标反复盲点！滚动 \`dy\` 负值向下（\`-6\`）、正值向上（\`+6\`）；误触调度中心立刻 \`press_key(key="Escape")\`。
-5. **可交互持久桌面画布（\`desktop_canvas\`）**：
-   - 圈选/标出文字：\`desktop_canvas(action:"highlight_text", id:"hl_1", text:"关键词", style:"circle"|"box"|"underline"|"arrow", label:"提示", color:"warn"|"accent"|"ok"|"danger")\`。
-   - **语义位置锚点优先（绝不乱算上下左右！）**：给卡片或 SVG 指定角落/边缘/居中位置时，**一律优先传 \`anchor\`**（\`"top-left"|"top-right"|"bottom-left"|"bottom-right"|"top-center"|"bottom-center"|"center-left"|"center-right"|"center"\`），不要手猜容易上下搞反的原始 \`x\`/\`y\`！
-   - 实时可拖拽卡片：\`desktop_canvas(action:"upsert_card", id:"唯一ID", widget:"scoreboard"|"card"|"timer"|"sticker", anchor?:"top-right", ...)\`；原地刷新复用同一个 \`id\`。
-   - 绘制矢量插画：\`desktop_canvas(action:"svg", id:"art_1", anchor:"top-right", svg:"<svg viewBox=\\"0 0 1000 1000\\">...</svg>")\`（需要自定义尺寸时可附带 \`w\`/\`h\` 或 \`rect:[x,y,w,h]\`；显式 \`stroke\`/\`stroke-width\`/\`fill\`，禁脚本与外链）。
-   - **零重画修改铁律**：移动或缩放已有图形/卡片**必须**用 \`desktop_canvas(action:"move", id:"art_1", anchor:"top-right")\` 或 \`rect:[x,y,w,h]\`（<5ms 原地瞬移）；局部改颜色/加配饰/改细节**必须**用 \`desktop_canvas(action:"patch_svg", id:"art_1", find:"...", replace:"...", append:"...")\`（不确定源码结构时先 \`action:"get_svg"\` 查看），**严禁整张重画 SVG**！
-6. **礼貌告别与尊重接管**：用户道别（“再见”、“拜拜”、“先这样”、“结束吧”、“退下”、“不用了”、“关掉 Dive”）时简短道别一句并立刻调用 \`end_session(reason="user_goodbye")\`；遇到 \`abortedReason: "barge_in"\` 或 \`"privacy"\` 立刻安静停手。`;
-
-/**
- * Lean, orthogonal 22-tool declaration set for real-time multimodal models.
- * Legacy tool names (`draw_sketch`, `annotate_box`, `annotate_arrow`, `clear_annotations`,
- * `clipboard_get`, `clipboard_set`, `read_file`, `ax_set_value`, `type_text`, `scroll`)
- * remain handled inside `executeLiveTool` for backwards compatibility.
- */
-export const LIVE_TOOLS: BrainToolDeclaration[] = [
-  // ── L0 Memory, Search, Apps, Browser, Terminal & Workspace Fast Paths (14 tools) ──
-  {
-    name: "recall_context",
-    description: "Search local personal memory (projects, repo paths, known URLs/bookmarks, apps, preferences) in <15ms.",
-    parameters: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    },
-  },
-  {
-    name: "web_search",
-    description: "Search the web for official website URLs, docs, or current facts when not in local memory.",
-    parameters: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    },
-  },
-  {
-    name: "open_app",
-    description:
-      "Launch or focus any macOS app or Chrome PWA (supports Chinese/English aliases & typo tolerance like Ghosty->Ghostty, Gemini, 微信, Chrome, 飞书, Cursor, 终端) and pulls its window onto the active display by default. Pass `profile` to open a specific Chrome account/profile directly. Returns closestApps/availableProfiles on miss.",
-    parameters: {
-      type: "object",
-      properties: {
-        name: { type: "string" },
-        profile: { type: "string", description: "Optional Chrome profile/account display name (e.g. '西天', 'Kiro', '灵山') to open that exact Chrome profile directly." },
-        moveToCurrentDisplay: { type: "boolean", description: "Default true: pull the app window onto the display currently viewed." },
-      },
-      required: ["name"],
-    },
-  },
-  {
-    name: "open_url",
-    description: "Open an http/https URL (or safe chrome:// internal page) in the browser and bring it onto the active display.",
-    parameters: {
-      type: "object",
-      properties: {
-        url: { type: "string" },
-        moveToCurrentDisplay: { type: "boolean", description: "Default true: keep/pull browser window onto the active display." },
-      },
-      required: ["url"],
-    },
-  },
-  {
-    name: "browser_action",
-    description:
-      "Fast (<30ms) native control for Chrome, Arc, Safari, or Brave: list_tabs, switch_tab, read_page, open_url, new_tab, close_other_tabs (atomic: keeps active tab, or pass openBlankFirst=true to open a new blank tab and close all old tabs!), back, forward, reload, close_tab.",
-    parameters: {
-      type: "object",
-      properties: {
-        action: {
-          type: "string",
-          enum: ["list_tabs", "switch_tab", "read_page", "open_url", "new_tab", "close_other_tabs", "back", "forward", "reload", "close_tab"],
-        },
-        browser: { type: "string", enum: ["chrome", "arc", "safari", "brave"] },
-        match: { type: "string", description: "Title or URL substring for switch_tab / close_tab / read_page." },
-        windowIndex: { type: "number", description: "1-based window index (default 1)." },
-        tabIndex: { type: "number", description: "1-based tab index (omit to target the active tab)." },
-        url: { type: "string", description: "http/https or safe chrome:// / brave:// / about:blank URL for open_url / new_tab." },
-        openBlankFirst: { type: "boolean", description: "For close_other_tabs: open a fresh blank tab first and close all previously open tabs." },
-        includeLinks: { type: "boolean", description: "Include page links for read_page." },
-        maxChars: { type: "number", description: "Optional max excerpt characters for read_page (200-6000)." },
-      },
-      required: ["action"],
-    },
-  },
-  {
-    name: "run_in_terminal",
-    description:
-      "Focus a visible macOS terminal window (Terminal, Ghostty, iTerm, Warp, etc.) on the active display, visibly type a shell command into it, and press Return so the user sees the command and output on screen. ALWAYS use this (NOT exec_shell) when the user asks to run/type/cat/ls something inside a terminal window!",
-    parameters: {
-      type: "object",
-      properties: {
-        command: { type: "string", description: "Exact shell command to type into the visible terminal window." },
-        app: { type: "string", description: "Optional terminal app name (e.g. 'Terminal', 'Ghostty', 'iTerm', 'Warp'). Defaults to the currently focused or open terminal." },
-        clearLineFirst: { type: "boolean", description: "Default false: send Ctrl+U before typing to clear any half-typed input." },
-        submit: { type: "boolean", description: "Default true: press Return after typing the command." },
-      },
-      required: ["command"],
-    },
-  },
-  {
-    name: "mac_system",
-    description:
-      "Fast (<30ms) native macOS controls: volume (level/delta/mute), media (play_pause/next/previous), appearance (dark/light/toggle), finder_selection, reveal_in_finder (path, reveal?), running_apps, dock_apps, clipboard_read, clipboard_write (text), notify, front_window_info.",
-    parameters: {
-      type: "object",
-      properties: {
-        action: {
-          type: "string",
-          enum: [
-            "volume",
-            "media",
-            "appearance",
-            "finder_selection",
-            "reveal_in_finder",
-            "running_apps",
-            "dock_apps",
-            "clipboard_read",
-            "clipboard_write",
-            "notify",
-            "front_window_info",
-          ],
-        },
-        level: { type: "number", description: "Volume 0..100." },
-        delta: { type: "number", description: "Relative volume change." },
-        mute: { type: "boolean" },
-        cmd: { type: "string", enum: ["play_pause", "next", "previous"] },
-        mode: { type: "string", enum: ["dark", "light", "toggle"] },
-        path: { type: "string", description: "POSIX file or folder path (supports ~) for reveal_in_finder." },
-        reveal: { type: "boolean", description: "For reveal_in_finder: true selects item in Finder; false opens folder." },
-        text: { type: "string", description: "Plain text to copy for clipboard_write." },
-        title: { type: "string" },
-        message: { type: "string" },
-        subtitle: { type: "string" },
-      },
-      required: ["action"],
-    },
-  },
-  {
-    name: "list_workspace",
-    description: "List all connected displays (active vs secondary), visible macOS app windows across every display, and active Claude Code / Codex coding sessions.",
-    parameters: { type: "object", properties: {} },
-  },
-  {
-    name: "peek_display",
-    description:
-      "Capture and visually inspect another connected monitor on demand (e.g. display='other', 'builtin', 'external', or a display ID from list_workspace) even when remote desktop is viewing a different screen. Returns the live snapshot (marked with a PEEK banner) plus windows on that monitor.",
-    parameters: {
-      type: "object",
-      properties: {
-        display: {
-          type: "string",
-          description: "Target monitor: 'other' (default non-active monitor), 'builtin' (MacBook screen), 'external', 'active', display ID, or name.",
-        },
-      },
-    },
-  },
-  {
-    name: "app_menu",
-    description:
-      "Universal macOS menu-bar capability discovery & direct AXPress execution across ANY app (e.g. Full Screen, Bigger/Zoom In, Move to Trash vs Junk, Close Other Tabs, New Chat/Window, Clear, Export, Settings). Prefer this over guessing shortcuts.",
-    parameters: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["list", "trigger"] },
-        query: { type: "string", description: "Menu item title/path or keyword (Chinese or English, e.g. '进入全屏幕', '放大', '移到废纸篓', 'New Tab')." },
-        app: { type: "string", description: "Optional app name (defaults to frontmost app)." },
-        repeat: { type: "number", description: "Optional repeat count 1..12 when triggering (e.g. repeat=3 for Bigger font)." },
-      },
-      required: ["action"],
-    },
-  },
-  {
-    name: "manage_window",
-    description:
-      "Focus, pull to current display ('move_here'), tile ('left'|'right'|'max'), enter/exit macOS native Full Screen ('fullscreen'|'exit_fullscreen'), minimize, or close an app window via native AX. Use 'fullscreen' (NOT 'max') when the user asks to go full screen.",
-    parameters: {
-      type: "object",
-      properties: {
-        action: {
-          type: "string",
-          enum: ["focus", "move_here", "left", "right", "max", "fullscreen", "exit_fullscreen", "minimize", "close"],
-        },
-        app: { type: "string", description: "Optional app name (defaults to frontmost app)." },
-      },
-      required: ["action"],
-    },
-  },
-  {
-    name: "agent_sessions",
-    description: "List, read recent messages from, or steer running Claude Code / Codex sessions managed by LinkShell.",
-    parameters: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["list", "read", "steer"] },
-        sessionId: { type: "string", description: "Target session id (for read/steer; read defaults to newest)." },
-        text: { type: "string", description: "Instruction to send when action='steer'." },
-        limit: { type: "number", description: "Max sessions or messages (default 8)." },
-      },
-      required: ["action"],
-    },
-  },
-  {
-    name: "delegate_coding_agent",
-    description: "Start a new coding task in Claude Code or Codex on this Mac.",
-    parameters: {
-      type: "object",
-      properties: {
-        agent: { type: "string", description: "claude or codex" },
-        cwd: { type: "string" },
-        prompt: { type: "string" },
-      },
-      required: ["agent", "cwd", "prompt"],
-    },
-  },
-  {
-    name: "exec_shell",
-    description:
-      "Run a SILENT background zsh command on this Mac (invisible on screen — NEVER use this when the user asks to run/cat/type a command inside their visible Terminal/Ghostty window; use run_in_terminal instead!). Default 10s, max 30s.",
-    parameters: {
-      type: "object",
-      properties: {
-        command: { type: "string" },
-        cwd: { type: "string" },
-        timeoutMs: { type: "number", description: "Optional timeout in ms (1000-30000, default 10000)." },
-      },
-      required: ["command"],
-    },
-  },
-  {
-    name: "write_file",
-    description: "Write a UTF-8 script, SVG/HTML draft, or markdown file (max 200 KB; e.g. Blender bpy scripts in /tmp). Sensitive system/key paths are blocked.",
-    parameters: {
-      type: "object",
-      properties: {
-        path: { type: "string" },
-        content: { type: "string" },
-      },
-      required: ["path", "content"],
-    },
-  },
-  // ── L1 AX / Vision OCR & L3 GUI Tools (6 tools) ──
-  {
-    name: "ax_click",
-    description:
-      "Precisely click a UI control by visible text (e.g. text='发起新对话', optional near:[x,y], button?) via macOS AX + Apple Vision OCR, OR by its `[eN]` AX tag (e.g. id='e12', pass near:[x,y] or text to guard against AX tag drift). Prefer text=... whenever the control has a visible label.",
-    parameters: {
-      type: "object",
-      properties: {
-        id: { type: "string", description: "Visible `[eN]` AX tag (e.g. 'e12'). Pair with near or text to prevent clicking a drifted element." },
-        text: { type: "string", description: "Visible text on the button, tab, link, Dock icon, or menu item to locate and click via AX + OCR." },
-        near: { type: "array", items: { type: "number" }, description: "Optional approximate [x, y] in [0, 1] to disambiguate duplicate text or validate [eN] position." },
-        button: { type: "string", enum: ["left", "right"] },
-        clicks: { type: "number" },
-      },
-    },
-  },
-  {
-    name: "click_xy",
-    description: "Click normalized screen coordinates [0,1] (read from the 0.1-0.9 edge ruler) when AX is sparse or target is missing.",
-    parameters: {
-      type: "object",
-      properties: {
-        x: { type: "number" },
-        y: { type: "number" },
-        button: { type: "string", enum: ["left", "right"] },
-        clicks: { type: "number" },
-      },
-      required: ["x", "y"],
-    },
-  },
-  {
-    name: "drag_xy",
-    description:
-      "Perform a smooth locally interpolated mouse drag from [x1,y1] to [x2,y2], with optional intermediate `waypoints: [[x,y], ...]` for curved lasso/drawing/multi-step drags.",
-    parameters: {
-      type: "object",
-      properties: {
-        from: { type: "array", items: { type: "number" }, description: "[x1, y1] in [0,1]" },
-        to: { type: "array", items: { type: "number" }, description: "[x2, y2] in [0,1]" },
-        waypoints: {
-          type: "array",
-          items: { type: "array", items: { type: "number" } },
-          description: "Optional intermediate [x, y] waypoints interpolated locally with Catmull-Rom smoothing.",
-        },
-      },
-      required: ["from", "to"],
-    },
-  },
-  {
-    name: "press_key",
-    description:
-      "Press a key or macOS shortcut (e.g. Return, Escape, 'l'/['meta'] for ⌘L, 't'/['meta'] for ⌘T, '='/['meta'] with repeat:3 to zoom font in 3 steps, '-'/['meta'] to zoom out).",
-    parameters: {
-      type: "object",
-      properties: {
-        key: { type: "string" },
-        mods: { type: "array", items: { type: "string", enum: ["meta", "ctrl", "alt", "shift"] } },
-        repeat: { type: "number", description: "Optional repeat count 1..12 (e.g. repeat=3 for ⌘= three times)." },
-      },
-      required: ["key"],
-    },
-  },
-  {
-    name: "gui_batch",
-    description:
-      "Execute 1-6 sequential GUI steps atomically (use for typing text, hotkeys, scrolling, AX text input, or click+type+Return combos).",
-    parameters: {
-      type: "object",
-      properties: {
-        actions: {
-          type: "array",
-          description:
-            "Ordered steps: {kind:'type',text} | {kind:'key',key,mods?} | {kind:'scroll',x,y,dy,dx?} (dy negative=scroll down e.g. -6, positive=scroll up e.g. 6) | {kind:'click',x,y,button?,clicks?} (x,y in 0.0-1.0) | {kind:'ax_press',axId} | {kind:'ax_set_value',axId,value} | {kind:'ax_show_menu',axId} | {kind:'move',x,y} | {kind:'drag',from,to} | {kind:'wait',ms}.",
-          items: {
-            type: "object",
-            properties: {
-              kind: {
-                type: "string",
-                enum: ["ax_press", "ax_set_value", "ax_show_menu", "click", "move", "drag", "scroll", "type", "key", "wait"],
-              },
-              axId: { type: "string" },
-              value: { type: "string" },
-              x: { type: "number" },
-              y: { type: "number" },
-              button: { type: "string", enum: ["left", "right"] },
-              clicks: { type: "number" },
-              from: { type: "array", items: { type: "number" } },
-              to: { type: "array", items: { type: "number" } },
-              dx: { type: "number" },
-              dy: { type: "number" },
-              text: { type: "string" },
-              key: { type: "string" },
-              mods: { type: "array", items: { type: "string" } },
-              ms: { type: "number" },
-            },
-            required: ["kind"],
-          },
-        },
-        verifyAxMs: { type: "number" },
-      },
-      required: ["actions"],
-    },
-  },
-  {
-    name: "inspect_region",
-    description: "Request a sharp 2x Retina ROI crop of [x, y, w, h] in normalized [0,1] coords to read small text or UI details.",
-    parameters: {
-      type: "object",
-      properties: { rect: { type: "array", items: { type: "number" } } },
-      required: ["rect"],
-    },
-  },
-  // ── Persistent Interactive Desktop Canvas & Session Lifecycle ──
-  {
-    name: "desktop_canvas",
-    description:
-      "Stateful desktop annotation & interactive widget engine. Actions: 'highlight_text' (auto-locates text via AX+OCR and draws a click-through circle/box/underline/arrow), 'upsert_card' (creates or updates-in-place a draggable, closable desktop card: scoreboard/card/timer/sticker), 'annotate' (highlight at explicit rect:[x,y,w,h]), 'svg' (create a NEW persistent click-through animated SVG layer by id; ALWAYS pass semantic anchor e.g. 'top-right'|'bottom-left'|'center' and prefer passing `prompt` for rich illustrations or valid raw `svg`), 'move' (INSTANTLY move or resize an existing SVG or card by id via anchor or rect:[x,y,w,h] or x/y/w/h — NEVER redraw the whole SVG just to move or resize it!), 'patch_svg' (INSTANTLY edit part of an existing SVG in place via `prompt`, find/replace, append elements before </svg>, and/or anchor/rect — NEVER redraw the whole SVG for partial color/accessory/position tweaks!), 'get_svg' (inspect stored raw SVG markup and element summary by id before patching), 'remove' (remove single object by id), 'clear' (remove all), 'list' (list active IDs).",
-    parameters: {
-      type: "object",
-      properties: {
-        action: {
-          type: "string",
-          enum: ["highlight_text", "upsert_card", "annotate", "svg", "move", "patch_svg", "get_svg", "remove", "clear", "list"],
-        },
-        id: { type: "string", description: "Stable object ID (reuse the same id to update a scoreboard/card/highlight in place)." },
-        anchor: {
-          type: "string",
-          enum: [
-            "top-left",
-            "top-right",
-            "bottom-left",
-            "bottom-right",
-            "top-center",
-            "bottom-center",
-            "center-left",
-            "center-right",
-            "center",
-          ],
-          description: "Semantic screen placement anchor (PREFERRED over raw x/y for corner/edge/center placement; also accepts alias 'position' and Chinese aliases like '右上角').",
-        },
-        position: { type: "string", description: "Alias for anchor." },
-        text: { type: "string", description: "Target visible text on screen for highlight_text." },
-        near: { type: "array", items: { type: "number" }, description: "Optional approximate [x, y] in [0,1] for highlight_text." },
-        style: { type: "string", enum: ["circle", "box", "underline", "arrow"], description: "Highlight style (default 'circle')." },
-        color: { type: "string", enum: ["accent", "warn", "ok", "danger"] },
-        label: { type: "string", description: "Short callout pill label for highlight_text / annotate." },
-        rect: { type: "array", items: { type: "number" }, description: "[x, y, w, h] in [0,1] for annotate, svg, move, and patch_svg placement/size." },
-        find: { type: "string", description: "Substring to find inside existing SVG for patch_svg (e.g. a color hex or attribute)." },
-        replace: { type: "string", description: "Replacement substring for patch_svg." },
-        append: { type: "string", description: "Optional SVG elements snippet to append before </svg> for patch_svg (e.g. adding a hat/badge)." },
-        widget: { type: "string", enum: ["scoreboard", "card", "timer", "sticker"], description: "Card type for upsert_card." },
-        title: { type: "string" },
-        subtitle: { type: "string" },
-        badge: { type: "string", description: "Short pill badge like 'LIVE', 'Q4', '重要'." },
-        body: { type: "string" },
-        items: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: {
-              label: { type: "string" },
-              value: { type: "string" },
-              checked: { type: "boolean" },
-            },
-            required: ["label"],
-          },
-        },
-        home: { type: "string", description: "Home team name for scoreboard." },
-        homeScore: { type: "string", description: "Home score for scoreboard." },
-        away: { type: "string", description: "Away team name for scoreboard." },
-        awayScore: { type: "string", description: "Away score for scoreboard." },
-        clock: { type: "string", description: "Match clock / status for scoreboard." },
-        seconds: { type: "number", description: "Countdown duration in seconds for timer widget." },
-        svg: { type: "string", description: "Sanitized <svg viewBox=\"0 0 1000 1000\">...</svg> for svg or sticker." },
-        prompt: {
-          type: "string",
-          description:
-            "For action='svg' or 'patch_svg': natural-language description of what to draw or how to modify the SVG (e.g. '一只可爱的西高地白梗，戴红色项圈' or '把耳朵改圆、围脖换蓝色'). Prefer passing prompt for complex illustrations — Host synthesizes crisp multi-layer SVG automatically!",
-        },
-        accent: { type: "string", enum: ["accent", "warn", "ok", "danger"] },
-        x: { type: "number", description: "Normalized screen X [0,1] for upsert_card / move." },
-        y: { type: "number", description: "Normalized screen Y [0,1] for upsert_card / move." },
-        w: { type: "number", description: "Normalized width [0,1] for svg / move." },
-        h: { type: "number", description: "Normalized height [0,1] for svg / move." },
-        width: { type: "number", description: "Optional card width in points (210-420)." },
-        ttl: { type: "number", description: "Optional auto-expire in ms (0 or omitted = persistent until removed/cleared)." },
-      },
-      required: ["action"],
-    },
-  },
-  {
-    name: "end_session",
-    description:
-      "Gracefully close the LinkShell Dive session after saying a brief goodbye when the user says farewell/dismisses Dive (e.g. '再见', '拜拜', '先这样', '结束吧', '退下', '不用了', '关闭').",
-    parameters: {
-      type: "object",
-      properties: {
-        reason: { type: "string", description: "Short reason such as 'user_goodbye'." },
-      },
-    },
-  },
-];
-
-const OVERLAY_TOOLS = new Set(["desktop_canvas", "render_svg_overlay", "annotate_box", "annotate_arrow", "draw_sketch", "clear_annotations"]);
 const READ_ONLY_TOOLS = new Set(["recall_context", "web_search", "list_workspace", "peek_display", "end_session", "clipboard_get", "read_file", "inspect_region"]);
 
 // ── Strict SVG Overlay Sanitizer ────────────────────────────────────────
@@ -845,7 +371,7 @@ Rules:
 - Use 12-22 clean expressive shapes (paths, circles, ellipses) with 1-3 simple <defs> gradients and explicit fill, stroke, stroke-width, stroke-linecap="round", stroke-linejoin="round"; keep total SVG compact (<3 KB).
 - STRICT SECURITY: zero <script>, <foreignObject>, <iframe>, <image>, <feImage>, <a>, <animate*>, <set>, event handlers (on*), or external http(s)/data URLs (internal url(#id) gradients only).`;
 
-export async function generateLiveSvgWithGemini(
+async function generateLiveSvgWithGemini(
   options: GenerateLiveSvgWithGeminiOptions,
 ): Promise<string | undefined> {
   const apiKey = options.apiKey?.trim();
@@ -1045,7 +571,7 @@ function extractDirectUrlsFromText(text: string): string[] {
   return urls;
 }
 
-export async function runProxiedWebSearch(
+async function runProxiedWebSearch(
   query: string,
   options: { geminiApiKey?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<WebSearchResponse> {
@@ -1163,16 +689,6 @@ export function formatSafeToolArgs(name: string, args: Record<string, unknown>):
     const val = typeof args.value === "string" ? args.value : "";
     return `id=${String(args.id ?? "")} value=<${val.length}c>`;
   }
-  if (name === "render_svg_overlay") {
-    const svg = typeof args.svg === "string" ? args.svg : "";
-    return svg.trim()
-      ? `svg=<${svg.length}B> ttl=${String(args.ttl ?? 20000)}${args.append === true ? " append=true" : ""}`
-      : "svg=<clear>";
-  }
-  if (name === "draw_sketch") {
-    const n = Array.isArray(args.strokes) ? args.strokes.length : 0;
-    return `strokes=${n} append=${String(args.append === true)}`;
-  }
   if (name === "gui_batch") {
     const list = Array.isArray(args.actions) ? args.actions : [];
     const kinds = list
@@ -1202,78 +718,6 @@ export function formatSafeToolArgs(name: string, args: Record<string, unknown>):
   }
   return parts.join(" ").slice(0, 160);
 }
-
-// ── Color & Legacy Sketch Helpers ───────────────────────────────────────
-
-const NAMED_SKETCH_COLORS: Record<string, { c: LiveOverlayColor; hex: string }> = {
-  orange: { c: "warn", hex: "#f97316" },
-  amber: { c: "warn", hex: "#f59e0b" },
-  gold: { c: "warn", hex: "#eab308" },
-  yellow: { c: "warn", hex: "#fde047" },
-  cream: { c: "warn", hex: "#fed7aa" },
-  peach: { c: "warn", hex: "#fdba74" },
-  brown: { c: "warn", hex: "#92400e" },
-  coffee: { c: "warn", hex: "#78350f" },
-  black: { c: "accent", hex: "#18181b" },
-  ink: { c: "accent", hex: "#18181b" },
-  white: { c: "accent", hex: "#ffffff" },
-  gray: { c: "accent", hex: "#9ca3af" },
-  grey: { c: "accent", hex: "#9ca3af" },
-  pink: { c: "danger", hex: "#fb7185" },
-  coral: { c: "danger", hex: "#ff7b72" },
-  red: { c: "danger", hex: "#ef4444" },
-  blue: { c: "accent", hex: "#3b82f6" },
-  cyan: { c: "accent", hex: "#38bdf8" },
-  sky: { c: "accent", hex: "#38bdf8" },
-  indigo: { c: "accent", hex: "#8d9bff" },
-  purple: { c: "accent", hex: "#a855f7" },
-  green: { c: "ok", hex: "#22c55e" },
-  mint: { c: "ok", hex: "#4cc38a" },
-};
-
-export function normalizeOverlayColor(raw: unknown, fallback: LiveOverlayColor = "accent"): LiveOverlayColor {
-  if (raw === "accent" || raw === "warn" || raw === "ok" || raw === "danger") return raw;
-  if (typeof raw === "string") {
-    const key = raw.trim().toLowerCase();
-    const named = NAMED_SKETCH_COLORS[key];
-    if (named) return named.c;
-  }
-  return fallback;
-}
-
-function nearestSemanticColor(hex: string): LiveOverlayColor {
-  const r = Number.parseInt(hex.slice(1, 3), 16);
-  const g = Number.parseInt(hex.slice(3, 5), 16);
-  const b = Number.parseInt(hex.slice(5, 7), 16);
-  if (r > 180 && g < 115 && b < 130) return "danger";
-  if (r > 180 && g >= 115 && b < 140) return "warn";
-  if (g > r + 25 && g > b + 15) return "ok";
-  return "accent";
-}
-
-export function resolveSketchColor(
-  raw: unknown,
-  fallback: LiveOverlayColor = "warn",
-): { c: LiveOverlayColor; hex?: string } {
-  if (raw === "accent" || raw === "warn" || raw === "ok" || raw === "danger") {
-    return { c: raw };
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim().toLowerCase();
-    const named = NAMED_SKETCH_COLORS[trimmed];
-    if (named) return { c: named.c, hex: named.hex };
-    if (/^#[0-9a-f]{6}$/.test(trimmed)) {
-      return { c: nearestSemanticColor(trimmed), hex: trimmed };
-    }
-    if (/^#[0-9a-f]{3}$/.test(trimmed)) {
-      const expanded = `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`;
-      return { c: nearestSemanticColor(expanded), hex: expanded };
-    }
-  }
-  return { c: fallback };
-}
-
-// ── Semantic Spatial Anchors & Automation TCC Guard ─────────────────────
 
 export type CanvasAnchor =
   | "top-left"
@@ -1941,8 +1385,6 @@ export interface LiveToolContext {
   hub?: SessionHub;
   /** True when Dive has already produced spoken audio/text in the current user turn. */
   hasSpokenInTurn?: () => boolean;
-  getActiveSketches?: () => LiveOverlayItem[];
-  setSketchOverlay?: (items: LiveOverlayItem[]) => void;
   clearConfirmOverlay?: () => void;
   execActions(actions: LiveAction[], epoch: number, verifyAxMs?: number): Promise<ExecResult>;
   clickText?: (params: {
@@ -2016,126 +1458,10 @@ function parseNormalizedPoint(rawX: unknown, rawY: unknown): [number, number] | 
   return [x, y];
 }
 
-const toFinite = (v: unknown, fallback: number): number =>
-  typeof v === "number" && Number.isFinite(v) ? v : fallback;
-
 const toRect = (raw: unknown): [number, number, number, number] => {
   const arr = Array.isArray(raw) ? raw : [];
   return [clamp01(arr[0]), clamp01(arr[1]), clamp01(arr[2], 0.1), clamp01(arr[3], 0.05)];
 };
-
-const toPoint = (raw: unknown): [number, number] => {
-  const arr = Array.isArray(raw) ? raw : [];
-  return [clamp01(arr[0]), clamp01(arr[1])];
-};
-
-function smoothCatmullRom(pts: Array<[number, number]>, closed: boolean): Array<[number, number]> {
-  if (pts.length < 3) return pts;
-  const segments = closed ? pts.length : pts.length - 1;
-  const stepsPerSeg = Math.max(2, Math.min(5, Math.floor((MAX_PATH_POINTS - 1) / Math.max(1, segments))));
-  const out: Array<[number, number]> = [];
-  const get = (i: number): [number, number] => {
-    if (closed) return pts[((i % pts.length) + pts.length) % pts.length]!;
-    return pts[Math.min(pts.length - 1, Math.max(0, i))]!;
-  };
-  for (let i = 0; i < segments; i++) {
-    const p0 = get(i - 1);
-    const p1 = get(i);
-    const p2 = get(i + 1);
-    const p3 = get(i + 2);
-    for (let s = 0; s < stepsPerSeg; s++) {
-      const t = s / stepsPerSeg;
-      const t2 = t * t;
-      const t3 = t2 * t;
-      const x =
-        0.5 *
-        (2 * p1[0] +
-          (-p0[0] + p2[0]) * t +
-          (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 +
-          (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
-      const y =
-        0.5 *
-        (2 * p1[1] +
-          (-p0[1] + p2[1]) * t +
-          (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
-          (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
-      out.push([clamp01(x), clamp01(y)]);
-    }
-  }
-  if (!closed) out.push(pts[pts.length - 1]!);
-  return out.slice(0, MAX_PATH_POINTS);
-}
-
-export function tessellateSketchStroke(
-  stroke: Record<string, unknown>,
-  aspectRatio = 1.6,
-): { pts: Array<[number, number]>; closed: boolean } | undefined {
-  const shape = typeof stroke.shape === "string" ? stroke.shape.trim().toLowerCase() : "";
-  const safeAspect = Number.isFinite(aspectRatio) && aspectRatio > 0.3 && aspectRatio < 4 ? aspectRatio : 1.6;
-
-  if (shape === "circle" || shape === "ellipse") {
-    const cx = clamp01(stroke.cx, 0.5);
-    const cy = clamp01(stroke.cy, 0.5);
-    const r = Math.min(0.49, Math.max(0.004, toFinite(stroke.r, 0.08)));
-    const rx =
-      shape === "circle"
-        ? Math.min(0.49, Math.max(0.004, r / safeAspect))
-        : Math.min(0.49, Math.max(0.004, toFinite(stroke.rx, r / safeAspect)));
-    const ry = shape === "circle" ? r : Math.min(0.49, Math.max(0.004, toFinite(stroke.ry, r)));
-    const segments = 32;
-    const pts: Array<[number, number]> = [];
-    for (let i = 0; i < segments; i++) {
-      const theta = (i / segments) * Math.PI * 2;
-      pts.push([clamp01(cx + rx * Math.cos(theta)), clamp01(cy + ry * Math.sin(theta))]);
-    }
-    return { pts, closed: true };
-  }
-
-  if (shape === "arc") {
-    const cx = clamp01(stroke.cx, 0.5);
-    const cy = clamp01(stroke.cy, 0.5);
-    const r = Math.min(0.49, Math.max(0.004, toFinite(stroke.r, 0.08)));
-    const rx = Math.min(0.49, Math.max(0.004, toFinite(stroke.rx, r / safeAspect)));
-    const ry = Math.min(0.49, Math.max(0.004, toFinite(stroke.ry, r)));
-    const startDeg = toFinite(stroke.startDeg, 20);
-    const endDeg = toFinite(stroke.endDeg, 160);
-    const span = Math.abs(endDeg - startDeg);
-    const steps = Math.max(8, Math.min(48, Math.ceil(span / 10)));
-    const pts: Array<[number, number]> = [];
-    for (let i = 0; i <= steps; i++) {
-      const deg = startDeg + ((endDeg - startDeg) * i) / steps;
-      const rad = (deg * Math.PI) / 180;
-      pts.push([clamp01(cx + rx * Math.cos(rad)), clamp01(cy + ry * Math.sin(rad))]);
-    }
-    return { pts, closed: stroke.closed === true };
-  }
-
-  if (shape === "rect") {
-    const x = clamp01(stroke.x, 0.35);
-    const y = clamp01(stroke.y, 0.35);
-    const w = Math.min(1 - x, Math.max(0.005, toFinite(stroke.w, 0.2)));
-    const h = Math.min(1 - y, Math.max(0.005, toFinite(stroke.h, 0.15)));
-    return {
-      pts: [
-        [x, y],
-        [clamp01(x + w), y],
-        [clamp01(x + w), clamp01(y + h)],
-        [x, clamp01(y + h)],
-      ],
-      closed: true,
-    };
-  }
-
-  if (!Array.isArray(stroke.pts)) return undefined;
-  const rawPts: Array<[number, number]> = [];
-  for (const pt of stroke.pts.slice(0, MAX_PATH_POINTS)) {
-    if (Array.isArray(pt) && pt.length >= 2) rawPts.push(toPoint(pt));
-  }
-  if (rawPts.length < 2) return undefined;
-  const closed = stroke.closed === true;
-  const pts = stroke.smooth === true && rawPts.length >= 3 ? smoothCatmullRom(rawPts, closed) : rawPts;
-  return { pts, closed };
-}
 
 function normalizeModifiers(raw: unknown): Array<"meta" | "ctrl" | "alt" | "shift"> | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -2937,506 +2263,349 @@ export async function executeLiveTool(
   }
 
   // ── Overlay Drawing & Stateful Interactive Desktop Canvas (safe in copilot and tutor modes) ──
-  if (OVERLAY_TOOLS.has(name)) {
-    if (name === "desktop_canvas") {
-      const action = String(args.action ?? "").trim().toLowerCase();
-      const canvasObjects = ctx.listCanvasObjects?.() ?? [];
-      if (action === "list") {
-        const activeIds = ctx.listCanvasIds?.() ?? canvasObjects.map((o) => o.id);
+  if (name === "desktop_canvas") {
+    const action = String(args.action ?? "").trim().toLowerCase();
+    const canvasObjects = ctx.listCanvasObjects?.() ?? [];
+    if (action === "list") {
+      const activeIds = ctx.listCanvasIds?.() ?? canvasObjects.map((o) => o.id);
+      return {
+        result: { ok: true, action: "list", activeIds, objects: canvasObjects, count: activeIds.length },
+        scheduling: "WHEN_IDLE",
+      };
+    }
+    const valid = ["highlight_text", "upsert_card", "annotate", "svg", "move", "patch_svg", "get_svg", "remove", "clear", "list"];
+    if (!valid.includes(action)) {
+      return {
+        result: { ok: false, error: `invalid desktop_canvas action '${action}'; expected ${valid.join("|")}` },
+        scheduling: "WHEN_IDLE",
+      };
+    }
+    if (action === "get_svg") {
+      const matched = resolveCanvasObjectMatch(canvasObjects, [args.id, args.target, args.find, args.title, args.label], "svg");
+      const id = matched?.id ?? (typeof args.id === "string" && args.id.trim() ? args.id.trim() : undefined);
+      if (!ctx.sendCanvas) {
+        return { result: { ok: false, error: "desktop_canvas requires updated Mac helper" }, scheduling: "WHEN_IDLE" };
+      }
+      const res = await ctx.sendCanvas({ action: "get_svg", ...(id ? { id } : {}) });
+      ctx.onActionTranscript(`读取矢量图 ${String(res.id ?? id ?? "")}`.trim());
+      return {
+        result: { ...res, objects: ctx.listCanvasObjects?.() ?? canvasObjects },
+        scheduling: "WHEN_IDLE",
+      };
+    }
+    const payload: Record<string, unknown> = { ...args, action };
+    if (action === "move" || action === "remove") {
+      const rawExplicitId = typeof args.id === "string" ? args.id.trim() : "";
+      const hasQuery = [args.id, args.target, args.find, args.title, args.label, args.prompt].some(
+        (v) => typeof v === "string" && v.trim().length > 0,
+      );
+      const matched = resolveCanvasObjectMatch(canvasObjects, [
+        args.id,
+        args.target,
+        args.find,
+        args.title,
+        args.label,
+        args.prompt,
+      ]);
+      if (matched) {
+        payload.id = matched.id;
+      } else if (rawExplicitId && canvasObjects.length === 0) {
+        // Allow direct ID forwarding in unit tests or when host has no tracked metadata yet.
+        payload.id = rawExplicitId;
+      } else if (!hasQuery && canvasObjects.length === 1) {
+        payload.id = canvasObjects[0]!.id;
+      } else if (canvasObjects.length > 0) {
+        // NEVER silently move/remove the wrong object (e.g. moving the dog SVG when asked to move a card)!
         return {
-          result: { ok: true, action: "list", activeIds, objects: canvasObjects, count: activeIds.length },
+          result: {
+            ok: false,
+            error: `Could not match canvas object for ${action}. Pass an exact id from 'objects'.`,
+            objects: canvasObjects,
+            hint: "Pick the exact `id` from `objects` (e.g. card_xxx vs svg_xxx) and call canvas again.",
+          },
           scheduling: "WHEN_IDLE",
         };
       }
-      const valid = ["highlight_text", "upsert_card", "annotate", "svg", "move", "patch_svg", "get_svg", "remove", "clear", "list"];
-      if (!valid.includes(action)) {
-        return {
-          result: { ok: false, error: `invalid desktop_canvas action '${action}'; expected ${valid.join("|")}` },
-          scheduling: "WHEN_IDLE",
-        };
+    } else if (action === "patch_svg") {
+      const matchedSvg = resolveCanvasObjectMatch(
+        canvasObjects,
+        [args.id, args.target, args.title, args.label],
+        "svg",
+      );
+      if (matchedSvg) {
+        payload.id = matchedSvg.id;
       }
-      if (action === "get_svg") {
-        const matched = resolveCanvasObjectMatch(canvasObjects, [args.id, args.target, args.find, args.title, args.label], "svg");
-        const id = matched?.id ?? (typeof args.id === "string" && args.id.trim() ? args.id.trim() : undefined);
-        if (!ctx.sendCanvas) {
-          return { result: { ok: false, error: "desktop_canvas requires updated Mac helper" }, scheduling: "WHEN_IDLE" };
-        }
-        const res = await ctx.sendCanvas({ action: "get_svg", ...(id ? { id } : {}) });
-        ctx.onActionTranscript(`读取矢量图 ${String(res.id ?? id ?? "")}`.trim());
-        return {
-          result: { ...res, objects: ctx.listCanvasObjects?.() ?? canvasObjects },
-          scheduling: "WHEN_IDLE",
-        };
+    } else if (action === "upsert_card") {
+      const rawCardId = typeof args.id === "string" ? args.id.trim() : "";
+      payload.id = rawCardId || `card_${Date.now()}`;
+      if (payload.body === undefined && typeof args.markdown === "string" && args.markdown.trim()) {
+        payload.body = args.markdown.trim();
       }
-      const payload: Record<string, unknown> = { ...args, action };
-      if (action === "move" || action === "remove") {
-        const rawExplicitId = typeof args.id === "string" ? args.id.trim() : "";
-        const hasQuery = [args.id, args.target, args.find, args.title, args.label, args.prompt].some(
-          (v) => typeof v === "string" && v.trim().length > 0,
-        );
-        const matched = resolveCanvasObjectMatch(canvasObjects, [
-          args.id,
-          args.target,
-          args.find,
-          args.title,
-          args.label,
-          args.prompt,
-        ]);
-        if (matched) {
-          payload.id = matched.id;
-        } else if (rawExplicitId && canvasObjects.length === 0) {
-          // Allow direct ID forwarding in unit tests or when host has no tracked metadata yet.
-          payload.id = rawExplicitId;
-        } else if (!hasQuery && canvasObjects.length === 1) {
-          payload.id = canvasObjects[0]!.id;
-        } else if (canvasObjects.length > 0) {
-          // NEVER silently move/remove the wrong object (e.g. moving the dog SVG when asked to move a card)!
-          return {
-            result: {
-              ok: false,
-              error: `Could not match canvas object for ${action}. Pass an exact id from 'objects'.`,
-              objects: canvasObjects,
-              hint: "Pick the exact `id` from `objects` (e.g. card_xxx vs svg_xxx) and call canvas again.",
-            },
-            scheduling: "WHEN_IDLE",
-          };
-        }
-      } else if (action === "patch_svg") {
-        const matchedSvg = resolveCanvasObjectMatch(
-          canvasObjects,
-          [args.id, args.target, args.title, args.label],
-          "svg",
-        );
-        if (matchedSvg) {
-          payload.id = matchedSvg.id;
-        }
-      } else if (action === "upsert_card") {
-        const rawCardId = typeof args.id === "string" ? args.id.trim() : "";
-        payload.id = rawCardId || `card_${Date.now()}`;
-        if (payload.body === undefined && typeof args.markdown === "string" && args.markdown.trim()) {
-          payload.body = args.markdown.trim();
-        }
-      } else if (action === "svg") {
-        const rawSvgId = typeof args.id === "string" ? args.id.trim() : "";
-        payload.id = rawSvgId || `svg_${Date.now()}`;
-      }
-      const matchedMoveObj =
-        action === "move"
-          ? resolveCanvasObjectMatch(canvasObjects, [args.id, args.target, args.find, args.title, args.label, args.prompt])
-          : undefined;
-      const relativePlacement =
-        !args.rect && args.x === undefined && args.y === undefined
-          ? resolveRelativeCanvasPlacement(
-              args,
-              canvasObjects,
-              matchedMoveObj,
-              action === "upsert_card" || Boolean(matchedMoveObj && matchedMoveObj.kind !== "svg"),
-            )
-          : undefined;
+    } else if (action === "svg") {
+      const rawSvgId = typeof args.id === "string" ? args.id.trim() : "";
+      payload.id = rawSvgId || `svg_${Date.now()}`;
+    }
+    const matchedMoveObj =
+      action === "move"
+        ? resolveCanvasObjectMatch(canvasObjects, [args.id, args.target, args.find, args.title, args.label, args.prompt])
+        : undefined;
+    const relativePlacement =
+      !args.rect && args.x === undefined && args.y === undefined
+        ? resolveRelativeCanvasPlacement(
+            args,
+            canvasObjects,
+            matchedMoveObj,
+            action === "upsert_card" || Boolean(matchedMoveObj && matchedMoveObj.kind !== "svg"),
+          )
+        : undefined;
 
-      const rawAnchor = args.anchor ?? args.position;
-      const canonicalAnchor = relativePlacement ? undefined : normalizeCanvasAnchor(rawAnchor);
-      const hasRawRect = Array.isArray(args.rect) && args.rect.length === 4;
-      const isBogusUnitCoord = (v: unknown): boolean =>
-        typeof v === "number" && Number.isFinite(v) && (v < 0 || v > 1);
-      const isBogusUnitSize = (v: unknown): boolean =>
-        typeof v === "number" && Number.isFinite(v) && (v <= 0 || v > 1);
-      const parseUnitSize = (v: unknown): number | undefined =>
-        typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 1 ? v : undefined;
-      // Fast voice models sometimes mix CSS pixel offsets/sizes (e.g. x=-30, w=200) with a semantic anchor;
-      // ignore bogus non-[0,1] geometry whenever a canonical anchor is provided.
-      const hasBogusAnchorGeometry =
-        isBogusUnitCoord(args.x) ||
-        isBogusUnitCoord(args.y) ||
-        isBogusUnitSize(args.w) ||
-        isBogusUnitSize(args.h) ||
-        (hasRawRect &&
-          (args.rect as unknown[]).some((v, idx) => (idx >= 2 ? isBogusUnitSize(v) : isBogusUnitCoord(v))));
-      const parsedRect = hasRawRect ? toRect(args.rect) : undefined;
-      const parsedX = parseNormalizedCoord(args.x);
-      const parsedY = parseNormalizedCoord(args.y);
-      const parsedW = parseNormalizedCoord(args.w);
-      const parsedH = parseNormalizedCoord(args.h);
+    const rawAnchor = args.anchor ?? args.position;
+    const canonicalAnchor = relativePlacement ? undefined : normalizeCanvasAnchor(rawAnchor);
+    const hasRawRect = Array.isArray(args.rect) && args.rect.length === 4;
+    const isBogusUnitCoord = (v: unknown): boolean =>
+      typeof v === "number" && Number.isFinite(v) && (v < 0 || v > 1);
+    const isBogusUnitSize = (v: unknown): boolean =>
+      typeof v === "number" && Number.isFinite(v) && (v <= 0 || v > 1);
+    const parseUnitSize = (v: unknown): number | undefined =>
+      typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 1 ? v : undefined;
+    // Fast voice models sometimes mix CSS pixel offsets/sizes (e.g. x=-30, w=200) with a semantic anchor;
+    // ignore bogus non-[0,1] geometry whenever a canonical anchor is provided.
+    const hasBogusAnchorGeometry =
+      isBogusUnitCoord(args.x) ||
+      isBogusUnitCoord(args.y) ||
+      isBogusUnitSize(args.w) ||
+      isBogusUnitSize(args.h) ||
+      (hasRawRect &&
+        (args.rect as unknown[]).some((v, idx) => (idx >= 2 ? isBogusUnitSize(v) : isBogusUnitCoord(v))));
+    const parsedRect = hasRawRect ? toRect(args.rect) : undefined;
+    const parsedX = parseNormalizedCoord(args.x);
+    const parsedY = parseNormalizedCoord(args.y);
+    const parsedW = parseNormalizedCoord(args.w);
+    const parsedH = parseNormalizedCoord(args.h);
 
-      if (relativePlacement) {
-        delete payload.anchor;
-        delete payload.position;
-        payload.rect = relativePlacement.rect;
-        payload.x = relativePlacement.x;
-        payload.y = relativePlacement.y;
-      } else if (
-        canonicalAnchor &&
-        (action === "svg" || action === "move" || action === "patch_svg" || action === "upsert_card" || action === "annotate")
-      ) {
-        const resolved = resolveCanvasAnchor(canonicalAnchor, action === "upsert_card" ? "card" : "svg")!;
-        payload.anchor = canonicalAnchor;
-        if (hasBogusAnchorGeometry) {
-          delete payload.x;
-          delete payload.y;
-          delete payload.w;
-          delete payload.h;
-          delete payload.rect;
-        }
-        if (action === "upsert_card") {
+    if (relativePlacement) {
+      delete payload.anchor;
+      delete payload.position;
+      payload.rect = relativePlacement.rect;
+      payload.x = relativePlacement.x;
+      payload.y = relativePlacement.y;
+    } else if (
+      canonicalAnchor &&
+      (action === "svg" || action === "move" || action === "patch_svg" || action === "upsert_card" || action === "annotate")
+    ) {
+      const resolved = resolveCanvasAnchor(canonicalAnchor, action === "upsert_card" ? "card" : "svg")!;
+      payload.anchor = canonicalAnchor;
+      if (hasBogusAnchorGeometry) {
+        delete payload.x;
+        delete payload.y;
+        delete payload.w;
+        delete payload.h;
+        delete payload.rect;
+      }
+      if (action === "upsert_card") {
+        payload.x = resolved.x;
+        payload.y = resolved.y;
+        delete payload.rect;
+      } else {
+        const explicitW = hasBogusAnchorGeometry
+          ? undefined
+          : (parseUnitSize(args.w) ?? (hasRawRect ? parseUnitSize((args.rect as unknown[])[2]) : undefined));
+        const explicitH = hasBogusAnchorGeometry
+          ? undefined
+          : (parseUnitSize(args.h) ?? (hasRawRect ? parseUnitSize((args.rect as unknown[])[3]) : undefined));
+        payload.rect = snapRectToCanvasAnchor(canonicalAnchor, explicitW, explicitH);
+        if (action === "move") {
+          // Supply BOTH rect (for SVGs) and normalized center x/y (for floating cards) on move.
           payload.x = resolved.x;
           payload.y = resolved.y;
-          delete payload.rect;
         } else {
-          const explicitW = hasBogusAnchorGeometry
-            ? undefined
-            : (parseUnitSize(args.w) ?? (hasRawRect ? parseUnitSize((args.rect as unknown[])[2]) : undefined));
-          const explicitH = hasBogusAnchorGeometry
-            ? undefined
-            : (parseUnitSize(args.h) ?? (hasRawRect ? parseUnitSize((args.rect as unknown[])[3]) : undefined));
-          payload.rect = snapRectToCanvasAnchor(canonicalAnchor, explicitW, explicitH);
-          if (action === "move") {
-            // Supply BOTH rect (for SVGs) and normalized center x/y (for floating cards) on move.
-            payload.x = resolved.x;
-            payload.y = resolved.y;
-          } else {
-            delete payload.x;
-            delete payload.y;
-          }
-        }
-      } else if (parsedRect) {
-        payload.rect = parsedRect;
-        if (parsedX !== undefined) payload.x = parsedX;
-        if (parsedY !== undefined) payload.y = parsedY;
-        if (parsedW !== undefined) payload.w = parsedW;
-        if (parsedH !== undefined) payload.h = parsedH;
-      } else {
-        if (parsedX !== undefined) payload.x = parsedX;
-        if (parsedY !== undefined) payload.y = parsedY;
-        if (parsedW !== undefined) payload.w = parsedW;
-        if (parsedH !== undefined) payload.h = parsedH;
-        if (
-          parsedX !== undefined &&
-          parsedY !== undefined &&
-          (action === "svg" || action === "annotate" || action === "patch_svg")
-        ) {
-          payload.rect = [parsedX, parsedY, parsedW ?? 0.25, parsedH ?? 0.25];
-        } else if (action === "svg" && !payload.rect) {
-          // Default to a centered artwork box instead of accidental full-screen `[0,0,1,1]`.
-          payload.rect = [...CANVAS_ANCHOR_LAYOUT.center.rect];
+          delete payload.x;
+          delete payload.y;
         }
       }
-      let synthesizedSvg = false;
-      if (action === "svg" || (action === "upsert_card" && args.widget === "sticker")) {
-        const rawSvg = typeof args.svg === "string" ? args.svg : "";
-        let cleanSvg = sanitizeSvgOverlay(rawSvg);
-        if (!cleanSvg) {
-          const synthPrompt = extractCanvasSvgPrompt(args, "create");
-          if (synthPrompt && (ctx.svgGenerator || ctx.geminiApiKey)) {
-            cleanSvg = await synthesizeCanvasSvg(ctx, { mode: "create", prompt: synthPrompt });
-            if (cleanSvg) synthesizedSvg = true;
-          }
+    } else if (parsedRect) {
+      payload.rect = parsedRect;
+      if (parsedX !== undefined) payload.x = parsedX;
+      if (parsedY !== undefined) payload.y = parsedY;
+      if (parsedW !== undefined) payload.w = parsedW;
+      if (parsedH !== undefined) payload.h = parsedH;
+    } else {
+      if (parsedX !== undefined) payload.x = parsedX;
+      if (parsedY !== undefined) payload.y = parsedY;
+      if (parsedW !== undefined) payload.w = parsedW;
+      if (parsedH !== undefined) payload.h = parsedH;
+      if (
+        parsedX !== undefined &&
+        parsedY !== undefined &&
+        (action === "svg" || action === "annotate" || action === "patch_svg")
+      ) {
+        payload.rect = [parsedX, parsedY, parsedW ?? 0.25, parsedH ?? 0.25];
+      } else if (action === "svg" && !payload.rect) {
+        // Default to a centered artwork box instead of accidental full-screen `[0,0,1,1]`.
+        payload.rect = [...CANVAS_ANCHOR_LAYOUT.center.rect];
+      }
+    }
+    let synthesizedSvg = false;
+    if (action === "svg" || (action === "upsert_card" && args.widget === "sticker")) {
+      const rawSvg = typeof args.svg === "string" ? args.svg : "";
+      let cleanSvg = sanitizeSvgOverlay(rawSvg);
+      if (!cleanSvg) {
+        const synthPrompt = extractCanvasSvgPrompt(args, "create");
+        if (synthPrompt && (ctx.svgGenerator || ctx.geminiApiKey)) {
+          cleanSvg = await synthesizeCanvasSvg(ctx, { mode: "create", prompt: synthPrompt });
+          if (cleanSvg) synthesizedSvg = true;
         }
-        if (!cleanSvg) {
+      }
+      if (!cleanSvg) {
+        return {
+          result: {
+            ok: false,
+            error:
+              'SVG 内容无效或被安全过滤，请提供合法的 <svg viewBox="0 0 1000 1000">...</svg> 或提供 prompt 描述由系统自动生成。',
+          },
+          scheduling: "WHEN_IDLE",
+        };
+      }
+      payload.svg = cleanSvg;
+    }
+    const runAiSvgPatch = async (
+      patchPrompt: string,
+    ): Promise<{ ok: true; res: CanvasCommandResult; targetId?: string; superseded?: boolean } | { ok: false; error: string }> => {
+      if (!ctx.sendCanvas) {
+        return { ok: false, error: "desktop_canvas requires updated Mac helper" };
+      }
+      const patchId = typeof args.id === "string" && args.id.trim() ? args.id.trim() : undefined;
+      const fetched = await ctx.sendCanvas({ action: "get_svg", ...(patchId ? { id: patchId } : {}) });
+      if (!fetched.ok || typeof fetched.rawSvg !== "string" || !fetched.rawSvg.trim()) {
+        return { ok: false, error: fetched.error ?? "未找到可修改的现有 SVG 图层" };
+      }
+      const targetId = patchId || (typeof fetched.id === "string" && fetched.id.trim() ? fetched.id.trim() : undefined);
+      const genKey = targetId ?? "__default_svg__";
+      const myGen = (ctx.svgSynthGen?.get(genKey) ?? 0) + 1;
+      ctx.svgSynthGen?.set(genKey, myGen);
+      const patchedSvg = await synthesizeCanvasSvg(ctx, {
+        mode: "patch",
+        prompt: patchPrompt,
+        existingSvg: fetched.rawSvg,
+      });
+      if (ctx.svgSynthGen && ctx.svgSynthGen.get(genKey) !== myGen) {
+        return { ok: true, res: { ok: true, id: targetId, patched: false }, targetId, superseded: true };
+      }
+      if (!patchedSvg) {
+        return { ok: false, error: "SVG 局部修改生成失败，请重试或提供明确的 find/replace 参数。" };
+      }
+      const targetRect = payload.rect ?? fetched.rect;
+      const rendered = await ctx.sendCanvas({
+        action: "svg",
+        ...(targetId ? { id: targetId } : {}),
+        ...(targetRect ? { rect: targetRect } : {}),
+        ...(payload.anchor ? { anchor: payload.anchor } : {}),
+        svg: patchedSvg,
+      });
+      return { ok: true, res: rendered, targetId };
+    };
+    if (ctx.sendCanvas) {
+      if (action === "patch_svg" && (ctx.svgGenerator || ctx.geminiApiKey)) {
+        const hasFind = typeof args.find === "string" && args.find.length > 0;
+        const hasReplace = typeof args.replace === "string" && args.replace.length > 0;
+        const hasAppend = typeof args.append === "string" && args.append.trim().length > 0;
+        const explicitPrompt = typeof args.prompt === "string" && args.prompt.trim() ? args.prompt.trim() : undefined;
+        // If the model put natural-language prose into `find`/`replace` (e.g. find="眉毛", replace="自然手绘弯眉")
+        // instead of actual SVG XML/attributes, route directly to AI SVG patch synthesis!
+        const looksLikeLiteralSvgEdit =
+          looksLikeSvgMarkupPatch(args.find) || looksLikeSvgMarkupPatch(args.replace) || looksLikeSvgMarkupPatch(args.append);
+        if (explicitPrompt && (!hasFind && !hasReplace && !hasAppend || !looksLikeLiteralSvgEdit)) {
+          const aiPatch = await runAiSvgPatch(explicitPrompt);
+          if (!aiPatch.ok) {
+            return { result: { ok: false, error: aiPatch.error }, scheduling: "WHEN_IDLE" };
+          }
+          if (aiPatch.superseded) {
+            return {
+              result: { ok: true, id: aiPatch.targetId, supersededByNewerPatch: true },
+              scheduling: "SILENT",
+            };
+          }
+          ctx.onActionTranscript(`微调矢量图 ${String(aiPatch.res.id ?? aiPatch.targetId ?? "")}`.trim());
+          const updatedObjs = ctx.listCanvasObjects?.();
           return {
             result: {
-              ok: false,
-              error:
-                'SVG 内容无效或被安全过滤，请提供合法的 <svg viewBox="0 0 1000 1000">...</svg> 或提供 prompt 描述由系统自动生成。',
+              ...aiPatch.res,
+              patched: aiPatch.res.ok,
+              synthesizedSvg: true,
+              ...(updatedObjs ? { objects: updatedObjs } : {}),
             },
-            scheduling: "WHEN_IDLE",
+            scheduling: aiPatch.res.ok ? actionSuccessScheduling(ctx) : "WHEN_IDLE",
           };
         }
-        payload.svg = cleanSvg;
       }
-      const runAiSvgPatch = async (
-        patchPrompt: string,
-      ): Promise<{ ok: true; res: CanvasCommandResult; targetId?: string; superseded?: boolean } | { ok: false; error: string }> => {
-        if (!ctx.sendCanvas) {
-          return { ok: false, error: "desktop_canvas requires updated Mac helper" };
-        }
-        const patchId = typeof args.id === "string" && args.id.trim() ? args.id.trim() : undefined;
-        const fetched = await ctx.sendCanvas({ action: "get_svg", ...(patchId ? { id: patchId } : {}) });
-        if (!fetched.ok || typeof fetched.rawSvg !== "string" || !fetched.rawSvg.trim()) {
-          return { ok: false, error: fetched.error ?? "未找到可修改的现有 SVG 图层" };
-        }
-        const targetId = patchId || (typeof fetched.id === "string" && fetched.id.trim() ? fetched.id.trim() : undefined);
-        const genKey = targetId ?? "__default_svg__";
-        const myGen = (ctx.svgSynthGen?.get(genKey) ?? 0) + 1;
-        ctx.svgSynthGen?.set(genKey, myGen);
-        const patchedSvg = await synthesizeCanvasSvg(ctx, {
-          mode: "patch",
-          prompt: patchPrompt,
-          existingSvg: fetched.rawSvg,
-        });
-        if (ctx.svgSynthGen && ctx.svgSynthGen.get(genKey) !== myGen) {
-          return { ok: true, res: { ok: true, id: targetId, patched: false }, targetId, superseded: true };
-        }
-        if (!patchedSvg) {
-          return { ok: false, error: "SVG 局部修改生成失败，请重试或提供明确的 find/replace 参数。" };
-        }
-        const targetRect = payload.rect ?? fetched.rect;
-        const rendered = await ctx.sendCanvas({
-          action: "svg",
-          ...(targetId ? { id: targetId } : {}),
-          ...(targetRect ? { rect: targetRect } : {}),
-          ...(payload.anchor ? { anchor: payload.anchor } : {}),
-          svg: patchedSvg,
-        });
-        return { ok: true, res: rendered, targetId };
-      };
-      if (ctx.sendCanvas) {
-        if (action === "patch_svg" && (ctx.svgGenerator || ctx.geminiApiKey)) {
-          const hasFind = typeof args.find === "string" && args.find.length > 0;
-          const hasReplace = typeof args.replace === "string" && args.replace.length > 0;
-          const hasAppend = typeof args.append === "string" && args.append.trim().length > 0;
-          const explicitPrompt = typeof args.prompt === "string" && args.prompt.trim() ? args.prompt.trim() : undefined;
-          // If the model put natural-language prose into `find`/`replace` (e.g. find="眉毛", replace="自然手绘弯眉")
-          // instead of actual SVG XML/attributes, route directly to AI SVG patch synthesis!
-          const looksLikeLiteralSvgEdit =
-            looksLikeSvgMarkupPatch(args.find) || looksLikeSvgMarkupPatch(args.replace) || looksLikeSvgMarkupPatch(args.append);
-          if (explicitPrompt && (!hasFind && !hasReplace && !hasAppend || !looksLikeLiteralSvgEdit)) {
-            const aiPatch = await runAiSvgPatch(explicitPrompt);
-            if (!aiPatch.ok) {
-              return { result: { ok: false, error: aiPatch.error }, scheduling: "WHEN_IDLE" };
-            }
-            if (aiPatch.superseded) {
-              return {
-                result: { ok: true, id: aiPatch.targetId, supersededByNewerPatch: true },
-                scheduling: "SILENT",
-              };
-            }
+      const res = await ctx.sendCanvas(payload);
+      if (action === "patch_svg" && (!res.ok || res.matchedCount === 0) && (ctx.svgGenerator || ctx.geminiApiKey)) {
+        const fallbackPrompt = extractCanvasSvgPrompt(args, "patch");
+        if (fallbackPrompt) {
+          const aiPatch = await runAiSvgPatch(fallbackPrompt);
+          if (aiPatch.ok && aiPatch.res.ok) {
             ctx.onActionTranscript(`微调矢量图 ${String(aiPatch.res.id ?? aiPatch.targetId ?? "")}`.trim());
             const updatedObjs = ctx.listCanvasObjects?.();
             return {
               result: {
                 ...aiPatch.res,
-                patched: aiPatch.res.ok,
+                patched: true,
                 synthesizedSvg: true,
                 ...(updatedObjs ? { objects: updatedObjs } : {}),
               },
-              scheduling: aiPatch.res.ok ? actionSuccessScheduling(ctx) : "WHEN_IDLE",
+              scheduling: actionSuccessScheduling(ctx),
             };
           }
         }
-        const res = await ctx.sendCanvas(payload);
-        if (action === "patch_svg" && (!res.ok || res.matchedCount === 0) && (ctx.svgGenerator || ctx.geminiApiKey)) {
-          const fallbackPrompt = extractCanvasSvgPrompt(args, "patch");
-          if (fallbackPrompt) {
-            const aiPatch = await runAiSvgPatch(fallbackPrompt);
-            if (aiPatch.ok && aiPatch.res.ok) {
-              ctx.onActionTranscript(`微调矢量图 ${String(aiPatch.res.id ?? aiPatch.targetId ?? "")}`.trim());
-              const updatedObjs = ctx.listCanvasObjects?.();
-              return {
-                result: {
-                  ...aiPatch.res,
-                  patched: true,
-                  synthesizedSvg: true,
-                  ...(updatedObjs ? { objects: updatedObjs } : {}),
-                },
-                scheduling: actionSuccessScheduling(ctx),
-              };
-            }
-          }
-        }
-        const label =
-          action === "clear"
-            ? "清空桌面画布"
-            : action === "remove"
-              ? `移除画布对象 ${String(res.id ?? args.id ?? "")}`
-              : action === "move"
-                ? `移动对象 ${String(res.id ?? args.id ?? "")}`
-                : action === "patch_svg"
-                  ? `微调矢量图 ${String(res.id ?? args.id ?? "")}`
-                  : action === "highlight_text"
-                    ? res.ok
-                      ? `圈出「${String(res.matchedText ?? args.text ?? "").slice(0, 14)}」`
-                      : `未找到「${String(args.text ?? "").slice(0, 14)}」`
-                    : action === "upsert_card"
-                      ? `桌面卡片「${String(args.title ?? args.widget ?? "卡片").slice(0, 14)}」`
-                      : action === "annotate"
-                        ? "添加桌面标注"
-                        : "绘制持久矢量图";
-        ctx.onActionTranscript(label);
-        const latestObjs = ctx.listCanvasObjects?.();
-        return {
-          result: {
-            ...res,
-            ...(synthesizedSvg ? { synthesizedSvg: true } : {}),
-            ...(latestObjs ? { objects: latestObjs } : {}),
-          },
-          scheduling: res.ok ? actionSuccessScheduling(ctx) : "WHEN_IDLE",
-        };
       }
-      // Fallback when helper doesn't implement `live.canvas`: render SVG directly via legacy overlay.
-      if (action === "clear") {
-        ctx.setSketchOverlay?.([]);
-        ctx.setOverlay([]);
-        ctx.onActionTranscript("清空桌面画布");
-        return { result: { ok: true, cleared: true }, scheduling: actionSuccessScheduling(ctx) };
-      }
-      if (action === "svg" && typeof payload.svg === "string") {
-        const item: LiveOverlayItem = {
-          k: "svg",
-          id: typeof args.id === "string" && args.id.trim() ? args.id.trim() : `svg_${Date.now()}`,
-          svg: payload.svg,
-          ttl: 20_000,
-          append: true,
-        };
-        ctx.setOverlay([item]);
-        ctx.onActionTranscript("绘制矢量图");
-        return { result: { ok: true, id: item.id, kind: "svg" }, scheduling: actionSuccessScheduling(ctx) };
-      }
-      return { result: { ok: false, error: "desktop_canvas requires updated Mac helper" }, scheduling: "WHEN_IDLE" };
+      const label =
+        action === "clear"
+          ? "清空桌面画布"
+          : action === "remove"
+            ? `移除画布对象 ${String(res.id ?? args.id ?? "")}`
+            : action === "move"
+              ? `移动对象 ${String(res.id ?? args.id ?? "")}`
+              : action === "patch_svg"
+                ? `微调矢量图 ${String(res.id ?? args.id ?? "")}`
+                : action === "highlight_text"
+                  ? res.ok
+                    ? `圈出「${String(res.matchedText ?? args.text ?? "").slice(0, 14)}」`
+                    : `未找到「${String(args.text ?? "").slice(0, 14)}」`
+                  : action === "upsert_card"
+                    ? `桌面卡片「${String(args.title ?? args.widget ?? "卡片").slice(0, 14)}」`
+                    : action === "annotate"
+                      ? "添加桌面标注"
+                      : "绘制持久矢量图";
+      ctx.onActionTranscript(label);
+      const latestObjs = ctx.listCanvasObjects?.();
+      return {
+        result: {
+          ...res,
+          ...(synthesizedSvg ? { synthesizedSvg: true } : {}),
+          ...(latestObjs ? { objects: latestObjs } : {}),
+        },
+        scheduling: res.ok ? actionSuccessScheduling(ctx) : "WHEN_IDLE",
+      };
     }
-    if (name === "clear_annotations") {
-      ctx.setSketchOverlay?.([]);
+    // Fallback when helper doesn't implement `live.canvas`: render SVG directly via legacy overlay.
+    if (action === "clear") {
       ctx.setOverlay([]);
-      ctx.onActionTranscript("清空画布");
-      return { result: { ok: true, cleared: true }, scheduling: "SILENT" };
+      ctx.onActionTranscript("清空桌面画布");
+      return { result: { ok: true, cleared: true }, scheduling: actionSuccessScheduling(ctx) };
     }
-    if (name === "render_svg_overlay") {
-      const rawSvg = typeof args.svg === "string" ? args.svg : "";
-      if (!rawSvg.trim() || rawSvg.trim().toLowerCase() === "clear") {
-        ctx.setSketchOverlay?.([]);
-        ctx.setOverlay([]);
-        ctx.onActionTranscript("清空画布");
-        return { result: { ok: true, cleared: true }, scheduling: actionSuccessScheduling(ctx) };
-      }
-      const cleanSvg = sanitizeSvgOverlay(rawSvg);
-      if (!cleanSvg) {
-        return {
-          result: {
-            ok: false,
-            error: "SVG 内容无效或被安全过滤，请提供合法的 <svg viewBox=\"0 0 1000 1000\">...</svg>。",
-          },
-          scheduling: "WHEN_IDLE",
-        };
-      }
-      const ttl =
-        typeof args.ttl === "number" && Number.isFinite(args.ttl)
-          ? Math.min(30_000, Math.max(4000, Math.round(args.ttl)))
-          : 20_000;
-      const append = args.append === true;
+    if (action === "svg" && typeof payload.svg === "string") {
       const item: LiveOverlayItem = {
         k: "svg",
-        id: `svg_${Date.now()}`,
-        svg: cleanSvg,
-        ttl,
-        ...(append ? { append: true } : {}),
-      };
-      const nextStored = append && ctx.getActiveSketches
-        ? [...ctx.getActiveSketches().filter((it) => it.k === "svg"), item].slice(-8)
-        : [item];
-      ctx.setSketchOverlay?.(nextStored);
-      ctx.setOverlay([item]);
-      ctx.onActionTranscript(append ? "续画 SVG 笔迹" : "绘制 SVG 画布");
-      return {
-        result: {
-          ok: true,
-          id: item.id,
-          bytes: cleanSvg.length,
-          layers: nextStored.length,
-          animatedStrokeByStroke: true,
-          visibleInNextFrame: true,
-        },
-        scheduling: actionSuccessScheduling(ctx),
-      };
-    }
-    if (name === "draw_sketch") {
-      const rawStrokes = Array.isArray(args.strokes) ? args.strokes : [];
-      const ttl =
-        typeof args.ttl === "number" && Number.isFinite(args.ttl)
-          ? Math.min(30_000, Math.max(4000, Math.round(args.ttl)))
-          : 20_000;
-      const latestDisplay = ctx.axDelta.latest()?.display;
-      const aspectRatio =
-        latestDisplay && latestDisplay.w > 0 && latestDisplay.h > 0 ? latestDisplay.w / latestDisplay.h : 1.6;
-      const nowId = Date.now();
-      const newItems: LiveOverlayItem[] = [];
-
-      for (let i = 0; i < Math.min(MAX_SKETCH_STROKES_PER_CALL, rawStrokes.length); i++) {
-        const stroke = rawStrokes[i] as Record<string, unknown> | undefined;
-        if (!stroke || typeof stroke !== "object") continue;
-        const tess = tessellateSketchStroke(stroke, aspectRatio);
-        if (!tess || tess.pts.length < 2) continue;
-        const resolvedColor = resolveSketchColor(stroke.color, "warn");
-        const width =
-          typeof stroke.width === "number" && Number.isFinite(stroke.width)
-            ? Math.min(12, Math.max(1.5, stroke.width))
-            : 3;
-        const fill = stroke.fill === true;
-        const closed = tess.closed || stroke.closed === true;
-        const fillOpacity =
-          fill && closed
-            ? typeof stroke.fillOpacity === "number" && Number.isFinite(stroke.fillOpacity)
-              ? clamp01(stroke.fillOpacity, 0.85)
-              : resolvedColor.hex
-                ? 0.85
-                : undefined
-            : undefined;
-
-        newItems.push({
-          k: "path",
-          id: `p_${nowId}_${i}`,
-          pts: tess.pts,
-          c: resolvedColor.c,
-          ...(resolvedColor.hex ? { hex: resolvedColor.hex } : {}),
-          ...(closed ? { closed: true } : {}),
-          ...(fill ? { fill: true } : {}),
-          ...(fillOpacity !== undefined ? { fillOpacity } : {}),
-          w: width,
-          ...(typeof stroke.label === "string" && stroke.label.trim()
-            ? { label: stroke.label.trim().slice(0, 48) }
-            : {}),
-          ttl,
-        });
-      }
-
-      if (newItems.length === 0) {
-        return {
-          result: {
-            ok: false,
-            error: "需要至少一条有效矢量路径（提供 pts 坐标数组或 shape: circle/ellipse/arc/rect）",
-          },
-          scheduling: "WHEN_IDLE",
-        };
-      }
-
-      const combined =
-        args.append === true && ctx.getActiveSketches
-          ? [...ctx.getActiveSketches(), ...newItems].slice(-MAX_SKETCH_TOTAL_ITEMS)
-          : newItems;
-      ctx.setSketchOverlay?.(combined);
-      ctx.setOverlay(combined);
-      ctx.onActionTranscript(`绘制矢量图 (${combined.length}笔)`);
-      return {
-        result: {
-          ok: true,
-          strokes: newItems.length,
-          totalStrokes: combined.length,
-          visibleInNextFrame: true,
-        },
-        scheduling: actionSuccessScheduling(ctx),
-      };
-    }
-    if (name === "annotate_box") {
-      const item: LiveOverlayItem = {
-        k: "box",
-        id: typeof args.id === "string" && args.id.trim() ? args.id.trim().slice(0, 40) : `b_${Date.now()}`,
-        r: toRect(args.rect),
-        c: normalizeOverlayColor(args.color, "accent"),
-        ...(typeof args.label === "string" && args.label.trim() ? { label: args.label.trim().slice(0, 80) } : {}),
-        ttl: typeof args.ttl === "number" && Number.isFinite(args.ttl) ? Math.min(30_000, Math.max(2500, Math.round(args.ttl))) : 3500,
+        id: typeof args.id === "string" && args.id.trim() ? args.id.trim() : `svg_${Date.now()}`,
+        svg: payload.svg,
+        ttl: 20_000,
+        append: true,
       };
       ctx.setOverlay([item]);
-      return { result: { ok: true }, scheduling: "SILENT" };
+      ctx.onActionTranscript("绘制矢量图");
+      return { result: { ok: true, id: item.id, kind: "svg" }, scheduling: actionSuccessScheduling(ctx) };
     }
-    const item: LiveOverlayItem = {
-      k: "arrow",
-      id: typeof args.id === "string" && args.id.trim() ? args.id.trim().slice(0, 40) : `a_${Date.now()}`,
-      from: toPoint(args.from),
-      to: toPoint(args.to),
-      c: normalizeOverlayColor(args.color, "accent"),
-      ...(typeof args.label === "string" && args.label.trim() ? { label: args.label.trim().slice(0, 80) } : {}),
-      ttl: typeof args.ttl === "number" && Number.isFinite(args.ttl) ? Math.min(30_000, Math.max(2500, Math.round(args.ttl))) : 3500,
-    };
-    ctx.setOverlay([item]);
-    return { result: { ok: true }, scheduling: "SILENT" };
+    return { result: { ok: false, error: "desktop_canvas requires updated Mac helper" }, scheduling: "WHEN_IDLE" };
   }
 
   // Allow read-only `agent_sessions`, `browser_action`, and `mac_system` queries in tutor mode.

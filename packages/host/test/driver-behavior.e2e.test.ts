@@ -43,7 +43,7 @@ describe("the same host behavior contract across native and ACP drivers", () => 
     const host = await startHost({ home, version: "test", iceServers: false, discoveryIntervalMs: 0, log: () => {},
       drivers: (paths) => {
         driver = expected.kind === "codex"
-          ? new CodexDriver({ socketPath: paths.codexSocket, command: fixture("fake-codex"), env, hostVersion: "test", sharedSocketPath: false, desktopBusPath: false })
+          ? new CodexDriver({ socketPath: paths.codexSocket, command: fixture("fake-codex"), env, hostVersion: "test", sharedSocketPath: false })
           : expected.kind === "claude"
             ? new ClaudeDriver({ env, hostVersion: "test", claudeCommand: fixture("fake-claude"), adapter: { command: process.execPath, args: [fixture("fake-acp")] } })
             : new AcpDriver({ id: "fixture", label: "Fixture", tier: "remote", command: process.execPath, args: [fixture("fake-acp")] }, { env, hostVersion: "test" });

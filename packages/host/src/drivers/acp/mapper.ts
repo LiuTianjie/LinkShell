@@ -13,16 +13,11 @@ import type {
 import { describeClaudeTool } from "../claude/transcript.js";
 import { inlineImage } from "../images.js";
 import type { HistoryItem } from "../types.js";
+import { arr, obj, str, type Json } from "../../json.js";
 
 // Normalizes Agent Client Protocol updates into LinkShell's (ACP-shaped) wire
 // updates. Wire updates deliberately mirror ACP, so this is mostly validation
 // and trimming of fields LinkShell doesn't carry.
-
-type Json = Record<string, unknown>;
-const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
-const obj = (value: unknown): Json | undefined =>
-  value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : undefined;
-const arr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
 const TOOL_KINDS = new Set(["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"]);
 const TOOL_STATUSES = new Set(["pending", "in_progress", "completed", "failed"]);

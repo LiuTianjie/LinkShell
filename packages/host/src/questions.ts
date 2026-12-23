@@ -1,4 +1,5 @@
 import { questionAnswerError, RpcError, type PermissionOption, type Question, type QuestionAnswer } from "@linkshell/wire";
+import { arr, obj, type Json } from "./json.js";
 
 // Questions an agent asks the user. Claude's AskUserQuestion and MCP servers
 // ask through a form (a small JSON schema, the same in ACP and MCP); Codex has
@@ -11,10 +12,7 @@ export const QUESTION_OPTIONS: PermissionOption[] = [
   { optionId: "cancel", name: "Stop", kind: "reject_once" },
 ];
 
-type Json = Record<string, unknown>;
-const obj = (value: unknown): Json | undefined => (value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : undefined);
 const str = (value: unknown): string | undefined => (typeof value === "string" && value ? value : undefined);
-const arr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
 interface FormField {
   key: string;

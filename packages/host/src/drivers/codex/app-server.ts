@@ -128,7 +128,7 @@ async function openConnection(
   return { socket, peer };
 }
 
-export async function detectCodex(command = "codex", env?: NodeJS.ProcessEnv): Promise<string | undefined> {
+async function detectCodex(command = "codex", env?: NodeJS.ProcessEnv): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync(command, ["--version"], { env, timeout: 10_000 });
     return stdout.trim().replace(/^codex-cli\s+/, "") || undefined;
@@ -189,7 +189,7 @@ export async function findCodex(
 const WANTED_FEATURES = ["default_mode_request_user_input"];
 
 /** The `--enable` arguments for the wanted features this Codex knows and hasn't removed. */
-export async function featureArgs(command = "codex", env?: NodeJS.ProcessEnv): Promise<string[]> {
+async function featureArgs(command = "codex", env?: NodeJS.ProcessEnv): Promise<string[]> {
   try {
     const { stdout } = await execFileAsync(command, ["features", "list"], { env, timeout: 10_000 });
     return enableArgs(stdout);

@@ -154,7 +154,7 @@ const RPC_LOW_WATER = 1024 * 1024;
 const RPC_DRAIN_POLL_MS = 25;
 
 /** Connects to a port on this machine's loopback, IPv4 first, bounded by `timeoutMs`. */
-export function connectLoopback(port: number, timeoutMs = CONNECT_TIMEOUT_MS): Promise<Socket> {
+function connectLoopback(port: number, timeoutMs = CONNECT_TIMEOUT_MS): Promise<Socket> {
   const deadline = Date.now() + timeoutMs;
   const attempt = (host: string) =>
     new Promise<Socket>((resolve, reject) => {

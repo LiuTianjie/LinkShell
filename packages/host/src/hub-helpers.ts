@@ -237,7 +237,7 @@ export function mergedArchive(local: { archived: boolean; at: number }, app: { a
 export const CATCH_UP = { events: 800, bytes: 4 * 1024 * 1024 };
 
 /** State a client needs from before its window: the latest of each applies. */
-export const STANDING: SessionUpdate["sessionUpdate"][] = [
+const STANDING: SessionUpdate["sessionUpdate"][] = [
   "ls_goal",
   "ls_config",
   "available_commands_update",
@@ -307,7 +307,7 @@ export function compact(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-export function sameActivity(a?: SessionActivity, b?: SessionActivity): boolean {
+function sameActivity(a?: SessionActivity, b?: SessionActivity): boolean {
   return a?.kind === b?.kind && a?.title === b?.title && a?.toolKind === b?.toolKind;
 }
 

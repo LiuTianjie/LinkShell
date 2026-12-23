@@ -67,8 +67,18 @@ export function envWithLiveUserPaths(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
   return { ...env, [key]: [...present, ...extras].join(delimiter) };
 }
 
+/** Whether a file can be run. Windows has no execute bit, so there the file only has to exist. */
+export function isExecutable(filePath: string): boolean {
+  try {
+    accessSync(filePath, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Resolves a command name or explicit path to the first runnable file on PATH. */
-export function resolveCommandPath(command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+function resolveCommandPath(command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (!command) return undefined;
   const hasPathSep = command.includes("/") || (process.platform === "win32" && command.includes("\\"));
   const { value: pathValue } = readPathEnv(env);

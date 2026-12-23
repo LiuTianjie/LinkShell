@@ -16,7 +16,7 @@ describe("A Codex sub-agent's approval answered elsewhere", () => {
       log: () => {},
       tasks: () => [],
     } as unknown as DriverHost;
-    const driver = new CodexDriver({ socketPath: join(tmpdir(), "unused-codex.sock"), sharedSocketPath: false, desktopBusPath: false, clientVersion: "test" });
+    const driver = new CodexDriver({ socketPath: join(tmpdir(), "unused-codex.sock"), sharedSocketPath: false, clientVersion: "test" });
     const internal = driver as unknown as {
       host: DriverHost;
       attached: Set<string>;

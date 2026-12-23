@@ -104,7 +104,7 @@ export interface BrowserRunners {
   cdpBaseUrl?: string;
 }
 
-export const READ_ONLY_BROWSER_ACTIONS: ReadonlySet<BrowserActionKind> = new Set<BrowserActionKind>([
+const READ_ONLY_BROWSER_ACTIONS: ReadonlySet<BrowserActionKind> = new Set<BrowserActionKind>([
   "list_tabs",
   "read_page",
 ]);

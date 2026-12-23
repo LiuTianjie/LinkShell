@@ -4,8 +4,8 @@ import { trackChild } from "../../children.js";
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { RpcError, type AcpMcpServer, type RpcId } from "@linkshell/wire";
+import type { Json } from "../../json.js";
 
-type Json = Record<string, unknown>;
 const obj = (value: unknown): Json => value && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 type Pending = { id: RpcId; token?: unknown; resolve(value: unknown): void; reject(error: Error): void; cleanup(): void };
 type Server = { child: ChildProcessWithoutNullStreams; sessionId?: string; pending: Map<RpcId, Pending>; buffer: string; decoder: StringDecoder; stopped: boolean };

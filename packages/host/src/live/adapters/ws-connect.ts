@@ -118,7 +118,7 @@ export function parseScutilProxy(stdout: string): ProxyConfig | undefined {
 
 let cachedScutil: { at: number; config: ProxyConfig | undefined } | undefined;
 
-export async function resolveProxyForUrl(
+async function resolveProxyForUrl(
   targetUrl: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ProxyConfig | undefined> {
@@ -292,8 +292,8 @@ function openSocks5Tunnel(proxy: ProxyConfig, targetHost: string, targetPort: nu
  * Must subclass `https.Agent` (NOT `http.Agent`) so `ws` uses TLS upgrade semantics cleanly.
  */
 export class HttpsConnectAgent extends https.Agent {
-  constructor(private readonly proxy: ProxyConfig, keepAlive = false) {
-    super({ keepAlive, maxSockets: 4 });
+  constructor(private readonly proxy: ProxyConfig) {
+    super({ maxSockets: 4 });
   }
 
   override createConnection(
@@ -351,15 +351,6 @@ export interface ProxiedHttpsOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** Creates a reusable keep-alive HTTPS agent (honoring env / macOS system proxy) for low-latency repeated calls. */
-export async function createKeepAliveHttpsAgent(
-  urlStr: string,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<https.Agent> {
-  const proxy = await resolveProxyForUrl(urlStr, env);
-  return proxy ? new HttpsConnectAgent(proxy, true) : new https.Agent({ keepAlive: true, maxSockets: 4 });
-}
-
 /** Performs an HTTPS request honoring env / macOS system proxy via `HttpsConnectAgent`. */
 export async function proxiedHttpsRequest(
   urlStr: string,
@@ -368,13 +359,8 @@ export async function proxiedHttpsRequest(
   if (options.signal?.aborted) {
     throw new Error("HTTPS request aborted");
   }
-  const agent =
-    options.agent ??
-    (() => {
-      return undefined;
-    })();
   const resolvedAgent =
-    agent ??
+    options.agent ??
     (await (async () => {
       const proxy = await resolveProxyForUrl(urlStr, options.env);
       return proxy ? new HttpsConnectAgent(proxy) : undefined;
@@ -423,86 +409,6 @@ export async function proxiedHttpsRequest(
     req.on("timeout", () => {
       req.destroy();
       finish(new Error(`HTTPS request timed out (${timeoutMs}ms)`));
-    });
-    if (options.body) req.write(options.body);
-    req.end();
-  });
-}
-
-/**
- * Performs an HTTPS SSE POST (`streamGenerateContent?alt=sse`) honoring keep-alive agent,
- * proxy settings, and `AbortSignal`, delivering each parsed JSON `data:` event as it arrives.
- */
-export async function proxiedSsePost(
-  urlStr: string,
-  options: ProxiedHttpsOptions & { onData: (payload: string) => void },
-): Promise<{ status: number; errorBody: string }> {
-  if (options.signal?.aborted) {
-    throw new Error("HTTPS SSE request aborted");
-  }
-  const resolvedAgent =
-    options.agent ??
-    (await (async () => {
-      const proxy = await resolveProxyForUrl(urlStr, options.env);
-      return proxy ? new HttpsConnectAgent(proxy) : undefined;
-    })());
-  const timeoutMs = options.timeoutMs ?? 28_000;
-  return new Promise<{ status: number; errorBody: string }>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      req.destroy();
-      finish(new Error("HTTPS SSE request aborted"));
-    };
-    const finish = (err?: Error, res?: { status: number; errorBody: string }) => {
-      if (settled) return;
-      settled = true;
-      options.signal?.removeEventListener("abort", onAbort);
-      if (err) reject(err);
-      else resolve(res!);
-    };
-    const req = https.request(
-      urlStr,
-      {
-        method: "POST",
-        headers: options.headers,
-        agent: resolvedAgent,
-        timeout: timeoutMs,
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        let errBuf = "";
-        let lineBuf = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk: string) => {
-          if (status < 200 || status >= 300) {
-            if (errBuf.length < 32_768) errBuf += chunk;
-            return;
-          }
-          lineBuf += chunk;
-          const lines = lineBuf.split(/\r?\n/);
-          lineBuf = lines.pop() ?? "";
-          for (const line of lines) {
-            if (line.startsWith("data:")) {
-              const payload = line.slice(5).trim();
-              if (payload && payload !== "[DONE]") options.onData(payload);
-            }
-          }
-        });
-        res.on("end", () => {
-          if (status >= 200 && status < 300 && lineBuf.startsWith("data:")) {
-            const payload = lineBuf.slice(5).trim();
-            if (payload && payload !== "[DONE]") options.onData(payload);
-          }
-          finish(undefined, { status, errorBody: errBuf });
-        });
-        res.on("error", (err) => finish(err));
-      },
-    );
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    req.on("error", (err) => finish(err));
-    req.on("timeout", () => {
-      req.destroy();
-      finish(new Error(`HTTPS SSE timed out (${timeoutMs}ms)`));
     });
     if (options.body) req.write(options.body);
     req.end();

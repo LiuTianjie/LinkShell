@@ -19,12 +19,11 @@ import type {
 import { imageFromPath, inlineImage } from "../images.js";
 import { QUESTION_OPTIONS, formContent, formQuestions } from "../../questions.js";
 import type { DiscoveredSession, HistoryItem } from "../types.js";
+import { arr, obj, str, type Json } from "../../json.js";
 
 // Minimal views of the Codex app-server v2 protocol (`codex app-server
 // generate-ts`). Only the fields LinkShell reads are typed; everything else is
 // ignored so newer Codex versions keep working.
-
-type Json = Record<string, unknown>;
 
 export interface CodexThread {
   source?: unknown;
@@ -122,11 +121,7 @@ function isReviewPrompt(item: Json, reviewing: boolean | undefined): boolean {
   return reviewing === true && item.type === "userMessage" && !str(item.clientId) && !str(item.clientUserMessageId);
 }
 
-const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
 const num = (value: unknown): number | undefined => (typeof value === "number" ? value : undefined);
-const obj = (value: unknown): Json | undefined =>
-  value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : undefined;
-const arr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
 function tokenBreakdown(raw: Json | undefined): Extract<SessionUpdate, { sessionUpdate: "usage_update" }>["tokens"] | undefined {
   if (!raw) return undefined;

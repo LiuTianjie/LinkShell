@@ -70,8 +70,6 @@ describe("Live model adapters protocol builders", () => {
     expect(tools.functionDeclarations.some((d) => d.name === "shell")).toBe(true);
     expect(tools.functionDeclarations.some((d) => d.name === "browser")).toBe(true);
     expect(tools.functionDeclarations.some((d) => d.name === "session")).toBe(true);
-    // Verbose legacy draw_sketch is excluded.
-    expect(tools.functionDeclarations.some((d) => d.name === "draw_sketch")).toBe(false);
 
     expect(supportsGeminiThinkingLevel("models/gemini-4-live")).toBe(true);
     expect(resolveGeminiThinkingConfig("models/gemini-4-live")).toEqual({ thinkingLevel: "MINIMAL" });
@@ -106,13 +104,8 @@ describe("Live model adapters protocol builders", () => {
   it("routes Gemini Live profile to gemini-bidi strategy and builds concise system instruction", () => {
     expect(resolveLiveEngineKind({ provider: "gemini-live", model: "models/gemini-4-live" })).toBe("gemini-bidi");
     const bidiPolicy = resolveLiveEnginePolicy({ provider: "gemini-live", model: "models/gemini-4-live" });
-    expect(bidiPolicy.isFullDuplex).toBe(false);
     expect(bidiPolicy.billingMode).toBe("per-token");
-    expect(bidiPolicy.sendClientSpeechEnd).toBe(false);
-    expect(bidiPolicy.syncPostActionFrame).toBe(true);
-    expect(bidiPolicy.useSlimActionTools).toBe(true);
-    const bidiPrompt = buildEngineSystemInstruction(bidiPolicy, "LEGACY_BASE_BLOAT", "MEM");
-    expect(bidiPrompt).not.toContain("LEGACY_BASE_BLOAT");
+    const bidiPrompt = buildEngineSystemInstruction(bidiPolicy, "MEM");
     expect(bidiPrompt).toContain("MEM");
     expect(bidiPrompt).toContain("ZERO English filler");
     expect(bidiPrompt).toContain("anchor");
@@ -122,7 +115,7 @@ describe("Live model adapters protocol builders", () => {
 
   it("places scheduling at top-level on FunctionResponse and omits it cleanly when includeScheduling=false", () => {
     const payload = buildGeminiToolResponseMessage([
-      { id: "c1", name: "render_svg_overlay", result: { ok: true, bytes: 420 }, scheduling: "SILENT" },
+      { id: "c1", name: "canvas", result: { ok: true, bytes: 420 }, scheduling: "SILENT" },
       { id: "c2", name: "recall_context", result: { ok: true, hits: [] }, scheduling: "WHEN_IDLE" },
     ]) as {
       toolResponse: {
@@ -136,7 +129,7 @@ describe("Live model adapters protocol builders", () => {
     };
 
     expect(payload.toolResponse.functionResponses).toEqual([
-      { id: "c1", name: "render_svg_overlay", response: { result: { ok: true, bytes: 420 } }, scheduling: "SILENT" },
+      { id: "c1", name: "canvas", response: { result: { ok: true, bytes: 420 } }, scheduling: "SILENT" },
       { id: "c2", name: "recall_context", response: { result: { ok: true, hits: [] } }, scheduling: "WHEN_IDLE" },
     ]);
     expect("scheduling" in payload.toolResponse.functionResponses[0]!.response).toBe(false);

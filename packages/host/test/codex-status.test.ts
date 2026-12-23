@@ -38,7 +38,7 @@ function harness(options: { tasks?: BackgroundTask[]; open?: string[]; logged?: 
     itemLogged: (_agent: string, _nativeId: string, itemId: string) => options.logged?.has(itemId) ?? false,
   } as unknown as DriverHost;
   const driver = new CodexDriver({
-    socketPath: join(tmpdir(), "unused-codex.sock"), sharedSocketPath: false, desktopBusPath: false, hostVersion: "test",
+    socketPath: join(tmpdir(), "unused-codex.sock"), sharedSocketPath: false, hostVersion: "test",
     restartDelayMs: 3_600_000, env: options.env ?? { CODEX_HOME: join(tmpdir(), "no-codex-home-here") }, openFiles: options.openFiles,
   });
   const requests: { method: string; params: unknown }[] = [];

@@ -97,7 +97,6 @@ describe("CodexDriver goLive seeding and detach cache eviction", () => {
     const driver = new CodexDriver({
       socketPath: join(tmpdir(), "unused-codex.sock"),
       sharedSocketPath: false,
-      desktopBusPath: false,
       clientVersion: "test",
     });
     (driver as unknown as { host: DriverHost }).host = host;

@@ -2,10 +2,10 @@ import { constants, openSync, closeSync, fstatSync, readSync, realpathSync } fro
 import type { BackgroundTask } from "@linkshell/wire";
 import { outputRange } from "../../task-output.js";
 import { canFindTaskProcesses } from "./task-process.js";
+import { str } from "../../json.js";
 
 type Row = Record<string, unknown>;
 const obj = (v: unknown): Row => v && typeof v === "object" ? v as Row : {};
-const str = (v: unknown): string | undefined => typeof v === "string" ? v : undefined;
 const tag = (text: string, name: string) => new RegExp(`<${name}>\\s*([\\s\\S]*?)\\s*</${name}>`).exec(text)?.[1];
 
 /** Shell tasks are separate from Agent/Workflow runs, even when Claude repeats their notifications. */

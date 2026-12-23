@@ -291,7 +291,7 @@ function normalizeUtterance(raw: string): string {
     .trim();
 }
 
-export function resolveKnownFastApp(raw: unknown): string | undefined {
+function resolveKnownFastApp(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const cleaned = raw
     .trim()
@@ -880,10 +880,7 @@ export function matchesFastCommandDedup(
         (name === "pointer_action" && String(args.kind ?? "").toLowerCase() === "scroll" && Number(args.dy) > 0)
       );
     case "canvas_clear":
-      return (
-        name === "clear_annotations" ||
-        ((name === "desktop_canvas" || name === "canvas") && action === "clear")
-      );
+      return (name === "desktop_canvas" || name === "canvas") && action === "clear";
     case "canvas_move": {
       if ((name !== "desktop_canvas" && name !== "canvas") || action !== "move") return false;
       const callAnchor = resolveFastCanvasAnchor(args.anchor ?? args.position);

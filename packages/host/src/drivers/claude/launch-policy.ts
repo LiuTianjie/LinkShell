@@ -51,7 +51,7 @@ export const claudeLaunchPolicySchema = z.object({
 export type ClaudeLaunchPolicy = z.infer<typeof claudeLaunchPolicySchema>;
 
 /** Splits comma-separated tool patterns without breaking commas inside `Tool(...)` rules. */
-export function splitToolPatterns(raw: string): string[] {
+function splitToolPatterns(raw: string): string[] {
   const items: string[] = [];
   let current = "";
   let depth = 0;

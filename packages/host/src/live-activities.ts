@@ -11,10 +11,10 @@ import {
 import type { SessionHub, Subscriber } from "./hub.js";
 import type { TerminalManager } from "./terminals.js";
 
-export const SUBSCRIBE_PENDING_MS = 90_000;
-export const ORPHAN_BACKOFF_BASE_MS = 120_000;
-export const ORPHAN_BACKOFF_CAP_MS = 15 * 60 * 1000;
-export const ESCALATION_FLOOR_MS = 60_000;
+const SUBSCRIBE_PENDING_MS = 90_000;
+const ORPHAN_BACKOFF_BASE_MS = 120_000;
+const ORPHAN_BACKOFF_CAP_MS = 15 * 60 * 1000;
+const ESCALATION_FLOOR_MS = 60_000;
 const PUSH_TO_START_ACTIVITY_MAX_AGE_MS = 8 * 60 * 60 * 1000;
 const ROUTINE_COALESCE_MS = 15_000;
 const DEFAULT_SCHEDULE_MS = 5000;
@@ -160,6 +160,13 @@ function isSupersededRegistration(existing: Registration, incoming: LiveActivity
  */
 function alertLocale(locale: TextLocale | undefined): { locale?: "en" | "ja" } {
   return locale === "en" || locale === "ja" ? { locale } : {};
+}
+
+function writeEntries(path: string, entries: unknown[]): void {
+  const temporary = `${path}.tmp`;
+  writeFileSync(temporary, JSON.stringify(entries), { mode: 0o600 });
+  chmodSync(temporary, 0o600);
+  renameSync(temporary, path);
 }
 
 export class LiveActivityRelay {
@@ -824,16 +831,12 @@ export class LiveActivityRelay {
     this.schedule(0);
   }
   private save() {
-    const temporary = `${this.options.path}.tmp`;
     const entries = [...this.registrations.values()].map(
       ({ state: _state, retryAfter: _retry, failures: _failures, lastPayloadHash: _hash, ...entry }) => entry,
     );
-    writeFileSync(temporary, JSON.stringify(entries), { mode: 0o600 });
-    chmodSync(temporary, 0o600);
-    renameSync(temporary, this.options.path);
+    writeEntries(this.options.path, entries);
   }
   private savePushToStart() {
-    const temporary = `${this.pushToStartPath}.tmp`;
     const entries = [...this.pushToStart.values()].map(
       ({
         retryAfter: _retry,
@@ -845,9 +848,7 @@ export class LiveActivityRelay {
         ...entry
       }) => entry,
     );
-    writeFileSync(temporary, JSON.stringify(entries), { mode: 0o600 });
-    chmodSync(temporary, 0o600);
-    renameSync(temporary, this.pushToStartPath);
+    writeEntries(this.pushToStartPath, entries);
   }
   private schedule(delay = 5000) {
     if (this.stopped || (!this.registrations.size && !this.hasPendingPushToStart() && !this.hasActivePushToStartActivity())) return;

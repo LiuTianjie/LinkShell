@@ -26,7 +26,7 @@ try {
     onNotification(method, raw) { const p = raw as { turn?: { id: string; status: string } }; if (method === "turn/completed" && p.turn?.id === turnId && p.turn.status === "interrupted") interrupted = true; } });
   assert(await owner.connect());
   host = await startHost({ home: join(home, "host"), env, version: "shared-check", iceServers: false, discoveryIntervalMs: 0,
-    drivers: paths => [new CodexDriver({ command: cmd, socketPath: paths.codexSocket, env, hostVersion: "check", desktopBusPath: false })] });
+    drivers: paths => [new CodexDriver({ command: cmd, socketPath: paths.codexSocket, env, hostVersion: "check" })] });
   const { thread } = await owner.request<{thread: {id: string}}>("thread/start", { cwd: home });
   const sessionId = `codex:${thread.id}`;
   const { turn } = await owner.request<{turn: {id: string}}>("turn/start", { threadId: thread.id, input: [{ type: "text", text: "hold", text_elements: [] }] });

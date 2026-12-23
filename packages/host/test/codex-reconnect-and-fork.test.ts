@@ -262,7 +262,6 @@ describe.skipIf(process.platform === "win32")("Codex X1: socket reconnect withou
       socketPath,
       hostVersion: "test",
       sharedSocketPath: false,
-      desktopBusPath: false,
       reconnectBackoffsMs: [20, 40, 80, 160, 320],
     });
     cleanups.push(() => driver.stop());
@@ -304,7 +303,6 @@ describe("Codex X3: mid-turn fork version guard (< 0.143.0 falls back to Hub rep
       socketPath: join(tmpdir(), "unused-x3.sock"),
       hostVersion: "test",
       sharedSocketPath: false,
-      desktopBusPath: false,
     });
     const internal = driver as unknown as {
       current: { installed: boolean; version?: string };
@@ -362,7 +360,6 @@ describe("Codex X3: mid-turn fork version guard (< 0.143.0 falls back to Hub rep
           socketPath: join(home, "codex.sock"),
           hostVersion: "test",
           sharedSocketPath: false,
-          desktopBusPath: false,
         }),
       ],
     });

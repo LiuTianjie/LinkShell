@@ -27,7 +27,7 @@ it("clears desktop answers on the phone home screen without opening or refreshin
     type: "function_call", name: "request_user_input_async", call_id: "call-q", arguments: JSON.stringify({ questions }),
   }));
   // Its own CODEX_HOME: whether a writer holds the thread is read from there, never from this machine's ~/.codex.
-  const driver = new CodexDriver({ socketPath: join(home, "codex.sock"), hostVersion: "test", desktopBusPath: false, env: { CODEX_HOME: home } });
+  const driver = new CodexDriver({ socketPath: join(home, "codex.sock"), hostVersion: "test", env: { CODEX_HOME: home } });
   vi.spyOn(driver, "start").mockImplementation(async (host) => {
     (driver as unknown as { host: typeof host }).host = host;
     return { installed: true };

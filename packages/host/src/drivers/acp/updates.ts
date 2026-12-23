@@ -1,8 +1,8 @@
 import { StringDecoder } from "node:string_decoder";
 import { sessionUpdateSchema, type ContentBlock, type SessionUpdate, type ToolCallStatus } from "@linkshell/wire";
 import { normalizeAcpUpdate, toContentBlock, toolContent, withoutContext } from "./mapper.js";
+import type { Json } from "../../json.js";
 
-type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 const blocks = (value: unknown): ContentBlock[] => Array.isArray(value) ? value.flatMap((entry) => { const block = toContentBlock(entry); return block ? [block] : []; }) : [];
 const optional = (value: unknown) => typeof value === "string" ? value : undefined;

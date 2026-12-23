@@ -54,7 +54,7 @@ export function reachableHostAddresses(interfaces: ReturnType<typeof networkInte
 export type { FusionStartResult };
 
 /** Which kind of remote this computer can be (docs/v2/fusion.md §3); undefined: none yet. */
-export function fusionPlatform(platform: NodeJS.Platform = process.platform): FusionPlatform | undefined {
+function fusionPlatform(platform: NodeJS.Platform = process.platform): FusionPlatform | undefined {
   if (platform === "darwin") return "macos";
   if (platform === "win32") return "windows";
   return undefined;

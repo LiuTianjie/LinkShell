@@ -65,7 +65,7 @@ export function applyOverrides(settings: CodexSettings, overrides: CodexOverride
 }
 
 /** The Codex TUI's `/approvals` presets. */
-export const PERMISSION_PRESETS: {
+const PERMISSION_PRESETS: {
   id: string;
   name: string;
   description: string;

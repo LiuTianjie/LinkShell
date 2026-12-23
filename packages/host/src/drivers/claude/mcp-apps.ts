@@ -9,18 +9,13 @@ import { RpcError, type McpApp, type MethodParams, type MethodResult, type ToolD
 import { trackPid } from "../../children.js";
 import type { McpAppsSupport } from "../types.js";
 import { descriptorPage, isPageUri, type McpToolDescriptor } from "../codex/mapper.js";
+import { arr, obj, str, type Json } from "../../json.js";
 
 // MCP Apps in Claude sessions. Claude Code loads the user's MCP servers itself
 // but tells no one which of its tools have pages, and has no way for a page to
 // call them. So the host reads the same configuration Claude does and opens its
 // own connection to a server when a page needs one: to list its tools, read a
 // page and run the tools the page calls.
-
-type Json = Record<string, unknown>;
-const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
-const obj = (value: unknown): Json | undefined =>
-  value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : undefined;
-const arr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
 const MAX_RESOURCE = 4 * 1024 * 1024;
 /** How old a server's tool list may be before it's read again. */
@@ -39,7 +34,7 @@ export type ClaudeMcpServerConfig =
   | { type: "http" | "sse"; url: string; headers: Record<string, string> };
 
 /** Claude Code's name for a server in its tool names (`mcp__<name>__<tool>`). */
-export const normalizedServerName = (name: string) => name.replace(/[^a-zA-Z0-9_-]/g, "_");
+const normalizedServerName = (name: string) => name.replace(/[^a-zA-Z0-9_-]/g, "_");
 
 /** `${VAR}` and `${VAR:-default}`, as Claude Code expands them in its MCP configuration. */
 function expand(value: string, env: NodeJS.ProcessEnv): string {

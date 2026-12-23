@@ -3,11 +3,11 @@ import { basename, join } from "node:path";
 import type { SessionUpdate, ToolDetail, WorkflowAgentState, WorkflowPhase, WorkflowState } from "@linkshell/wire";
 import { lostSpawnDetail, nestChildUpdate, transcriptLine, TranscriptTail, type TranscriptLineResult } from "./transcript.js";
 import { ClaudeChildIndex, forkOwnLines, isClaudeFork, ownedFile, readClaudeTeam, type ClaudeChild } from "./children.js";
+import type { Json } from "../../json.js";
 
 /** How long a worker of a finished run may stay silent before it counts as stopped. */
 const STOPPED_QUIET_MS = 2 * 60_000;
 
-type Json = Record<string, unknown>;
 const object = (value: unknown): Json | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Json : undefined;
 const string = (value: unknown) => typeof value === "string" ? value : undefined;
 const number = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;

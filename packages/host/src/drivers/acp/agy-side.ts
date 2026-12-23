@@ -1,10 +1,11 @@
-import { accessSync, constants, existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { trackChild } from "../../children.js";
 import { spawnAgent, stopAgent } from "../../process.js";
 import type { SideOutput, SideRequest } from "../types.js";
+import { isExecutable } from "../binary-fingerprint.js";
 
 const SIDE_INSTRUCTIONS = [
   "You are answering a side question about the user's main coding session.",
@@ -14,15 +15,6 @@ const SIDE_INSTRUCTIONS = [
 
 const MAX_CONTEXT_CHARS = 12_000;
 const MAX_LINE_CHARS = 1_200;
-
-function isExecutable(filePath: string): boolean {
-  try {
-    accessSync(filePath, process.platform === "win32" ? constants.F_OK : constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /** Resolves an installed `agy` CLI binary from explicit env, PATH, or `~/.local/bin/agy`. */
 export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -53,7 +45,7 @@ function stripTags(raw: string): string {
 }
 
 /** Reads the tail of an Antigravity / AGY transcript into compact context lines for a side question. */
-export function readRecentTranscriptContext(nativeId: string, env: NodeJS.ProcessEnv = process.env): string {
+function readRecentTranscriptContext(nativeId: string, env: NodeJS.ProcessEnv = process.env): string {
   const home = env.HOME || homedir();
   const roots = [
     env.ANTIGRAVITY_APP_DATA_DIR?.trim(),

@@ -127,7 +127,7 @@ export interface ModelPricing {
 }
 
 /** Gemini Live native audio+video rate card (USD per 1M tokens). */
-export function pricingFor(_provider: LiveProvider, _model: string): ModelPricing {
+function pricingFor(_provider: LiveProvider, _model: string): ModelPricing {
   return {
     inputPerMillion: 0.75,
     outputPerMillion: 4.5,

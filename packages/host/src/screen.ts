@@ -159,7 +159,7 @@ const CAPTURE_MARK = "-bsf:v h264_metadata=aud=insert -f h264 -";
  * Captures a host left behind when it was killed (nothing reads them, and they
  * keep the screen recorder busy): ours by their arguments, orphaned by their parent.
  */
-export async function reapOrphanCaptures(log: (message: string) => void): Promise<number> {
+async function reapOrphanCaptures(log: (message: string) => void): Promise<number> {
   try {
     const { stdout } = await run("ps", ["-axo", "pid=,ppid=,command="], { maxBuffer: 8 * 1024 * 1024 });
     let reaped = 0;
@@ -208,7 +208,7 @@ export function videoMaxFps(asked: string | null): number | undefined {
   return asked === "30" || asked === "60" || asked === "120" ? Number(asked) : undefined;
 }
 /** Chroma subsampling request for direct native UDP sessions. */
-export function videoChroma(asked: string | null): "auto" | "444" | "420" | undefined {
+function videoChroma(asked: string | null): "auto" | "444" | "420" | undefined {
   return asked === "444" || asked === "420" || asked === "auto" ? asked : undefined;
 }
 // A 5K display's 5120 would be past what the encoder and a phone's decoder carry at 60 frames.

@@ -1,5 +1,5 @@
 import type { MachineFormFactor } from "@linkshell/wire";
-import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync } from "node:fs";
 import { hostname, platform } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -24,6 +24,7 @@ import {
   type TurnCredentials,
 } from "@linkshell/wire";
 import type { RpcTransport } from "./rpc/server.js";
+import { writePrivateFileAtomic } from "./private-file.js";
 
 // This machine on a v2 gateway: its identity, the devices it has paired with,
 // and the encrypted channels devices open to it. Each channel is served as an
@@ -88,7 +89,7 @@ export interface GatewayLinkOptions {
   log: (message: string) => void;
 }
 
-export function relayUrl(base: string): string {
+function relayUrl(base: string): string {
   const url = new URL(base.replace(/^http/, "ws"));
   if (!url.pathname.endsWith(RELAY_PATH)) url.pathname = url.pathname.replace(/\/$/, "") + RELAY_PATH;
   return url.toString();
@@ -96,44 +97,6 @@ export function relayUrl(base: string): string {
 
 export function ensureIdentity(home: string): Identity {
   return loadIdentity(home);
-}
-
-function writePrivateFileAtomic(path: string, content: string): void {
-  const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  let fd: number | undefined;
-  try {
-    fd = openSync(temp, "wx", 0o600);
-    writeFileSync(fd, content, "utf8");
-    try {
-      fsyncSync(fd);
-    } catch {
-      // Ignore fsync failures on filesystems that don't support syncing individual files.
-    }
-    closeSync(fd);
-    fd = undefined;
-    if (process.platform !== "win32") {
-      try {
-        chmodSync(temp, 0o600);
-      } catch {
-        // Ignore chmod failures on exotic filesystems.
-      }
-    }
-    renameSync(temp, path);
-  } catch (error) {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore close error on cleanup path.
-      }
-    }
-    try {
-      rmSync(temp, { force: true });
-    } catch {
-      // Ignore temp cleanup error.
-    }
-    throw error;
-  }
 }
 
 function loadIdentity(home: string): Identity {

@@ -63,8 +63,6 @@ export function screenLoadingHtml(locale: ViewerLocale = "zh"): string {
 </div>`;
 }
 
-export const SCREEN_LOADING_HTML = screenLoadingHtml("zh");
-
 // copy: the page's table for its current language (LANGS in client-script.ts); without one, the source language.
 export const SCREEN_LOADING_SCRIPT = String.raw`
 const SCREEN_LOADING_SOURCE = ${JSON.stringify(loadingCopy("zh"))};

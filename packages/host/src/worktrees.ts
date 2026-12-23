@@ -243,12 +243,6 @@ export async function probeWorktreeState(path: string, base: string): Promise<Wo
   }
 }
 
-/** Whether removing the worktree would lose work: uncommitted changes, and commits since it was made. */
-export async function worktreeState(path: string, base: string): Promise<{ dirty: boolean; ahead: number }> {
-  const probe = await probeWorktreeState(path, base);
-  return { dirty: probe.dirty, ahead: probe.ahead };
-}
-
 /**
  * Removes a worktree and the branch made for it.
  * - Without `force`: runs `git worktree remove <path>` (no `--force`, no `rmSync` fallback) and `git branch -d`.

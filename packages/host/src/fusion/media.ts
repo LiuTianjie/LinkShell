@@ -16,7 +16,7 @@ export type FusionLayout = number[] | number[][];
 const UUID = Buffer.from("LinkShellFusion1");
 
 /** An H.264 SEI NAL (user data unregistered) carrying `layout`, with emulation prevention. */
-export function fusionSei(layout: FusionLayout): Buffer {
+function fusionSei(layout: FusionLayout): Buffer {
   const payload = Buffer.concat([UUID, Buffer.from(JSON.stringify(layout))]);
   const rbsp: number[] = [5];
   let size = payload.length;

@@ -54,17 +54,10 @@ export interface CodexDriverOptions {
    * (default: where the installed Codex keeps it). `false`: never.
    */
   sharedSocketPath?: string | false;
-  /**
-   * @deprecated Ignored: Codex control uses official app-server protocols only,
-   * never private desktop GUI IPC sockets.
-   */
-  desktopBusPath?: string | false;
   /** How often a thread that can only be read is looked at again. */
   observeIntervalMs?: number;
   /** How long a thread no device has open, and that isn't working, stays joined. */
   releaseDelayMs?: number;
-  /** @deprecated Ignored along with `desktopBusPath`. */
-  confirmStartMs?: number;
   /** Optional backoff schedule (ms) for Unix socket reconnect retries while the self-hosted app-server child stays alive. */
   reconnectBackoffsMs?: readonly number[];
   /** Minimum interval (ms) between periodic `--version` probes when binary metadata did not change; defaults to 30s. */

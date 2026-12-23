@@ -44,7 +44,7 @@ export const WINDOWS_KEEP_AWAKE_SCRIPT = [
   "try { [Console]::In.ReadLine() | Out-Null } finally { [LinkShell.Power]::SetThreadExecutionState(0x80000000) | Out-Null }",
 ].join(" ");
 
-export function isKeepAwakeMode(value: unknown): value is KeepAwakeMode {
+function isKeepAwakeMode(value: unknown): value is KeepAwakeMode {
   return value === "smart" || value === "always" || value === "off";
 }
 
@@ -138,7 +138,7 @@ export function isPermanentKeepAwakeExit(
   return lifetimeMs < 2_000;
 }
 
-export const defaultSpawnAssertion: SpawnAssertion = (platform, pid, onUnexpectedExit, log) => {
+const defaultSpawnAssertion: SpawnAssertion = (platform, pid, onUnexpectedExit, log) => {
   const spec = keepAwakeCommand(platform, pid);
   if (!spec) {
     onUnexpectedExit({ permanent: true, reason: `unsupported platform ${platform}` });
@@ -209,7 +209,7 @@ export const defaultSpawnAssertion: SpawnAssertion = (platform, pid, onUnexpecte
   };
 };
 
-export function demandReason(mode: KeepAwakeMode, signals: KeepAwakeSignals): string | undefined {
+function demandReason(mode: KeepAwakeMode, signals: KeepAwakeSignals): string | undefined {
   if (mode === "off") return undefined;
   if (mode === "always") return "always";
   if (signals.sessionActive) return "session_active";

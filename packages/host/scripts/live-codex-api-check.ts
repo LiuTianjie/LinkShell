@@ -71,7 +71,7 @@ for (const method of ["api-key", "provider-env", "provider-no-auth"] as const) {
       ...(method === "provider-env" ? { LINKSHELL_TEST_API_KEY: key } : {}) };
     host = await startHost({
       home: join(home, "host"), version: "api-check", env, iceServers: false, discoveryIntervalMs: 0, log: () => {},
-      drivers: (paths) => [new CodexDriver({ socketPath: paths.codexSocket, env, hostVersion: "api-check", sharedSocketPath: false, desktopBusPath: false })],
+      drivers: (paths) => [new CodexDriver({ socketPath: paths.codexSocket, env, hostVersion: "api-check", sharedSocketPath: false })],
     });
     client = await connectHost(host.paths.hostSocket);
     const agent = (await client.call("machine.info", {})).agents[0]!;

@@ -6,8 +6,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
 import { RpcError } from "@linkshell/wire";
+import type { Json } from "../../json.js";
 
-type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 export interface AcpScope { cwd: string; additionalDirectories?: string[] }
 export interface AcpTerminalSnapshot { output: string; truncated: boolean; exitStatus?: { exitCode: number | null; signal?: string | null } }

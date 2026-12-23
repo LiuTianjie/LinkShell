@@ -93,7 +93,6 @@ beforeAll(async () => {
         env: { ...process.env, FAKE_CODEX_MCP: JSON.stringify(SERVERS) },
         hostVersion: "test",
         sharedSocketPath: false,
-        desktopBusPath: false,
       }),
     ],
     log: () => {},

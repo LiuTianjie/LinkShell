@@ -40,7 +40,7 @@ describe("desktop question attention without opening a session", () => {
   });
   it("discovers and clears input badges without attaching to a desktop thread", async () => {
     const path = file([start, ask]);
-    const driver = new CodexDriver({ socketPath: path + ".sock", hostVersion: "test", desktopBusPath: false, env: { CODEX_HOME: dirname(path) } });
+    const driver = new CodexDriver({ socketPath: path + ".sock", hostVersion: "test", env: { CODEX_HOME: dirname(path) } });
     const rpc = vi.spyOn(driver as unknown as { rpc: () => Promise<{ data: CodexThread[] }> }, "rpc");
     rpc.mockResolvedValue({ data: [{ id: "desktop", cwd: "/w", path, createdAt: 1, updatedAt: 2, status: { type: "notLoaded" } }] });
     expect((await driver.listSessions(50))[0]).toMatchObject({ state: "running", asyncQuestions: [q, q2] });
@@ -59,7 +59,7 @@ describe("desktop question attention without opening a session", () => {
   it("pushes desktop answers without another catalog request or phone attachment", async () => {
     vi.useFakeTimers();
     const path = file([start, ask]);
-    const driver = new CodexDriver({ socketPath: path + ".sock", hostVersion: "test", desktopBusPath: false, env: { CODEX_HOME: dirname(path) } });
+    const driver = new CodexDriver({ socketPath: path + ".sock", hostVersion: "test", env: { CODEX_HOME: dirname(path) } });
     const seen = vi.fn();
     (driver as unknown as { host: DriverHost }).host = { sessionSeen: seen } as unknown as DriverHost;
     const rpc = vi.spyOn(driver as unknown as { rpc: () => Promise<{ data: CodexThread[] }> }, "rpc");

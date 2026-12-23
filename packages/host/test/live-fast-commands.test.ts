@@ -347,7 +347,7 @@ describe("Freefall L-1 deterministic fast-command channel", () => {
     expect(extractMidSpeechFastCommands("先别打开 Safari 浏览器看邮件", new Set(), { includeTrailing: true })).toEqual([]);
   });
 
-  it("deduplicates matching cloud tool calls across equivalent primitives (both LIVE_TOOLS and ACTION_TOOLS)", () => {
+  it("deduplicates matching cloud tool calls across equivalent primitives (internal names and ACTION_TOOLS)", () => {
     expect(
       matchesFastCommandDedup({ id: "c1", name: "manage_window", args: { action: "fullscreen" } }, "fullscreen"),
     ).toBe(true);

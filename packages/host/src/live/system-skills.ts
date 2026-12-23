@@ -115,7 +115,7 @@ export interface SystemSkillRunners {
   platform?: NodeJS.Platform;
 }
 
-export const READ_ONLY_SYSTEM_SKILLS: ReadonlySet<SystemSkillAction> = new Set<SystemSkillAction>([
+const READ_ONLY_SYSTEM_SKILLS: ReadonlySet<SystemSkillAction> = new Set<SystemSkillAction>([
   "finder_selection",
   "running_apps",
   "dock_apps",

@@ -152,8 +152,8 @@ export function buildGeminiSetupMessage(options: BrainStartOptions, resumeHandle
   }));
 
   const endSensitivity = options.vadEagerness === "medium" ? "END_SENSITIVITY_LOW" : "END_SENSITIVITY_HIGH";
-  // Snappy server-side VAD endpointing (360ms default / 520ms tutor) paired with passive handsfree
-  // `sendClientSpeechEnd: false` so server VAD closes turns cleanly without mid-sentence chopping.
+  // Snappy server-side VAD endpointing (360ms default / 520ms tutor). The session does not forward a
+  // passive handsfree speech end, so server VAD closes turns cleanly without mid-sentence chopping.
   const silenceDurationMs = options.vadEagerness === "medium" ? 520 : 360;
 
   return {

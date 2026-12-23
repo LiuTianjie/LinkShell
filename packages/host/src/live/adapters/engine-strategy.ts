@@ -9,26 +9,11 @@ export interface LiveEnginePolicy {
   readonly label: string;
   readonly transport: "bidi-turn";
   readonly billingMode: "per-token";
-  readonly isFullDuplex: boolean;
-  /** Whether continuous idle video/audio streams incur media token metering in `guard.ts`. */
-  readonly chargesContinuousMedia: boolean;
-  /** Whether Host forwards mobile/client `speechEnd` into `adapter.sendAudioStreamEnd()`. */
-  readonly sendClientSpeechEnd: boolean;
-  /** Whether Host transitions UI activity to `thinking` on client `speechEnd`. */
-  readonly enterThinkingOnSpeechEnd: boolean;
-  /** Whether Host waits up to ~260ms for a post-action settled frame before replying to visual-mutating tools. */
-  readonly syncPostActionFrame: boolean;
-  /** Whether the adapter ALWAYS runs another model verification turn after receiving tool responses. */
-  readonly expectsPostToolContinuation: boolean;
-  /** Whether the engine uses the slim orthogonal `ACTION_TOOLS` surface + concise prompt. */
-  readonly useSlimActionTools: boolean;
-  /** True when user transcripts emitted by the adapter are cumulative full utterances (replace rather than concat). */
-  readonly cumulativeUserTranscript: boolean;
-  /** Engine-specific execution & vocalization rules prepended to `LIVE_SYSTEM_INSTRUCTION`. */
-  readonly promptPreamble: string;
+  /** The engine's whole system prompt; the session appends only the memory block. */
+  readonly systemPrompt: string;
 }
 
-export const ACTION_BRAIN_SYSTEM_PROMPT = `You are LinkShell Dive, a precise, fast macOS desktop operator ("指哪打哪、说什么就做什么").
+const ACTION_BRAIN_SYSTEM_PROMPT = `You are LinkShell Dive, a precise, fast macOS desktop operator ("指哪打哪、说什么就做什么").
 
 CORE OPERATING PRINCIPLES:
 0. CHINESE-ONLY & CHAT GUARD: Speak natural concise Chinese ONLY (<= 14 chars). STRICTLY FORBIDDEN: ZERO English filler ("Let me take care of that", "Let me handle that", "Sure", "Working on it", "Okay") and NEVER speak English tool names aloud. If the user is ONLY greeting, thanking, or chatting with NO desktop/dictation action needed, reply directly in concise Chinese with ZERO tool calls.
@@ -61,15 +46,7 @@ const GEMINI_BIDI_POLICY: LiveEnginePolicy = {
   label: "Gemini Live (BidiGenerateContent · Slim Action Brain)",
   transport: "bidi-turn",
   billingMode: "per-token",
-  isFullDuplex: false,
-  chargesContinuousMedia: true,
-  sendClientSpeechEnd: false,
-  enterThinkingOnSpeechEnd: true,
-  syncPostActionFrame: true,
-  expectsPostToolContinuation: false,
-  useSlimActionTools: true,
-  cumulativeUserTranscript: false,
-  promptPreamble: ACTION_BRAIN_SYSTEM_PROMPT,
+  systemPrompt: ACTION_BRAIN_SYSTEM_PROMPT,
 };
 
 export function resolveLiveEngineKind(
@@ -90,16 +67,8 @@ export function createAdapterForProfile(
   return new GeminiLiveAdapter();
 }
 
-export function buildEngineSystemInstruction(
-  policy: LiveEnginePolicy,
-  baseInstruction: string,
-  memoryBlock?: string,
-): string {
-  // Route A (`useSlimActionTools`) uses its concise ~650-token system prompt directly instead
-  // of prepending onto the legacy 3,500-token Bidi instruction, cutting TTFT dramatically.
-  const parts = policy.useSlimActionTools
-    ? [policy.promptPreamble.trim()]
-    : [policy.promptPreamble.trim(), baseInstruction.trim()];
+export function buildEngineSystemInstruction(policy: LiveEnginePolicy, memoryBlock?: string): string {
+  const parts = [policy.systemPrompt.trim()];
   const mem = memoryBlock?.trim();
   if (mem) parts.push(mem);
   return parts.join("\n\n");

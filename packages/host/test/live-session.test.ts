@@ -232,7 +232,7 @@ describe("LiveSessionManager", () => {
   }
 
   it("defaults to unified copilot mode while keeping explicit tutor mode read-only with overlay annotations", async () => {
-    const { manager, adapter, events } = createHarness();
+    const { manager, helper, adapter } = createHarness();
     const defaultStarted = await manager.start({});
     expect(defaultStarted.mode).toBe("copilot");
     expect(defaultStarted.state).toBe("active");
@@ -245,11 +245,19 @@ describe("LiveSessionManager", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(adapter.toolResponses[0]?.result.ok).toBe(false);
 
-    adapter.callbacks?.onToolCalls([{ id: "t2", name: "annotate_box", args: { rect: [0.1, 0.2, 0.3, 0.1], label: "Click here", color: "orange" } }]);
+    const origSend = helper.sendLive.bind(helper);
+    helper.sendLive = (id, msg) => {
+      origSend(id, msg);
+      if (msg.t === "live.canvas") {
+        helper.onEvent?.({ t: "live.canvas.result", v: id, reqId: msg.reqId, ok: true, id: "note", action: msg.action });
+      }
+    };
+    adapter.callbacks?.onToolCalls([
+      { id: "t2", name: "canvas", args: { action: "annotate_text", rect: [0.1, 0.2, 0.3, 0.1], label: "Click here", color: "orange" } },
+    ]);
     await new Promise((r) => setTimeout(r, 20));
     expect(adapter.toolResponses[1]?.result.ok).toBe(true);
-    expect(adapter.toolResponses[1]?.scheduling).toBe("SILENT");
-    expect(events.overlays.at(-1)?.items[0]).toMatchObject({ k: "box", c: "warn" });
+    expect(helper.sent.some((m) => m.msg.t === "live.canvas" && m.msg.action === "annotate")).toBe(true);
     await manager.stop(started.liveId);
   });
 
@@ -323,22 +331,17 @@ describe("LiveSessionManager", () => {
   it("voice interrupt flushes AI speech ONLY, preserving in-flight tools, bargeInEpoch, and drawings", async () => {
     const { manager, helper, adapter, events } = createHarness();
     const started = await manager.start({ nativeAudioChannel: false });
+    // A finished click leaves its ripple on the overlay, so we verify voice interrupt never erases it.
+    adapter.callbacks?.onToolCalls([{ id: "seed", name: "click_xy", args: { x: 0.4, y: 0.4 } }]);
+    await new Promise((r) => setTimeout(r, 20));
+    const overlaysBeforeVoiceInterrupt = events.overlays.length;
+    expect(events.overlays.at(-1)?.items.length).toBeGreaterThan(0);
+
     let resolveExec: (() => void) | undefined;
     helper.execHandler = (msg) => {
       resolveExec = () =>
         helper.onEvent?.({ t: "live.exec.result", reqId: msg.reqId, ok: true, epoch: msg.epoch, completed: 1 });
     };
-
-    // Draw a sketch first so we verify voice interrupt never erases it.
-    adapter.callbacks?.onToolCalls([
-      {
-        id: "sk1",
-        name: "draw_sketch",
-        args: { strokes: [{ shape: "circle", cx: 0.5, cy: 0.5, r: 0.12, color: "orange", fill: true }] },
-      },
-    ]);
-    await new Promise((r) => setTimeout(r, 20));
-    const overlaysBeforeVoiceInterrupt = events.overlays.length;
 
     // Dive starts speaking AND launches a slow GUI click concurrently.
     adapter.callbacks?.onAudioOut(Buffer.alloc(960), 24000);
@@ -447,69 +450,6 @@ describe("LiveSessionManager", () => {
     expect(seenActions[0]![0]).toMatchObject({ kind: "ax_press", axId: "e1", axSeq: 3 });
     expect(seenActions[1]![0]).toMatchObject({ kind: "click", x: 0.25, y: 0.125 });
     expect(adapter.toolResponses.at(-1)?.result).toMatchObject({ ok: true, fallbackUsed: "click_xy" });
-
-    client.destroy();
-    await manager.stop(started.liveId);
-  });
-
-  it("draws rich multi-color Garfield sketches (circle/ellipse/arc/smooth pts + append) and lets next desktop frame pass immediately", async () => {
-    const { manager, helper, adapter, events } = createHarness();
-    const started = await manager.start({ profileId: "gemini-4-live" });
-    const client = createConnection(helper.pipeSocketPath!);
-    await new Promise<void>((resolve) => client.once("connect", resolve));
-
-    // Send 1 regular video frame (arms 1000ms 1fps throttle).
-    client.write(encodeLivePipeFrame(LIVE_FRAME_VIDEO, 0, Buffer.alloc(0), Buffer.from("jpeg1")));
-    await new Promise((r) => setTimeout(r, 25));
-    expect(adapter.videoFrames).toHaveLength(1);
-
-    // Dive already spoke ("好，画咖啡猫") before calling draw_sketch -> response must be SILENT (no duplicate reply!).
-    adapter.callbacks?.onTranscript("assistant", "好，正在画咖啡猫", false);
-    adapter.callbacks?.onToolCalls([
-      {
-        id: "garfield1",
-        name: "draw_sketch",
-        args: {
-          strokes: [
-            { shape: "circle", cx: 0.5, cy: 0.45, r: 0.14, color: "orange", fill: true, width: 3 },
-            { shape: "ellipse", cx: 0.45, cy: 0.42, rx: 0.025, ry: 0.03, color: "white", fill: true },
-            { shape: "arc", cx: 0.5, cy: 0.49, rx: 0.04, ry: 0.025, startDeg: 20, endDeg: 160, color: "black", width: 2.5 },
-            { pts: [[0.35, 0.46], [0.28, 0.45], [0.22, 0.47]], smooth: true, color: "#18181b", width: 2 },
-          ],
-        },
-      },
-    ]);
-    await new Promise((r) => setTimeout(r, 25));
-
-    expect(adapter.toolResponses[0]?.result).toMatchObject({ ok: true, strokes: 4, totalStrokes: 4, visibleInNextFrame: true });
-    expect(adapter.toolResponses[0]?.scheduling).toBe("SILENT");
-    const items = events.overlays.at(-1)?.items ?? [];
-    expect(items).toHaveLength(4);
-    expect(items[0]).toMatchObject({ k: "path", c: "warn", hex: "#f97316", closed: true, fill: true, fillOpacity: 0.85 });
-    expect(items[1]).toMatchObject({ k: "path", c: "accent", hex: "#ffffff", closed: true, fill: true, fillOpacity: 0.85 });
-    expect(items[2]).toMatchObject({ k: "path", c: "accent", hex: "#18181b" });
-
-    // Because draw_sketch returned SILENT and no speech timer is active, activity returns to listening (NOT stuck in thinking!).
-    expect(events.states.at(-1)?.activity).toBe("listening");
-
-    // Append mode preserves earlier 4 strokes and adds 1 more stroke (5 total).
-    adapter.callbacks?.onToolCalls([
-      {
-        id: "garfield2",
-        name: "draw_sketch",
-        args: {
-          append: true,
-          strokes: [{ shape: "rect", x: 0.48, y: 0.32, w: 0.04, h: 0.03, color: "brown", fill: true }],
-        },
-      },
-    ]);
-    await new Promise((r) => setTimeout(r, 25));
-    expect(events.overlays.at(-1)?.items).toHaveLength(5);
-
-    // Immediate post-draw desktop frame (<100ms after frame 1) MUST pass through unthrottled so Dive sees its drawing!
-    client.write(encodeLivePipeFrame(LIVE_FRAME_VIDEO, 0, Buffer.alloc(0), Buffer.from("jpeg_after_draw")));
-    await new Promise((r) => setTimeout(r, 25));
-    expect(adapter.videoFrames).toHaveLength(2);
 
     client.destroy();
     await manager.stop(started.liveId);

@@ -180,7 +180,7 @@ export interface AcpSessionState {
 }
 
 /** Turns agent failures into something a person can act on. */
-export function describeAgentError(label: string, message: string): { message: string; hint?: string } {
+function describeAgentError(label: string, message: string): { message: string; hint?: string } {
   const lower = message.toLowerCase();
   if (/auth|login|401|unauthori[sz]ed|credential|api key/.test(lower)) {
     return { message: `${label} 鉴权失败`, hint: `在电脑终端确认 ${label} 已登录（或 API key 有效）后重试。原始信息：${message.slice(0, 200)}` };

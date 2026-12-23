@@ -140,7 +140,6 @@ CREATE TABLE IF NOT EXISTS terminal_snapshots (
 ) WITHOUT ROWID;
 `;
 
-export type ClientMessageStatus = "queued" | "dispatching" | "delivered" | "indeterminate";
 export type QueuedMessageStatus = "queued" | "dispatching" | "indeterminate";
 
 export interface QueuedMessageRow {

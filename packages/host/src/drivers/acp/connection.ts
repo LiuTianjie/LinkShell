@@ -8,13 +8,13 @@ import { createWebSocketStream } from "@agentclientprotocol/sdk/experimental/ws-
 import { ndJsonStream, type AnyMessage } from "@agentclientprotocol/sdk/experimental/v2";
 import WebSocket from "ws";
 import { RpcError, RpcPeer, type RpcId } from "@linkshell/wire";
+import type { Json } from "../../json.js";
 
-export const ACP_PROTOCOL_VERSION = 1;
+const ACP_PROTOCOL_VERSION = 1;
 /** ACP v2 JSON-RPC error code returned when client and agent share no compatible protocol version. */
-export const ACP_ERR_INCOMPATIBLE_VERSION = -32022;
+const ACP_ERR_INCOMPATIBLE_VERSION = -32022;
 // A new console window on Windows, not a process group.
 const grouped = process.platform !== "win32";
-type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 const supported = (value: unknown) => value !== undefined && value !== null && value !== false;
 

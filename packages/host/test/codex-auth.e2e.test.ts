@@ -25,7 +25,7 @@ describe("Codex authentication through the host", () => {
         home, version: "test", log: () => {},
         drivers: (paths) => [new CodexDriver({
           command, socketPath: paths.codexSocket, hostVersion: "test",
-          sharedSocketPath: false, desktopBusPath: false,
+          sharedSocketPath: false,
           env: { ...process.env, CODEX_HOME: home, FAKE_CODEX_LOGGED_OUT: "1", FAKE_CODEX_ACCOUNT: JSON.stringify(account) },
         })],
       });

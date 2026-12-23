@@ -9,13 +9,13 @@ import { join } from "node:path";
  * Header (12 bytes big-endian):
  *   [u8 version=1][u8 kind][u16 flags BE][u32 metaLen BE][u32 payloadLen BE]
  */
-export const LIVE_PIPE_VERSION = 1;
-export const LIVE_PIPE_HEADER_BYTES = 12;
-export const LIVE_AUDIO_META_BYTES = 8;
-export const LIVE_PIPE_MAX_META_BYTES = 16 * 1024;
+const LIVE_PIPE_VERSION = 1;
+const LIVE_PIPE_HEADER_BYTES = 12;
+const LIVE_AUDIO_META_BYTES = 8;
+const LIVE_PIPE_MAX_META_BYTES = 16 * 1024;
 export const LIVE_PIPE_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
 /** Drop stale downlink AI audio chunks when UDS write backlog exceeds ~5.3s of 24kHz PCM16. */
-export const LIVE_PIPE_MAX_WRITE_BACKLOG_BYTES = 256 * 1024;
+const LIVE_PIPE_MAX_WRITE_BACKLOG_BYTES = 256 * 1024;
 
 export const LIVE_FRAME_VIDEO = 0x01;
 export const LIVE_FRAME_MIC_UPLINK = 0x02;
@@ -27,7 +27,7 @@ export const VIDEO_FLAG_IS_ROI = 0x01;
 export const VIDEO_FLAG_IS_SETTLE_REFINE = 0x02;
 export const MIC_FLAG_VOICE_ACTIVE = 0x01;
 export const MIC_FLAG_SPEECH_END = 0x02;
-export const AI_AUDIO_FLAG_DUCK_DESKTOP = 0x01;
+const AI_AUDIO_FLAG_DUCK_DESKTOP = 0x01;
 
 export interface LivePipeFrame {
   version: number;

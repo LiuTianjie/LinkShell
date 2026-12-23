@@ -7,8 +7,8 @@ import { liveProfileConfigSchema, type LiveKeySource, type LiveProfileConfig, ty
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_LIVE_PROFILE_ID = "gemini-4-live";
-export const KEYCHAIN_SERVICE = "com.bd.linkshell.live";
+const DEFAULT_LIVE_PROFILE_ID = "gemini-4-live";
+const KEYCHAIN_SERVICE = "com.bd.linkshell.live";
 
 const DEFAULT_PROFILES: LiveProfileConfig[] = [
   {
@@ -46,14 +46,14 @@ export interface SecretBackend {
 }
 
 /** Extracts a non-sensitive redacted suffix (never returns the full secret). */
-export function redactKeyHint(apiKey: string | undefined): string | undefined {
+function redactKeyHint(apiKey: string | undefined): string | undefined {
   const trimmed = apiKey?.trim();
   if (!trimmed) return undefined;
   return trimmed.length <= 4 ? "****" : `...${trimmed.slice(-4)}`;
 }
 
 /** macOS Keychain backend using `/usr/bin/security`; no-ops cleanly on non-Darwin hosts. */
-export function createMacKeychainBackend(service = KEYCHAIN_SERVICE): SecretBackend {
+function createMacKeychainBackend(service = KEYCHAIN_SERVICE): SecretBackend {
   const accountFor = (profileId: string) => `profile.${profileId}`;
   return {
     async read(profileId) {

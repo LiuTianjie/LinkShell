@@ -12,9 +12,9 @@ import {
   type UsageReport,
   type UsageTotals,
 } from "@linkshell/wire";
+import type { Json } from "./json.js";
 
 type NativeAgent = "codex" | "claude";
-type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === "object" ? value as Json : {};
 const count = (value: unknown): number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const text = (value: unknown, fallback: string) => typeof value === "string" && value ? value : fallback;

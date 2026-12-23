@@ -63,8 +63,6 @@ export interface RealtimeBrainAdapter {
   readonly inputSampleRate: number;
   readonly outputSampleRate: number;
   readonly supportsNonBlockingTools: boolean;
-  /** True for continuous-timeline full-duplex models (e.g. `gemini-live-duplex-1`). */
-  readonly isFullDuplex?: boolean;
   connect(options: BrainStartOptions, callbacks: BrainCallbacks): Promise<void>;
   sendAudio(pcm16: Buffer, sampleRate: number): void;
   sendAudioStreamEnd(): void;

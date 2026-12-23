@@ -108,7 +108,7 @@ const BUILTIN_LOCALIZED_NAMES: Readonly<Record<string, string>> = {
  * Rich bilingual & ASR-typo alias map. Keys must be lowercase.
  * Values are ordered preference lists of canonical `.app` bundle names.
  */
-export const MAC_APP_ALIASES: Readonly<Record<string, readonly string[]>> = {
+const MAC_APP_ALIASES: Readonly<Record<string, readonly string[]>> = {
   // Core macOS built-ins
   finder: ["Finder"],
   访达: ["Finder"],
@@ -312,7 +312,7 @@ function hasCjk(text: string): boolean {
   return /[\u3400-\u9fff]/.test(text);
 }
 
-export function levenshteinDistance(a: string, b: string): number {
+function levenshteinDistance(a: string, b: string): number {
   const m = a.length;
   const n = b.length;
   if (m === 0) return n;

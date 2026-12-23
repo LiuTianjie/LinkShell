@@ -44,7 +44,7 @@ export async function harness(agent: "codex" | "claude", reply: (request: ModelR
   async function boot() {
     return startHost({ home: join(root, "host"), version: "real-contract", env, iceServers: false, discoveryIntervalMs: 0,
       drivers: (paths) => agent === "codex"
-        ? [new CodexDriver({ socketPath: paths.codexSocket, command: binaries.codex, env, hostVersion: "real-contract", sharedSocketPath: false, desktopBusPath: false })]
+        ? [new CodexDriver({ socketPath: paths.codexSocket, command: binaries.codex, env, hostVersion: "real-contract", sharedSocketPath: false })]
         : [new ClaudeDriver({ claudeCommand: binaries.claude, env, hostVersion: "real-contract", busyWindowMs: 1000 })],
       log: (message) => logs.push(message),
     });

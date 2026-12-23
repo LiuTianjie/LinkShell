@@ -6,17 +6,13 @@ import { readUserText, sessionGoalSchema, stripHiddenContext, type ContentBlock,
 import { inlineImage } from "../images.js";
 import { nestUnder } from "../nesting.js";
 import { ClaudeChildIndex, forkOwnLines, isClaudeFork, ownedFile } from "./children.js";
+import { obj, str, type Json } from "../../json.js";
 
 // Claude Code writes each session to ~/.claude/projects/<encoded cwd>/<id>.jsonl,
 // one JSON object per line. Assistant lines are one content block each
 // (thinking / text / tool_use) and share the API message id (`msg_…`); tool
 // results arrive in later user lines keyed by `tool_use_id`. These are the same
 // ids the ACP adapter stamps live, so both views produce the same item ids.
-
-type Json = Record<string, unknown>;
-const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
-const obj = (value: unknown): Json | undefined =>
-  value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : undefined;
 
 export function claudeConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   return env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
@@ -1195,7 +1191,7 @@ function readBytes(path: string, start: number, end: number): Buffer {
 }
 
 /** How much of a transcript's start Claude's session list (the Agent SDK) reads for the session's cwd. */
-export const LISTED_HEAD_BYTES = 64 * 1024;
+const LISTED_HEAD_BYTES = 64 * 1024;
 /** How far into a transcript to look for its cwd: the SDK's own bound for looking through one. */
 const CWD_SCAN_BYTES = 16 * 1024 * 1024;
 const CWD_KEY = Buffer.from('"cwd":"');

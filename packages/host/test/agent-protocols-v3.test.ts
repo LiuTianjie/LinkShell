@@ -699,7 +699,7 @@ describe("B. Codex app-server protocol fixes", () => {
 
     // Unparseable form on LinkShell-owned thread declines safely + emits warning notice instead of ABANDON
     const { host, updates } = makeHost();
-    const driver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const driver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false });
     const internal = driver as unknown as {
       host: DriverHost;
       attached: Set<string>;
@@ -803,7 +803,7 @@ describe("B. Codex app-server protocol fixes", () => {
 
   it("P0.17 + P1: CodexDriver narrows turn/steer fallback, handles account/updated and thread/settings/updated", async () => {
     const { host, updates, authChanges } = makeHost();
-    const driver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const driver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false });
     const requests: { method: string; params: unknown }[] = [];
     let steerError: unknown;
     const internal = driver as unknown as {
@@ -876,7 +876,7 @@ describe("B. Codex app-server protocol fixes", () => {
 
   it("CodexDriver logs warning/deprecationNotice/configWarning instead of persisting them into timelines, and hydrates paginated threads with legacy fallback", async () => {
     const { host, updates, logs } = makeHost();
-    const driver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const driver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false });
     const requests: { method: string; params: unknown }[] = [];
     const internal = driver as unknown as {
       host: DriverHost;
@@ -994,7 +994,7 @@ describe("B. Codex app-server protocol fixes", () => {
     }));
 
     // Legacy app-server fallback when thread/turns/list is an unknown variant: caches unsupported and falls back cleanly.
-    const legacyDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const legacyDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false });
     const legacyInternal = legacyDriver as unknown as typeof internal;
     const legacyRequests: { method: string; params: unknown }[] = [];
     legacyInternal.host = host;
@@ -1040,7 +1040,7 @@ describe("B. Codex app-server protocol fixes", () => {
     expect(legacyRequests.some((r) => r.method === "thread/turns/list")).toBe(false);
 
     // Older Codex that silently ignores `excludeTurns: true` returns turns inline and immediately disables pagination for that server.
-    const ignoreDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const ignoreDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false });
     const ignoreInternal = ignoreDriver as unknown as typeof internal;
     const ignoreRequests: { method: string; params: unknown }[] = [];
     ignoreInternal.host = host;
@@ -1070,7 +1070,7 @@ describe("B. Codex app-server protocol fixes", () => {
     expect(ignoreRequests[0]).toEqual({ method: "thread/resume", params: { threadId: "t-ignore-2" } });
 
     // Older Codex rejecting `excludeTurns` (-32602) retries without `excludeTurns`; intermediate Codex rejecting `itemsView` falls back too.
-    const strictDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const strictDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false });
     const strictInternal = strictDriver as unknown as typeof internal;
     const strictRequests: { method: string; params: unknown }[] = [];
     strictInternal.host = host;
@@ -1102,7 +1102,7 @@ describe("B. Codex app-server protocol fixes", () => {
     ]);
 
     // Per-thread legacy error (`does not use paginated history`) falls back for that thread without disabling pagination server-wide.
-    const mixedDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const mixedDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false });
     const mixedInternal = mixedDriver as unknown as typeof internal;
     const mixedRequests: { method: string; params: unknown }[] = [];
     mixedInternal.host = host;
@@ -1145,7 +1145,7 @@ describe("B. Codex app-server protocol fixes", () => {
 
     // Codex listSessions prefers sortKey="recency_at" and recencyAt, falls back to "updated_at" on older app-servers,
     // and holds pre-resume updatedAt when an older app-server without recencyAt bumps updatedAt on idle attach.
-    const recencyDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const recencyDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false });
     const recencyInternal = recencyDriver as unknown as typeof internal;
     const recencyRequests: { method: string; params: unknown }[] = [];
     recencyInternal.host = host;
@@ -1185,7 +1185,7 @@ describe("B. Codex app-server protocol fixes", () => {
     expect(modernListedAfter[0]?.updatedAt).toBe(200_000);
 
     // Older Codex server that rejects sortKey="recency_at" and omits recencyAt still does not jump on idle resume.
-    const oldSortDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false, desktopBusPath: false });
+    const oldSortDriver = new CodexDriver({ socketPath: "/tmp/unused.sock", hostVersion: "test", sharedSocketPath: false });
     const oldSortInternal = oldSortDriver as unknown as typeof internal;
     const oldSortRequests: { method: string; params: unknown }[] = [];
     oldSortInternal.host = host;

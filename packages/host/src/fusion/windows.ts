@@ -240,7 +240,7 @@ export class WindowsFusionPlatform implements FusionPlatform {
   }
 }
 
-export function parseWindow(w: Record<string, unknown>): FusionWindowInfo {
+function parseWindow(w: Record<string, unknown>): FusionWindowInfo {
   const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
   const buttons = (w.buttons ?? {}) as Record<string, Record<string, number>>;
   const rect = (r: Record<string, number> | undefined) => (r ? { x: n(r.x), y: n(r.y), w: n(r.w), h: n(r.h) } : undefined);

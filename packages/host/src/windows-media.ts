@@ -34,7 +34,7 @@ const videoConfiguredSchema = z.object({
 });
 
 /** Locates the native C++20 libwebrtc media engine (`LinkShell.Media.exe`). */
-export function windowsMediaBinary(): string | undefined {
+function windowsMediaBinary(): string | undefined {
   if (process.platform !== "win32" || process.env.LINKSHELL_WINDOWS_MEDIA === "off") return undefined;
   const envPath = process.env.LINKSHELL_WINDOWS_MEDIA;
   if (envPath && existsSync(envPath)) return envPath;

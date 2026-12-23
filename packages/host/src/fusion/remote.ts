@@ -206,7 +206,7 @@ interface WindowState {
   original?: { w: number; h: number };
 }
 
-export class FusionNodeSession {
+class FusionNodeSession {
   readonly id = `s-${randomUUID().slice(0, 8)}`;
   ended = false;
   /** Only the active or suspended session drives the shared OS helper; unauthenticated probes never clear it. */
@@ -1001,7 +1001,7 @@ function weriftServer(server: unknown): Array<{ urls: string; username?: string;
 }
 
 /** A Mac's ⌘ is Windows' Ctrl. Its Control key has no better home than Ctrl either. */
-export function macShortcuts(event: Record<string, unknown>): Record<string, unknown> {
+function macShortcuts(event: Record<string, unknown>): Record<string, unknown> {
   if (!Array.isArray(event.m)) return event;
   const mapped = new Set((event.m as string[]).map((m) => (m === "cmd" ? "ctrl" : m)));
   return { ...event, m: [...mapped] };

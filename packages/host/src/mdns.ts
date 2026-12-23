@@ -17,8 +17,8 @@ export const DNS_TYPE_PTR = 12;
 export const DNS_TYPE_TXT = 16;
 export const DNS_TYPE_SRV = 33;
 export const DNS_TYPE_ANY = 255;
-export const DNS_CLASS_IN = 1;
-export const DNS_CACHE_FLUSH_BIT = 0x8000;
+const DNS_CLASS_IN = 1;
+const DNS_CACHE_FLUSH_BIT = 0x8000;
 
 export interface MdnsSocketLike {
   bind(port: number, address?: string, callback?: () => void): void;

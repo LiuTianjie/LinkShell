@@ -257,7 +257,7 @@ function packagedApp(): string | undefined {
   return existsSync(archive) ? unpackedApp(archive) : undefined;
 }
 
-export const MAC_BUNDLE_ID = "com.bd.linkshell.host";
+const MAC_BUNDLE_ID = "com.bd.linkshell.host";
 
 function parseSemver(version: string | undefined): [number, number, number] | undefined {
   if (!version) return undefined;
@@ -765,27 +765,7 @@ export class HelperApp {
   }
 
   configureNativeVideo(id: string, configuration: VideoConfiguration): Promise<VideoConfigured> {
-    if (!this.socket || this.socket.destroyed || !this.routes.has(id)) return Promise.reject(new Error("屏幕连接已断开"));
-    return new Promise((resolve, reject) => {
-      const requests = this.configuring.get(id) ?? new Map();
-      this.configuring.set(id, requests);
-      const finish = () => {
-        clearTimeout(timer);
-        requests.delete(configuration.requestId);
-        if (!requests.size) this.configuring.delete(id);
-      };
-      const timer = setTimeout(() => {
-        finish();
-        reject(new Error("应用屏幕设置超时，请重试"));
-      }, 15_000);
-      timer.unref();
-      requests.set(configuration.requestId, {
-        resolve: (value: VideoConfigured) => { finish(); resolve(value); },
-        reject: (error: Error) => { finish(); reject(error); },
-      });
-      try { this.socket!.write(`${JSON.stringify({ t: "native.configure", v: id, ...configuration })}\n`); }
-      catch (error) { finish(); reject(error); }
-    });
+    return this.configure("native", id, configuration);
   }
 
   setNativeAudio(id: string, enabled: boolean): void {
@@ -837,6 +817,10 @@ export class HelperApp {
   }
 
   configureVideo(id: string, configuration: VideoConfiguration): Promise<VideoConfigured> {
+    return this.configure("rtc", id, configuration);
+  }
+
+  private configure(prefix: "native" | "rtc", id: string, configuration: VideoConfiguration): Promise<VideoConfigured> {
     if (!this.socket || this.socket.destroyed || !this.routes.has(id)) return Promise.reject(new Error("屏幕连接已断开"));
     return new Promise((resolve, reject) => {
       const requests = this.configuring.get(id) ?? new Map();
@@ -855,7 +839,7 @@ export class HelperApp {
         resolve: (value: VideoConfigured) => { finish(); resolve(value); },
         reject: (error: Error) => { finish(); reject(error); },
       });
-      try { this.socket!.write(`${JSON.stringify({ t: "rtc.configure", v: id, ...configuration })}\n`); }
+      try { this.socket!.write(`${JSON.stringify({ t: `${prefix}.configure`, v: id, ...configuration })}\n`); }
       catch (error) { finish(); reject(error); }
     });
   }
