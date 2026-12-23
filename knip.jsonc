@@ -1,0 +1,126 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema-jsonc.json",
+  // `pnpm deadcode`. A file nothing reaches and a dependency that is unused or undeclared fail the check.
+  // Unused exports and types are only listed for now: there is a backlog, and it is cleared before they fail too.
+  "rules": {
+    "files": "error",
+    "dependencies": "error",
+    "devDependencies": "error",
+    "optionalPeerDependencies": "error",
+    "unlisted": "error",
+    "binaries": "error",
+    "unresolved": "error",
+    "exports": "warn",
+    "nsExports": "warn",
+    "types": "warn",
+    "nsTypes": "warn",
+    "enumMembers": "warn",
+    "duplicates": "warn"
+  },
+  "workspaces": {
+    ".": {
+      // The repository's own scripts and their tests, and the script the site's pages load by <script src>.
+      "entry": ["scripts/*.mjs", "docs/site/assets/duo/viewer.js"],
+      "project": ["scripts/**/*.mjs", "docs/site/**/*.js"],
+      // A third-party runtime kept as one minified file beside viewer.js and loaded the same way. The ids of its
+      // own module table read as imports.
+      "ignore": ["docs/site/assets/duo/graphics.js"],
+      // Pinned here beside pnpm.overrides so the vulnerable release cannot come back (c26876df). Only the host imports it.
+      "ignoreDependencies": ["@modelcontextprotocol/sdk"]
+    },
+    // In every package below, knip also takes the entries package.json names (main, bin, exports, scripts):
+    // src/index.ts, the gateway's src/main.ts, the desktop's src/main/main.ts. Only what it cannot infer is listed.
+    "packages/wire": {
+      "entry": ["test/**/*.test.ts"],
+      "project": ["src/**/*.ts", "test/**/*.ts"]
+    },
+    "packages/host": {
+      // index.ts and local-transport.ts are the package's two exports. scripts/ holds what package.json runs
+      // (copy-assets, postinstall, live:*, test:real-agents) and the screen tools run by hand with tsx.
+      "entry": [
+        "src/index.ts",
+        "src/local-transport.ts",
+        "scripts/*.{ts,mjs}",
+        "test/**/*.test.ts",
+        "test/real-agents/*.contract.ts",
+        "vitest.real-agents.config.ts"
+      ],
+      "project": ["src/**/*.ts", "scripts/**/*.{ts,mjs}", "test/**/*.{ts,mts,mjs}", "*.ts"]
+    },
+    "packages/gateway": {
+      "entry": ["scripts/*.mjs", "test/**/*.test.ts"],
+      "project": ["src/**/*.ts", "scripts/**/*.mjs", "test/**/*.ts"]
+    },
+    "packages/cli": {
+      "entry": ["scripts/*.mjs", "test/**/*.test.ts"],
+      "project": ["src/**/*.ts", "scripts/**/*.mjs", "test/**/*.ts"]
+    },
+    "packages/client-core": {
+      "entry": ["test/**/*.test.ts"],
+      "project": ["src/**/*.ts", "test/**/*.ts"],
+      // Private to this repository: an export of index.ts that no app imports is dead too.
+      "includeEntryExports": true
+    },
+    "apps/client": {
+      "entry": [
+        "src/app/**/*.{ts,tsx}",
+        "metro.config.js",
+        "plugins/with-*.js",
+        "scripts/*.mjs",
+        "modules/*/scripts/*.mjs",
+        "test/**/*.test.{ts,tsx}"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx}",
+        "modules/*/index.tsx",
+        "modules/*/src/**/*.{ts,tsx}",
+        "modules/*/scripts/*.mjs",
+        "plugins/*.js",
+        "scripts/*.mjs",
+        "test/**/*.{ts,tsx}",
+        "*.{js,ts}"
+      ],
+      "ignoreDependencies": [
+        // Imported as "buffer", which knip takes for Node's built-in module; in React Native it is this package.
+        "buffer",
+        // Not installed and not used: knip's Expo plugin expects it unless app.json says `updates.enabled: false`.
+        "expo-updates",
+        // No source of the app imports it; expo-router's Android toolbar does.
+        "@expo/ui",
+        // No JavaScript imports it: Expo links its native module, patched in patches/, into the app.
+        "expo-screen-orientation"
+      ]
+    },
+    "apps/desktop": {
+      // The tests import the compiled main process (../dist/main/*.js); knip follows those back to src/ only
+      // when dist/ exists, so `pnpm deadcode` compiles this workspace first.
+      "entry": ["src/preload/*.cts", "scripts/*.mjs", "test/*.test.mjs", "test/fixtures/*.cjs"],
+      "project": ["src/**/*.{ts,cts}", "scripts/**/*.mjs", "test/**/*.{mjs,cjs}"]
+    },
+    "apps/desktop-ui": {
+      // src/main.tsx is found through index.html. fusion-hub/hub.ts is the script of fusion.html; public/ is
+      // copied as it is and loaded by URL.
+      "entry": ["src/fusion-hub/hub.ts", "public/config.js", "public/preview/*.js", "test/**/*.test.{ts,tsx}"],
+      "project": ["src/**/*.{ts,tsx}", "test/**/*.{ts,tsx}", "public/**/*.js"],
+      // Imported from CSS (`@import "tailwindcss"`), which knip does not read.
+      "ignoreDependencies": ["tailwindcss"]
+    },
+    "apps/mac": {
+      // Swift, built and checked by these scripts; tools/ are checks run by `pnpm check` or by hand.
+      "entry": ["scripts/*.mjs", "tools/*.{mjs,cjs}"],
+      "project": ["scripts/**/*.mjs", "tools/**/*.{mjs,cjs}"],
+      // Xcode's toolchain, not an npm package.
+      "ignoreBinaries": ["swift"]
+    },
+    "apps/windows": {
+      "entry": ["scripts/*.mjs", "test/*.test.mjs"],
+      "project": ["scripts/**/*.mjs", "test/**/*.mjs"],
+      // Copied by update-e2e.mjs and model-ui-e2e.mjs into a packaged app and run there: `electron` and
+      // `./utils/standalone.js` resolve inside that bundle, not in this workspace.
+      "ignore": ["test/fixtures/**"],
+      // Loaded through a require rooted somewhere else: smoke.mjs in the packaged CLI, to prove the bundle
+      // carries them (the first three); video-check.mjs in packages/host (the last two).
+      "ignoreDependencies": ["@linkshell/host", "sharp", "node-pty", "werift", "ws"]
+    }
+  }
+}

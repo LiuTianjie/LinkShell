@@ -26,6 +26,9 @@ jobs:
       # Everything in TypeScript, the app included (it is checked against the packages just built).
       - run: pnpm typecheck
       - run: pnpm lint
+      # No file nothing imports, no dependency unused or undeclared (knip.jsonc). The script compiles apps/desktop
+      # first, whose tests import its dist/; nothing else has to be built for it.
+      - run: pnpm deadcode
       # apps/mac is Swift for macOS: its own checks run where it is built (pnpm --filter @linkshell/mac check),
       # and scripts/workspace.mjs leaves it out anywhere else.
       - run: pnpm test

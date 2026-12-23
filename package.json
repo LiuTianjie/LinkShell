@@ -33,6 +33,7 @@
     "dev:ios": "pnpm --filter @linkshell/client ios",
     "dev:android": "pnpm --filter @linkshell/client android",
     "lint": "eslint .",
+    "deadcode": "pnpm --filter @linkshell/desktop exec tsc -p tsconfig.json --noCheck && knip",
     "audit": "node scripts/audit-packages.mjs"
   },
   "devDependencies": {
@@ -42,6 +43,7 @@
     "eslint": "^10.11.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.13.0",
+    "knip": "5.88.1",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.71.0"
   }

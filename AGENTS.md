@@ -23,6 +23,8 @@ pnpm typecheck            # pnpm -r typecheck
 pnpm test                 # the scripts' own tests, then every package's, one package at a time; on a Mac also apps/mac's swift test
 pnpm -r --filter "./packages/*" build   # the packages only: what CI builds and tests (Linux)
 pnpm --filter @linkshell/host test      # one package (vitest)
+pnpm lint                 # eslint, including which package may import which (eslint.config.mjs)
+pnpm deadcode             # knip (knip.jsonc): fails on a file nothing imports and on an unused or undeclared dependency; unused exports are listed only
 ```
 
 Run the pieces from the checkout:
