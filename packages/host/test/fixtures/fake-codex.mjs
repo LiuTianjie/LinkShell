@@ -21,6 +21,14 @@
 // tests expect). FAKE_CODEX_CONFIG_MODEL answers config/read with that model
 // ("" for none), or with FAKE_CODEX_PROJECT_MODELS' (JSON, cwd → model) for a
 // cwd listed there; unset, config/read is unknown, as to older Codex builds.
+//
+// thread/list pages like Codex: at most 100 threads a page, `nextCursor` to go
+// on. FAKE_CODEX_SEED_THREADS=<n> preloads n more finished threads ("Old thread
+// 1" the newest); FAKE_CODEX_LIST_FAIL_AFTER=<n> fails every page past the nth
+// thread. "MCP_UNKNOWN" in a prompt asks an MCP form no client of this kind can
+// show (openai/userVerification). test/notify broadcasts any notification, as
+// another client's action would cause it; test/unload unloads a thread from
+// under its subscribers and says so (thread/closed).
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -143,6 +151,12 @@ if (process.env.FAKE_CODEX_SEED === "1") {
   });
 }
 
+for (let index = 1; index <= Number(process.env.FAKE_CODEX_SEED_THREADS ?? 0); index++) {
+  const old = newThread("/seed/old", { name: `Old thread ${index}`, preview: `old ${index}`, createdAt: nowSeconds() - 100_000 - index, updatedAt: nowSeconds() - 100_000 - index });
+  old.loaded = false;
+  old.turns.push({ id: randomUUID(), status: "completed", items: [{ type: "agentMessage", id: `old-${index}`, text: `old answer ${index}` }] });
+}
+
 function view(thread, withTurns) {
   const status = thread.active
     ? { type: "active", activeFlags: thread.pendingApproval ? ["waitingOnApproval"] : [] }
@@ -253,6 +267,21 @@ async function runTurn(thread, turn, text) {
     });
     if (result.action === "cancel") return finishTurn(thread, turn, "interrupted");
     text = `mcp ${JSON.stringify(result)}`;
+  }
+  if (text.includes("MCP_UNKNOWN")) {
+    const result = await new Promise((resolve) => {
+      const id = nextServerRequestId++;
+      pendingServerRequests.set(id, (_decision, result) => {
+        if (!pendingServerRequests.delete(id)) return;
+        notifyThread(thread, "serverRequest/resolved", { threadId, requestId: id });
+        resolve(result);
+      });
+      for (const conn of thread.subscribers) send(conn, {
+        jsonrpc: "2.0", id, method: "mcpServer/elicitation/request",
+        params: { threadId, turnId: turn.id, serverName: "vault", mode: "openai/userVerification", message: "Confirm it is you", _meta: { callId: "verify-tool" } },
+      });
+    });
+    text = `verified ${JSON.stringify(result)}`;
   }
   if (text.includes("RUN")) {
     const command = { type: "commandExecution", id: randomUUID(), command: "echo hi", cwd: thread.meta.cwd, status: "inProgress" };
@@ -413,9 +442,9 @@ const handlers = {
     return { cleared };
   },
   initialize: () => ({ userAgent: "fake-codex", codexHome: "/tmp/fake", platformFamily: "unix", platformOs: "macos" }),
-  "thread/list": () => ({
+  "thread/list": (params) => {
     // Like Codex: a thread is only persisted (and listed) once it has a turn.
-    data: [
+    const all = [
       ...[...threads.values()].filter((t) => t.turns.length > 0 && !t.archived).map((t) => view(t, false)),
       // What other processes have written.
       ...(DISK ? readdirSync(DISK) : [])
@@ -423,10 +452,14 @@ const handlers = {
         .map((name) => onDisk(name.slice(0, -5)))
         .filter((stored) => !stored.archived)
         .map((stored) => diskView(stored, false)),
-    ].sort((a, b) => b.updatedAt - a.updatedAt),
-    nextCursor: null,
-    backwardsCursor: null,
-  }),
+    ].sort((a, b) => b.updatedAt - a.updatedAt);
+    const offset = params.cursor ? Number(params.cursor) : 0;
+    const failAfter = Number(process.env.FAKE_CODEX_LIST_FAIL_AFTER ?? Infinity);
+    if (offset >= failAfter) throw { code: -32603, message: "state db is busy" };
+    const limit = Math.min(typeof params.limit === "number" && params.limit > 0 ? params.limit : 100, 100);
+    const end = offset + limit;
+    return { data: all.slice(offset, end), nextCursor: end < all.length ? String(end) : null, backwardsCursor: null };
+  },
   "thread/loaded/list": () => ({ data: [...threads.values()].filter((t) => t.loaded).map((t) => t.meta.id), nextCursor: null }),
   "thread/start": (params, conn) => {
     const thread = newThread(params.cwd ?? process.cwd(), typeof params.model === "string" ? { model: params.model } : {});
@@ -624,6 +657,7 @@ const handlers = {
     if (!thread) throw { code: -32600, message: "unknown thread" };
     thread.archived = false;
     save(thread);
+    broadcast("thread/unarchived", { threadId: params.threadId });
     return {};
   },
   "thread/name/set": (params) => {
@@ -685,6 +719,19 @@ const handlers = {
       finishTurn(thread, turn, "completed");
     });
     return { turn: { id: turn.id, items: [], status: "inProgress" }, reviewThreadId: thread.meta.id };
+  },
+  "test/notify": (params) => {
+    broadcast(params.method, params.params);
+    return {};
+  },
+  // As when the account is switched: the thread is unloaded whoever is subscribed to it.
+  "test/unload": (params) => {
+    const thread = threads.get(params.threadId);
+    if (!thread) throw { code: -32600, message: "unknown thread" };
+    thread.subscribers.clear();
+    thread.loaded = false;
+    broadcast("thread/closed", { threadId: params.threadId });
+    return {};
   },
   "fake/crash": () => {
     setImmediate(() => process.exit(1));

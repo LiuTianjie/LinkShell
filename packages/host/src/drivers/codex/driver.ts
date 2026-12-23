@@ -1,9 +1,9 @@
 import { rolloutAttention, type CodexAttention } from "./attention.js";
 import { randomUUID } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { archivedThreadIds } from "./archives.js";
+import { readRolloutTail, resolveRollout, rolloutStamp, type RolloutFile } from "./rollout-file.js";
 import { codexPreview } from "./computer-preview.js";
 import { ABANDON, RpcError, questionReplies, type ToolDetail, updateAsyncQuestions, type AsyncQuestion, sessionGoalSchema, type GoalChange, type SessionGoal, type ContentBlock, type QuestionAnswer, type RpcId, type SessionState, type SessionUpdate } from "@linkshell/wire";
 import { RPC_METHOD_NOT_FOUND, type AgentAuth, type BackgroundTask } from "@linkshell/wire";
@@ -19,6 +19,7 @@ import {
   mapApprovalRequest,
   mapGlobalNotice,
   mapQuestionRequest,
+  unshownElicitation,
   mapNotification,
   threadStateOf,
   threadToDiscovered,
@@ -84,6 +85,16 @@ export function supportsNativeMidTurnFork(version: string | undefined): boolean 
 
 /** Where a thread is loaded: this host's app-server, or Codex's own background server. */
 type Home = "own" | "shared";
+
+interface ThreadPage {
+  data: CodexThread[];
+  nextCursor?: string | null;
+}
+
+/** The most threads `thread/list` gives in one page. */
+const THREAD_PAGE = 100;
+/** How far back `reportOlderThreads` goes. */
+const OLDER_THREADS_LIMIT = 5000;
 
 /** A thread another Codex process holds and doesn't share: read from disk for as long as a device has it open. */
 interface Observed {
@@ -178,23 +189,17 @@ function isStaleTurnSteerError(error: unknown): boolean {
 /**
  * The last `turn_context` in a rollout file. Read from the end a piece at a
  * time: the files run to many megabytes, and every turn begins with one.
+ * Undefined when there is none within `limit` or the file can't be read.
  */
-export function lastTurnContext(path: string, chunk = 256 * 1024, limit = 8 * 1024 * 1024): Record<string, unknown> | undefined {
-  let fd: number;
-  try {
-    fd = openSync(path, "r");
-  } catch {
-    return undefined;
-  }
-  try {
-    const size = fstatSync(fd).size;
+export async function lastTurnContext(rollout: string | RolloutFile, chunk = 256 * 1024, limit = 8 * 1024 * 1024): Promise<Record<string, unknown> | undefined> {
+  const found = typeof rollout === "string" ? resolveRollout(rollout) : rollout;
+  return found && readRolloutTail(found, limit, (file): Record<string, unknown> | undefined => {
+    const size = file.size;
     let end = size;
     let tail = "";
     while (end > 0 && size - end < limit) {
-      const start = Math.max(0, end - chunk);
-      const buffer = Buffer.alloc(end - start);
-      readSync(fd, buffer, 0, buffer.length, start);
-      tail = buffer.toString("utf8") + tail;
+      const start = Math.max(0, end - Math.min(chunk, limit - (size - end)));
+      tail = file.read(start, end).toString("utf8") + tail;
       end = start;
       const lines = tail.split("\n");
       // The first line may be cut off, unless the read reached the start of the file.
@@ -211,20 +216,13 @@ export function lastTurnContext(path: string, chunk = 256 * 1024, limit = 8 * 10
       if (start > 0) tail = lines[0]!;
     }
     return undefined;
-  } catch {
-    return undefined;
-  } finally {
-    closeSync(fd);
-  }
+  });
 }
 
-function fileStamp(path: string): string | undefined {
-  try {
-    const stat = statSync(path);
-    return `${stat.mtimeMs}:${stat.size}`;
-  } catch {
-    return undefined;
-  }
+/** Changes when the rollout Codex reports at `reported` does. Undefined: no file was found, which is never "unchanged". */
+function rolloutStampAt(reported: string): string | undefined {
+  const file = resolveRollout(reported);
+  return file && rolloutStamp(file);
 }
 
 /** The text of a message as Codex holds it. */
@@ -662,34 +660,61 @@ export class CodexDriver implements AgentDriver {
     this.recencySortSupported = undefined;
     this.knownActivityAt.clear();
     this.resumeTimestampHold.clear();
+    this.olderThreads = "unlisted";
+    this.olderThreadsAttempts = 0;
   }
 
   private readonly attention = new Map<string, { stamp: string; value: CodexAttention | undefined; path: string; session: DiscoveredSession }>();
   private attentionTimer?: ReturnType<typeof setInterval>;
+  private pollingReplies = false;
 
   /** An answered desktop question must not wait for the next full agent catalog refresh. */
-  private pollQuestionReplies(): void {
-    let pending = false;
-    for (const [threadId, attention] of this.attention) {
-      if (!attention.value?.questions.length || this.attached.has(threadId) || this.observed.has(threadId)) continue;
-      const stamp = fileStamp(attention.path);
-      if (stamp && stamp !== attention.stamp) {
-        const value = rolloutAttention(attention.path);
-        attention.stamp = stamp;
-        if (value) {
-          const changed = JSON.stringify(value) !== JSON.stringify(attention.value);
-          attention.value = value;
-          if (changed) this.host?.sessionSeen(this.id, {
-            ...attention.session, state: value.running ? "running" : "idle", asyncQuestions: value.questions,
-          });
+  private async pollQuestionReplies(): Promise<void> {
+    if (this.pollingReplies) return;
+    this.pollingReplies = true;
+    try {
+      let pending = false;
+      for (const [threadId, attention] of [...this.attention]) {
+        if (!attention.value?.questions.length || this.attached.has(threadId) || this.observed.has(threadId)) continue;
+        const file = resolveRollout(attention.path);
+        const stamp = file && rolloutStamp(file);
+        if (file && stamp !== attention.stamp) {
+          const value = await rolloutAttention(file);
+          // Opened, deleted or listed again while the file was read.
+          if (this.attention.get(threadId) !== attention) continue;
+          attention.stamp = stamp!;
+          if (value) {
+            const changed = JSON.stringify(value) !== JSON.stringify(attention.value);
+            attention.value = value;
+            if (changed) this.host?.sessionSeen(this.id, {
+              ...attention.session, state: value.running ? "running" : "idle", asyncQuestions: value.questions,
+            });
+          }
         }
+        pending ||= !!attention.value?.questions.length;
       }
-      pending ||= !!attention.value?.questions.length;
+      if (!pending && this.attentionTimer) {
+        clearInterval(this.attentionTimer);
+        this.attentionTimer = undefined;
+      }
+    } finally {
+      this.pollingReplies = false;
     }
-    if (!pending && this.attentionTimer) {
-      clearInterval(this.attentionTimer);
-      this.attentionTimer = undefined;
-    }
+  }
+
+  /** What the thread's rollout says of its current turn, read again only when the file has changed. */
+  private async noteAttention(thread: CodexThread, session: DiscoveredSession): Promise<void> {
+    const file = thread.path ? resolveRollout(thread.path) : undefined;
+    const known = this.attention.get(thread.id);
+    // No file found says nothing: what was read before stands.
+    if (!thread.path || !file) return;
+    const stamp = rolloutStamp(file);
+    if (known?.stamp === stamp) return;
+    // Codex compresses only a rollout no process has written for days, and reaching its end means
+    // decompressing all of it: gigabytes, for every old thread listed. It can only add the end of
+    // something this host saw under way before the file was compressed, so it is read only then.
+    if (file.compressed && !known?.value?.running && !known?.value?.questions.length) return;
+    this.attention.set(thread.id, { stamp, value: await rolloutAttention(file), path: thread.path, session });
   }
 
   archivedSessions(): Promise<string[]> {
@@ -714,11 +739,13 @@ export class CodexDriver implements AgentDriver {
     return discovered;
   }
 
-  private async listThreads(limit: number): Promise<{ data: CodexThread[] }> {
-    const base = { limit, archived: false, modelProviders: [], useStateDbOnly: true };
+  /** One page of `thread/list`, newest first, in the best order this server offers. */
+  private async listThreadPage(limit: number, cursor?: string): Promise<ThreadPage> {
+    const page = cursor ? { limit, cursor } : { limit };
+    const base = { ...page, archived: false, modelProviders: [], useStateDbOnly: true };
     if (this.recencySortSupported !== false) {
       try {
-        const result = await this.rpc<{ data: CodexThread[] }>("thread/list", { ...base, sortKey: "recency_at" });
+        const result = await this.rpc<ThreadPage>("thread/list", { ...base, sortKey: "recency_at" });
         this.recencySortSupported = true;
         return result;
       } catch (error) {
@@ -726,10 +753,43 @@ export class CodexDriver implements AgentDriver {
         this.recencySortSupported = false;
       }
     }
-    return this.rpc<{ data: CodexThread[] }>("thread/list", { ...base, sortKey: "updated_at" }).catch((error: unknown) => {
+    return this.rpc<ThreadPage>("thread/list", { ...base, sortKey: "updated_at" }).catch((error: unknown) => {
       if (!(error instanceof RpcError && error.code === -32602)) throw error;
-      return this.rpc<{ data: CodexThread[] }>("thread/list", { limit, archived: false });
+      return this.rpc<ThreadPage>("thread/list", { ...page, archived: false });
     });
+  }
+
+  /**
+   * Up to `limit` threads, following the server's cursor from `from` (the newest when absent).
+   * `nextCursor`: where the listing goes on, when there is more.
+   */
+  private async listThreads(limit: number, from?: string): Promise<{ data: CodexThread[]; nextCursor?: string }> {
+    const data: CodexThread[] = [];
+    const ids = new Set<string>();
+    const cursors = new Set<string>();
+    let cursor = from;
+    // (Bounded: a server that goes on handing out cursors with nothing behind them is not followed for ever.)
+    for (let pages = Math.ceil(limit / THREAD_PAGE) + 4; pages > 0 && data.length < limit; pages--) {
+      let page: ThreadPage;
+      try {
+        page = await this.listThreadPage(Math.min(limit - data.length, THREAD_PAGE), cursor);
+      } catch (error) {
+        if (cursor === from) throw error;
+        // Codex says a failed page is no sign that the list has ended: what was listed stands, the rest is asked for again later.
+        this.host?.log(`[codex] thread/list stopped after ${data.length} threads: ${error instanceof Error ? error.message : String(error)}`);
+        return { data, nextCursor: cursor };
+      }
+      for (const thread of page.data) {
+        // A thread used between two pages moves up the order and is listed a second time.
+        if (ids.has(thread.id)) continue;
+        ids.add(thread.id);
+        data.push(thread);
+      }
+      cursor = page.nextCursor ?? undefined;
+      if (!cursor || cursors.has(cursor)) return { data };
+      cursors.add(cursor);
+    }
+    return { data, nextCursor: cursor };
   }
 
   async listSessions(limit: number): Promise<DiscoveredSession[]> {
@@ -737,30 +797,67 @@ export class CodexDriver implements AgentDriver {
     // Other interactive clients can also be using a different provider, or an older active thread.
     void this.connectShared(); // Also receive thread/started when the desktop uses its local daemon.
     const result = await this.listThreads(limit);
-    const listed = result.data.map((thread) => {
+    const listed: DiscoveredSession[] = [];
+    for (const thread of result.data) {
       const discovered = { ...this.discoveredOf(thread), archived: false };
-      const stamp = thread.path ? fileStamp(thread.path) : undefined;
-      const attention = this.attention.get(thread.id);
-      if (thread.path && stamp && attention?.stamp !== stamp) {
-        this.attention.set(thread.id, { stamp, value: rolloutAttention(thread.path), path: thread.path, session: discovered });
-      }
-      return { thread, discovered };
-    });
+      await this.noteAttention(thread, discovered);
+      listed.push(discovered);
+    }
     await this.settleOrphanedTurns(result.data.map((thread) => thread.id));
-    return listed.map(({ thread, discovered }) => {
-      // This host's app-server only knows the state of the threads loaded in it.
-      const state = this.stateElsewhere(thread.id);
-      const attention = this.attention.get(thread.id);
-      // Live notifications win over the file, which can lag while the agent writes.
-      if (!this.attached.has(thread.id) && !this.observed.has(thread.id) && attention?.value) {
-        attention.session = discovered;
-        if (attention.value.questions.length && this.host && !this.attentionTimer) {
-          this.attentionTimer = setInterval(() => this.pollQuestionReplies(), 1000);
-          this.attentionTimer.unref?.();
-        }
-        return { ...discovered, state: attention.value.running ? "running" : "idle", asyncQuestions: attention.value.questions };
+    this.reportOlderThreads(result.nextCursor);
+    return listed.map((discovered) => this.withLiveState(discovered));
+  }
+
+  /** A listed thread with what this host knows of its state beyond the listing server's own. */
+  private withLiveState(discovered: DiscoveredSession): DiscoveredSession {
+    const threadId = discovered.nativeId;
+    // This host's app-server only knows the state of the threads loaded in it.
+    const state = this.stateElsewhere(threadId);
+    const attention = this.attention.get(threadId);
+    // Live notifications win over the file, which can lag while the agent writes.
+    if (!this.attached.has(threadId) && !this.observed.has(threadId) && attention?.value) {
+      attention.session = discovered;
+      if (attention.value.questions.length && this.host && !this.attentionTimer) {
+        this.attentionTimer = setInterval(() => void this.pollQuestionReplies(), 1000);
+        this.attentionTimer.unref?.();
       }
-      return state ? { ...discovered, state } : discovered;
+      return { ...discovered, state: attention.value.running ? "running" : "idle", asyncQuestions: attention.value.questions };
+    }
+    return state ? { ...discovered, state } : discovered;
+  }
+
+  private olderThreads: "unlisted" | "listing" | "listed" = "unlisted";
+  private olderThreadsAttempts = 0;
+
+  /**
+   * The host lists only the newest threads, and asks every driver for the same number. The rest
+   * of Codex's are reported to it once per start, in the background, so an old session can be
+   * found and opened; one used again comes back to the top of the regular listing by itself.
+   */
+  private reportOlderThreads(cursor: string | undefined): void {
+    if (this.olderThreads !== "unlisted" || !this.host) return;
+    if (!cursor || this.olderThreadsAttempts >= 3) {
+      this.olderThreads = "listed";
+      return;
+    }
+    this.olderThreads = "listing";
+    this.olderThreadsAttempts++;
+    void (async () => {
+      let from: string | undefined = cursor;
+      for (let left = OLDER_THREADS_LIMIT; from && left > 0 && !this.stopped; ) {
+        const page = await this.listThreads(THREAD_PAGE, from);
+        if (page.data.length === 0 && page.nextCursor === from) throw new Error("thread/list made no progress");
+        for (const thread of page.data) this.host?.sessionSeen(this.id, this.withLiveState({ ...this.discoveredOf(thread), archived: false }));
+        left -= page.data.length;
+        from = page.nextCursor;
+        // (The host stores each one as it is reported: other work gets a turn between pages.)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      this.olderThreads = "listed";
+    })().catch((error: unknown) => {
+      // Asked again from the next listing.
+      this.olderThreads = "unlisted";
+      this.host?.log(`[codex] could not list older threads: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
 
@@ -965,7 +1062,7 @@ export class CodexDriver implements AgentDriver {
         }
       }
       const resumedSettings = settingsFrom(resumed);
-      const rolloutContext = !resumedSettings.model && thread.path ? lastTurnContext(thread.path) : undefined;
+      const rolloutContext = !resumedSettings.model && thread.path ? await lastTurnContext(thread.path) : undefined;
       const model = resumedSettings.model ?? thread.model ?? (typeof rolloutContext?.model === "string" ? rolloutContext.model : undefined);
       this.settings.set(threadId, model ? { ...resumedSettings, model } : resumedSettings);
       this.settleOverrides(threadId, thread);
@@ -1192,7 +1289,7 @@ export class CodexDriver implements AgentDriver {
     this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: running ? "running" : "idle" });
     this.reportHeld(threadId, true);
     this.announceQuestions(threadId, thread, true);
-    this.readHeldSettings(threadId, thread);
+    await this.readHeldSettings(threadId, thread);
     void this.announceCommands(threadId);
     void this.announceGoal(threadId);
     // What was queued for it before this host last started is still waiting.
@@ -1220,11 +1317,11 @@ export class CodexDriver implements AgentDriver {
       watch.takeUpCheckedAt = now;
       void this.takeUp(threadId).catch(() => {});
     };
-    const stamp = watch.path ? fileStamp(watch.path) : undefined;
+    const stamp = watch.path ? rolloutStampAt(watch.path) : undefined;
     // A parent waiting for its agents may not write anything while their own
     // rollout files keep growing. Each of those files can invalidate the read.
     const childrenChanged = [...this.children.values()].some((child) =>
-      child.threadId === threadId && (!child.path || child.stamp === undefined || fileStamp(child.path) !== child.stamp));
+      child.threadId === threadId && (!child.path || child.stamp === undefined || rolloutStampAt(child.path) !== child.stamp));
     if (stamp !== undefined && stamp === watch.stamp && !childrenChanged) {
       // Even when the rollout file has not grown, the external app may have released its writer lock.
       maybeProbeTakeUp();
@@ -1240,7 +1337,8 @@ export class CodexDriver implements AgentDriver {
       if (this.observed.get(threadId) !== watch) return;
       watch.stamp = stamp;
       watch.path = thread.path ?? undefined;
-      this.readHeldSettings(threadId, thread);
+      await this.readHeldSettings(threadId, thread);
+      if (this.observed.get(threadId) !== watch) return;
       for (const item of history) {
         if (watch.seen.has(item.itemId)) continue;
         watch.seen.add(item.itemId);
@@ -1295,17 +1393,18 @@ export class CodexDriver implements AgentDriver {
    * from its rollout file: a thread that can only be read has no
    * `thread/resume` response to say so.
    */
-  private readHeldSettings(threadId: string, thread: CodexThread): void {
+  private async readHeldSettings(threadId: string, thread: CodexThread): Promise<void> {
     const path = thread.path ?? undefined;
     const fallbackModel = thread.model ?? undefined;
     // A turn the other process ran since a device chose something ran with its own settings.
     const spent = this.settleOverrides(threadId, thread);
-    const context = path ? lastTurnContext(path) : undefined;
+    const context = path ? await lastTurnContext(path) : undefined;
     if (!context && !fallbackModel) {
       if (spent) void this.announceConfig(threadId);
       return;
     }
-    const parsed = context ? settingsFromTurnContext(context) : {};
+    // A rollout that can't be read says nothing about the settings: what an earlier read found stands.
+    const parsed = context ? settingsFromTurnContext(context) : (this.settings.get(threadId) ?? {});
     const model = parsed.model ?? fallbackModel;
     this.settings.set(threadId, model ? { ...parsed, model } : parsed);
     void this.announceConfig(threadId);
@@ -1667,7 +1766,7 @@ export class CodexDriver implements AgentDriver {
         const parts = await Promise.all(
           ids.map(async (child) => {
             const known = this.children.get(child)!;
-            const stamp = known.path ? fileStamp(known.path) : undefined;
+            const stamp = known.path ? rolloutStampAt(known.path) : undefined;
             try {
               const childThread = await this.readThread(child, threadId);
               known.path = childThread.path ?? undefined;
@@ -2807,6 +2906,33 @@ export class CodexDriver implements AgentDriver {
       }
       return;
     }
+    if (method === "thread/archived" || method === "thread/unarchived") {
+      const threadId = (params as { threadId?: unknown } | undefined)?.threadId;
+      if (typeof threadId === "string" && !this.subThreads.has(threadId) && !this.sideThreads.has(threadId)) {
+        this.reportArchive(threadId, method === "thread/archived", from);
+      }
+      return;
+    }
+    if (method === "thread/closed") {
+      const threadId = (params as { threadId?: unknown } | undefined)?.threadId;
+      if (typeof threadId === "string") this.onThreadClosed(threadId, from);
+      return;
+    }
+    if (method === "thread/reverted") {
+      const threadId = (params as { threadId?: unknown } | undefined)?.threadId;
+      if (typeof threadId !== "string") return;
+      const sessionId = this.children.get(threadId)?.threadId ?? threadId;
+      // The host's log only grows: the turns another client took back can't be removed from it here.
+      this.host?.log(`[codex] ${threadId} was reverted in another client: the history imported before still shows the turns it removed`);
+      if (this.attached.has(sessionId) || this.observed.has(sessionId)) {
+        this.host?.notice?.(this.id, sessionId, {
+          severity: "warning",
+          title: "这个会话的历史在别处被回退了",
+          description: "这里仍显示回退前的内容，被撤销的回合不会自动消失；之后的新消息照常接在后面。",
+        });
+      }
+      return;
+    }
     if (method === "thread/started") {
       const thread = (params as { thread?: CodexThread } | undefined)?.thread;
       if (!thread?.id) return;
@@ -2925,6 +3051,68 @@ export class CodexDriver implements AgentDriver {
     this.placeEarlyTurns(placed);
   }
 
+  private readonly archiveReports = new Map<string, Promise<void>>();
+
+  /**
+   * A thread archived or restored in another client (or by this host: the notice is the same).
+   * The notice names only the thread, so the rest is read, archived or not; one thread's notices
+   * are reported in the order they came, however long each read takes.
+   */
+  private reportArchive(threadId: string, archived: boolean, from: Home): void {
+    const report = (this.archiveReports.get(threadId) ?? Promise.resolve())
+      .then(async () => {
+        if (this.stopped) return;
+        const server = from === "shared" ? this.shared : this.server;
+        if (!server) return;
+        const { thread } = await server.request<{ thread: CodexThread }>("thread/read", { threadId, includeTurns: false });
+        if ((thread as { ephemeral?: boolean }).ephemeral || (thread as { parentThreadId?: string | null }).parentThreadId) return;
+        const discovered = this.discoveredOf(thread);
+        // (Archived: as the host's own reading of Codex's archive directory reports it.)
+        this.host?.sessionSeen(this.id, archived ? { ...discovered, archived: true, state: "idle", asyncQuestions: [] } : { ...discovered, archived: false });
+      })
+      .catch((error: unknown) => {
+        // Not lost: an archive is found again in the archive directory, a restored thread in the listing.
+        this.host?.log(`[codex] could not read ${threadId} after it was ${archived ? "archived" : "restored"}: ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        if (this.archiveReports.get(threadId) === report) this.archiveReports.delete(threadId);
+      });
+    this.archiveReports.set(threadId, report);
+  }
+
+  /**
+   * The server unloaded a thread. It says so after this host's own unsubscribe too, and for
+   * sub-agent and side threads when they end; only for a thread still joined there does it mean
+   * that what this host was following is gone (another client archived it, the account changed).
+   */
+  private onThreadClosed(threadId: string, from: Home): void {
+    const joinedThere = this.attached.has(threadId) && (this.inShared.has(threadId) ? "shared" : "own") === from;
+    if (!joinedThere) {
+      // No longer loaded in Codex's background server: the next join looks for it in this host's first.
+      if (from === "shared" && !this.attached.has(threadId)) this.inShared.delete(threadId);
+      return;
+    }
+    // Being joined: this is the end of the subscription before, and the join says how the thread is now.
+    if (this.joining.has(threadId)) return;
+    this.host?.log(`[codex] ${threadId} was unloaded by its server`);
+    for (const [requestId, pending] of this.approvals) {
+      if (pending.threadId !== threadId) continue;
+      this.approvals.delete(requestId);
+      pending.abandon();
+      // Reported like a cancel, or the card stays up for a request no one can answer any more.
+      this.host?.update(this.id, threadId, { sessionUpdate: "ls_permission_resolved", requestId, optionId: "cancel" });
+    }
+    this.loseTasks(threadId);
+    const turnId = this.stateOf(threadId).activeTurnId;
+    this.attached.delete(threadId);
+    this.kept.delete(threadId);
+    if (from === "shared") this.inShared.delete(threadId);
+    this.threads.delete(threadId);
+    // Whether a turn goes on is told again when the thread is joined again.
+    if (turnId) this.host?.update(this.id, threadId, { sessionUpdate: "ls_turn", state: "ended", turnId });
+    this.host?.detached(this.id, threadId);
+  }
+
   private trackThreadTool(threadId: string, toolCallId: string): void {
     const root = this.children.get(threadId)?.threadId ?? threadId;
     let ids = this.threadTools.get(root);
@@ -3028,21 +3216,31 @@ export class CodexDriver implements AgentDriver {
   private onServerRequest(method: string, params: unknown, id: RpcId, from: Home): unknown {
     if (!APPROVAL_METHODS.has(method) && !QUESTION_METHODS.has(method)) return ABANDON;
     const requestId = from === "shared" ? sharedRequestId(String(id)) : String(id);
-    const mapped = QUESTION_METHODS.has(method) ? mapQuestionRequest(method, params, requestId) : mapApprovalRequest(method, params, requestId);
-    if (!mapped && method === "mcpServer/elicitation/request" && from === "own") {
-      const record = params as { threadId?: unknown; serverName?: unknown } | undefined;
+    let mapped = QUESTION_METHODS.has(method) ? mapQuestionRequest(method, params, requestId) : mapApprovalRequest(method, params, requestId);
+    if (!mapped && method === "mcpServer/elicitation/request") {
+      // A form this host can't show (`openai/userVerification`, a schema with nested fields).
+      const record = params as { threadId?: unknown; serverName?: unknown; mode?: unknown } | undefined;
       const rawThreadId = typeof record?.threadId === "string" ? record.threadId : undefined;
       const targetThreadId = rawThreadId ? (this.children.get(rawThreadId)?.threadId ?? rawThreadId) : undefined;
       if (targetThreadId && this.attached.has(targetThreadId)) {
-        const serverName = typeof record?.serverName === "string" ? record.serverName : undefined;
-        this.host?.log(`[codex] declining unsupported mcpServer/elicitation/request in ${targetThreadId}`);
-        this.host?.update(this.id, targetThreadId, {
-          sessionUpdate: "ls_notice",
-          level: "warning",
-          title: "无法显示这个 MCP 表单请求，已自动拒绝",
-          detail: serverName ? `来自 MCP 服务 ${serverName} 的请求格式暂不支持。` : "该 MCP 表单请求的格式暂不支持。",
-        });
-        return { action: "decline", content: null, _meta: null };
+        if (this.inShared.has(targetThreadId) || this.kept.has(targetThreadId)) {
+          // Another Codex client has the thread too (a `codex` in Codex's background server, the
+          // TUI on this host's): it can show the form, and a refusal from here would beat it to
+          // the answer. Not answered: a card says where to finish it.
+          mapped = unshownElicitation(params, requestId);
+          this.host?.log(`[codex] mcpServer/elicitation/request in ${targetThreadId} can't be shown here (mode ${String(record?.mode)}): left for the Codex client on the computer`);
+        } else if (from === "own") {
+          // Only this host has the thread: no one else could answer, and unanswered the turn would wait for ever.
+          const serverName = typeof record?.serverName === "string" ? record.serverName : undefined;
+          this.host?.log(`[codex] declining unsupported mcpServer/elicitation/request in ${targetThreadId}`);
+          this.host?.update(this.id, targetThreadId, {
+            sessionUpdate: "ls_notice",
+            level: "warning",
+            title: "无法显示这个 MCP 表单请求，已自动拒绝",
+            detail: serverName ? `来自 MCP 服务 ${serverName} 的请求格式暂不支持。` : "该 MCP 表单请求的格式暂不支持。",
+          });
+          return { action: "decline", content: null, _meta: null };
+        }
       }
     }
     const side = mapped && this.sideThreads.get(mapped.threadId);

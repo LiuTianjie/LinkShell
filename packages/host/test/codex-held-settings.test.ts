@@ -8,7 +8,7 @@ import { configOptions, settingsFromTurnContext } from "../src/drivers/codex/set
 const line = (type: string, payload: unknown) => JSON.stringify({ timestamp: "2026-10-09T00:00:00Z", type, payload });
 
 describe("settings of a thread another Codex holds", () => {
-  it("finds the last turn_context, even far from the end and across read chunks", () => {
+  it("finds the last turn_context, even far from the end and across read chunks", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ls-codex-"));
     const path = join(dir, "rollout.jsonl");
     const filler = Array.from({ length: 400 }, (_, index) => line("response_item", { text: "x".repeat(200), index }));
@@ -19,8 +19,8 @@ describe("settings of a thread another Codex holds", () => {
       ...filler,
       "",
     ].join("\n"));
-    expect(lastTurnContext(path, 1000)).toMatchObject({ model: "gpt-6-astra", effort: "high" });
-    expect(lastTurnContext(join(dir, "missing.jsonl"))).toBeUndefined();
+    expect(await lastTurnContext(path, 1000)).toMatchObject({ model: "gpt-6-astra", effort: "high" });
+    expect(await lastTurnContext(join(dir, "missing.jsonl"))).toBeUndefined();
   });
 
   it("reads the rollout's spelling into the options the app shows", () => {

@@ -1804,3 +1804,37 @@ export function mapQuestionRequest(method: string, rawParams: unknown, requestId
   }
   return undefined;
 }
+
+/**
+ * An MCP server's request `mapQuestionRequest` has no form for (a sign-in page with no usable
+ * address, `openai/userVerification`, a mode added since), on a thread another Codex client has
+ * open as well. That client can show it, so the card only says where to finish it: it goes away
+ * when that client answers, and nothing is answered from here unless the user chooses to refuse.
+ */
+export function unshownElicitation(rawParams: unknown, requestId: string): ApprovalRequest | undefined {
+  const params = obj(rawParams);
+  const threadId = str(params?.threadId);
+  if (!params || !threadId) return undefined;
+  const server = str(params.serverName);
+  const message = str(params.message);
+  const cancel = () => ({ action: "cancel", content: null, _meta: null });
+  return {
+    threadId,
+    update: {
+      sessionUpdate: "ls_permission",
+      requestId,
+      toolCallId: str(obj(params._meta)?.callId),
+      title: "需要在电脑上完成的 MCP 请求",
+      detail: [
+        `${server ? `MCP 服务 ${server}` : "一个 MCP 服务"}发来的请求无法在这里显示，请在电脑上的 Codex 中完成；完成后这里会自动继续。`,
+        ...(message ? [message] : []),
+      ].join("\n"),
+      options: [
+        { optionId: "decline", name: "拒绝这个请求", kind: "reject_once" },
+        { optionId: "cancel", name: "拒绝并停止", kind: "reject_once" },
+      ],
+    },
+    respond: (optionId) => (optionId === "cancel" ? cancel() : { action: "decline", content: null, _meta: null }),
+    cancel,
+  };
+}

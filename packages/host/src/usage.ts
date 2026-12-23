@@ -1,6 +1,4 @@
-import { createReadStream } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { createInterface } from "node:readline";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as yieldToHost } from "node:timers/promises";
@@ -13,11 +11,16 @@ import {
   type UsageTotals,
 } from "@linkshell/wire";
 import type { Json } from "./json.js";
+import { logFileKind, plainLogName, rolloutLines, zstdAvailable } from "./drivers/codex/rollout-file.js";
 
 type NativeAgent = "codex" | "claude";
 const object = (value: unknown): Json => value && typeof value === "object" ? value as Json : {};
 const count = (value: unknown): number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const text = (value: unknown, fallback: string) => typeof value === "string" && value ? value : fallback;
+/** The only rollout lines that say anything about usage. Most of a rollout is tool output, not worth parsing to find that out. */
+const CODEX_USAGE_LINE = /"(?:token_count|session_meta|turn_context|thread_settings_applied)"/;
+/** A log longer than this, as written or once decompressed, is not scanned. */
+const MAX_LOG_BYTES = 256 * 1024 * 1024;
 export interface UsageRecord {
   key: string; session: string; agent: string; model: string; timestamp: number;
   inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; totalTokens?: number;
@@ -31,6 +34,7 @@ export class UsageParser {
   private previous = [0, 0, 0, 0];
   constructor(private agent: NativeAgent, fallbackSession: string) { this.session = fallbackSession; }
   parse(line: string): UsageRecord | undefined {
+    if (this.agent === "codex" && !CODEX_USAGE_LINE.test(line)) return;
     let row: Json;
     try { row = object(JSON.parse(line)); } catch { return; }
     const payload = object(row.payload);
@@ -238,16 +242,31 @@ export class UsageStatistics {
     const seen = new Set<string>(); this.warnings = [];
     // The UI exposes at most 30 days. Older lines still establish Codex's cumulative baseline.
     const since = new Date(); since.setHours(0, 0, 0, 0); since.setDate(since.getDate() - 30);
-    let skipped = 0;
+    let skipped = 0, undecodable = 0;
     const visit = async (directory: string, agent: NativeAgent, depth = 0): Promise<void> => {
       if (depth > 12) { skipped++; return; }
       let entries;
       try { entries = await readdir(directory, { withFileTypes: true }); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") skipped++; return; }
+      const names = new Set(entries.map(entry => entry.name));
       for (const entry of entries) {
         const path = join(directory, entry.name);
         if (entry.isDirectory()) { await visit(path, agent, depth + 1); continue; }
-        if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+        const kind = entry.isFile() ? logFileKind(entry.name) : undefined;
+        // Only Codex compresses its logs (about a week after it last wrote one), in place.
+        if (!kind || (kind === "compressed" && agent !== "codex")) continue;
+        const compressed = kind === "compressed";
+        if (compressed) {
+          // Both forms are there while Codex compresses a file: the one as written is counted.
+          if (names.has(plainLogName(entry.name))) continue;
+          if (!zstdAvailable) {
+            undecodable++;
+            // What was counted before the file was compressed stays counted for as long as this host runs.
+            const before = join(directory, plainLogName(entry.name));
+            if (this.cache.has(before)) seen.add(before);
+            continue;
+          }
+        }
         seen.add(path);
         try {
           const metadata = await stat(path), stamp = `${metadata.ino}:${metadata.size}:${metadata.mtimeMs}`;
@@ -257,19 +276,15 @@ export class UsageStatistics {
             continue;
           }
           if (metadata.mtimeMs < since.getTime()) { this.cache.delete(path); continue; }
-          if (metadata.size > 256 * 1024 * 1024) { skipped++; this.cache.delete(path); continue; }
-          const parser = new UsageParser(agent, entry.name), records = new Map<string, UsageRecord>();
-          const stream = createReadStream(path, { encoding: "utf8" });
-          const lines = createInterface({ input: stream, crlfDelay: Infinity });
+          if (metadata.size > MAX_LOG_BYTES) { skipped++; this.cache.delete(path); continue; }
+          const parser = new UsageParser(agent, plainLogName(entry.name)), records = new Map<string, UsageRecord>();
           let batch = 0;
-          try {
-            for await (const line of lines) {
-              const record = parser.parse(line);
-              if (record && record.timestamp >= since.getTime()) mergeRecord(records, record);
-              if (++batch % 128 === 0) await yieldToHost();
-            }
+          // (The same limit on what a compressed log decompresses to, so compressing a file never drops it from the count or adds it.)
+          for await (const line of rolloutLines({ path, compressed }, MAX_LOG_BYTES)) {
+            const record = parser.parse(line);
+            if (record && record.timestamp >= since.getTime()) mergeRecord(records, record);
+            if (++batch % 128 === 0) await yieldToHost();
           }
-          finally { lines.close(); stream.destroy(); }
           this.cache.set(path, { stamp, records: [...records.values()] });
         } catch { skipped++; this.cache.delete(path); }
       }
@@ -279,5 +294,6 @@ export class UsageStatistics {
     await visit(join(this.roots.claude, "projects"), "claude");
     for (const path of this.cache.keys()) if (!seen.has(path)) this.cache.delete(path);
     if (skipped) this.warnings.push(`${skipped} 个日志文件或目录无法读取或超出扫描限制，统计可能不完整。`);
+    if (undecodable) this.warnings.push(`${undecodable} 个已压缩的 Codex 日志（.jsonl.zst）无法解压，未计入统计：当前 Node.js ${process.versions.node} 不支持 zstd，需要 22.15 或更高版本。Codex 用量会偏少。`);
   }
 }

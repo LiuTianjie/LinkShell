@@ -23,20 +23,20 @@ function file(lines: string[]) {
 }
 
 describe("desktop question attention without opening a session", () => {
-  it("reads the current turn across byte boundaries and ignores completed turns", () => {
+  it("reads the current turn across byte boundaries and ignores completed turns", async () => {
     const path = file([start, ask, end, start, ask, line("response_item", { type: "message", role: "assistant", content: [{ text: "继续工作".repeat(300) }] })]);
-    expect(rolloutAttention(path, 37)).toEqual({ running: true, questions: [q, q2] });
+    expect(await rolloutAttention(path, 37)).toEqual({ running: true, questions: [q, q2] });
   });
-  it("removes only questions actually answered on the computer, including skipped ones", () => {
+  it("removes only questions actually answered on the computer, including skipped ones", async () => {
     const answer = (question: typeof q2, value: string) => line("response_item", { type: "message", role: "user", content: [{ type: "input_text", text: asyncQuestionReply([{ question, answer: value }]) }] });
-    expect(rolloutAttention(file([start, ask, answer(q, "自己的回答")]), 53)).toEqual({ running: true, questions: [q2] });
-    expect(rolloutAttention(file([start, ask, answer(q, "自己的回答"), answer(q2, "")]), 53)).toEqual({ running: true, questions: [] });
-    expect(rolloutAttention(file([start, ask, end]), 53)).toEqual({ running: false, questions: [] });
+    expect(await rolloutAttention(file([start, ask, answer(q, "自己的回答")]), 53)).toEqual({ running: true, questions: [q2] });
+    expect(await rolloutAttention(file([start, ask, answer(q, "自己的回答"), answer(q2, "")]), 53)).toEqual({ running: true, questions: [] });
+    expect(await rolloutAttention(file([start, ask, end]), 53)).toEqual({ running: false, questions: [] });
   });
-  it("clears running and questions after a desktop interruption, then recognizes a new turn", () => {
+  it("clears running and questions after a desktop interruption, then recognizes a new turn", async () => {
     const aborted = line("event_msg", { type: "turn_aborted", turn_id: "t", reason: "interrupted" });
-    expect(rolloutAttention(file([start, ask, aborted]), 37)).toEqual({ running: false, questions: [] });
-    expect(rolloutAttention(file([start, ask, aborted, start]), 37)).toEqual({ running: true, questions: [] });
+    expect(await rolloutAttention(file([start, ask, aborted]), 37)).toEqual({ running: false, questions: [] });
+    expect(await rolloutAttention(file([start, ask, aborted, start]), 37)).toEqual({ running: true, questions: [] });
   });
   it("discovers and clears input badges without attaching to a desktop thread", async () => {
     const path = file([start, ask]);
@@ -49,12 +49,12 @@ describe("desktop question attention without opening a session", () => {
     expect(rpc.mock.calls).toHaveLength(2);
     rpc.mockRestore();
   });
-  it("does not claim an incomplete or bounded read proves there are no questions", () => {
+  it("does not claim an incomplete or bounded read proves there are no questions", async () => {
     const path = file([start, ask]);
-    expect(rolloutAttention(path, 30, 30)).toBeUndefined();
-    expect(rolloutAttention(path + "-missing")).toBeUndefined();
+    expect(await rolloutAttention(path, 30, 30)).toBeUndefined();
+    expect(await rolloutAttention(path + "-missing")).toBeUndefined();
     writeFileSync(path, start + "\n" + ask.slice(0, -10));
-    expect(rolloutAttention(path, 37)).toEqual({ running: true, questions: [] });
+    expect(await rolloutAttention(path, 37)).toEqual({ running: true, questions: [] });
   });
   it("pushes desktop answers without another catalog request or phone attachment", async () => {
     vi.useFakeTimers();
