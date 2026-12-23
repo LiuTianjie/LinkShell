@@ -1,0 +1,106 @@
+{
+  "agent": "grok",
+  "family": "acp",
+  "info": {
+    "agentVersion": "1.0.116",
+    "platform": "darwin"
+  },
+  "initialize": {
+    "protocolVersion": 1,
+    "resultKeys": [
+      "_meta",
+      "agentCapabilities",
+      "authMethods",
+      "protocolVersion"
+    ],
+    "capabilities": {
+      "_meta.x.ai/capabilities.toolOverrides.x_keyword_search": true,
+      "_meta.x.ai/capabilities.toolOverrides.x_semantic_search": true,
+      "_meta.x.ai/capabilities.toolOverrides.x_thread_fetch": false,
+      "_meta.x.ai/capabilities.toolOverrides.x_user_search": false,
+      "_meta.x.ai/fs_notify": true,
+      "_meta.x.ai/hooks.blockingEvents": "array",
+      "_meta.x.ai/hooks.decisions": "array",
+      "_meta.x.ai/hooks.stopSignals": "array",
+      "auth": "object",
+      "loadSession": true,
+      "mcpCapabilities.http": true,
+      "mcpCapabilities.sse": true,
+      "promptCapabilities.audio": false,
+      "promptCapabilities.embeddedContext": true,
+      "promptCapabilities.image": true,
+      "sessionCapabilities.close": "object",
+      "sessionCapabilities.list": "object",
+      "sessionCapabilities.resume": "object"
+    },
+    "agentInfoKeys": [],
+    "authMethods": [
+      {
+        "id": "grok.com",
+        "keys": [
+          "description",
+          "id",
+          "name"
+        ]
+      }
+    ],
+    "meta": {
+      "agentId": "string",
+      "agentInstanceId": "string",
+      "agentVersion": "string",
+      "availableCommands": "array",
+      "availableCommands[].description": "string",
+      "availableCommands[].input": "null",
+      "availableCommands[].input.hint": "string",
+      "availableCommands[].name": "string",
+      "cancelRewind": "boolean",
+      "currentWorkingDirectory": "string",
+      "defaultAuthMethodId": "null",
+      "feedbackTraceOffer": "boolean",
+      "grokShell": "boolean",
+      "hostname": "string",
+      "mcpApps": "boolean",
+      "mcpServers": "array",
+      "metadata": "null",
+      "modelState.availableModels": "array",
+      "modelState.availableModels[]._meta": "object",
+      "modelState.availableModels[].description": "string",
+      "modelState.availableModels[].modelId": "string",
+      "modelState.availableModels[].name": "string",
+      "modelState.currentModelId": "string",
+      "sessionRecap": "boolean",
+      "voiceMode": "boolean",
+      "x.ai/mcp/sdk": "boolean",
+      "x.ai/pluginDirs": "boolean"
+    }
+  },
+  "local": {
+    "sessionList": {
+      "declared": true,
+      "ok": true,
+      "resultKeys": [
+        "_meta",
+        "nextCursor",
+        "sessions"
+      ],
+      "items": "some",
+      "itemKeys": [
+        "_meta",
+        "_meta.x.ai/session",
+        "cwd",
+        "sessionId",
+        "title",
+        "updatedAt"
+      ]
+    },
+    "layout": {
+      "source": "list",
+      "sessions": "some",
+      "hitRate": 1,
+      "populated": {
+        "flat": "none",
+        "grouped": "some"
+      }
+    }
+  }
+}

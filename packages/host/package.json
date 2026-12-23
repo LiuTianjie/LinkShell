@@ -42,6 +42,7 @@
     "live:codex": "tsx scripts/live-codex-check.ts",
     "live:codex-api": "tsx scripts/live-codex-api-check.ts",
     "live:claude": "tsx scripts/live-claude-check.ts",
+    "agents:probe": "tsx scripts/agent-probe.ts",
     "postinstall": "node scripts/postinstall.mjs"
   },
   "dependencies": {

@@ -1,0 +1,72 @@
+{
+  "agent": "gemini",
+  "family": "acp",
+  "info": {
+    "agentVersion": "0.62.0",
+    "platform": "darwin"
+  },
+  "initialize": {
+    "protocolVersion": 1,
+    "resultKeys": [
+      "agentCapabilities",
+      "agentInfo",
+      "authMethods",
+      "protocolVersion"
+    ],
+    "capabilities": {
+      "loadSession": true,
+      "mcpCapabilities.http": true,
+      "mcpCapabilities.sse": true,
+      "promptCapabilities.audio": true,
+      "promptCapabilities.embeddedContext": true,
+      "promptCapabilities.image": true
+    },
+    "agentInfoKeys": [
+      "name",
+      "title",
+      "version"
+    ],
+    "authMethods": [
+      {
+        "id": "gateway",
+        "keys": [
+          "_meta",
+          "description",
+          "id",
+          "name"
+        ]
+      },
+      {
+        "id": "gemini-api-key",
+        "keys": [
+          "_meta",
+          "description",
+          "id",
+          "name"
+        ]
+      },
+      {
+        "id": "oauth-personal",
+        "keys": [
+          "description",
+          "id",
+          "name"
+        ]
+      },
+      {
+        "id": "vertex-ai",
+        "keys": [
+          "description",
+          "id",
+          "name"
+        ]
+      }
+    ],
+    "meta": {}
+  },
+  "local": {
+    "sessionList": {
+      "declared": false
+    }
+  }
+}

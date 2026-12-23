@@ -1,0 +1,40 @@
+{
+  "agent": "claude",
+  "family": "claude",
+  "info": {
+    "agentVersion": "2.1.353",
+    "platform": "darwin"
+  },
+  "local": {
+    "transcripts": "some",
+    "recordTypes": {
+      "read": [
+        "ai-title",
+        "assistant",
+        "attachment",
+        "custom-title",
+        "system",
+        "user"
+      ],
+      "unread": [
+        "agent-name",
+        "api-request",
+        "api-request-blob",
+        "api-request-route",
+        "api-request-shape",
+        "atis-latch",
+        "call-started",
+        "cost-state",
+        "denial-counts",
+        "file-history-delta",
+        "file-history-snapshot",
+        "last-prompt",
+        "mode",
+        "pr-link",
+        "queue-operation",
+        "relocated",
+        "tools-used"
+      ]
+    }
+  }
+}

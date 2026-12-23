@@ -1,0 +1,65 @@
+{
+  "agent": "copilot",
+  "family": "acp",
+  "info": {
+    "agentVersion": "1.0.129",
+    "platform": "darwin"
+  },
+  "initialize": {
+    "protocolVersion": 1,
+    "resultKeys": [
+      "_meta",
+      "agentCapabilities",
+      "agentInfo",
+      "authMethods",
+      "protocolVersion"
+    ],
+    "capabilities": {
+      "auth.logout": "object",
+      "loadSession": true,
+      "mcpCapabilities.http": true,
+      "mcpCapabilities.sse": true,
+      "promptCapabilities.audio": false,
+      "promptCapabilities.embeddedContext": true,
+      "promptCapabilities.image": true,
+      "sessionCapabilities.close": "object",
+      "sessionCapabilities.list": "object"
+    },
+    "agentInfoKeys": [
+      "name",
+      "title",
+      "version"
+    ],
+    "authMethods": [
+      {
+        "id": "copilot-login",
+        "keys": [
+          "_meta",
+          "description",
+          "id",
+          "name"
+        ]
+      }
+    ],
+    "meta": {
+      "github.com/copilot.approveReadOnlyShellCommands": "boolean",
+      "steering.supported": "boolean"
+    }
+  },
+  "local": {
+    "sessionList": {
+      "declared": true,
+      "ok": true,
+      "resultKeys": [
+        "sessions"
+      ],
+      "items": "some",
+      "itemKeys": [
+        "cwd",
+        "sessionId",
+        "title",
+        "updatedAt"
+      ]
+    }
+  }
+}

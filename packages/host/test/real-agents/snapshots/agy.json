@@ -1,0 +1,109 @@
+{
+  "agent": "agy",
+  "family": "acp",
+  "info": {
+    "agentVersion": "1.5.31",
+    "platform": "darwin"
+  },
+  "initialize": {
+    "protocolVersion": 1,
+    "resultKeys": [
+      "agentCapabilities",
+      "agentInfo",
+      "authMethods",
+      "protocolVersion"
+    ],
+    "capabilities": {
+      "_meta.antigravity.autoReview": true,
+      "_meta.antigravity.systemPrompt.append": true,
+      "_meta.antigravity.tier": true,
+      "_meta.antigravity.turnUsage": true,
+      "auth.logout": "object",
+      "load_session": true,
+      "loadSession": true,
+      "mcp_capabilities.http": true,
+      "mcpCapabilities.http": true,
+      "promptCapabilities.audio": true,
+      "promptCapabilities.embeddedContext": true,
+      "promptCapabilities.image": true,
+      "session_capabilities.additionalDirectories": "object",
+      "session_capabilities.close": "object",
+      "session_capabilities.fork": "object",
+      "session_capabilities.list": "object",
+      "session_capabilities.load": "object",
+      "session_capabilities.resume": "object",
+      "sessionCapabilities.additionalDirectories": "object",
+      "sessionCapabilities.close": "object",
+      "sessionCapabilities.fork": "object",
+      "sessionCapabilities.list": "object",
+      "sessionCapabilities.load": "object",
+      "sessionCapabilities.resume": "object"
+    },
+    "agentInfoKeys": [
+      "name",
+      "version"
+    ],
+    "authMethods": [
+      {
+        "id": "agent-platform",
+        "keys": [
+          "description",
+          "id",
+          "name"
+        ]
+      },
+      {
+        "id": "gemini-api-key",
+        "keys": [
+          "description",
+          "id",
+          "name"
+        ]
+      },
+      {
+        "id": "oauth-personal",
+        "keys": [
+          "description",
+          "id",
+          "name"
+        ]
+      },
+      {
+        "id": "terminal-login",
+        "keys": [
+          "args",
+          "description",
+          "id",
+          "name",
+          "type"
+        ]
+      }
+    ],
+    "meta": {}
+  },
+  "local": {
+    "sessionList": {
+      "declared": true,
+      "ok": true,
+      "resultKeys": [
+        "sessions"
+      ],
+      "items": "some",
+      "itemKeys": [
+        "cwd",
+        "sessionId",
+        "title",
+        "updatedAt"
+      ]
+    },
+    "layout": {
+      "source": "list",
+      "sessions": "some",
+      "hitRate": 1,
+      "populated": {
+        "cli": "some",
+        "desktop": "none"
+      }
+    }
+  }
+}

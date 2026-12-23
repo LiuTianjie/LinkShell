@@ -1,0 +1,16 @@
+{
+  "agent": "codex",
+  "family": "codex",
+  "info": {
+    "agentVersion": "0.180.0",
+    "platform": "darwin"
+  },
+  "initialize": {
+    "resultKeys": [
+      "codexHome",
+      "platformFamily",
+      "platformOs",
+      "userAgent"
+    ]
+  }
+}

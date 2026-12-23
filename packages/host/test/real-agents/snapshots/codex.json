@@ -1,0 +1,107 @@
+{
+  "agent": "codex",
+  "family": "codex",
+  "info": {
+    "agentVersion": "0.177.4",
+    "platform": "darwin"
+  },
+  "initialize": {
+    "resultKeys": [
+      "codexHome",
+      "platformFamily",
+      "platformOs",
+      "userAgent"
+    ]
+  },
+  "local": {
+    "threadList": {
+      "declared": true,
+      "ok": true,
+      "resultKeys": [
+        "backwardsCursor",
+        "data",
+        "nextCursor",
+        "readStates"
+      ],
+      "items": "some",
+      "itemKeys": [
+        "agentNickname",
+        "agentRole",
+        "attachedToThreadId",
+        "canAcceptDirectInput",
+        "cliVersion",
+        "createdAt",
+        "cwd",
+        "daybreakEnabled",
+        "daybreakProgramPropagationEnrolled",
+        "environments",
+        "ephemeral",
+        "extra",
+        "forkedFromId",
+        "gitInfo",
+        "historyMode",
+        "id",
+        "model",
+        "modelProvider",
+        "name",
+        "originator",
+        "parentThreadId",
+        "path",
+        "preview",
+        "projectId",
+        "reasoningEffort",
+        "recencyAt",
+        "section",
+        "sectionEnteredAt",
+        "sessionId",
+        "source",
+        "status",
+        "threadSource",
+        "turns",
+        "updatedAt"
+      ]
+    },
+    "modelList": {
+      "declared": true,
+      "ok": true,
+      "resultKeys": [
+        "data",
+        "nextCursor"
+      ],
+      "items": "some",
+      "itemKeys": [
+        "additionalSpeedTiers",
+        "availabilityNux",
+        "availableAccessPrograms",
+        "defaultReasoningEffort",
+        "defaultServiceTier",
+        "description",
+        "displayName",
+        "hidden",
+        "id",
+        "inputModalities",
+        "isDefault",
+        "model",
+        "modelSpecialty",
+        "multiAgentVersion",
+        "serviceTiers",
+        "supportedReasoningEfforts",
+        "supportsPersonality",
+        "upgrade",
+        "upgradeInfo"
+      ]
+    },
+    "rollouts": {
+      "jsonl": "some",
+      "zst": "some",
+      "info": {
+        "zstShare": 0.99
+      }
+    },
+    "layout": {
+      "source": "list",
+      "sessions": "some",
+      "hitRate": 1
+    }
+  }
+}

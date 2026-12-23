@@ -1,8 +1,16 @@
 name: agent canary (@latest)
 
+# What upstream released since the versions this repository pins and has baselines for. Two checks, both red on
+# failure: the shape every agent declares at `initialize` against the upstream baselines
+# (packages/host/test/real-agents/snapshots/latest, taken from @latest the same way as here), and the real-agent
+# contracts against @latest Codex and Claude Code. A new version that declares the same is not a difference. Neither
+# check needs an account: no step is skipped for want of a credential. What needs a sign-in and the user's data
+# (session/list, where sessions are kept on disk, Claude's transcript record types) has its own baselines and runs on
+# a developer's computer: packages/host/test/real-agents/README.md.
 on:
   schedule:
-    - cron: "0 6 * * 1"
+    # Daily: the agents release almost every day.
+    - cron: "0 6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -26,6 +34,7 @@ jobs:
         run: |
           echo "LINKSHELL_REAL_AGENT_REPORT_DIR=$RUNNER_TEMP/linkshell-agent-canary-report" >> "$GITHUB_ENV"
           echo "CANARY_DIR=$RUNNER_TEMP/linkshell-agent-canary-cli" >> "$GITHUB_ENV"
+          echo "ACP_CANARY_DIR=$RUNNER_TEMP/linkshell-agent-canary-acp" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
@@ -60,9 +69,45 @@ jobs:
             console.log("Latest:", latest);
           '
 
+      # The ACP agents their makers publish on npm (Google, GitHub, xAI). AGY and Cursor are not on npm: their shape
+      # is probed on a developer's computer only.
+      - name: Install @google/gemini-cli@latest, @github/copilot@latest and @xai-official/grok@latest in isolated temp dir
+        id: install_acp
+        if: ${{ !cancelled() && steps.install_canary.outcome == 'success' }}
+        run: |
+          mkdir -p "$ACP_CANARY_DIR"
+          npm --prefix "$ACP_CANARY_DIR" install --no-save --no-audit --no-fund \
+            @google/gemini-cli@latest \
+            @github/copilot@latest \
+            @xai-official/grok@latest
+          echo "$ACP_CANARY_DIR/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "$CANARY_DIR/node_modules/.bin" >> "$GITHUB_PATH"
+
+      # Copilot fetches its platform build the first time it runs: that is not time the probe should wait out.
+      - name: Let each agent finish its first-run setup
+        if: ${{ !cancelled() && steps.install_acp.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          for agent in codex gemini copilot grok; do
+            "$agent" --version || echo "::warning::$agent --version failed"
+          done
+
+      # The upstream baselines, not the ones of a developer's installed versions. `initialize` only: there is no
+      # sign-in here, so no agent is asked for its sessions. --require turns an agent that did not install into a
+      # failure instead of a skip. Claude Code is not started by the probe; the contracts below cover it.
+      - name: Compare what each agent declares at initialize with the upstream baselines
+        id: shape_probe
+        if: ${{ !cancelled() && steps.install_acp.outcome == 'success' }}
+        run: |
+          pnpm --filter @linkshell/host agents:probe --baseline latest \
+            --agents codex,gemini,copilot,grok --require codex,gemini,copilot,grok \
+            --report "$LINKSHELL_REAL_AGENT_REPORT_DIR/agent-shapes.json"
+
+      # No provider account is used (the model endpoint is the loopback fixture), and the same contracts gate every
+      # pull request on the pinned versions: a failure here is upstream's change, and it fails the run.
       - name: Run real-agent contracts against isolated @latest CLIs
         id: canary_run
-        continue-on-error: true
+        if: ${{ !cancelled() && steps.install_canary.outcome == 'success' }}
         run: |
           cp packages/host/test/real-agents/package.json "$RUNNER_TEMP/real-agents-package.json.bak"
           ln -s "$CANARY_DIR/node_modules" packages/host/test/real-agents/node_modules
@@ -90,6 +135,13 @@ jobs:
             const diff = fs.existsSync(diffPath) ? JSON.parse(fs.readFileSync(diffPath, "utf8")) : { pinned: {}, latest: {} };
             const summary = fs.existsSync(summaryPath) ? JSON.parse(fs.readFileSync(summaryPath, "utf8")) : null;
             const outcome = process.env.CANARY_OUTCOME || "unknown";
+            const shapesPath = path.join(reportDir, "agent-shapes.json");
+            const shapes = fs.existsSync(shapesPath) ? JSON.parse(fs.readFileSync(shapesPath, "utf8")).agents : {};
+            const shapeLines = Object.entries(shapes).map(([agent, result]) => {
+              const version = result.snapshot?.info?.agentVersion ?? "not probed";
+              const found = result.error ? [`probe failed: ${result.error}`] : result.skipped ? [result.skipped] : result.differences ?? [];
+              return `| \`${agent}\` | \`${version}\` | ${found.length ? found.map((line) => `\`${line}\``).join("<br>") : "same as the upstream baseline"} |`;
+            });
             const lines = [
               `### Agent Canary Report (${process.env.MATRIX_OS})`,
               "",
@@ -102,6 +154,12 @@ jobs:
               }),
               "",
               `**Contract suite outcome:** \`${outcome}\`${summary?.error ? ` — ${summary.error}` : ""}`,
+              "",
+              `**Shape at initialize (outcome \`${process.env.SHAPE_OUTCOME || "unknown"}\`):**`,
+              "",
+              "| Agent | Version | Against the baseline |",
+              "| --- | --- | --- |",
+              ...(shapeLines.length ? shapeLines : ["| — | — | not run |"]),
             ];
             const markdown = lines.join("\n") + "\n";
             fs.writeFileSync(path.join(reportDir, "canary-report.md"), markdown);
@@ -113,6 +171,7 @@ jobs:
         env:
           MATRIX_OS: ${{ matrix.os }}
           CANARY_OUTCOME: ${{ steps.canary_run.outcome }}
+          SHAPE_OUTCOME: ${{ steps.shape_probe.outcome }}
 
       - name: Upload canary report artifact
         if: always()
@@ -126,7 +185,7 @@ jobs:
       - name: Restore repo files and clean isolated canary temp dir
         if: always()
         run: |
-          rm -rf packages/host/test/real-agents/node_modules "$CANARY_DIR" "$LINKSHELL_REAL_AGENT_REPORT_DIR"
+          rm -rf packages/host/test/real-agents/node_modules "$CANARY_DIR" "$ACP_CANARY_DIR" "$LINKSHELL_REAL_AGENT_REPORT_DIR"
           if [ -f "$RUNNER_TEMP/real-agents-package.json.bak" ]; then
             mv "$RUNNER_TEMP/real-agents-package.json.bak" packages/host/test/real-agents/package.json
           fi
