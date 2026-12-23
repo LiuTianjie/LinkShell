@@ -42,8 +42,12 @@ async function slowLink(port: number, bytesPerSecond: number): Promise<number> {
       // Not reading is what makes the gateway's own buffer for this device fill, as a slow network does.
       if (queued > 64 * 1024) upstream.pause();
     });
+    // By the clock, not by the tick: a busy machine fires the timer late, and the link must not get slower for it.
+    let paidUntil = Date.now();
     const timer = setInterval(() => {
-      let budget = Math.ceil(bytesPerSecond / 100);
+      const now = Date.now();
+      let budget = Math.ceil((bytesPerSecond * Math.min(now - paidUntil, 250)) / 1000);
+      paidUntil = now;
       while (budget > 0 && waiting.length > 0) {
         const head = waiting[0]!;
         const piece = head.subarray(0, budget);
@@ -169,12 +173,15 @@ describe("a long answer for a device on a slow link", () => {
 
     // Short requests alongside, as the app makes them: each must come back, none slowly.
     const latencies: number[] = [];
+    const asked: Promise<void>[] = [];
     let failed = 0;
     const asking = setInterval(() => {
       const startedAt = Date.now();
-      link.call("machine.info", {}, 10_000).then(
-        () => latencies.push(Date.now() - startedAt),
-        () => (failed += 1),
+      asked.push(
+        link.call("machine.info", {}, 20_000).then(
+          () => void latencies.push(Date.now() - startedAt),
+          () => void (failed += 1),
+        ),
       );
     }, 500);
     cleanups.push(() => clearInterval(asking));
@@ -184,6 +191,7 @@ describe("a long answer for a device on a slow link", () => {
     const took = Date.now() - startedAt;
     clearInterval(asking);
     clearInterval(sampler);
+    await Promise.all(asked);
 
     expect(result.data.length).toBe(payload.data.length);
     expect(result.data === payload.data).toBe(true);
@@ -194,9 +202,12 @@ describe("a long answer for a device on a slow link", () => {
     expect(relayStatuses).toEqual([]);
     expect(tunnels()).toBe(1);
     expect(pings()).toBeGreaterThanOrEqual(8);
+    // Every short request was answered. How soon depends on what the kernel holds for the device beyond the
+    // gateway's sight (megabytes on Linux, far less on macOS), so the bound is that none waited as long as the picture.
     expect(failed).toBe(0);
+    expect(latencies.length).toBe(asked.length);
     expect(latencies.length).toBeGreaterThanOrEqual(15);
-    expect(Math.max(...latencies)).toBeLessThan(6000);
+    expect(Math.max(...latencies)).toBeLessThan(Math.min(took, 15_000));
 
     // The host slowed down for the device: it saw the backlog, and the gateway never held the whole picture.
     expect(hostBufferedMax).toBeGreaterThan(MB);
