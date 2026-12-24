@@ -1,6 +1,7 @@
 package expo.modules.linklayout
 
 import android.content.Context
+import android.content.res.Resources
 import java.util.Locale
 
 /**
@@ -22,7 +23,8 @@ internal object AppLanguage {
   fun current(context: Context): String {
     val stored = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, null)
     if (stored == "zh" || stored == "en" || stored == "ja") return stored
-    val system = Locale.getDefault().language.lowercase(Locale.ROOT)
+    // The system's first language, as the app's JavaScript reads it (`preferredLanguages`).
+    val system = (Resources.getSystem().configuration.locales.get(0) ?: Locale.getDefault()).language.lowercase(Locale.ROOT)
     return when {
       system.startsWith("zh") -> "zh"
       system.startsWith("ja") -> "ja"

@@ -148,6 +148,9 @@ export function useClientSelector<T>(
 export interface SessionUiEntry {
   searchOpen: boolean;
   searchQuery: string;
+  activeSearchItemId?: string;
+  activeSearchOccurrence: number;
+  activeSearchIndex: number;
   scrollToItemId?: string;
   scrollNonce: number;
   /** Bumped when the person sends: the timeline goes back to its newest message, as the old client did on `sentId`. */
@@ -159,6 +162,10 @@ interface SessionUiState {
   setSearchOpen(key: string, open: boolean): void;
   toggleSearch(key: string): void;
   setSearchQuery(key: string, query: string): void;
+  setActiveSearchMatch(
+    key: string,
+    match: { itemId: string; occurrenceInItem: number; globalIndex: number } | undefined,
+  ): void;
   requestScrollToItem(key: string, itemId: string): void;
   requestFollow(key: string): void;
 }
@@ -166,6 +173,8 @@ interface SessionUiState {
 const DEFAULT_UI_ENTRY: SessionUiEntry = {
   searchOpen: false,
   searchQuery: "",
+  activeSearchOccurrence: 0,
+  activeSearchIndex: 0,
   scrollNonce: 0,
   followNonce: 0,
 };
@@ -186,6 +195,9 @@ export const sessionUiStore = createStore<SessionUiState>((set) => ({
             ...current,
             searchOpen: open,
             searchQuery: open ? current.searchQuery : "",
+            activeSearchItemId: open ? current.activeSearchItemId : undefined,
+            activeSearchOccurrence: open ? current.activeSearchOccurrence : 0,
+            activeSearchIndex: open ? current.activeSearchIndex : 0,
           },
         },
       };
@@ -201,6 +213,9 @@ export const sessionUiStore = createStore<SessionUiState>((set) => ({
             ...current,
             searchOpen: nextOpen,
             searchQuery: nextOpen ? current.searchQuery : "",
+            activeSearchItemId: nextOpen ? current.activeSearchItemId : undefined,
+            activeSearchOccurrence: nextOpen ? current.activeSearchOccurrence : 0,
+            activeSearchIndex: nextOpen ? current.activeSearchIndex : 0,
           },
         },
       };
@@ -208,10 +223,47 @@ export const sessionUiStore = createStore<SessionUiState>((set) => ({
   setSearchQuery: (key, query) =>
     set((state) => {
       const current = state.byKey[key] ?? DEFAULT_UI_ENTRY;
+      const hasQuery = Boolean(query.trim());
       return {
         byKey: {
           ...state.byKey,
-          [key]: { ...current, searchOpen: true, searchQuery: query },
+          [key]: {
+            ...current,
+            searchOpen: true,
+            searchQuery: query,
+            ...(hasQuery
+              ? {}
+              : {
+                  activeSearchItemId: undefined,
+                  activeSearchOccurrence: 0,
+                  activeSearchIndex: 0,
+                }),
+          },
+        },
+      };
+    }),
+  setActiveSearchMatch: (key, match) =>
+    set((state) => {
+      const current = state.byKey[key] ?? DEFAULT_UI_ENTRY;
+      const nextItemId = match?.itemId;
+      const nextOcc = match?.occurrenceInItem ?? 0;
+      const nextIdx = match?.globalIndex ?? 0;
+      if (
+        current.activeSearchItemId === nextItemId &&
+        current.activeSearchOccurrence === nextOcc &&
+        current.activeSearchIndex === nextIdx
+      ) {
+        return state;
+      }
+      return {
+        byKey: {
+          ...state.byKey,
+          [key]: {
+            ...current,
+            activeSearchItemId: nextItemId,
+            activeSearchOccurrence: nextOcc,
+            activeSearchIndex: nextIdx,
+          },
         },
       };
     }),
@@ -529,11 +581,18 @@ export interface SessionCopy {
   // Composer
   composerPlaceholder: string;
   composerBusyPlaceholder: string;
+  composerBusyModEnterPlaceholder: (shortcut: string) => string;
   composerInterruptPlaceholder: string;
   interruptSendLabel: string;
   selectionActions: string;
   selectionAskSide: string;
   selectionQuote: string;
+  quotedSelectionToast: string;
+  quotedContentLabel: string;
+  removeQuote: string;
+  insertQuoteAsText: string;
+  quotedLinesCount: (lines: number) => string;
+  workspaceFolderLabel: string;
   cmdNew: string;
   cmdStop: string;
   cmdModel: string;
@@ -556,6 +615,8 @@ export interface SessionCopy {
   forkAndContinue: string;
   desktopDrivenBanner: string;
   dropFilesHint: string;
+  canvasDropFilesTitle: string;
+  canvasDropFilesSubtitle: string;
   commandsHeading: string;
   filesHeading: string;
   noMatchingFiles: string;
@@ -577,6 +638,10 @@ export interface SessionCopy {
   wrapUpLabel: string;
   forkFromHere: string;
   copyMessage: string;
+  quoteMessage: string;
+  reuseMessage: string;
+  jumpBottomWaiting: string;
+  jumpBottomStreaming: string;
   pendingDelivery: string;
   acceptedDelivery: string;
   failedDelivery: string;
@@ -646,6 +711,10 @@ export interface SessionCopy {
   switchModelAction: string;
   copyBranch: string;
   branchCopied: string;
+  pathCopiedToast: string;
+  titleCopiedToast: string;
+  idCopiedToast: string;
+  exportedMarkdownToast: string;
 
   // Delivery, loading and recovery states
   loadingHistory: string;
@@ -716,11 +785,18 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
 
     composerPlaceholder: "输入任务、@引用文件、粘贴图片，或输入 / 执行命令",
     composerBusyPlaceholder: "补充说明，回车排队发送",
+    composerBusyModEnterPlaceholder: (shortcut) => `补充说明，${shortcut} 排队发送`,
     composerInterruptPlaceholder: "补充说明，回车排队发送",
     interruptSendLabel: "中断并发送",
     selectionActions: "所选文字",
     selectionAskSide: "在侧边问答中提问",
     selectionQuote: "引用到回复",
+    quotedSelectionToast: "已引用到输入框",
+    quotedContentLabel: "引用内容",
+    removeQuote: "移除引用",
+    insertQuoteAsText: "展开到输入框",
+    quotedLinesCount: (lines) => `${lines} 行`,
+    workspaceFolderLabel: "工作目录",
     cmdNew: "在同一项目目录开启新会话",
     cmdStop: "停止当前正在运行的回合",
     cmdModel: "查看或切换模型",
@@ -743,6 +819,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     forkAndContinue: "分叉并继续",
     desktopDrivenBanner: "此会话当前在电脑终端中操作，接管后即可在此继续对话。",
     dropFilesHint: "松开以添加附件（单文件上限 20 MB）",
+    canvasDropFilesTitle: "释放以附加到对话",
+    canvasDropFilesSubtitle: "支持图片与文件（单文件上限 20 MB）",
     commandsHeading: "斜杠命令",
     filesHeading: "引用项目文件",
     noMatchingFiles: "未找到匹配文件",
@@ -762,6 +840,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     wrapUpLabel: "阶段总结",
     forkFromHere: "从此处分叉会话",
     copyMessage: "复制内容",
+    quoteMessage: "引用到回复",
+    reuseMessage: "重新编辑",
+    jumpBottomWaiting: "有待处理审批 · 跳到底部",
+    jumpBottomStreaming: "正在输出 · 跳到底部",
     pendingDelivery: "发送中",
     acceptedDelivery: "已送达",
     failedDelivery: "发送失败",
@@ -834,6 +916,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     switchModelAction: "切换模型",
     copyBranch: "复制分支名",
     branchCopied: "已复制分支名",
+    pathCopiedToast: "已复制工作目录路径",
+    titleCopiedToast: "已复制会话标题",
+    idCopiedToast: "已复制会话 ID",
+    exportedMarkdownToast: "已导出 Markdown",
     loadingHistory: "正在加载会话记录",
     turnElapsed: "本轮已进行",
     sendingPrompt: "正在发送",
@@ -900,11 +986,18 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
 
     composerPlaceholder: "Ask anything, @mention files, paste images, or type / for commands",
     composerBusyPlaceholder: "Add a follow-up — Enter to queue",
+    composerBusyModEnterPlaceholder: (shortcut) => `Add a follow-up — ${shortcut} to queue`,
     composerInterruptPlaceholder: "Add a follow-up — Enter to queue",
     interruptSendLabel: "Interrupt & Send",
     selectionActions: "Selected text",
     selectionAskSide: "Ask in Side Chat",
     selectionQuote: "Quote in Reply",
+    quotedSelectionToast: "Quoted to composer",
+    quotedContentLabel: "Quoted",
+    removeQuote: "Remove quote",
+    insertQuoteAsText: "Insert into input",
+    quotedLinesCount: (lines) => (lines === 1 ? "1 line" : `${lines} lines`),
+    workspaceFolderLabel: "Workspace folder",
     cmdNew: "Start a new session in the same project",
     cmdStop: "Stop the running turn",
     cmdModel: "Show or switch the model",
@@ -927,6 +1020,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     forkAndContinue: "Fork & Continue",
     desktopDrivenBanner: "This session is currently controlled in the local terminal. Take over to reply here.",
     dropFilesHint: "Drop files to attach (up to 20 MB each)",
+    canvasDropFilesTitle: "Drop files to attach",
+    canvasDropFilesSubtitle: "Images and files up to 20 MB each",
     commandsHeading: "Slash Commands",
     filesHeading: "Project Files",
     noMatchingFiles: "No matching files",
@@ -946,6 +1041,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     wrapUpLabel: "Summary",
     forkFromHere: "Fork from this turn",
     copyMessage: "Copy message",
+    quoteMessage: "Quote in reply",
+    reuseMessage: "Reuse in composer",
+    jumpBottomWaiting: "Approval needed · Jump to bottom",
+    jumpBottomStreaming: "Generating · Jump to bottom",
     pendingDelivery: "Sending",
     acceptedDelivery: "Delivered",
     failedDelivery: "Delivery failed",
@@ -1018,6 +1117,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     switchModelAction: "Switch model",
     copyBranch: "Copy branch name",
     branchCopied: "Branch copied",
+    pathCopiedToast: "Working directory copied",
+    titleCopiedToast: "Session title copied",
+    idCopiedToast: "Session ID copied",
+    exportedMarkdownToast: "Exported Markdown",
     loadingHistory: "Loading conversation",
     turnElapsed: "This turn",
     sendingPrompt: "Sending",
@@ -1084,11 +1187,18 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
 
     composerPlaceholder: "指示を入力、@でファイル参照、画像貼付、または / でコマンド",
     composerBusyPlaceholder: "追記を入力（Enter でキューに追加）",
+    composerBusyModEnterPlaceholder: (shortcut) => `追記を入力（${shortcut} でキューに追加）`,
     composerInterruptPlaceholder: "追記を入力（Enter でキューに追加）",
     interruptSendLabel: "中断して送信",
     selectionActions: "選択したテキスト",
     selectionAskSide: "サイド質問で聞く",
     selectionQuote: "返信に引用",
+    quotedSelectionToast: "入力欄に引用しました",
+    quotedContentLabel: "引用",
+    removeQuote: "引用を削除",
+    insertQuoteAsText: "入力欄に展開",
+    quotedLinesCount: (lines) => `${lines} 行`,
+    workspaceFolderLabel: "作業フォルダ",
     cmdNew: "同じプロジェクトで新しいセッションを開始",
     cmdStop: "実行中のターンを停止",
     cmdModel: "モデルを表示または切り替え",
@@ -1111,6 +1221,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     forkAndContinue: "フォークして続行",
     desktopDrivenBanner: "現在ターミナル側で操作中です。引き継ぐとここから返信できます。",
     dropFilesHint: "ドロップして添付（1ファイル上限 20 MB）",
+    canvasDropFilesTitle: "ドロップして添付",
+    canvasDropFilesSubtitle: "画像・ファイル（1件あたり最大 20 MB）",
     commandsHeading: "スラッシュコマンド",
     filesHeading: "プロジェクトファイル",
     noMatchingFiles: "一致するファイルがありません",
@@ -1130,6 +1242,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     wrapUpLabel: "完了サマリー",
     forkFromHere: "ここからフォーク",
     copyMessage: "コピー",
+    quoteMessage: "返信に引用",
+    reuseMessage: "入力欄に再入力",
+    jumpBottomWaiting: "承認待ち · 最新へ",
+    jumpBottomStreaming: "出力中 · 最新へ",
     pendingDelivery: "送信中",
     acceptedDelivery: "送信済み",
     failedDelivery: "送信失敗",
@@ -1202,6 +1318,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     switchModelAction: "モデルを切替",
     copyBranch: "ブランチ名をコピー",
     branchCopied: "ブランチ名をコピーしました",
+    pathCopiedToast: "作業ディレクトリをコピーしました",
+    titleCopiedToast: "タイトルをコピーしました",
+    idCopiedToast: "セッション ID をコピーしました",
+    exportedMarkdownToast: "Markdown を書き出しました",
     loadingHistory: "会話を読み込み中",
     turnElapsed: "このターン",
     sendingPrompt: "送信中",
@@ -1669,6 +1789,68 @@ export function timelineItemMatchesQuery(item: TimelineItem, lowerNeedle: string
   return lower.includes(lowerNeedle);
 }
 
+const FENCED_CODE_RE = /(?:^|\n)[ \t]{0,3}(?:`{3,}|~{3,})/;
+const hasCodeBlockCache = new WeakMap<TimelineItem, boolean>();
+
+/**
+ * True when a timeline item contains a fenced Markdown code block.
+ * Used to lift `content-visibility: auto` paint-containment so sticky `.ls-code-header` bars work.
+ */
+export function timelineItemHasCodeBlock(item: TimelineItem): boolean {
+  const cached = hasCodeBlockCache.get(item);
+  if (cached !== undefined) return cached;
+  let result: boolean;
+  switch (item.kind) {
+    case "agent":
+    case "thought":
+      result = FENCED_CODE_RE.test(item.text);
+      break;
+    case "user":
+      result = FENCED_CODE_RE.test(userMessageView(item.blocks).text);
+      break;
+    case "plan":
+      result = Boolean(item.markdown && FENCED_CODE_RE.test(item.markdown));
+      break;
+    case "tool": {
+      const plan = proposedPlan(item);
+      result = Boolean(plan && FENCED_CODE_RE.test(plan));
+      break;
+    }
+    default:
+      result = false;
+      break;
+  }
+  hasCodeBlockCache.set(item, result);
+  return result;
+}
+
+const promptHistoryCache = new WeakMap<readonly TimelineItem[], readonly string[]>();
+
+/**
+ * Extracts previously sent user prompts from the current session's timeline (oldest -> newest,
+ * skipping empty/hidden messages and collapsing adjacent duplicates) for composer `↑ / ↓` recall.
+ */
+export function extractUserPromptHistory(
+  items: readonly TimelineItem[] | undefined,
+): readonly string[] {
+  if (!items || items.length === 0) return [];
+  const cached = promptHistoryCache.get(items);
+  if (cached) return cached;
+  const prompts: string[] = [];
+  for (const item of items) {
+    if (item.kind !== "user") continue;
+    const view = userMessageView(item.blocks);
+    if (view.hidden) continue;
+    const text = view.text.trim();
+    if (!text) continue;
+    if (prompts.at(-1) !== text) {
+      prompts.push(text);
+    }
+  }
+  promptHistoryCache.set(items, prompts);
+  return prompts;
+}
+
 /* ============================================================================
  * Path & Config Formatting Helpers
  * ============================================================================ */
@@ -2029,6 +2211,31 @@ export function formatTimelineClock(
     return locale === "en" ? `${month}/${day} ${time}` : `${month}月${day}日 ${time}`;
   }
   return `${date.getFullYear()}/${month}/${day} ${time}`;
+}
+
+/** Exact localized hover timestamp (`YYYY-MM-DD HH:mm:ss` via `Intl.DateTimeFormat`). */
+export function formatExactTimestamp(
+  ts: number,
+  locale: Locale = getDesktopLocale(),
+): string {
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return "";
+  const tag = locale === "zh" ? "zh-CN" : locale === "ja" ? "ja-JP" : "en-CA";
+  const parts = new Intl.DateTimeFormat(tag, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((entry) => entry.type === type)?.value ?? "";
+  const rawHour = part("hour");
+  const hour = rawHour === "24" ? "00" : rawHour;
+  return `${part("year")}-${part("month")}-${part("day")} ${hour}:${part("minute")}:${part("second")}`;
 }
 
 /** Formats a session's user prompts and assistant replies into a portable Markdown report. */

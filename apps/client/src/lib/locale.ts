@@ -30,7 +30,33 @@ export {
 
 export { pickLocaleText, type LocalizedTriplet };
 
-function detectDeviceSystemLocale(): string | undefined {
+type LanguageModule = { preferredLanguages?: () => unknown };
+
+/**
+ * The system's first language from `link-layout` (iOS `Locale.preferredLanguages`, Android's
+ * system `LocaleList`). Read off `globalThis.expo.modules` rather than through the module's JS so
+ * this file stays free of React Native for the tests; expo-sqlite above has installed them by now.
+ */
+function nativePreferredLanguage(): string | undefined {
+  try {
+    const native = (globalThis as { expo?: { modules?: Record<string, LanguageModule | undefined> } }).expo?.modules?.LinkLayout;
+    const languages = native?.preferredLanguages?.();
+    if (!Array.isArray(languages)) return undefined;
+    const first = languages.find((value): value is string => typeof value === "string" && value.trim().length > 0);
+    return first;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The language "follow the system" follows. The native list first: Hermes' Intl reports the
+ * locale iOS resolved against the app's declared localizations, which was English on Chinese
+ * phones while the app declared none. Intl stays the fallback for builds without the module.
+ */
+export function detectDeviceSystemLocale(): string | undefined {
+  const native = nativePreferredLanguage();
+  if (native) return native;
   try {
     return Intl.DateTimeFormat().resolvedOptions().locale;
   } catch {
@@ -72,6 +98,11 @@ export function getMobileLocalePreference(): LocalePreference {
 
 export function setMobileLocalePreference(preference: LocalePreference): Locale {
   return mobileLocaleStore.setPreference(preference, detectDeviceSystemLocale());
+}
+
+/** Rereads the system language (the app comes back after the user changed it in Settings). */
+export function refreshMobileSystemLocale(): Locale {
+  return mobileLocaleStore.setSystemLocale(detectDeviceSystemLocale());
 }
 
 export function mt(key: I18nKey, vars?: I18nVars): string {

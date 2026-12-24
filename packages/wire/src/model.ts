@@ -201,6 +201,76 @@ export const subagentInfoSchema = z.object({
 });
 export type SubagentInfo = z.infer<typeof subagentInfoSchema>;
 
+export const swarmMemberStateSchema = z.enum(["working", "waiting", "stopped", "killed"]);
+export type SwarmMemberState = z.infer<typeof swarmMemberStateSchema>;
+
+export const swarmMemberSchema = z.object({
+  name: z.string(),
+  role: z.enum(["coordinator", "worker"]),
+  state: swarmMemberStateSchema,
+  model: z.string().optional(),
+  workspaceMode: z.enum(["inherit", "share", "branch"]).optional(),
+  workspace: z.string().optional(),
+  conversationId: z.string().optional(),
+  toolCallId: z.string().optional(),
+  task: z.string().optional(),
+  currentActivity: z.string().optional(),
+  lastReadSeq: z.number().int().nonnegative().optional(),
+  lastPostSeq: z.number().int().nonnegative().optional(),
+  killed: z.boolean().optional(),
+});
+export type SwarmMember = z.infer<typeof swarmMemberSchema>;
+
+export const swarmThreadSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  goal: z.string().optional(),
+  tasks: z.array(z.string()),
+});
+export type SwarmThread = z.infer<typeof swarmThreadSchema>;
+
+export const swarmPlanSchema = z.object({
+  goal: z.object({ title: z.string(), line: z.string().optional() }).optional(),
+  tasks: z.record(z.string(), z.string()).optional(),
+  threads: z.array(swarmThreadSchema).optional(),
+});
+export type SwarmPlan = z.infer<typeof swarmPlanSchema>;
+
+export const swarmScreenshotSchema = z.object({
+  seq: z.number().int().positive(),
+  agent: z.string(),
+  path: z.string(),
+  caption: z.string(),
+  time: z.string().optional(),
+});
+export type SwarmScreenshot = z.infer<typeof swarmScreenshotSchema>;
+
+export const swarmPostSchema = z.object({
+  seq: z.number().int().positive(),
+  agent: z.string(),
+  text: z.string(),
+  truncated: z.boolean().optional(),
+  time: z.string().optional(),
+  kind: z.string().optional(),
+  mentions: z.array(z.string()).optional(),
+  tags: z.array(z.string()).optional(),
+  screenshots: z.array(swarmScreenshotSchema).optional(),
+});
+export type SwarmPost = z.infer<typeof swarmPostSchema>;
+
+export const swarmSnapshotSchema = z.object({
+  swarmId: z.string(),
+  title: z.string().optional(),
+  createdAt: z.string().optional(),
+  live: z.boolean(),
+  head: z.number().int().nonnegative(),
+  sinceSeq: z.number().int().nonnegative(),
+  plan: swarmPlanSchema.optional(),
+  members: z.array(swarmMemberSchema),
+  posts: z.array(swarmPostSchema),
+});
+export type SwarmSnapshot = z.infer<typeof swarmSnapshotSchema>;
+
 /**
  * A command the agent left running after its call returned (a background
  * shell, a dev server, a watcher). Sub-agents and workflows are not tasks:

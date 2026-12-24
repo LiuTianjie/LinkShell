@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.graphics.Rect
 import android.net.ConnectivityManager
 import android.net.Network
@@ -119,6 +120,13 @@ class LinkLayoutModule : Module() {
     OnNewIntent { intent ->
       val context = appContext.reactContext ?: return@OnNewIntent
       NotificationActionQueue.extractFromIntent(context, intent)
+    }
+    // The system's languages, most preferred first, for the app's "follow the system" choice.
+    // From the system configuration, not the process default: Android moves the default to the
+    // best match among the app's resources, which comes from libraries, not from the app's words.
+    Function("preferredLanguages") {
+      val locales = Resources.getSystem().configuration.locales
+      (0 until locales.size()).map { locales[it].toLanguageTag() }
     }
     // The app's language for the words written here without JavaScript; null follows the system.
     AsyncFunction("setAppLanguage") { locale: String? ->

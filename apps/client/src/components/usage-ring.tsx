@@ -30,7 +30,7 @@ export function UsageRing({ used, window }: { used?: number; window?: number }) 
       onPress={() =>
         Alert.alert(
           pick({ zh: `上下文已用 ${Math.round(ratio * 100)}%`, en: `Context ${Math.round(ratio * 100)}% used`, ja: `コンテキスト使用率 ${Math.round(ratio * 100)}%` }),
-          pick({ zh: `${compactNumber(used)} / ${compactNumber(window)} tokens。快满时 Agent 会自动压缩较早的内容。`, en: `${compactNumber(used)} / ${compactNumber(window)} tokens. When it's nearly full, the Agent compacts earlier content automatically.`, ja: `${compactNumber(used)} / ${compactNumber(window)} tokens。上限が近づくと Agent が古い内容を自動で圧縮します。` }),
+          pick({ zh: `${compactNumber(used)} / ${compactNumber(window)} Token。快满时 Agent 会自动压缩较早的内容。`, en: `${compactNumber(used)} / ${compactNumber(window)} tokens. When it's nearly full, the Agent compacts earlier content automatically.`, ja: `${compactNumber(used)} / ${compactNumber(window)} トークン。上限が近づくとエージェントが古い内容を自動で圧縮します。` }),
         )
       }
     >

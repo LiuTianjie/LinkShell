@@ -61,11 +61,16 @@ const bridgeSpies = vi.hoisted(() => {
 import { DESKTOP_LOCAL } from "../src/bridge/desktop-bridge";
 import {
   I18nProvider,
+  composerSendKeyStore,
   engine,
   managementStore,
+  resetCodeFontPreferences,
+  resetComposerSendKeyForTests,
   resetManagementStoreForTests,
+  resetSoundCueForTests,
   routerStore,
   setDesktopLocalePreference,
+  soundCueStore,
   type DesktopSnapshot,
   type PairingOffer,
   type UsageReport,
@@ -1525,8 +1530,14 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
       expect(invokeCalls.some((c) => c.method === "setVirtualMic" && c.params?.action === "uninstall")).toBe(true);
       expect(container.textContent).toContain("未安装");
     } finally {
-      if (window.linkshellDesktop && prevInvoke) {
-        window.linkshellDesktop = { ...window.linkshellDesktop, invoke: prevInvoke };
+      if (window.linkshellDesktop) {
+        if (prevInvoke) {
+          window.linkshellDesktop = { ...window.linkshellDesktop, invoke: prevInvoke };
+        } else {
+          const rest = { ...window.linkshellDesktop };
+          delete rest.invoke;
+          window.linkshellDesktop = rest;
+        }
       }
     }
   });
@@ -1637,5 +1648,146 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
       container.querySelectorAll<HTMLButtonElement>(".ls-system-pane button"),
     ).map((btn) => btn.textContent?.trim());
     expect(stoppedButtons).toContain("启动服务");
+  });
+
+  it("renders live code/terminal font preview, composer send-key control, and gentle attention sound switch + test button in SystemSettingsPage, plus keyboard-accessible localized usage chart", async () => {
+    resetCodeFontPreferences();
+    resetComposerSendKeyForTests();
+    resetSoundCueForTests();
+    localStorage.clear();
+
+    const oscStartSpy = vi.fn();
+    const oscStopSpy = vi.fn();
+    const FakeAudioContext = vi.fn(() => ({
+      state: "running",
+      currentTime: 0,
+      destination: {},
+      createOscillator: () => ({
+        type: "sine",
+        frequency: { setValueAtTime: vi.fn() },
+        connect: vi.fn(),
+        start: oscStartSpy,
+        stop: oscStopSpy,
+      }),
+      createGain: () => ({
+        gain: {
+          setValueAtTime: vi.fn(),
+          linearRampToValueAtTime: vi.fn(),
+          exponentialRampToValueAtTime: vi.fn(),
+        },
+        connect: vi.fn(),
+      }),
+      close: vi.fn().mockResolvedValue(undefined),
+    }));
+    const prevAudioCtx = (window as unknown as { AudioContext?: unknown }).AudioContext;
+    (window as unknown as { AudioContext?: unknown }).AudioContext = FakeAudioContext;
+
+    try {
+      routerStore.setState({
+        systemModal: { open: true, page: "settings" },
+      });
+      await act(async () => {
+        root.render(
+          <I18nProvider>
+            <SystemHostModal />
+          </I18nProvider>,
+        );
+      });
+      await flushAsync();
+
+      // 1. Live code/terminal font preview updates immediately when stepping font size
+      const preview = container.querySelector<HTMLElement>(".ls-font-preview");
+      expect(preview).not.toBeNull();
+      const previewCode = preview!.querySelector<HTMLElement>(".ls-font-preview__code")!;
+      expect(previewCode.style.fontSize).toBe("13px");
+
+      const largerBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="放大代码字号"]',
+      )!;
+      expect(largerBtn).not.toBeNull();
+      act(() => {
+        largerBtn.click();
+      });
+      expect(previewCode.style.fontSize).toBe("14px");
+
+      // 2. Composer Send Key segmented control switches enter <-> mod-enter and updates interrupt guidance
+      expect(composerSendKeyStore.getState().mode).toBe("enter");
+      const modEnterTab = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+      ).find((tab) => tab.dataset.tabValue === "mod-enter");
+      expect(modEnterTab).toBeDefined();
+      act(() => {
+        modEnterTab!.click();
+      });
+      expect(composerSendKeyStore.getState().mode).toBe("mod-enter");
+      expect(container.textContent).toContain("⇧⌘Enter");
+
+      // 3. Gentle Attention Sound defaults OFF (Test button disabled), turns ON via switch and plays chime on Test click
+      expect(soundCueStore.getState().enabled).toBe(false);
+      const soundSwitch = container.querySelector<HTMLInputElement>(
+        'input[role="switch"][aria-label="柔和提示音"]',
+      )!;
+      expect(soundSwitch).not.toBeNull();
+      expect(soundSwitch.checked).toBe(false);
+      const testBtn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>(".ls-system-pane button"),
+      ).find((btn) => btn.textContent?.trim() === "试听")!;
+      expect(testBtn).toBeDefined();
+      expect(testBtn.disabled).toBe(true);
+
+      act(() => {
+        soundSwitch.click();
+      });
+      expect(soundCueStore.getState().enabled).toBe(true);
+      expect(testBtn.disabled).toBe(false);
+
+      act(() => {
+        testBtn.click();
+      });
+      expect(oscStartSpy).toHaveBeenCalled();
+
+      // 4. Usage page DailyBarChartSvg: keyboard navigable with ArrowLeft/ArrowRight & localized aria-label
+      act(() => {
+        routerStore.getState().openSystemModal("usage");
+      });
+      await flushAsync(8);
+
+      const chartSvg = container.querySelector<SVGSVGElement>(".ls-usage-svg")!;
+      expect(chartSvg).not.toBeNull();
+      expect(chartSvg.getAttribute("tabindex")).toBe("0");
+      expect(chartSvg.getAttribute("aria-label")).toContain("每日用量柱状图");
+      expect(chartSvg.getAttribute("aria-label")).not.toContain("Daily usage chart");
+      expect(container.querySelector(".ls-usage-chart-readout")?.textContent).toContain(
+        "2026-11-13",
+      );
+
+      act(() => {
+        chartSvg.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }),
+        );
+      });
+      expect(container.querySelector(".ls-usage-chart-readout")?.textContent).toContain(
+        "2026-11-12",
+      );
+
+      act(() => {
+        chartSvg.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }),
+        );
+      });
+      expect(container.querySelector(".ls-usage-chart-readout")?.textContent).toContain(
+        "2026-11-13",
+      );
+
+      // 5. system.css includes scroll-state(scrollable: block-start) top depth cue
+      const sysCss = readFileSync(resolve(__dirname, "../src/styles/system.css"), "utf8");
+      expect(sysCss).toContain("scroll-state(scrollable: block-start)");
+    } finally {
+      (window as unknown as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+      localStorage.clear();
+      resetCodeFontPreferences();
+      resetComposerSendKeyForTests();
+      resetSoundCueForTests();
+    }
   });
 });

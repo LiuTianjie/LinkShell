@@ -39,7 +39,7 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
   const metricsOptions = useMemo(
     () =>
       [
-        { value: "tokens", label: "Token" },
+        { value: "tokens", label: pick({ zh: "Token", en: "Tokens", ja: "トークン" }) },
         { value: "records", label: pick({ zh: "记录", en: "Records", ja: "記録" }) },
       ] as const,
     [pick],
@@ -48,7 +48,7 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
   const amount = (day: UsageReport["daily"][number]) => (metric === "tokens" ? day.totalTokens : day.records);
   const maximum = Math.max(1, ...report.daily.map(amount));
   const active = report.daily.find((day) => day.date === selected);
-  const unit = metric === "tokens" ? "Token" : "";
+  const unit = metric === "tokens" ? pick({ zh: "Token", en: "tokens", ja: "トークン" }) : "";
   const every = Math.max(1, Math.ceil(report.daily.length / 6));
   const labelled = (index: number) => (report.daily.length - 1 - index) % every === 0;
   const cache = (report.totals.cacheReadTokens / Math.max(1, report.totals.totalTokens)) * 100;
@@ -107,7 +107,7 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
       </View>
 
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-        <Stat label={t("usage.totalTokens")} value={compact(report.totals.totalTokens)} unit="Token" />
+        <Stat label={t("usage.totalTokens")} value={compact(report.totals.totalTokens)} unit={pick({ zh: "Token", en: "tokens", ja: "トークン" })} />
         <Stat label={t("usage.sessions")} value={report.totals.sessions.toLocaleString()} />
         <Stat label={pick({ zh: "用量记录", en: "Records", ja: "記録数" })} value={report.totals.records.toLocaleString()} />
         <Stat label={pick({ zh: "缓存读取", en: "Cache Read", ja: "キャッシュ読込" })} value={cache.toFixed(cache >= 10 ? 0 : 1)} unit="%" />
@@ -126,7 +126,7 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
                   : pick({ zh: "轻点柱子看当天", en: "Tap a bar to inspect day", ja: "バーをタップして詳細を表示" })}
               </Text>
             </View>
-            <Segmented size="small" label="Metric" options={metricsOptions} value={metric} onChange={setMetric} />
+            <Segmented size="small" label={pick({ zh: "指标", en: "Metric", ja: "指標" })} options={metricsOptions} value={metric} onChange={setMetric} />
           </View>
           <View style={{ flexDirection: "row", gap: 8 }}>
             <View style={{ flex: 1 }}>
@@ -218,7 +218,11 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
                     <View style={{ width: `${(entry.totalTokens / top) * 100}%`, height: 4, borderRadius: 2, backgroundColor: colors.accent }} />
                   </View>
                   <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
-                    {labelOf(entry.agent)} · In {compact(entry.inputTokens)} · Out {compact(entry.outputTokens)} · Cache {compact(entry.cacheReadTokens)}
+                    {labelOf(entry.agent)} · {pick({
+                      zh: `输入 ${compact(entry.inputTokens)} · 输出 ${compact(entry.outputTokens)} · 缓存 ${compact(entry.cacheReadTokens)}`,
+                      en: `In ${compact(entry.inputTokens)} · Out ${compact(entry.outputTokens)} · Cache ${compact(entry.cacheReadTokens)}`,
+                      ja: `入力 ${compact(entry.inputTokens)} · 出力 ${compact(entry.outputTokens)} · キャッシュ ${compact(entry.cacheReadTokens)}`,
+                    })}
                     {entry.estimatedCostUsd ? ` · ${formatApiComputeValue(entry.estimatedCostUsd)}` : ""}
                   </Text>
                 </View>

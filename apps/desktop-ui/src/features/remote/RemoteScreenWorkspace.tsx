@@ -66,6 +66,7 @@ import {
   StatusDot,
   Toolbar,
   isImeComposing,
+  showToast,
 } from "../../primitives";
 import { LiveHud, LiveToolbarButton } from "./LiveHud";
 import { LiveWebAudioEngine } from "./LiveWebAudio";
@@ -220,8 +221,8 @@ function hasFilesInTransfer(dt: DataTransfer | null | undefined): boolean {
 }
 
 /**
- * Isolated subbar telemetry pill: subscribes only to engine/path/rounded-RTT so 1 Hz FPS/bitrate
- * changes never repaint the workspace header (and unmounts completely in fullscreen).
+ * Isolated quiet inline connection quality pill: subscribes to path, rounded RTT, and rounded FPS
+ * inside a memo boundary so 1 Hz telemetry updates never re-render the surrounding workspace.
  */
 const RemoteSubbarMeta = memo(function RemoteSubbarMeta({
   store,
@@ -234,11 +235,18 @@ const RemoteSubbarMeta = memo(function RemoteSubbarMeta({
     store.subscribe,
     () => {
       const t = store.getSnapshot();
-      const rtt = t.rttMs !== undefined ? Math.max(1, Math.round(t.rttMs)) : "";
-      return `${t.engine}|${t.transport ?? ""}|${t.path ?? ""}|${rtt}`;
+      const rtt =
+        t.rttMs !== undefined && Number.isFinite(t.rttMs)
+          ? String(Math.max(1, Math.round(t.rttMs)))
+          : "";
+      const fps =
+        t.fps !== undefined && Number.isFinite(t.fps) && t.fps > 0
+          ? String(Math.round(t.fps))
+          : "";
+      return `${t.engine}|${t.transport ?? ""}|${t.path ?? ""}|${rtt}|${fps}`;
     },
   );
-  const [engine, transport, path, rtt] = summaryKey.split("|");
+  const [engine, transport, path, rtt, fps] = summaryKey.split("|");
   const engineLabel = formatEngineLabel(
     {
       engine: engine as RemoteTelemetrySnapshot["engine"],
@@ -249,25 +257,43 @@ const RemoteSubbarMeta = memo(function RemoteSubbarMeta({
   const pathLabel = path
     ? formatPathLabel(path as RemoteTelemetrySnapshot["path"], copy)
     : undefined;
+  const rttNum = rtt ? Number(rtt) : undefined;
+  const fpsNum = fps ? Number(fps) : undefined;
+  const degraded = Boolean(
+    (rttNum !== undefined && rttNum >= 120) ||
+      (fpsNum !== undefined && fpsNum < 20) ||
+      path === "relay" ||
+      path === "socket",
+  );
   const rttLabel = rtt ? `${rtt}ms` : undefined;
+  const fpsLabel = fps ? `${fps} FPS` : undefined;
+  const routeText = pathLabel ?? engineLabel;
+  const tooltipText = [engineLabel, pathLabel, rttLabel, fpsLabel]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
-    <span className="ls-remote-subbar__meta no-drag">
-      <span>{engineLabel}</span>
-      {pathLabel ? (
-        <>
-          <span className="ls-remote-subbar__meta-sep" aria-hidden="true">
-            ·
-          </span>
-          <span>{pathLabel}</span>
-        </>
-      ) : null}
+    <span
+      className="ls-remote-subbar__meta ls-remote-quality-pill no-drag"
+      data-quality={degraded ? "degraded" : "good"}
+      title={tooltipText}
+    >
+      <StatusDot tone={degraded ? "waiting" : "ok"} size="sm" />
+      <span>{routeText}</span>
       {rttLabel ? (
         <>
           <span className="ls-remote-subbar__meta-sep" aria-hidden="true">
             ·
           </span>
           <span>{rttLabel}</span>
+        </>
+      ) : null}
+      {fpsLabel ? (
+        <>
+          <span className="ls-remote-subbar__meta-sep" aria-hidden="true">
+            ·
+          </span>
+          <span>{fpsLabel}</span>
         </>
       ) : null}
     </span>
@@ -960,6 +986,11 @@ export function RemoteScreenWorkspace({
       if (files.length === 0) return;
       if (!connection || !online) {
         flashNote(copy.screenOfflineTitle);
+        showToast({
+          id: "screen-upload",
+          message: copy.screenOfflineTitle,
+          tone: "waiting",
+        });
         return;
       }
       try {
@@ -974,20 +1005,32 @@ export function RemoteScreenWorkspace({
         });
         setUploadBanner(undefined);
         if (res.skippedNames.length > 0 && res.uploadedPaths.length === 0 && res.failedErrors.length === 0) {
-          flashNote(copy.screenUploadTooLarge(res.skippedNames[0]!));
+          const msg = copy.screenUploadTooLarge(res.skippedNames[0]!);
+          flashNote(msg);
+          showToast({ id: "screen-upload", message: msg, tone: "waiting" });
         } else if (res.failedErrors.length > 0 || res.skippedNames.length > 0) {
           const failedCount = res.failedErrors.length + res.skippedNames.length;
           if (res.uploadedPaths.length > 0) {
-            flashNote(copy.screenUploadPartialFailed(res.uploadedPaths.length, failedCount, res.dir));
+            const msg = copy.screenUploadPartialFailed(res.uploadedPaths.length, failedCount, res.dir);
+            flashNote(msg);
+            showToast({ id: "screen-upload", message: msg, tone: "waiting" });
           } else {
-            flashNote(copy.screenUploadFailed(res.failedErrors[0] ?? copy.screenUploadTooLarge(res.skippedNames[0]!)));
+            const msg = copy.screenUploadFailed(
+              res.failedErrors[0] ?? copy.screenUploadTooLarge(res.skippedNames[0]!),
+            );
+            flashNote(msg);
+            showToast({ id: "screen-upload", message: msg, tone: "danger" });
           }
         } else if (res.uploadedPaths.length > 0) {
-          flashNote(copy.screenUploadComplete(res.uploadedPaths.length, res.dir));
+          const msg = copy.screenUploadComplete(res.uploadedPaths.length, res.dir);
+          flashNote(msg);
+          showToast({ id: "screen-upload", message: msg, tone: "ok" });
         }
       } catch (err) {
         setUploadBanner(undefined);
-        flashNote(copy.screenUploadFailed(err instanceof Error ? err.message : String(err)));
+        const msg = copy.screenUploadFailed(err instanceof Error ? err.message : String(err));
+        flashNote(msg);
+        showToast({ id: "screen-upload", message: msg, tone: "danger" });
       }
     },
     [connection, copy, flashNote, machineInfo?.home, online, remotePlatform],

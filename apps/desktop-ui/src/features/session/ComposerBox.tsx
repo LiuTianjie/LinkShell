@@ -14,6 +14,7 @@ import {
   createPastedBlock,
   isLargePaste,
   reportDesktopError,
+  useComposerSendKey,
   useT,
   type Connection,
   type PastedTextBlock,
@@ -21,6 +22,7 @@ import {
 import { DesktopIcon } from "@/icons";
 import { IconButton, Tooltip, isImeComposing } from "@/primitives";
 import { ImageLightboxDialog, type LightboxImage } from "./ImageLightboxDialog";
+import type { ComposerQuoteItem } from "./composer-quotes";
 import {
   detectAtFileMention,
   extractCommandQuery,
@@ -47,6 +49,14 @@ interface ComposerBoxProps {
   onAddPastedBlock: (block: PastedTextBlock) => void;
   onExpandPastedBlock: (id: string) => void;
   onRemovePastedBlock: (id: string) => void;
+  quotes?: readonly ComposerQuoteItem[];
+  onExpandQuote?: (id: string) => void;
+  onRemoveQuote?: (id: string) => void;
+  /** Previously sent prompts (oldest -> newest) for `↑ / ↓` history recall. */
+  promptHistory?: readonly string[];
+  /** Lazy getter for prompt history so callers avoid subscribing to 60 Hz timeline updates. */
+  getPromptHistory?: () => readonly string[];
+  headerSlot?: ReactNode;
   onSubmit: (options?: { steerNow?: boolean }) => void;
   onCycleMode?: () => void;
   /** Esc with no popup open: stop the running turn (the old web composer's `onCancel`). */
@@ -72,6 +82,12 @@ export function ComposerBox({
   onAddPastedBlock,
   onExpandPastedBlock,
   onRemovePastedBlock,
+  quotes = [],
+  onExpandQuote,
+  onRemoveQuote,
+  promptHistory,
+  getPromptHistory,
+  headerSlot,
   onSubmit,
   onCycleMode,
   onCancel,
@@ -81,10 +97,16 @@ export function ComposerBox({
 }: ComposerBoxProps) {
   const t = useT();
   const copy = useSessionCopy();
+  const sendKeyMode = useComposerSendKey();
   const listboxId = useId();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const popupListRef = useRef<HTMLDivElement | null>(null);
+
+  // Prompt history recall state (`-1` = not browsing; `0` = newest sent prompt).
+  const historyIndexRef = useRef(-1);
+  const historyDraftRef = useRef("");
+  const historySnapshotRef = useRef<readonly string[]>([]);
 
   const [caretOffset, setCaretOffset] = useState(value.length);
   const [dragging, setDragging] = useState(false);
@@ -237,12 +259,29 @@ export function ComposerBox({
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
+    event.stopPropagation();
     setDragging(false);
     if (disabled) return;
     const dropped = Array.from(event.dataTransfer?.files ?? []);
     if (dropped.length > 0) {
       void ingestFiles(dropped);
     }
+  };
+
+  const resetHistoryBrowse = () => {
+    historyIndexRef.current = -1;
+    historySnapshotRef.current = [];
+  };
+
+  const applyHistoryText = (next: string) => {
+    onChange(next);
+    queueMicrotask(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.setSelectionRange(next.length, next.length);
+        setCaretOffset(next.length);
+      }
+    });
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -287,15 +326,97 @@ export function ComposerBox({
       }
     }
 
+    // Prompt history recall (`↑` / `↓`) when empty (caret at 0) or actively browsing history.
+    if (
+      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey
+    ) {
+      const el = event.currentTarget;
+      const selStart = el.selectionStart ?? 0;
+      const selEnd = el.selectionEnd ?? selStart;
+      const collapsed = selStart === selEnd;
+
+      if (event.key === "ArrowUp" && collapsed) {
+        const browsing = historyIndexRef.current >= 0;
+        const canEnterFromEmpty = !browsing && value.length === 0 && selStart === 0;
+        const canStepWhileBrowsing =
+          browsing &&
+          (selStart === 0 ||
+            selStart === value.length ||
+            !value.slice(0, selStart).includes("\n"));
+
+        if (canEnterFromEmpty || canStepWhileBrowsing) {
+          if (!browsing) {
+            const raw = getPromptHistory ? getPromptHistory() : promptHistory ?? [];
+            if (raw.length > 0) {
+              historyDraftRef.current = value;
+              historySnapshotRef.current = [...raw].reverse();
+              historyIndexRef.current = 0;
+              event.preventDefault();
+              applyHistoryText(historySnapshotRef.current[0]!);
+              return;
+            }
+          } else {
+            const nextIdx = historyIndexRef.current + 1;
+            if (nextIdx < historySnapshotRef.current.length) {
+              historyIndexRef.current = nextIdx;
+              event.preventDefault();
+              applyHistoryText(historySnapshotRef.current[nextIdx]!);
+              return;
+            }
+          }
+        }
+      } else if (event.key === "ArrowDown" && collapsed && historyIndexRef.current >= 0) {
+        const canStepForward =
+          selStart === 0 ||
+          selStart === value.length ||
+          !value.slice(selEnd).includes("\n");
+        if (canStepForward) {
+          event.preventDefault();
+          if (historyIndexRef.current > 0) {
+            const nextIdx = historyIndexRef.current - 1;
+            historyIndexRef.current = nextIdx;
+            applyHistoryText(historySnapshotRef.current[nextIdx]!);
+          } else {
+            const draft = historyDraftRef.current;
+            resetHistoryBrowse();
+            applyHistoryText(draft);
+          }
+          return;
+        }
+      }
+    }
+
     if (event.key === "Escape" && onCancel) {
       event.preventDefault();
       onCancel();
       return;
     }
 
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      onSubmit({ steerNow: event.metaKey || event.ctrlKey });
+    if (event.key === "Enter" && !event.altKey) {
+      const isMod = event.metaKey || event.ctrlKey;
+      if (sendKeyMode === "mod-enter") {
+        // Conflict-free Mod+Enter mode:
+        // - Enter: newline
+        // - Mod+Enter: send (or queue while streaming)
+        // - Shift+Mod+Enter: interrupt / steer immediately
+        if (isMod) {
+          event.preventDefault();
+          resetHistoryBrowse();
+          onSubmit({ steerNow: event.shiftKey });
+        }
+      } else if (!event.shiftKey) {
+        // Default Enter mode:
+        // - Enter: send (or queue while streaming)
+        // - Shift+Enter: newline
+        // - Mod+Enter: interrupt / steer immediately
+        event.preventDefault();
+        resetHistoryBrowse();
+        onSubmit({ steerNow: isMod });
+      }
     }
   };
 
@@ -391,6 +512,66 @@ export function ComposerBox({
         </div>
       )}
 
+      {headerSlot ? <div className="ls-composer-header">{headerSlot}</div> : null}
+
+      {quotes.length > 0 && (
+        <div className="ls-composer-quotes" role="list" aria-label={copy.quotedContentLabel}>
+          {quotes.map((quote) => {
+            const lineCount = quote.text.split("\n").length;
+            return (
+              <div
+                key={quote.id}
+                role="listitem"
+                className="ls-composer-quote-card"
+                title={quote.text}
+              >
+                <span className="ls-composer-quote-card__icon" aria-hidden="true">
+                  <DesktopIcon name="quote" size="xs" />
+                </span>
+                <div className="ls-composer-quote-card__body">
+                  <span className="ls-composer-quote-card__text">{quote.text}</span>
+                  {(quote.source || lineCount > 1) && (
+                    <span className="ls-composer-quote-card__meta">
+                      {quote.source ? <span>{quote.source}</span> : null}
+                      {quote.source && lineCount > 1 ? <span aria-hidden="true">·</span> : null}
+                      {lineCount > 1 ? <span>{copy.quotedLinesCount(lineCount)}</span> : null}
+                    </span>
+                  )}
+                </div>
+                <div className="ls-composer-quote-card__actions">
+                  {onExpandQuote ? (
+                    <Tooltip content={copy.insertQuoteAsText}>
+                      <button
+                        type="button"
+                        className="ls-composer-quote-card__btn"
+                        aria-label={copy.insertQuoteAsText}
+                        disabled={disabled}
+                        onClick={() => onExpandQuote(quote.id)}
+                      >
+                        <DesktopIcon name="edit" size="xs" />
+                      </button>
+                    </Tooltip>
+                  ) : null}
+                  {onRemoveQuote ? (
+                    <Tooltip content={copy.removeQuote}>
+                      <button
+                        type="button"
+                        className="ls-composer-quote-card__btn"
+                        aria-label={copy.removeQuote}
+                        disabled={disabled}
+                        onClick={() => onRemoveQuote(quote.id)}
+                      >
+                        <DesktopIcon name="close" size="xs" />
+                      </button>
+                    </Tooltip>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {(attachments.length > 0 || pastedBlocks.length > 0) && (
         <div className="ls-composer-attachments">
           {pastedBlocks.map((block) => (
@@ -461,6 +642,7 @@ export function ComposerBox({
         autoFocus={autoFocus}
         rows={2}
         onChange={(e) => {
+          resetHistoryBrowse();
           onChange(e.target.value);
           setCaretOffset(e.target.selectionStart ?? e.target.value.length);
           setDismissedPopupKey(null);

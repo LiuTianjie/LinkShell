@@ -25,6 +25,8 @@ import {
   usePinnedSessionIds,
   useSnoozedSessions,
 } from "@/lib/session-attention";
+import { showToast } from "@/lib/toast";
+import { useSessionDraftIndicators } from "@/lib/use-composer-draft";
 import { StatusDot, sessionDot } from "./status";
 
 /** The agent tile beside a row's title. */
@@ -254,6 +256,7 @@ export const SessionRow = memo(function SessionRow({
   const snoozedMap = useSnoozedSessions(snoozedProp === undefined);
   const pinned = pinnedProp ?? pinnedIds.includes(session.id);
   const snoozed = snoozedProp ?? isSessionSnoozed(session, now, snoozedMap);
+  const { hasDraft, hasQuotes } = useSessionDraftIndicators(session.id);
   // A session in a worktree belongs to the project the worktree was made from.
   const project = showProject ? baseName(session.worktree?.source ?? session.cwd) : undefined;
   const branch = session.worktree?.branch;
@@ -266,7 +269,14 @@ export const SessionRow = memo(function SessionRow({
       icon: pinned ? { sf: "pin.slash", md: "push_pin" } : { sf: "pin.fill", md: "push_pin" },
       onPress: () => {
         haptics.selection();
-        toggleSessionPinned(session.id);
+        const nextPinned = toggleSessionPinned(session.id);
+        showToast({
+          id: `pin:${session.id}`,
+          message: nextPinned
+            ? pick({ zh: "已置顶会话", en: "Session pinned", ja: "セッションをピン留めしました" })
+            : pick({ zh: "已取消置顶", en: "Session unpinned", ja: "ピン留めを解除しました" }),
+          durationMs: 2200,
+        });
       },
     },
     ...(!session.archived
@@ -286,6 +296,14 @@ export const SessionRow = memo(function SessionRow({
                 onPress: () => {
                   haptics.selection();
                   snoozeSession(session.id, 3600_000);
+                  showToast({
+                    id: `snooze:${session.id}`,
+                    message: pick({ zh: "已移至稍后处理（1 小时）", en: "Snoozed for 1 hour", ja: "1 時間スヌーズしました" }),
+                    action: {
+                      label: pick({ zh: "撤销", en: "Undo", ja: "元に戻す" }),
+                      onAction: () => clearSessionSnooze(session.id),
+                    },
+                  });
                 },
               },
         ]
@@ -318,6 +336,32 @@ export const SessionRow = memo(function SessionRow({
           <UserInputBadge />
         ) : (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            {hasDraft || hasQuotes ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 3,
+                  paddingHorizontal: 6,
+                  paddingVertical: 1.5,
+                  borderRadius: radius.chip,
+                  borderCurve: "continuous",
+                  backgroundColor: colors.fill,
+                }}
+              >
+                <Icon
+                  sf={hasQuotes && !hasDraft ? "quote.opening" : "pencil"}
+                  md={hasQuotes && !hasDraft ? "format_quote" : "edit"}
+                  size={10}
+                  color={colors.secondaryLabel}
+                />
+                <Text style={[type.caption2, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                  {hasQuotes && !hasDraft
+                    ? pick({ zh: "引用", en: "Quote", ja: "引用" })
+                    : pick({ zh: "草稿", en: "Draft", ja: "下書き" })}
+                </Text>
+              </View>
+            ) : null}
             {pinned ? <Icon sf="pin.fill" md="push_pin" size={11} color={colors.accent} /> : null}
             {snoozed ? <Icon sf="clock.fill" md="schedule" size={11} color={colors.tertiaryLabel} /> : null}
             <DriverGlyph session={session} />

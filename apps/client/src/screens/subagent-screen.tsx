@@ -1,4 +1,4 @@
-import { subagentKey, type SessionView, type TimelineItem } from "@linkshell/client-core";
+import { subagentKey, toolOutput, type SessionView, type TimelineItem } from "@linkshell/client-core";
 import { useLocalSearchParams } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
 import { Alert, Platform, Pressable, ScrollView, View } from "react-native";
@@ -71,7 +71,7 @@ export function SubagentScreen({ fullScreen = false }: { fullScreen?: boolean } 
   if (!item) {
     return (
       <>
-      {!fullScreen ? <SheetHeader title={pick({ zh: "Agent 详情", en: "Agent Detail", ja: "Agent 詳細" })} /> : null}
+      {!fullScreen ? <SheetHeader title={pick({ zh: "Agent 详情", en: "Agent Detail", ja: "サブエージェントの詳細" })} /> : null}
       <View style={{ flex: 1, backgroundColor: colors.plain }}>
         <ScrollableState>
         {gallery || missing ? (
@@ -86,10 +86,17 @@ export function SubagentScreen({ fullScreen = false }: { fullScreen?: boolean } 
   }
   return (
     <TimelineSession.Provider value={id}>
-      {!fullScreen ? <SheetHeader title={pick({ zh: "Agent 详情", en: "Agent Detail", ja: "Agent 詳細" })} /> : null}
+      {!fullScreen ? <SheetHeader title={pick({ zh: "Agent 详情", en: "Agent Detail", ja: "サブエージェントの詳細" })} /> : null}
       <SubagentSheet item={item} fullScreen={fullScreen} />
     </TimelineSession.Provider>
   );
+}
+
+/** What a sub-agent that ended without steps said last (its error), cut to a few lines. */
+function endedWords(item: ToolItem): string | undefined {
+  const said = toolOutput(item).trim();
+  if (!said) return undefined;
+  return said.length > 400 ? `${said.slice(0, 399)}…` : said;
 }
 
 function SubagentSheet({ item, fullScreen }: { item: ToolItem; fullScreen: boolean }) {
@@ -125,7 +132,7 @@ function SubagentSheet({ item, fullScreen }: { item: ToolItem; fullScreen: boole
         {sessionId && item.detail?.type === "subagent" && item.detail.canCancel && item.detail.nativeSessionId && (progress.running || progress.paused) ? <Button title={pick({ zh: "停止这个子智能体", en: "Stop Subagent", ja: "サブエージェントを停止" })} variant="destructive" busy={cancelling} onPress={() => { setCancelling(true); void link.call("sessions.cancelSubagent", { sessionId, nativeSessionId: item.detail!.type === "subagent" ? item.detail!.nativeSessionId! : "" }).catch((error: unknown) => Alert.alert(pick({ zh: "停止失败", en: "Stop failed", ja: "停止に失敗しました" }), error instanceof Error ? error.message : String(error))).finally(() => setCancelling(false)); }} /> : null}
         {progress.task ? (
           <ScrollView style={{ flexGrow: 0, maxHeight: height ? Math.max(60, height * 0.3) : 120 }} contentInsetAdjustmentBehavior="never" automaticallyAdjustContentInsets={false} nestedScrollEnabled>
-          <Pressable onPress={() => setTaskOpen((open) => !open)} accessibilityRole="button" accessibilityState={{ expanded: taskOpen }} accessibilityLabel={pick({ zh: "子智能体 任务说明", en: "Subagent task", ja: "サブエージェントのタスク" })} style={{ minHeight: 44, justifyContent: "center" }}>
+          <Pressable onPress={() => setTaskOpen((open) => !open)} accessibilityRole="button" accessibilityState={{ expanded: taskOpen }} accessibilityLabel={pick({ zh: "子智能体任务说明", en: "Subagent task", ja: "サブエージェントのタスク" })} style={{ minHeight: 44, justifyContent: "center" }}>
             <Text numberOfLines={taskOpen ? undefined : 3} style={[type.subhead, { color: colors.secondaryLabel }]}>
               {progress.task}
             </Text>
@@ -136,11 +143,20 @@ function SubagentSheet({ item, fullScreen }: { item: ToolItem; fullScreen: boole
       <View style={{ height: 0.5, backgroundColor: colors.separator }} />
       {progress.children.length === 0 ? (
         <ScrollableState>
-        <EmptyState
-          icon={{ sf: "hourglass", md: "hourglass_empty" }}
-          title={progress.running ? pick({ zh: "等待过程记录…", en: "Waiting for steps…", ja: "記録を待っています…" }) : pick({ zh: "暂无过程记录", en: "No steps yet", ja: "記録はまだありません" })}
-          message={pick({ zh: "暂未读取到这个 Agent 的执行步骤。", en: "No steps from this agent have been read yet.", ja: "この Agent の実行ステップはまだ読み込まれていません。" })}
-        />
+        {progress.failed || progress.stopped ? (
+          // Ended without a step: say how it ended, with its own words when it left any.
+          <EmptyState
+            icon={progress.failed ? { sf: "xmark.octagon", md: "error_outline" } : { sf: "stop.circle", md: "stop_circle" }}
+            title={progress.failed ? pick({ zh: "子智能体运行失败", en: "Subagent failed", ja: "サブエージェントが失敗しました" }) : pick({ zh: "子智能体已停止", en: "Subagent stopped", ja: "サブエージェントは停止しました" })}
+            message={endedWords(item) ?? pick({ zh: "它在留下任何执行步骤之前就结束了。", en: "It ended before recording any steps.", ja: "実行ステップを残す前に終了しました。" })}
+          />
+        ) : (
+          <EmptyState
+            icon={{ sf: "hourglass", md: "hourglass_empty" }}
+            title={progress.running ? pick({ zh: "等待过程记录…", en: "Waiting for steps…", ja: "記録を待っています…" }) : pick({ zh: "暂无过程记录", en: "No steps yet", ja: "記録はまだありません" })}
+            message={pick({ zh: "暂未读取到这个子智能体的执行步骤。", en: "No steps from this subagent have been read yet.", ja: "このサブエージェントの実行ステップはまだ読み込まれていません。" })}
+          />
+        )}
         </ScrollableState>
       ) : (
         <Timeline

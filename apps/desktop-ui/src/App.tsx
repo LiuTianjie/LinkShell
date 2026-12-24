@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useStore } from "zustand";
 import {
   CLOSE_TAB_EVENT,
   DESKTOP_APPEARANCE_EVENT,
+  DESKTOP_LOCAL,
   getDesktopCapability,
   getShellAppearance,
   GO_TO_FILE_EVENT,
@@ -9,22 +11,27 @@ import {
   keysBelongToRemoteOrPreview,
   postDesktopMessage,
   reportDesktopRendererReady,
+  setDesktopWindowMeta,
   type DesktopAppearance,
 } from "./bridge";
 import {
   attachFusionCommandListener,
   attachRouterListeners,
+  computerNames,
   engine,
   I18nProvider,
   isStorageBootstrapped,
   localeStore,
   pollManagementInBackground,
   readLocal,
+  sessionTitle,
+  setBaseWindowTitle,
   startManagement,
   startSessionAttention,
   STORAGE_KEYS,
   subscribeStorageReady,
   syncCodeFontFromStorage,
+  useI18n,
   useRouter,
 } from "./core";
 import {
@@ -48,11 +55,21 @@ import {
 } from "./features/session";
 import { DesktopAppShell } from "./features/shell";
 import {
+  displayComputerName,
+  folderBasename,
+  useConnectionStore,
+} from "./features/shell/shell-helpers";
+import {
   LocalPairingQrDialog,
   SignInPairModal,
   SystemHostModal,
 } from "./features/system";
-import { DialogProvider, ErrorBoundary, setPrimitiveLocale } from "./primitives";
+import {
+  DialogProvider,
+  ErrorBoundary,
+  setPrimitiveLocale,
+  ToastHost,
+} from "./primitives";
 import { applyDesktopAppearance, type ThemeMode } from "./theme";
 
 // Capture `#desktop=<capability>` immediately before any route navigation mutates `location.hash`.
@@ -76,9 +93,106 @@ export function resolveStoredAppearance(): ThemeMode {
 }
 
 function DesktopWorkspaceRoot() {
+  const { locale, t } = useI18n();
+  const activeRoute = useRouter((s) => s.activeRoute);
   const connectModalOpen = useRouter((s) => s.connectModalOpen);
   const setConnectModalOpen = useRouter((s) => s.setConnectModalOpen);
   const [localPairQrOpen, setLocalPairQrOpen] = useState(false);
+
+  const computers = useStore(engine.state, (s) => s.computers);
+  const localComputer = useStore(engine.state, (s) => s.localComputer);
+  const activeConnection = useStore(engine.state, (s) => s.connection);
+  const names = useStore(computerNames.store);
+  const routedSessionId = activeRoute.kind === "session" ? activeRoute.sessionId : undefined;
+  const routedSession = useConnectionStore(activeConnection, (s) =>
+    routedSessionId ? s.sessions[routedSessionId] : undefined,
+  );
+
+  const windowMeta = useMemo(() => {
+    const resolveComputerName = (computerKey: string) => {
+      const target =
+        computers.find((c) => c.key === computerKey) ??
+        (localComputer?.key === computerKey ? localComputer : undefined) ??
+        (activeConnection?.computer.key === computerKey ? activeConnection.computer : undefined);
+      return displayComputerName(target, names, locale);
+    };
+
+    if (activeRoute.kind === "session") {
+      const titleText = routedSession
+        ? sessionTitle(routedSession)
+        : activeRoute.sessionId.slice(0, 8);
+      const cwd = routedSession?.cwd;
+      const project = cwd ? folderBasename(cwd) : "";
+      const title = project
+        ? `${titleText} — ${project} · LinkShell`
+        : `${titleText} · LinkShell`;
+      const representedPath =
+        activeRoute.computerKey === DESKTOP_LOCAL && cwd ? cwd : null;
+      return { title, representedPath };
+    }
+
+    if (activeRoute.kind === "new-session") {
+      const cwd = activeRoute.cwd;
+      const project = cwd ? folderBasename(cwd) : "";
+      const title = project
+        ? `${t("desktop.newSession")} — ${project} · LinkShell`
+        : `${t("desktop.newSession")} · LinkShell`;
+      const targetKey =
+        activeRoute.computerKey ?? activeConnection?.computer.key ?? DESKTOP_LOCAL;
+      const representedPath = targetKey === DESKTOP_LOCAL && cwd ? cwd : null;
+      return { title, representedPath };
+    }
+
+    if (activeRoute.kind === "screen") {
+      const compName = resolveComputerName(activeRoute.computerKey);
+      return {
+        title: `${t("desktop.nav.screen")} — ${compName} · LinkShell`,
+        representedPath: null,
+      };
+    }
+
+    if (activeRoute.kind === "fusion") {
+      const compName = resolveComputerName(activeRoute.computerKey);
+      return {
+        title: `${t("desktop.fusion.title")} — ${compName} · LinkShell`,
+        representedPath: null,
+      };
+    }
+
+    const pageTitle =
+      activeRoute.kind === "projects"
+        ? t("desktop.nav.projects")
+        : activeRoute.kind === "computers"
+          ? t("desktop.nav.computers")
+          : activeRoute.kind === "archive"
+            ? t("desktop.nav.archive")
+            : activeRoute.kind === "terminals"
+              ? t("desktop.nav.terminals")
+              : activeRoute.kind === "files"
+                ? t("desktop.nav.files")
+                : activeRoute.kind === "ports"
+                  ? t("desktop.nav.ports")
+                  : activeRoute.kind === "worktrees"
+                    ? t("desktop.nav.worktrees")
+                    : t("desktop.workspace");
+
+    const representedPath =
+      activeRoute.kind === "files" &&
+      activeRoute.computerKey === DESKTOP_LOCAL &&
+      activeRoute.path
+        ? activeRoute.path
+        : null;
+
+    return { title: `${pageTitle} · LinkShell`, representedPath };
+  }, [activeConnection, activeRoute, computers, localComputer, locale, names, routedSession, t]);
+
+  useEffect(() => {
+    setBaseWindowTitle(windowMeta.title);
+    setDesktopWindowMeta({
+      title: windowMeta.title,
+      representedPath: windowMeta.representedPath,
+    });
+  }, [windowMeta.representedPath, windowMeta.title]);
 
   useEffect(() => {
     getDesktopCapability();
@@ -240,6 +354,8 @@ function DesktopWorkspaceRoot() {
           onOpenChange={setLocalPairQrOpen}
         />
       </ErrorBoundary>
+
+      <ToastHost />
     </>
   );
 }

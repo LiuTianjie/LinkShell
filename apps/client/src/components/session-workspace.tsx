@@ -1,7 +1,7 @@
 import { ComputerPreviewVisible } from "@/lib/use-computer-preview";
 import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
-import Animated, { useAnimatedStyle, useReducedMotion, useSharedValue, withSpring, withTiming } from "react-native-reanimated";
+import { useReducedMotion } from "react-native-reanimated";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
@@ -13,7 +13,7 @@ import { SideContent } from "@/screens/side-screen";
 import { PreviewContent } from "@/screens/preview-screen";
 import type { TerminalInfo } from "@linkshell/wire";
 import { PadFilesPane } from "@/components/pad/pad-files-pane";
-import { PAD_EASE_OUT, PAD_SPRING_SNAPPY, PadSpringPressable } from "@/components/pad/pad-motion";
+import { PadSpringPressable } from "@/components/pad/pad-motion";
 import { PadPaneResizer, usePadToolWidth } from "@/components/pad/pad-pane-resizer";
 import { useHasPadTabs, usePadRail } from "@/components/pad/pad-rail-tabs";
 import { PadTerminalPane } from "@/components/pad/pad-terminal-pane";
@@ -277,9 +277,6 @@ export function SessionTools({
   const tabStripWidthRef = useRef(0);
   const tabContentWidthRef = useRef(0);
   const [tabRects, setTabRects] = useState<Partial<Record<Panel, { x: number; width: number }>>>({});
-  const indicatorX = useSharedValue(0);
-  const indicatorW = useSharedValue(0);
-  const hasIndicator = useSharedValue(0);
   const cwd = useClient((state) => state.sessions[sessionId]?.cwd);
   const side = useClient((state) => !!state.machine?.agents.find((agent) => agent.id === state.sessions[sessionId]?.agent)?.capabilities.side);
   const cwdTerminals = useMemo(
@@ -323,27 +320,8 @@ export function SessionTools({
   );
   useEffect(() => {
     if (!compactTabs || !activeTabRect || activeTabRect.width <= 0) return;
-    if (hasIndicator.value === 0 || reduced) {
-      indicatorX.value = activeTabRect.x;
-      indicatorW.value = activeTabRect.width;
-      hasIndicator.value = 1;
-    } else {
-      indicatorX.value = withSpring(activeTabRect.x, PAD_SPRING_SNAPPY);
-      indicatorW.value = withTiming(activeTabRect.width, { duration: 180, easing: PAD_EASE_OUT });
-    }
-    scrollActiveTabIntoView(activeTabRect, hasIndicator.value !== 0);
-  }, [compactTabs, activeTabRect, hasIndicator, indicatorW, indicatorX, reduced, scrollActiveTabIntoView]);
-  // GPU-only compositor transform on a fixed `width: 1` bar (zero animated Yoga layout props).
-  const tabIndicatorStyle = useAnimatedStyle(() => {
-    const w = Math.max(0.001, indicatorW.value);
-    return {
-      opacity: hasIndicator.value,
-      transform: [
-        { translateX: indicatorX.value + (w - 1) / 2 },
-        { scaleX: w },
-      ],
-    };
-  });
+    scrollActiveTabIntoView(activeTabRect, true);
+  }, [compactTabs, activeTabRect, scrollActiveTabIntoView]);
   const tabButtons = panels.map((item) => {
     const label = panelLabels[item];
     const tabA11yLabel = pick({ zh: `${label}面板`, en: `${label} panel`, ja: `${label}パネル` });
@@ -414,23 +392,9 @@ export function SessionTools({
               scrollActiveTabIntoView(activeTabRect, false);
             }}
             style={{ flex: 1, minWidth: 0 }}
-            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4, paddingBottom: 2 }}
+            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4 }}
           >
             {tabButtons}
-            <Animated.View
-              pointerEvents="none"
-              style={[
-                {
-                  position: "absolute",
-                  bottom: 0,
-                  left: 0,
-                  width: 1,
-                  height: 2,
-                  backgroundColor: colors.accent,
-                },
-                tabIndicatorStyle,
-              ]}
-            />
           </ScrollView>
         ) : (
           <>

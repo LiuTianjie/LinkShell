@@ -42,6 +42,7 @@
 - 卡片 `card`：`#ffffff` / `#232320`；输入区 `composerSurface`：`#ffffff` / `#252421`；用户消息块 `userBubble`：`#f2f0ea` / `#272623`
 - 顶层浮层 `popover` / `sheetCard`：`#ffffff` / `#282724`
 - 终端井 `terminalBg`：`#faf9f6` / `#161614`，前景 `#1a1918` / `#ebe8e1`（ANSI 16 色对比度均 >= 5.2:1）
+- 文本选区 `::selection`：工作台正文、代码与终端 `selectionBackground` 统一对齐品牌陶土红柔和浅底，保证选中文字对比度清晰可读，不回退到浏览器默认冷蓝选区。
 - 字色层级：`label` `#1a1918` / `#f2f0ea`，`secondaryLabel` `#4a4844` / `#bcb9b0`，`tertiaryLabel` `#64615b` / `#98958c`，`quaternaryLabel` `#8c8880` / `#6b6861`
 
 中性色按平台：iOS 用系统语义色（`colors.ts`），Android 用 `brand-colors.json` 里同名的字面值，桌面与网页工作台统一用 `apps/desktop-ui/src/theme.ts` 与 `tokens.css` 里的暖中性色（不允许在对话框里另起 `--sys-*` 分叉变量）。浅色和深色模式下 `secondaryLabel` 和 `tertiaryLabel` 在每一种工作台底面上都不低于 4.5:1，`secondaryLabel` 明显深于／亮于 `tertiaryLabel`（`apps/desktop-ui/test/theme-icons.test.ts` 检查）。
@@ -84,6 +85,7 @@
 
 - 按压：手机上列表行按下时底色变成 `fill`，按钮按下时降到 60% 不透明，不缩放。原生 Glass 控件保留系统自己的反馈。桌面悬停用 `--ls-hover`，选中用 `--ls-selection`，按下用 `--ls-active`，严格区分悬停态与选中态，不做按钮缩放弹跳。
 - 统一缓动与时长上限：`--ls-ease-out: cubic-bezier(0.22, 1, 0.36, 1)`、`--ls-dur-fast: 110ms`、`--ls-dur-base: 160ms`、`--ls-dur-slow: 200ms`，所有交互和布局过渡不超过 200 ms。顶层 `<dialog>` 与 `popover` 使用 `@starting-style` + `transition-behavior: allow-discrete` 做 140 ms `scale(0.985)` / 透明度入退场；模态遮罩使用纯净半透明 scrim，不做 `backdrop-filter: blur`。
+- 顶层提示栈（Toast）：挂在顶层 `popover="manual"` 容器之上，保持平整轻量浮层、零遮罩模糊（zero scrim blur），并将其边界注册进 `top-layer-registry.ts`，确保在 macOS 原生 Metal 远程屏幕视图（`DesktopScreenSurface`）之上安全挖孔、不被遮挡。
 - 可以一直动的只有三种：进行中的转圈（匀速），加载占位的扫光，正在输出时的那一行文字（桌面的文字微光、手机的三个点）。不用脉冲、呼吸、涟漪、扫描线。
 - 状态点是实心圆，不加外发光环。
 - 跟随系统的“减弱动态效果”。
@@ -118,7 +120,7 @@
 
 ### 电脑列表
 
-“我的电脑”一行一台电脑，细线分隔，不使用大卡片、默认图表或装饰背景。名称与连接状态、CPU／内存／主目录磁盘的紧凑读数、打开桌面和设置入口在行内清楚排列；窄屏可换行，但保持每台电脑的完整记录。资源详情按需展开，保留最近历史、内存与磁盘已用／总量／可用空间及采样说明；手机资源区同样用信息行，历史默认收起。读数采用中性文字，展开的历史仅用 CPU 的 `accent` 和内存的中性灰区分曲线。旧电脑端未提供磁盘读数时显示未提供，不把缺失数据当成零。
+“我的电脑”一行一台电脑，细线分隔，不使用大卡片、默认图表或装饰背景。桌面端、网页工作台与手机端保持同一信息结构：名称与连接状态、CPU／内存／主目录磁盘的紧凑读数、打开桌面和设置入口在行内清楚排列；窄屏可换行，但保持每台电脑的完整记录。资源详情按需展开，保留最近采样历史曲线、内存与磁盘已用／总量／可用空间及采样说明；手机资源区同样用信息行，历史默认收起。读数采用中性文字，展开的历史仅用 CPU 的 `accent` 和内存的中性灰区分曲线。旧电脑端未提供磁盘读数时显示未提供，不把缺失数据当成零。
 
 ### 手机「电脑」页与切换器
 

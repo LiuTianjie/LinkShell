@@ -9,6 +9,7 @@ import { badgeCount, parseNotification, shouldNotify } from "../dist/main/notify
 import { localizeUpdaterMessage, normalizeMainLocale, translateMain } from "../dist/main/locale.js";
 import { isOpenPathApp, openPathPlan } from "../dist/main/open-path.js";
 import { SettingsStore } from "../dist/main/settings-store.js";
+import { applyTaskbarProgress, applyWindowMeta, resolveTaskbarProgress } from "../dist/main/window-meta.js";
 import { SidecarUnavailableError } from "../dist/main/workspace.js";
 
 const MIN = { width: 940, height: 640 };
@@ -145,4 +146,67 @@ test("SidecarUnavailableError distinguishes transport fallback failures from rea
   assert.equal(err instanceof SidecarUnavailableError, true);
   assert.equal(err.name, "SidecarUnavailableError");
   assert.equal(err.message, "sidecar down");
+});
+
+test("window meta updates title everywhere and guards macOS representedFilename/documentEdited strictly", () => {
+  const calls = [];
+  const win = {
+    setTitle: (title) => calls.push(["title", title]),
+    setDocumentEdited: (edited) => calls.push(["edited", edited]),
+    setRepresentedFilename: (path) => calls.push(["path", path]),
+  };
+
+  applyWindowMeta(win, "darwin", { title: "Session\nName", documentEdited: true, representedPath: "/Users/me/repo" }, (p) => p === "/Users/me/repo");
+  assert.deepEqual(calls, [
+    ["title", "Session Name"],
+    ["edited", true],
+    ["path", "/Users/me/repo"],
+  ]);
+
+  calls.length = 0;
+  // Missing or relative paths clear representedFilename cleanly instead of passing a bad path.
+  applyWindowMeta(win, "darwin", { representedPath: "/does/not/exist" }, () => false);
+  applyWindowMeta(win, "darwin", { representedPath: "relative/path" }, () => true);
+  applyWindowMeta(win, "darwin", { representedPath: null }, () => true);
+  assert.deepEqual(calls, [
+    ["path", ""],
+    ["path", ""],
+    ["path", ""],
+  ]);
+
+  calls.length = 0;
+  // Non-darwin updates title only; never touches macOS-only APIs.
+  applyWindowMeta(win, "win32", { title: "Win Session", documentEdited: true, representedPath: "/Users/me/repo" }, () => true);
+  assert.deepEqual(calls, [["title", "Win Session"]]);
+});
+
+test("taskbar progress enforces strict win32 vs darwin guards (never passes 2/indeterminate on macOS)", () => {
+  assert.deepEqual(resolveTaskbarProgress("win32", "waiting"), { progress: 1, options: { mode: "paused" } });
+  assert.deepEqual(resolveTaskbarProgress("win32", "running"), { progress: 2, options: { mode: "indeterminate" } });
+  assert.deepEqual(resolveTaskbarProgress("win32", "running", 0.4), { progress: 0.4, options: { mode: "normal" } });
+  assert.deepEqual(resolveTaskbarProgress("win32", "none"), { progress: -1 });
+
+  // macOS NEVER receives 2 or indeterminate; only explicit 0..1 numbers are forwarded.
+  assert.deepEqual(resolveTaskbarProgress("darwin", "waiting"), { progress: -1 });
+  assert.deepEqual(resolveTaskbarProgress("darwin", "running"), { progress: -1 });
+  assert.deepEqual(resolveTaskbarProgress("darwin", "running", 2), { progress: -1 });
+  assert.deepEqual(resolveTaskbarProgress("darwin", "running", 0.65), { progress: 0.65 });
+  assert.deepEqual(resolveTaskbarProgress("darwin", "none", 0.65), { progress: -1 });
+  assert.equal(resolveTaskbarProgress("darwin", "invalid"), undefined);
+
+  const progressCalls = [];
+  const win = {
+    setTitle: () => {},
+    setProgressBar: (...args) => progressCalls.push(args),
+  };
+  applyTaskbarProgress(win, "win32", { state: "waiting" });
+  applyTaskbarProgress(win, "win32", { state: "running" });
+  applyTaskbarProgress(win, "darwin", { state: "running" });
+  applyTaskbarProgress(win, "darwin", { state: "running", value: 0.5 });
+  assert.deepEqual(progressCalls, [
+    [1, { mode: "paused" }],
+    [2, { mode: "indeterminate" }],
+    [-1],
+    [0.5],
+  ]);
 });

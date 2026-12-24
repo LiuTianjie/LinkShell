@@ -79,9 +79,9 @@ export function useSubagentProgress(item: ToolItem) {
   const unknown = outcome === "unknown";
   const workflowSummary = workflow ? [
     workflow.started !== undefined
-      ? pick({ zh: `已完成 ${workflow.completed ?? 0} / 已启动 ${workflow.started} 个 Agent`, en: `${workflow.completed ?? 0} of ${workflow.started} Agents done`, ja: `${workflow.started} 個中 ${workflow.completed ?? 0} 個の Agent が完了` })
+      ? pick({ zh: `已完成 ${workflow.completed ?? 0} / 已启动 ${workflow.started} 个 Agent`, en: `${workflow.completed ?? 0} of ${workflow.started} Agents done`, ja: `${workflow.started} 個中 ${workflow.completed ?? 0} 個のサブエージェントが完了` })
       : pick({ zh: "正在启动…", en: "Starting…", ja: "起動中…" }),
-    workflow.tokens !== undefined ? `${compactNumber(workflow.tokens)} tokens` : null,
+    workflow.tokens !== undefined ? `${compactNumber(workflow.tokens)}${pick({ zh: " Token", en: " tokens", ja: " トークン" })}` : null,
     paused ? pick({ zh: "已暂停", en: "Paused", ja: "一時停止中" }) : stopped ? pick({ zh: "已停止", en: "Stopped", ja: "停止済み" }) : null,
   ].filter(Boolean).join(" · ") : undefined;
   const display = subagentDisplay({ name: detail?.name ?? record?.name, agentType: detail?.agentType ?? record?.agentType }, locale);
@@ -146,7 +146,7 @@ export const SubagentCard = memo(function SubagentCard({ item }: { item: ToolIte
       accessibilityLabel={pick({ zh: `${progress.name}：${progress.task}`, en: `${progress.name}: ${progress.task}`, ja: `${progress.name}：${progress.task}` })}
       accessibilityHint={progress.workflow
         ? pick({ zh: "查看工作流和各个 Agent 的过程", en: "Shows the workflow and each Agent's steps", ja: "ワークフローと各 Agent の過程を表示します" })
-        : pick({ zh: "查看这个子智能体 的全部过程", en: "Shows all of this subagent's steps", ja: "このサブエージェントの全過程を表示します" })}
+        : pick({ zh: "查看这个子智能体的全部过程", en: "Shows all of this subagent's steps", ja: "このサブエージェントの全過程を表示します" })}
       style={{ backgroundColor: colors.inset, borderRadius: radius.card, borderCurve: "continuous", padding: 12, gap: 8 }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>

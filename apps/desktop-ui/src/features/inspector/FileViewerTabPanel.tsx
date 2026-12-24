@@ -2,6 +2,7 @@ import {
   isValidElement,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -11,6 +12,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -41,7 +43,15 @@ import {
   openExternalUrl,
   revealOnDesktop,
 } from "../../bridge/desktop-bridge";
-import { DESKTOP_SHORTCUTS, matchesShortcut } from "../../bridge/shortcuts";
+import {
+  DESKTOP_SHORTCUTS,
+  GO_TO_LINE_EVENT,
+  QUOTE_SELECTION_EVENT,
+  matchesShortcut,
+  requestComposerFocus,
+} from "../../bridge/shortcuts";
+import { registerOverlayOpen } from "../../bridge/top-layer-registry";
+import { draftKeyFor } from "../../core/composer-draft";
 import type { Connection } from "../../core/connections";
 import { useCodeFontPreferences } from "../../core/code-font";
 import { engine } from "../../core/engine";
@@ -61,8 +71,10 @@ import {
   MenuItem,
   MenuSeparator,
   isImeComposing,
+  showToast,
   useDialogs,
 } from "../../primitives";
+import { composerQuotes } from "../session/composer-quotes";
 import { toRepoRelativePath } from "./ChangesPanel";
 import { splitDiffDisplayPath } from "../../core/line-diff";
 import { FileExtBadge } from "./file-ext-badge";
@@ -78,6 +90,7 @@ import {
   findDirtyFileTabsForPath,
   getFileDraft,
   openFileTabInInspector,
+  openFolderInInspectorFiles,
   retargetOpenTabsAfterRename,
   setFileDraft,
 } from "./inspector-tabs-store";
@@ -94,6 +107,235 @@ import {
   downloadImageFile,
   type LightboxImage,
 } from "../session/ImageLightboxDialog";
+
+const MAX_QUOTE_CHARS = 6_000;
+const QUOTE_FLOAT_GAP_PX = 8;
+const QUOTE_FLOAT_EDGE_PX = 8;
+
+interface FileBreadcrumbSegment {
+  label: string;
+  fullPath: string;
+}
+
+/** Splits a file's parent directory display path into clickable ancestor folder segments. */
+export function buildFileBreadcrumbSegments(
+  activePath: string,
+  displayParentDir: string,
+): FileBreadcrumbSegment[] {
+  const cleanDir = displayParentDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!cleanDir) return [];
+  const labels = cleanDir.split("/").filter(Boolean);
+  if (labels.length === 0) return [];
+
+  const isWin = /^[A-Za-z]:[\\/]/.test(activePath) || activePath.startsWith("\\\\");
+  const sep = isWin && activePath.includes("\\") ? "\\" : "/";
+  const cleanedActive = activePath.replace(/[\\/]+$/, "");
+  const lastSepIdx = Math.max(
+    cleanedActive.lastIndexOf("/"),
+    cleanedActive.lastIndexOf("\\"),
+  );
+  if (lastSepIdx < 0) return [];
+
+  let cursor =
+    lastSepIdx === 0
+      ? cleanedActive.slice(0, 1)
+      : cleanedActive.slice(0, lastSepIdx);
+  const segments: FileBreadcrumbSegment[] = new Array(labels.length);
+
+  for (let i = labels.length - 1; i >= 0; i -= 1) {
+    const label = labels[i]!;
+    const fullPath =
+      isWin && /^[A-Za-z]:$/.test(cursor) ? `${cursor}${sep}` : cursor || sep;
+    segments[i] = { label, fullPath };
+    const prevSep = Math.max(cursor.lastIndexOf("/"), cursor.lastIndexOf("\\"));
+    if (prevSep > 0) {
+      cursor = cursor.slice(0, prevSep);
+    } else if (prevSep === 0) {
+      cursor = cursor.slice(0, 1);
+    } else {
+      cursor = "";
+    }
+  }
+  return segments;
+}
+
+/** Formats a code quote source badge (`@rel/path.ts:L12` or `@rel/path.ts:L12-L18`). */
+export function formatCodeQuoteSource(
+  relativePath: string,
+  startLine?: number,
+  endLine?: number,
+): string {
+  const cleanPath = relativePath.replace(/\\/g, "/");
+  if (!startLine || startLine < 1) return `@${cleanPath}`;
+  if (endLine && endLine > startLine) {
+    return `@${cleanPath}:L${startLine}-L${endLine}`;
+  }
+  return `@${cleanPath}:L${startLine}`;
+}
+
+/** Applies 2-space Tab indent or Shift+Tab outdent to a textarea selection cleanly. */
+export function applyEditorIndent(
+  value: string,
+  start: number,
+  end: number,
+  outdent: boolean,
+): { value: string; selectionStart: number; selectionEnd: number } {
+  const indentUnit = "  ";
+  if (!outdent && (start === end || !value.slice(start, end).includes("\n"))) {
+    const nextValue = `${value.slice(0, start)}${indentUnit}${value.slice(end)}`;
+    return {
+      value: nextValue,
+      selectionStart: start + indentUnit.length,
+      selectionEnd: start + indentUnit.length,
+    };
+  }
+
+  const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  const effectiveEnd =
+    end > start && value.charCodeAt(end - 1) === 10 ? end - 1 : end;
+  const nextNewline = value.indexOf("\n", effectiveEnd);
+  const blockEnd = nextNewline === -1 ? value.length : nextNewline;
+  const block = value.slice(lineStart, blockEnd);
+  const lines = block.split("\n");
+
+  if (!outdent) {
+    const indented = lines.map((line) => `${indentUnit}${line}`).join("\n");
+    const nextValue = `${value.slice(0, lineStart)}${indented}${value.slice(blockEnd)}`;
+    return {
+      value: nextValue,
+      selectionStart: start + indentUnit.length,
+      selectionEnd: end + indentUnit.length * lines.length,
+    };
+  }
+
+  let firstLineRemoved = 0;
+  let totalRemoved = 0;
+  const outdentedLines = lines.map((line, idx) => {
+    let remove = 0;
+    if (line.startsWith(indentUnit)) remove = indentUnit.length;
+    else if (line.startsWith("\t") || line.startsWith(" ")) remove = 1;
+    if (idx === 0) firstLineRemoved = remove;
+    totalRemoved += remove;
+    return remove > 0 ? line.slice(remove) : line;
+  });
+
+  if (totalRemoved === 0) {
+    return { value, selectionStart: start, selectionEnd: end };
+  }
+
+  const nextValue = `${value.slice(0, lineStart)}${outdentedLines.join("\n")}${value.slice(blockEnd)}`;
+  const nextStart = Math.max(lineStart, start - firstLineRemoved);
+  const nextEnd = Math.max(nextStart, end - totalRemoved);
+  return {
+    value: nextValue,
+    selectionStart: nextStart,
+    selectionEnd: nextEnd,
+  };
+}
+
+function focusSessionComposer(): void {
+  requestComposerFocus();
+  const focusTextarea = (): boolean => {
+    const area = document.querySelector<HTMLTextAreaElement>(
+      ".ls-composer-box textarea",
+    );
+    if (!area) return false;
+    area.focus();
+    const end = area.value.length;
+    try {
+      area.setSelectionRange(end, end);
+    } catch {
+      // Ignore selection errors in detached test elements.
+    }
+    area.scrollTop = area.scrollHeight;
+    return document.activeElement === area;
+  };
+  if (focusTextarea()) return;
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      const area = document.querySelector<HTMLTextAreaElement>(
+        ".ls-composer-box textarea",
+      );
+      if (!area) return;
+      const activeEl = document.activeElement;
+      if (activeEl && activeEl !== document.body && activeEl !== area) return;
+      focusTextarea();
+    });
+  }
+}
+
+interface SourceCodeSelectionHit {
+  text: string;
+  startLine: number;
+  endLine: number;
+  range: Range;
+}
+
+interface FloatingCodeQuotePlacement {
+  text: string;
+  startLine: number;
+  endLine: number;
+  x: number;
+  y: number;
+  below: boolean;
+}
+
+function lineNumberForDomNode(node: Node, root: HTMLElement): number | undefined {
+  const el = node instanceof Element ? node : node.parentElement;
+  if (!el || !root.contains(el)) return undefined;
+  const row = el.closest<HTMLElement>("[data-line-number]");
+  if (!row || !root.contains(row)) return undefined;
+  const parsed = Number(row.dataset.lineNumber);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function selectedSourceCode(
+  selection: Selection | null,
+  pre: HTMLElement,
+): SourceCodeSelectionHit | undefined {
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+    return undefined;
+  }
+  const range = selection.getRangeAt(0);
+  const ancestor = range.commonAncestorContainer;
+  const el = ancestor instanceof Element ? ancestor : ancestor.parentElement;
+  if (!el || !pre.contains(el)) return undefined;
+  if (el.closest("input, textarea, [contenteditable=''], [contenteditable='true']")) {
+    return undefined;
+  }
+  const rawText = selection.toString().replace(/\r\n?/g, "\n").trim();
+  if (!rawText) return undefined;
+
+  let startLine = lineNumberForDomNode(range.startContainer, pre);
+  let endLine = lineNumberForDomNode(range.endContainer, pre);
+  if (
+    startLine !== undefined &&
+    endLine !== undefined &&
+    endLine > startLine &&
+    range.endOffset === 0
+  ) {
+    endLine -= 1;
+  }
+  if (startLine === undefined || endLine === undefined) {
+    const rows = Array.from(pre.querySelectorAll<HTMLElement>("[data-line-number]"));
+    for (const row of rows) {
+      if (typeof range.intersectsNode === "function" && range.intersectsNode(row)) {
+        const num = Number(row.dataset.lineNumber);
+        if (Number.isInteger(num) && num > 0) {
+          if (startLine === undefined || num < startLine) startLine = num;
+          if (endLine === undefined || num > endLine) endLine = num;
+        }
+      }
+    }
+  }
+  const lo = Math.min(startLine ?? 1, endLine ?? startLine ?? 1);
+  const hi = Math.max(startLine ?? 1, endLine ?? startLine ?? 1);
+  const text =
+    rawText.length > MAX_QUOTE_CHARS
+      ? `${rawText.slice(0, MAX_QUOTE_CHARS - 1)}…`
+      : rawText;
+  return { text, startLine: lo, endLine: hi, range };
+}
 
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = url.trim();
@@ -584,7 +826,20 @@ export function FileViewerTabPanel({
   );
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
+  const quoteOverlayId = `ls-code-quote-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const [quoteFloat, setQuoteFloat] = useState<FloatingCodeQuotePlacement | null>(
+    null,
+  );
+  const quoteRangeRef = useRef<Range | null>(null);
+  const quoteMetaRef = useRef<{
+    text: string;
+    startLine: number;
+    endLine: number;
+  } | null>(null);
+  const quoteToolbarRef = useRef<HTMLDivElement | null>(null);
+  const [quoteToolbarWidth, setQuoteToolbarWidth] = useState(0);
 
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const sourcePreRef = useRef<HTMLPreElement | null>(null);
   const markdownBodyRef = useRef<HTMLDivElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1049,9 +1304,57 @@ export function FileViewerTabPanel({
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         void handleSaveFile();
+        return;
+      }
+      if (
+        event.key === "Tab" &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey
+      ) {
+        event.preventDefault();
+        const textarea = event.currentTarget;
+        const start = textarea.selectionStart ?? 0;
+        const end = textarea.selectionEnd ?? start;
+        const next = applyEditorIndent(draftText, start, end, event.shiftKey);
+        if (next.value !== draftText) {
+          setDraftText(next.value);
+        }
+        queueMicrotask(() => {
+          const el = editorTextareaRef.current;
+          if (!el) return;
+          try {
+            el.setSelectionRange(next.selectionStart, next.selectionEnd);
+          } catch {
+            // Ignore selection errors in detached elements.
+          }
+        });
+        return;
+      }
+      if (
+        event.key === "Escape" &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !isDirty
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (
+          editorTextareaRef.current &&
+          editorTextareaRef.current.scrollTop !==
+            initialEditorScrollTopRef.current
+        ) {
+          const nextTop = editorTextareaRef.current.scrollTop;
+          liveScrollTopRef.current = nextTop;
+          lastCommittedScrollTopRef.current = nextTop;
+          setSourceScrollTop(nextTop);
+        }
+        setEditing(false);
       }
     },
-    [handleSaveFile],
+    [draftText, handleSaveFile, isDirty],
   );
 
   const handleOpenExternal = useCallback(
@@ -1114,16 +1417,30 @@ export function FileViewerTabPanel({
     if (!match) return;
     const start = Number(match[1]);
     const end = match[2] ? Number(match[2]) : start;
+    const lo = Math.min(start, end);
+    const hi = Math.max(start, end);
+    if (editing && editorTextareaRef.current) {
+      const textarea = editorTextareaRef.current;
+      const offset = charOffsetForLine(textarea.value, lo);
+      textarea.focus();
+      try {
+        textarea.setSelectionRange(offset, offset);
+      } catch {
+        // Ignore selection errors in detached test elements.
+      }
+      textarea.scrollTop = Math.max(0, (lo - 1) * sourceLineHeightPx);
+      return;
+    }
     if (isPreviewTogglePath(effectivePath)) {
       setMarkdownMode("source");
     }
     setHighlightRange({
-      start: Math.min(start, end),
-      end: Math.max(start, end),
+      start: lo,
+      end: hi,
     });
     setAnchorJumpSeq((n) => n + 1);
     triggerJumpFlash();
-  }, [dialogs, effectivePath, highlightRange, ti, triggerJumpFlash]);
+  }, [dialogs, editing, effectivePath, highlightRange, sourceLineHeightPx, ti, triggerJumpFlash]);
 
   const showBlockingLoading =
     fileLoading && (!loadedFile || loadedFile.requestedPath !== effectivePath);
@@ -1152,6 +1469,15 @@ export function FileViewerTabPanel({
     () => splitDiffDisplayPath(displayRelPath),
     [displayRelPath],
   );
+  const breadcrumbSegments = useMemo(
+    () => buildFileBreadcrumbSegments(activePath, displayParentDir),
+    [activePath, displayParentDir],
+  );
+
+  const handleCopyActivePath = useCallback(() => {
+    void navigator.clipboard?.writeText(activePath).catch(() => undefined);
+    showToast({ message: ti("copiedPathToast"), tone: "ok" });
+  }, [activePath, ti]);
 
   const sourceLanguage = useMemo(
     () => (loadedFile ? grammarForPath(loadedFile.path) : undefined),
@@ -1254,7 +1580,9 @@ export function FileViewerTabPanel({
         const row = el.querySelector<HTMLElement>(
           `[data-line-number="${lineNumber}"]`,
         );
-        row?.scrollIntoView({ block: "center" });
+        if (row && typeof row.scrollIntoView === "function") {
+          row.scrollIntoView({ block: "center" });
+        }
       }
     },
     [isVirtualized, sourceLineHeightPx, sourceLines.length],
@@ -1417,6 +1745,228 @@ export function FileViewerTabPanel({
     [findMatches.length],
   );
 
+  const hideQuoteFloat = useCallback(() => {
+    quoteRangeRef.current = null;
+    quoteMetaRef.current = null;
+    setQuoteFloat(null);
+  }, []);
+
+  const pushCodeQuoteToComposer = useCallback(
+    (text: string, startLine?: number, endLine?: number): boolean => {
+      const trimmed = text.replace(/\r\n?/g, "\n").trim();
+      if (!trimmed) return false;
+      const source = formatCodeQuoteSource(displayRelPath, startLine, endLine);
+      composerQuotes
+        .getState()
+        .add(draftKeyFor(draftOwner, sessionId), trimmed, source);
+      window.getSelection()?.removeAllRanges();
+      hideQuoteFloat();
+      focusSessionComposer();
+      showToast({ message: ti("quotedToChatToast"), tone: "ok" });
+      return true;
+    },
+    [displayRelPath, draftOwner, hideQuoteFloat, sessionId, ti],
+  );
+
+  const quoteActiveSelectionOrHighlight = useCallback(
+    (allowHighlightFallback: boolean): boolean => {
+      if (!active || !isSourceViewVisible || !loadedFile?.hasTextSource) {
+        return false;
+      }
+      const pre = sourcePreRef.current;
+      if (pre) {
+        const hit = selectedSourceCode(window.getSelection(), pre);
+        if (hit) {
+          return pushCodeQuoteToComposer(hit.text, hit.startLine, hit.endLine);
+        }
+      }
+      if (allowHighlightFallback && highlightRange && sourceLines.length > 0) {
+        const start = Math.max(1, Math.min(highlightRange.start, sourceLines.length));
+        const end = Math.max(start, Math.min(highlightRange.end, sourceLines.length));
+        const snippet = sourceLines.slice(start - 1, end).join("\n");
+        return pushCodeQuoteToComposer(snippet, start, end);
+      }
+      return false;
+    },
+    [
+      active,
+      highlightRange,
+      isSourceViewVisible,
+      loadedFile?.hasTextSource,
+      pushCodeQuoteToComposer,
+      sourceLines,
+    ],
+  );
+
+  const placeQuoteFloat = useCallback(
+    (text: string, startLine: number, endLine: number, range: Range) => {
+      const scroller = sourcePreRef.current;
+      if (!scroller) return;
+      const bounds = scroller.getBoundingClientRect();
+      if (bounds.width === 0 && bounds.height === 0) {
+        setQuoteFloat({
+          text,
+          startLine,
+          endLine,
+          x: 160,
+          y: 120,
+          below: false,
+        });
+        return;
+      }
+      const rects = [...range.getClientRects()].filter(
+        (rect) => rect.width > 0 && rect.height > 0,
+      );
+      const first = rects[0] ?? range.getBoundingClientRect();
+      const last = rects[rects.length - 1] ?? first;
+      if (last.bottom < bounds.top || first.top > bounds.bottom) {
+        setQuoteFloat(null);
+        return;
+      }
+      const all = range.getBoundingClientRect();
+      const below = first.top - 40 < bounds.top;
+      setQuoteFloat({
+        text,
+        startLine,
+        endLine,
+        x: all.left + all.width / 2,
+        y: below
+          ? Math.min(last.bottom, bounds.bottom - 40) + QUOTE_FLOAT_GAP_PX
+          : Math.max(first.top, bounds.top) - QUOTE_FLOAT_GAP_PX,
+        below,
+      });
+    },
+    [],
+  );
+
+  const readSourceSelection = useCallback(() => {
+    const pre = sourcePreRef.current;
+    if (!pre || !active || !isSourceViewVisible) {
+      hideQuoteFloat();
+      return;
+    }
+    const hit = selectedSourceCode(window.getSelection(), pre);
+    if (!hit) {
+      hideQuoteFloat();
+      return;
+    }
+    quoteRangeRef.current = hit.range;
+    quoteMetaRef.current = {
+      text: hit.text,
+      startLine: hit.startLine,
+      endLine: hit.endLine,
+    };
+    placeQuoteFloat(hit.text, hit.startLine, hit.endLine, hit.range);
+  }, [active, hideQuoteFloat, isSourceViewVisible, placeQuoteFloat]);
+
+  useEffect(() => {
+    if (!active || !isSourceViewVisible) {
+      hideQuoteFloat();
+      return undefined;
+    }
+    const pre = sourcePreRef.current;
+    if (!pre) return undefined;
+    let frame = 0;
+    const onPointerUp = () => setTimeout(readSourceSelection, 0);
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.shiftKey) readSourceSelection();
+    };
+    const onScroll = () => {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
+      if (typeof requestAnimationFrame === "function") {
+        frame = requestAnimationFrame(() => {
+          const range = quoteRangeRef.current;
+          const meta = quoteMetaRef.current;
+          if (range && meta) {
+            placeQuoteFloat(meta.text, meta.startLine, meta.endLine, range);
+          }
+        });
+      }
+    };
+    const onSelectionChange = () => {
+      const currentPre = sourcePreRef.current;
+      if (!currentPre) return;
+      const hit = selectedSourceCode(window.getSelection(), currentPre);
+      if (hit) {
+        quoteRangeRef.current = hit.range;
+        quoteMetaRef.current = {
+          text: hit.text,
+          startLine: hit.startLine,
+          endLine: hit.endLine,
+        };
+        placeQuoteFloat(hit.text, hit.startLine, hit.endLine, hit.range);
+      } else if (quoteRangeRef.current) {
+        hideQuoteFloat();
+      }
+    };
+    pre.addEventListener("pointerup", onPointerUp);
+    pre.addEventListener("keyup", onKeyUp);
+    pre.addEventListener("scroll", onScroll, { passive: true });
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
+      pre.removeEventListener("pointerup", onPointerUp);
+      pre.removeEventListener("keyup", onKeyUp);
+      pre.removeEventListener("scroll", onScroll);
+      document.removeEventListener("selectionchange", onSelectionChange);
+    };
+  }, [
+    active,
+    hideQuoteFloat,
+    isSourceViewVisible,
+    placeQuoteFloat,
+    readSourceSelection,
+  ]);
+
+  useEffect(() => {
+    if (!quoteFloat) return undefined;
+    const unregister = registerOverlayOpen(quoteOverlayId);
+    const onResize = () => hideQuoteFloat();
+    window.addEventListener("resize", onResize);
+    return () => {
+      unregister();
+      window.removeEventListener("resize", onResize);
+    };
+  }, [hideQuoteFloat, quoteFloat, quoteOverlayId]);
+
+  useLayoutEffect(() => {
+    if (quoteFloat && quoteToolbarRef.current) {
+      setQuoteToolbarWidth(quoteToolbarRef.current.offsetWidth);
+    }
+  }, [quoteFloat]);
+
+  // Listen for shell-dispatched ⌘G (Go to Line) & ⌘L (Quote Selection) events when active.
+  useEffect(() => {
+    if (!active || typeof window === "undefined") return undefined;
+    const onGoToLine = () => {
+      if (loadedFile?.hasTextSource) {
+        void handlePromptJumpToLine();
+      }
+    };
+    const onQuoteSelection = (event: Event) => {
+      const panelFocused = Boolean(
+        panelRef.current &&
+          document.activeElement &&
+          panelRef.current.contains(document.activeElement),
+      );
+      if (quoteActiveSelectionOrHighlight(panelFocused)) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener(GO_TO_LINE_EVENT, onGoToLine);
+    window.addEventListener(QUOTE_SELECTION_EVENT, onQuoteSelection);
+    return () => {
+      window.removeEventListener(GO_TO_LINE_EVENT, onGoToLine);
+      window.removeEventListener(QUOTE_SELECTION_EVENT, onQuoteSelection);
+    };
+  }, [
+    active,
+    editing,
+    handlePromptJumpToLine,
+    loadedFile?.hasTextSource,
+    quoteActiveSelectionOrHighlight,
+  ]);
+
   const handlePanelKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
       if (isImeComposing(event)) return;
@@ -1428,14 +1978,46 @@ export function FileViewerTabPanel({
         }
         return;
       }
-      if (event.key === "Escape" && findOpen) {
-        event.preventDefault();
-        event.stopPropagation();
-        setFindOpen(false);
-        sourcePreRef.current?.focus();
+      if (matchesShortcut(event.nativeEvent, DESKTOP_SHORTCUTS.goToLine)) {
+        if (loadedFile?.hasTextSource) {
+          event.preventDefault();
+          event.stopPropagation();
+          void handlePromptJumpToLine();
+        }
+        return;
+      }
+      if (matchesShortcut(event.nativeEvent, DESKTOP_SHORTCUTS.quoteSelection)) {
+        if (quoteActiveSelectionOrHighlight(true)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
+      if (event.key === "Escape") {
+        if (quoteFloat) {
+          event.preventDefault();
+          event.stopPropagation();
+          hideQuoteFloat();
+          return;
+        }
+        if (findOpen) {
+          event.preventDefault();
+          event.stopPropagation();
+          setFindOpen(false);
+          sourcePreRef.current?.focus();
+        }
       }
     },
-    [editing, findOpen, loadedFile?.hasTextSource, openInFileFind],
+    [
+      editing,
+      findOpen,
+      handlePromptJumpToLine,
+      hideQuoteFloat,
+      loadedFile?.hasTextSource,
+      openInFileFind,
+      quoteActiveSelectionOrHighlight,
+      quoteFloat,
+    ],
   );
 
   const handleSourceScroll = useCallback(() => {
@@ -1585,6 +2167,7 @@ export function FileViewerTabPanel({
 
   return (
     <div
+      ref={panelRef}
       className="ls-file-tab-panel inspector-panel-fill"
       data-testid={`file-tab-panel:${activePath}`}
       onKeyDown={handlePanelKeyDown}
@@ -1607,15 +2190,44 @@ export function FileViewerTabPanel({
             />
           ) : null}
           <FileExtBadge path={activePath} />
-          <span
-            className="ls-file-tab-header__path ls-truncate"
+          <nav
+            aria-label={ti("fileBreadcrumbsLabel")}
+            className="ls-file-tab-header__path ls-file-breadcrumbs"
             title={activePath}
           >
-            {displayParentDir ? (
-              <span className="ls-file-tab-header__dir">{displayParentDir}/</span>
-            ) : null}
+            {breadcrumbSegments.map((segment) => (
+              <span
+                key={segment.fullPath}
+                className="ls-file-breadcrumb-item"
+              >
+                <button
+                  type="button"
+                  className="ls-file-breadcrumb-seg ls-file-tab-header__dir"
+                  title={ti("openFolderInFiles", { name: segment.label })}
+                  onClick={() =>
+                    openFolderInInspectorFiles(
+                      draftOwner,
+                      sessionId,
+                      segment.fullPath,
+                    )
+                  }
+                >
+                  {segment.label}
+                </button>
+                <span className="ls-file-breadcrumb-sep" aria-hidden="true">
+                  /
+                </span>
+              </span>
+            ))}
             <span className="ls-file-tab-header__base">{displayBasename}</span>
-          </span>
+          </nav>
+          <IconButton
+            icon="copy"
+            size="icon-sm"
+            className="ls-file-tab-header__copy-path"
+            label={t("desktop.menu.copyPath")}
+            onClick={handleCopyActivePath}
+          />
           {highlightRange ? (
             <button
               type="button"
@@ -1852,9 +2464,7 @@ export function FileViewerTabPanel({
             </MenuItem>
             <MenuItem
               icon="copy"
-              onSelect={() => {
-                void navigator.clipboard?.writeText(activePath).catch(() => undefined);
-              }}
+              onSelect={handleCopyActivePath}
             >
               {t("desktop.menu.copyPath")}
             </MenuItem>
@@ -2430,6 +3040,51 @@ export function FileViewerTabPanel({
           </>
         )}
       </div>
+      {quoteFloat && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={quoteToolbarRef}
+              className="ls-code-quote-float"
+              role="toolbar"
+              aria-label={ti("quoteToChat")}
+              data-native-overlay="true"
+              data-below={quoteFloat.below ? "true" : undefined}
+              data-testid="code-quote-float"
+              style={{
+                left: Math.min(
+                  Math.max(
+                    quoteFloat.x,
+                    quoteToolbarWidth / 2 + QUOTE_FLOAT_EDGE_PX,
+                  ),
+                  Math.max(
+                    quoteToolbarWidth / 2 + QUOTE_FLOAT_EDGE_PX,
+                    (document.documentElement.clientWidth || 1024) -
+                      quoteToolbarWidth / 2 -
+                      QUOTE_FLOAT_EDGE_PX,
+                  ),
+                ),
+                top: quoteFloat.y,
+              }}
+              onPointerDown={(event) => event.preventDefault()}
+            >
+              <button
+                type="button"
+                className="ls-code-quote-float__btn"
+                onClick={() =>
+                  pushCodeQuoteToComposer(
+                    quoteFloat.text,
+                    quoteFloat.startLine,
+                    quoteFloat.endLine,
+                  )
+                }
+              >
+                <DesktopIcon name="quote" size="xs" />
+                <span>{ti("quoteToChat")}</span>
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
       <ImageLightboxDialog
         image={lightboxState?.image ?? null}
         gallery={lightboxState?.gallery}

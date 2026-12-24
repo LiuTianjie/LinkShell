@@ -4,6 +4,7 @@ import { FloatingTabs, type FloatingTab } from "@/components/floating-tabs";
 import { PadTabs } from "@/components/pad";
 import { sessionNeedsAttention } from "@linkshell/client-core";
 import { useClient } from "@/lib/client";
+import { BAR_MATERIAL, barsNeedMaterial } from "@/lib/bar-material";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 
@@ -37,7 +38,14 @@ export default function TabsLayout() {
   }
   return (
     // The badge counts sessions waiting on the user, so it is their amber, not the system red.
-    <NativeTabs tintColor={colors.accent} badgeBackgroundColor={colors.waitingFill} minimizeBehavior="onScrollDown">
+    // Before iOS 26 the bar keeps the system material even where UIKit thinks the list ends (it
+    // can't see the list's own scroll view), so rows never run under the labels.
+    <NativeTabs
+      tintColor={colors.accent}
+      badgeBackgroundColor={colors.waitingFill}
+      minimizeBehavior="onScrollDown"
+      {...(barsNeedMaterial() ? { blurEffect: BAR_MATERIAL, disableTransparentOnScrollEdge: true } : {})}
+    >
       <NativeTabs.Trigger name="(home)">
         <NativeTabs.Trigger.Icon sf={{ default: "tray", selected: "tray.fill" }} md="inbox" />
         <NativeTabs.Trigger.Label>{sessionsLabel}</NativeTabs.Trigger.Label>

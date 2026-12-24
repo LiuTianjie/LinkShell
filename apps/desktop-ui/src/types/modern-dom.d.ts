@@ -68,6 +68,13 @@ declare global {
     closedBy: "any" | "closerequest" | "none";
   }
 
+  interface Document {
+    ariaNotify?(
+      message: string,
+      options?: { priority?: "normal" | "high" },
+    ): void;
+  }
+
   interface Element {
     moveBefore<T extends Node>(movedNode: T, child: Node | null): T;
     startViewTransition(

@@ -130,7 +130,8 @@ export function ComputerList({ onSelect }: { onSelect: (key: string) => void }) 
                 >
                   <ComputerArt profile={profile} width={66} height={52} />
                   <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                    <Text numberOfLines={2} style={[type.headline, { color: colors.label }]}>
+                    {/* One line, cut in the middle: names without spaces would otherwise break mid-word. */}
+                    <Text numberOfLines={1} ellipsizeMode="middle" style={[type.headline, { color: colors.label }]}>
                       {name}
                     </Text>
                     {subtitle ? (

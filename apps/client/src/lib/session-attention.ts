@@ -320,9 +320,10 @@ export function homeListLiveSignature(
 export function buildLiveActivityPayload(
   computerName: string, sessions: SessionSummary[], terminals: TerminalInfo[], online: boolean,
   views?: Record<string, SessionView>, promptProgress?: Record<string, PromptProgress>, computerKey = "",
+  locale: Locale = currentLocale(),
 ): LiveActivityPayload {
   const goals = Object.fromEntries(Object.entries(views ?? {}).flatMap(([id, view]) => view.goal ? [[id, view.goal]] : []));
-  const snapshot = buildLiveActivitySnapshot(computerName, mergeLiveViewsIntoSessions(sessions, views, promptProgress), terminals, online, computerKey, goals);
+  const snapshot = buildLiveActivitySnapshot(computerName, mergeLiveViewsIntoSessions(sessions, views, promptProgress), terminals, online, computerKey, goals, locale);
   return { ...snapshot, ...(snapshot.active ? liveActivityContent(snapshot) : {}), computerKey };
 }
 

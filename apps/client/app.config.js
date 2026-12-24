@@ -28,6 +28,10 @@ module.exports = ({ config }) => {
       infoPlist: {
         ...config.ios?.infoPlist,
         LinkShellURLScheme: scheme,
+        // The languages the app's JavaScript speaks. Without them iOS takes the app for
+        // English-only: Hermes' Intl reports English on Chinese phones, and Settings offers no
+        // per-app language.
+        CFBundleLocalizations: ["en", "zh-Hans", "zh-Hant", "ja"],
         NSBonjourServices: bonjourServices,
         NSLocalNetworkUsageDescription:
           config.ios?.infoPlist?.NSLocalNetworkUsageDescription ||

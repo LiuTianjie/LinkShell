@@ -20,7 +20,8 @@ export type InspectorTab =
   | "mcp"
   | "terminal"
   | "tasks"
-  | "side";
+  | "side"
+  | "swarm";
 
 export type WorkspaceRoute =
   | { kind: "home" }
@@ -908,7 +909,8 @@ export function attachRouterListeners(
           tab === "mcp" ||
           tab === "terminal" ||
           tab === "tasks" ||
-          tab === "side"
+          tab === "side" ||
+          tab === "swarm"
             ? tab
             : undefined;
         router.toggleInspector(undefined, validTab);

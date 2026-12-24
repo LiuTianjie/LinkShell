@@ -214,8 +214,8 @@ const actionGlyph: Partial<Record<ToolAction, Glyph>> = {
 };
 
 /** Lightweight tool description for collapsed rows: avoids running 2D LCS line diffs. */
-export function describeToolSummary(item: ToolItem): ToolSummaryDescription {
-  const label = toolLabel(item);
+export function describeToolSummary(item: ToolItem, locale: Locale = currentLocale()): ToolSummaryDescription {
+  const label = toolLabel(item, locale);
   const parts = toolLabelParts(label);
   const automation = item.detail?.type === "mcp" && (item.detail.server === "codex_app" || item.detail.server === "codex_apps") && item.detail.tool === "automation_update";
   return {
@@ -230,8 +230,8 @@ export function describeToolSummary(item: ToolItem): ToolSummaryDescription {
 }
 
 /** A call's row as the computer words it (`toolLabel`, shared by every client). */
-export function describeTool(item: ToolItem): ToolDescription {
-  const summary = describeToolSummary(item);
+export function describeTool(item: ToolItem, locale: Locale = currentLocale()): ToolDescription {
+  const summary = describeToolSummary(item, locale);
   return {
     ...summary,
     // Compute 2D LCS diff lines lazily so callers that only read verb/subject/counts pay O(1).

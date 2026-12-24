@@ -103,15 +103,21 @@ export function ComputerAction({
       })}
     >
       {icon ? <Icon {...icon} size={18} color={colors.secondaryLabel} /> : null}
-      <Text style={[type.callout, { flex: 1, color: colors.label, fontWeight: "600" }]}>{label}</Text>
       {detail ? (
-        <Text
-          numberOfLines={2}
-          style={[type.footnote, { maxWidth: "49%", textAlign: "right", color: colors.secondaryLabel }]}
-        >
-          {detail}
-        </Text>
-      ) : null}
+        <>
+          {/* The label keeps its line; the value gives way, cut in the middle so a long name keeps its ends. */}
+          <Text numberOfLines={1} style={[type.callout, { flexShrink: 0, maxWidth: "70%", color: colors.label, fontWeight: "600" }]}>{label}</Text>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="middle"
+            style={[type.footnote, { flex: 1, textAlign: "right", color: colors.secondaryLabel }]}
+          >
+            {detail}
+          </Text>
+        </>
+      ) : (
+        <Text style={[type.callout, { flex: 1, color: colors.label, fontWeight: "600" }]}>{label}</Text>
+      )}
       <Icon
         sf={expanded == null ? "chevron.right" : expanded ? "chevron.up" : "chevron.down"}
         md={expanded == null ? "chevron_right" : expanded ? "expand_less" : "expand_more"}

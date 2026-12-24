@@ -201,7 +201,7 @@ export function DiveSettingsScreen() {
         <SheetHeader title={pick({ zh: "Dive 设置", en: "Dive Settings", ja: "Dive 設定" })} />
 
         {diveAccess.status === "pro_required" ? (
-          <View style={[styles.card, { borderWidth: StyleSheet.hairlineWidth, borderColor: colors.waiting }]}>
+          <View style={[styles.card, { borderWidth: StyleSheet.hairlineWidth, borderColor: colors.separator }]}>
             <View style={[styles.paddedRow, { gap: 4 }]}>
               <Text style={[type.callout, { fontWeight: "600", color: colors.waiting }]}>
                 {pick({

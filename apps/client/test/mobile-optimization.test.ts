@@ -44,6 +44,15 @@ vi.mock("react-native-svg", () => ({
   Path: () => null,
 }));
 
+vi.mock("react-native-reanimated", () => ({
+  default: { View: "Animated.View", Text: "Animated.Text" },
+  Easing: { bezier: () => (t: number) => t },
+  useReducedMotion: () => false,
+  useSharedValue: (v: number) => ({ value: v }),
+  useAnimatedStyle: () => ({}),
+  withTiming: (v: number) => v,
+}));
+
 vi.mock("@/components/fixed-text", () => ({ Text: () => null }));
 vi.mock("@/components/button", () => ({ Button: () => null }));
 vi.mock("@/components/icon", () => ({ Icon: () => null }));

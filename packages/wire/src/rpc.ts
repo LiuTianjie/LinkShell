@@ -19,6 +19,8 @@ import {
   sessionDriverSchema,
   sessionSummarySchema,
   subagentInfoSchema,
+  swarmPostSchema,
+  swarmSnapshotSchema,
   gitInfoSchema,
   worktreeEntrySchema,
   questionAnswerSchema,
@@ -377,6 +379,20 @@ const coreMethods = {
   "sessions.subagent": {
     params: z.object({ sessionId: z.string().min(1), toolCallId: z.string().min(1), lazyImages: z.boolean().optional() }),
     result: z.object({ events: z.array(sessionEventSchema) }),
+  },
+  /** Antigravity Swarm Board snapshot, optional full untruncated post lookup, and scoped screenshot loader. */
+  "sessions.swarm": {
+    params: z.object({
+      sessionId: z.string().min(1),
+      afterSeq: z.number().int().nonnegative().optional(),
+      postSeq: z.number().int().positive().optional(),
+      screenshotPath: z.string().optional(),
+    }),
+    result: z.object({
+      swarm: swarmSnapshotSchema.nullable(),
+      post: swarmPostSchema.optional(),
+      screenshot: z.object({ mimeType: z.string(), dataUrl: z.string() }).optional(),
+    }),
   },
   /**
    * Asks in a side conversation of the session (a new one without `sideId`):

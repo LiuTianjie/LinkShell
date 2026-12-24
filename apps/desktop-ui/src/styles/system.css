@@ -230,6 +230,36 @@
     padding: 16px 28px 32px;
   }
 
+  @supports (container-type: scroll-state) {
+    .ls-system-scroll:not(.ls-system-scroll--flush) {
+      container-type: scroll-state;
+    }
+
+    .ls-system-scroll:not(.ls-system-scroll--flush)::before {
+      content: "";
+      position: sticky;
+      inset-block-start: -16px;
+      display: block;
+      block-size: var(--ls-hairline);
+      margin-block-end: calc(var(--ls-hairline) * -1);
+      margin-inline: -28px;
+      background-color: transparent;
+      box-shadow: none;
+      pointer-events: none;
+      z-index: 4;
+      transition:
+        background-color var(--ls-dur-fast) var(--ls-ease-out),
+        box-shadow var(--ls-dur-fast) var(--ls-ease-out);
+    }
+
+    @container scroll-state(scrollable: block-start) {
+      .ls-system-scroll:not(.ls-system-scroll--flush)::before {
+        background-color: var(--ls-border);
+        box-shadow: 0 1px 4px color-mix(in srgb, var(--ls-fg) 6%, transparent);
+      }
+    }
+  }
+
   .ls-system-scroll--flush {
     display: flex;
     flex-direction: column;
@@ -364,7 +394,7 @@
 
   button.ls-system-row:focus-visible {
     outline: none;
-    box-shadow: inset 0 0 0 2px var(--ls-accent);
+    box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--ls-fg) 42%, transparent);
   }
 
   .ls-system-row__copy {
@@ -424,6 +454,47 @@
     inline-size: 200px;
     max-inline-size: 100%;
     font-family: var(--font-mono);
+  }
+
+  .ls-font-preview {
+    margin-block: 4px 10px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-code);
+    overflow: clip;
+  }
+
+  .ls-font-preview__meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 12px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    font-size: var(--ls-text-xs);
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-font-preview__family {
+    min-inline-size: 0;
+    font-weight: 500;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-font-preview__size {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .ls-font-preview__code {
+    margin: 0;
+    padding: 10px 12px;
+    color: var(--ls-fg);
+    overflow-x: auto;
+    overflow-y: clip;
+    white-space: pre;
+    tab-size: 2;
   }
 
   .ls-system-value {
@@ -834,6 +905,12 @@
     block-size: 100%;
     display: block;
     overflow: visible;
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-usage-svg:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: 2px;
   }
 
   .ls-usage-bar {

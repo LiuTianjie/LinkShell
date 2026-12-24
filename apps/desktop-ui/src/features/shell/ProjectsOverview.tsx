@@ -470,6 +470,11 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
                 >
                   {t("desktop.nav.scopeAll")}
                 </button>
+                <span
+                  className="sidebar-scope-switch__indicator"
+                  aria-hidden="true"
+                  role="presentation"
+                />
               </div>
             ) : null}
 

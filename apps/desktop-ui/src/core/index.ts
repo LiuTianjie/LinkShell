@@ -29,4 +29,6 @@ export * from "./management-store";
 export * from "./sidecar-events";
 export * from "./router-store";
 export * from "./attention";
+export * from "./desktop-sound";
+export * from "./composer-send-key";
 export * from "./window-visibility";

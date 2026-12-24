@@ -10,22 +10,32 @@ import {
 } from "react";
 import { useStore } from "zustand";
 import type { SessionSummary } from "@linkshell/wire";
-import { DESKTOP_LOCAL, hasDesktopSidecar, isElectronDesktop } from "../../bridge/desktop-bridge";
 import {
+  DESKTOP_LOCAL,
+  hasDesktopSidecar,
+  isElectronDesktop,
+  showNativeContextMenu,
+} from "../../bridge/desktop-bridge";
+import {
+  composerDrafts,
   computerNames,
   computerSessionTrees,
   confirmAndDeleteSession,
   connectAndStartComputerFusion,
+  describeActionError,
   desktopSessionTree,
+  draftKeyFor,
   engine,
   evaluateFusionCapability,
   fusionCapabilityMessage,
   isLocalHostUnavailable,
+  isSessionPinned,
   openProjectContextMenu,
-  openSessionContextMenu,
+  pinnedSessionsStore,
   projectFoldKey,
   projectScopeStore,
   readTreeFold,
+  recentSessionEntries,
   refreshConnectionProjects,
   resolveLocalHostPhase,
   revealInFilesLabel,
@@ -34,28 +44,42 @@ import {
   sessionGroup,
   sessionTitle,
   setProjectScope,
+  setSidebarSortMode,
   setTreeFold,
+  sidebarSortStore,
+  sortComputerSessionsByRecentActivity,
+  togglePinnedSession,
   treeFoldStore,
   useActiveDesktopPlatform,
   useFusionState,
   useI18n,
   useLocalHostState,
+  usePinnedSessions,
   useRouter,
   type Computer,
   type ComputerSessionTree,
   type Connection,
   type DesktopProjectGroup,
+  type SidebarSortMode,
 } from "../../core";
+import { composerQuotes } from "../session/composer-quotes";
 import { AgentMark, DesktopIcon, SubagentGlyph } from "../../icons";
 import {
   ContextMenu,
   IconButton,
   Kbd,
+  Menu,
   MenuItem,
+  MenuLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
   MenuSeparator,
+  Skeleton,
   StatusDot,
   Tooltip,
   isImeComposing,
+  showToast,
+  startScopedViewTransition,
   useDialogs,
 } from "../../primitives";
 import { ComputerSwitcher } from "./ComputerSwitcher";
@@ -121,9 +145,11 @@ function usePersistedFold(
 }
 
 const INITIAL_VISIBLE_SESSIONS = 8;
+const INITIAL_VISIBLE_RECENT = 24;
 
 interface SidebarProps {
   isPeekDrawer?: boolean;
+  exiting?: boolean;
   onToggleSidebar?: () => void;
   onNavigateDone?: () => void;
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
@@ -140,6 +166,7 @@ interface SessionRowProps {
   isChild?: boolean;
   isPinnedSection?: boolean;
   isActiveRoute: boolean;
+  projectLabel?: string;
   computerBadge?: string;
   onOpen: (computerKey: string, sessionId: string) => void;
   /** Not read: it changes once a minute so the memoised row re-renders its relative time. */
@@ -148,8 +175,8 @@ interface SessionRowProps {
 
 /**
  * Session Row:
- * - Inside a project group (`!isPinnedSection && !computerBadge`): single-line row (`AgentMark` + live `StatusDot` + `Title` + `wt` tag + timestamp) without repeating parent project monogram/slug.
- * - In pinned attention section (`isPinnedSection`) or cross-computer badge (`computerBadge`): shows compact context subline.
+ * - Inside a project group (`!isPinnedSection && !computerBadge && !projectLabel`): single-line row (`AgentMark` + live `StatusDot` + `Title` + `wt` tag + timestamp) without repeating parent project monogram/slug.
+ * - In pinned attention section (`isPinnedSection`), flat recent mode (`projectLabel`), or cross-computer badge (`computerBadge`): shows compact context subline.
  */
 // Memoised: a summary from one session must not re-render every row in the tree. Unchanged
 // sessions keep their object identity in the store, so the shallow prop check holds.
@@ -160,6 +187,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
   isChild = false,
   isPinnedSection = false,
   isActiveRoute,
+  projectLabel,
   computerBadge,
   onOpen,
 }: SessionRowProps) {
@@ -171,24 +199,75 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
   const status = useConnectionStore(connection, (s) => s.status);
   const online = status === "online";
   const activity = sessionActivity(session, locale, online);
-  const repoSlug = folderBasename(session.cwd);
-  const showSubline = Boolean(isPinnedSection || computerBadge);
+  const repoSlug = projectLabel || folderBasename(session.cwd);
+  const showSubline = Boolean(isPinnedSection || computerBadge || projectLabel);
   const actionDialogs = asSessionActionDialogs(dialogs);
+
+  const isPinned = useStore(pinnedSessionsStore, (s) =>
+    isSessionPinned(computerKey, session.id, s.keys),
+  );
+  const draftKey = draftKeyFor(computerKey, session.id);
+  const hasTextDraft = useStore(
+    composerDrafts,
+    (s) => s.read(draftKey).trim().length > 0,
+  );
+  const hasQuoteDraft = useStore(
+    composerQuotes,
+    (s) => s.read(draftKey).length > 0,
+  );
+  const hasUnsavedDraft = hasTextDraft || hasQuoteDraft;
+
+  const [renaming, setRenaming] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameSettledRef = useRef(false);
+
+  useEffect(() => {
+    if (!renaming) return;
+    renameSettledRef.current = false;
+    const input = renameInputRef.current;
+    if (input) {
+      input.focus({ preventScroll: true });
+      input.select();
+    }
+  }, [renaming]);
+
+  const startInlineRename = () => {
+    if (!online || !connection) return;
+    setDraftTitle(title);
+    setRenaming(true);
+  };
+
+  const cancelInlineRename = () => {
+    renameSettledRef.current = true;
+    setRenaming(false);
+  };
+
+  const commitInlineRename = async () => {
+    if (renameSettledRef.current) return;
+    renameSettledRef.current = true;
+    setRenaming(false);
+    if (!connection) return;
+    const trimmed = draftTitle.trim();
+    if (!trimmed || trimmed === title) return;
+    try {
+      await connection.store.getState().rename(session.id, trimmed);
+    } catch (error) {
+      showToast({
+        message: t("desktop.toast.renameFailed", {
+          detail: describeActionError(error, locale),
+        }),
+        tone: "danger",
+      });
+    }
+  };
 
   const run = (action: () => Promise<unknown>) => {
     void action().catch((error: unknown) => reportShellError(error, locale));
   };
 
-  const handleRename = async () => {
-    if (!connection) return;
-    const next = await dialogs.prompt(
-      t("desktop.shell.renameSessionTitle"),
-      title,
-      t("desktop.shell.save"),
-    );
-    if (next !== null && next.trim()) {
-      await connection.store.getState().rename(session.id, next.trim());
-    }
+  const handleTogglePin = () => {
+    togglePinnedSession(computerKey, session.id);
   };
 
   const handleFork = async (worktree: boolean) => {
@@ -199,8 +278,33 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
 
   const handleArchiveToggle = async () => {
     if (!connection) return;
-    await connection.store.getState().archive(session.id, !session.archived);
+    const wasArchived = Boolean(session.archived);
+    await connection.store.getState().archive(session.id, !wasArchived);
     refreshConnectionProjects(connection);
+    if (!wasArchived) {
+      showToast({
+        id: `archive:${computerKey}:${session.id}`,
+        message: t("desktop.toast.sessionArchived", { title }),
+        durationMs: 5_000,
+        action: {
+          label: t("desktop.toast.undo"),
+          onAction: () => {
+            void connection.store
+              .getState()
+              .archive(session.id, false)
+              .then(() => {
+                refreshConnectionProjects(connection);
+                showToast({
+                  id: `restore:${computerKey}:${session.id}`,
+                  message: t("desktop.toast.sessionRestored", { title }),
+                  tone: "ok",
+                });
+              })
+              .catch((error: unknown) => reportShellError(error, locale));
+          },
+        },
+      });
+    }
   };
 
   const handleDelete = async () => {
@@ -215,9 +319,109 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
     if (deleted) refreshConnectionProjects(connection);
   };
 
+  const handleNativeContextMenu = async (at: { x: number; y: number }) => {
+    if (!connection) return;
+    const inGit =
+      online && !session.worktree
+        ? await Promise.race([
+            connection.store
+              .getState()
+              .gitInfo(session.cwd)
+              .then((info) => Boolean(info), () => false),
+            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 300)),
+          ])
+        : false;
+    const items = [
+      {
+        id: "toggle-pin",
+        label: isPinned ? t("desktop.menu.unpinSession") : t("desktop.menu.pinSession"),
+      },
+      { id: "rename", label: t("desktop.menu.rename"), enabled: online },
+      { type: "separator" as const },
+      {
+        label: t("desktop.menu.fork"),
+        enabled: online,
+        submenu: [
+          {
+            id: "fork",
+            label: session.worktree
+              ? t("desktop.menu.forkSameWorktree")
+              : t("desktop.menu.forkHere"),
+          },
+          ...(inGit
+            ? [{ id: "fork-worktree", label: t("desktop.menu.forkNewWorktree") }]
+            : []),
+        ],
+      },
+      {
+        label: t("desktop.menu.copy"),
+        submenu: [
+          { id: "copy-title", label: t("desktop.menu.copyTitle") },
+          { id: "copy-cwd", label: t("desktop.menu.copyCwd") },
+          { id: "copy-id", label: t("desktop.menu.copyId") },
+        ],
+      },
+      ...(isLocal
+        ? [
+            { type: "separator" as const },
+            { id: "reveal", label: revealInFilesLabel(locale, activePlatform) },
+          ]
+        : []),
+      { type: "separator" as const },
+      {
+        id: "archive-toggle",
+        label: session.archived ? t("desktop.menu.unarchive") : t("desktop.menu.archive"),
+        enabled: online,
+      },
+      { type: "separator" as const },
+      {
+        id: "delete",
+        label: t("desktop.menu.deletePermanent"),
+        enabled: online && session.state !== "running",
+      },
+    ];
+    const chosen = await showNativeContextMenu(items, at);
+    if (!chosen) return;
+    switch (chosen) {
+      case "toggle-pin":
+        handleTogglePin();
+        return;
+      case "rename":
+        startInlineRename();
+        return;
+      case "fork":
+        await handleFork(false);
+        return;
+      case "fork-worktree":
+        await handleFork(true);
+        return;
+      case "copy-title":
+        await navigator.clipboard?.writeText(title);
+        return;
+      case "copy-cwd":
+        await navigator.clipboard?.writeText(session.cwd);
+        return;
+      case "copy-id":
+        await navigator.clipboard?.writeText(session.id);
+        return;
+      case "reveal":
+        await revealPathOnDesktop(session.cwd);
+        return;
+      case "archive-toggle":
+        await handleArchiveToggle();
+        return;
+      case "delete":
+        await handleDelete();
+        return;
+    }
+  };
+
   const fallbackMenu = (
     <>
-      <MenuItem icon="edit" disabled={!online} onSelect={() => run(handleRename)}>
+      <MenuItem icon="pin" onSelect={handleTogglePin}>
+        {isPinned ? t("desktop.menu.unpinSession") : t("desktop.menu.pinSession")}
+      </MenuItem>
+      <MenuItem icon="edit" disabled={!online} onSelect={startInlineRename}>
         {t("desktop.menu.rename")}
       </MenuItem>
       <MenuItem icon="session-fork" disabled={!online} onSelect={() => run(() => handleFork(false))}>
@@ -273,13 +477,69 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
     if (isImeComposing(event) || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === "F2" && online) {
       event.preventDefault();
-      run(handleRename);
+      event.stopPropagation();
+      startInlineRename();
     } else if ((event.key === "Delete" || event.key === "Backspace") && online) {
       if (session.state === "running") return;
       event.preventDefault();
       run(handleDelete);
     }
   };
+
+  const leadGlyph = (
+    <span className="tree-session__lead" aria-hidden="true">
+      {isChild && session.parentId ? (
+        <SubagentGlyph seed={[session.parentId, session.id]} size={15} />
+      ) : isChild && session.forkedFrom ? (
+        <DesktopIcon name="session-fork" size="sm" />
+      ) : (
+        <AgentMark agent={session.agent} size={15} />
+      )}
+      {activity ? (
+        <StatusDot tone={activity.kind} size="sm" className="tree-session__dot" />
+      ) : null}
+    </span>
+  );
+
+  if (renaming) {
+    return (
+      <div className={`tree-session-row${isChild ? " tree-session-row--child" : ""}`}>
+        <div
+          className="tree-session tree-session--editing"
+          data-session-id={session.id}
+          data-row-session-id={session.id}
+          data-computer-key={computerKey}
+          data-single-line={!showSubline ? "true" : undefined}
+          data-active={isActiveRoute ? "true" : undefined}
+        >
+          <span className="tree-session__top">
+            {leadGlyph}
+            <input
+              ref={renameInputRef}
+              type="text"
+              className="tree-session__rename-input"
+              aria-label={t("desktop.shell.renameSessionTitle")}
+              value={draftTitle}
+              onChange={(event) => setDraftTitle(event.target.value)}
+              onBlur={() => void commitInlineRename()}
+              onKeyDown={(event) => {
+                if (isImeComposing(event)) return;
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  void commitInlineRename();
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  cancelInlineRename();
+                }
+              }}
+            />
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   const buttonNode = (
     <button
@@ -288,6 +548,8 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
       data-pinned-session-id={isPinnedSection ? session.id : undefined}
       data-row-session-id={session.id}
       data-computer-key={computerKey}
+      data-pinned={isPinned ? "true" : undefined}
+      data-has-draft={hasUnsavedDraft ? "true" : undefined}
       data-single-line={!showSubline ? "true" : undefined}
       data-active={isActiveRoute ? "true" : undefined}
       aria-current={isActiveRoute ? "page" : undefined}
@@ -298,32 +560,49 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
         isElectronDesktop && connection
           ? (event) => {
               event.preventDefault();
-              void openSessionContextMenu(session, {
-                connection,
-                dialogs: actionDialogs,
-                navigateSession: (nextId) => onOpen(computerKey, nextId),
-                at: { x: event.clientX, y: event.clientY },
-                locale,
-              });
+              run(() => handleNativeContextMenu({ x: event.clientX, y: event.clientY }));
             }
           : undefined
       }
     >
       <span className="tree-session__top">
-        <span className="tree-session__lead" aria-hidden="true">
-          {isChild && session.parentId ? (
-            <SubagentGlyph seed={[session.parentId, session.id]} size={15} />
-          ) : isChild && session.forkedFrom ? (
-            <DesktopIcon name="session-fork" size="sm" />
-          ) : (
-            <AgentMark agent={session.agent} size={15} />
-          )}
-          {activity ? (
-            <StatusDot tone={activity.kind} size="sm" className="tree-session__dot" />
-          ) : null}
+        {leadGlyph}
+
+        <span
+          className="tree-session__title"
+          onDoubleClick={
+            online && connection
+              ? (event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  startInlineRename();
+                }
+              : undefined
+          }
+        >
+          {title}
         </span>
 
-        <span className="tree-session__title">{title}</span>
+        {isPinned ? (
+          <span
+            className="tree-session__pin"
+            title={t("desktop.shell.pinnedSession")}
+            aria-label={t("desktop.shell.pinnedSession")}
+          >
+            <DesktopIcon name="pin" size="xs" />
+          </span>
+        ) : null}
+
+        {hasUnsavedDraft ? (
+          <span
+            className="tree-session__draft"
+            data-draft-indicator="true"
+            title={t("desktop.shell.unsavedDraft")}
+            aria-label={t("desktop.shell.unsavedDraft")}
+          >
+            <DesktopIcon name="edit" size="xs" />
+          </span>
+        ) : null}
 
         {!showSubline && session.worktree ? (
           <span className="tree-session__pill">
@@ -385,6 +664,7 @@ interface ProjectTreeBlockProps {
   computerBadge?: string;
   activeSessionId?: string;
   activeComputerKey?: string;
+  pinnedSessionIds?: ReadonlySet<string>;
   onOpenSession: (computerKey: string, sessionId: string) => void;
   onNewInProject: (computerKey: string, cwd: string) => void;
   minuteTick: number;
@@ -413,6 +693,7 @@ const ProjectTreeBlock = memo(function ProjectTreeBlock({
   computerBadge,
   activeSessionId,
   activeComputerKey,
+  pinnedSessionIds,
   onOpenSession,
   onNewInProject,
   minuteTick,
@@ -448,7 +729,10 @@ const ProjectTreeBlock = memo(function ProjectTreeBlock({
     }
   }, [activeRouteKey, collapsed, setCollapsed]);
 
-  const families = useMemo(() => sessionFamilies(group.sessions), [group.sessions]);
+  const families = useMemo(
+    () => sessionFamilies(group.sessions, pinnedSessionIds),
+    [group.sessions, pinnedSessionIds],
+  );
   const visibleFamilies = showAll ? families : families.slice(0, INITIAL_VISIBLE_SESSIONS);
   const hiddenCount = Math.max(0, families.length - INITIAL_VISIBLE_SESSIONS);
   const isLocal = computerKey === DESKTOP_LOCAL;
@@ -646,6 +930,7 @@ interface ComputerTreeBlockProps {
   connection: Connection | undefined;
   activeSessionId?: string;
   activeComputerKey?: string;
+  pinnedSessionIds?: ReadonlySet<string>;
   onOpenSession: (computerKey: string, sessionId: string) => void;
   onNewInProject: (computerKey: string, cwd: string) => void;
   onNewOnComputer: (computerKey: string) => void;
@@ -663,6 +948,7 @@ function ComputerTreeBlock({
   connection,
   activeSessionId,
   activeComputerKey,
+  pinnedSessionIds,
   onOpenSession,
   onNewInProject,
   onNewOnComputer,
@@ -734,9 +1020,19 @@ function ComputerTreeBlock({
         <div className="ls-collapse-grid__inner" inert={collapsed || undefined}>
           <div className="tree-computer__projects">
             {compTree.syncing ? (
-              <div className="tree-computer__empty">
-                <DesktopIcon name="spinner" size="xs" />
-                <span className="ls-truncate">{syncingRowLabel}</span>
+              <div
+                className="sidebar-skeleton-list sidebar-skeleton-list--compact"
+                role="status"
+                aria-label={syncingRowLabel}
+              >
+                <div className="sidebar-skeleton-row">
+                  <Skeleton width={14} height={14} radius="xs" />
+                  <Skeleton width="66%" height={12} radius="xs" />
+                </div>
+                <div className="sidebar-skeleton-row">
+                  <Skeleton width={14} height={14} radius="xs" />
+                  <Skeleton width="52%" height={12} radius="xs" />
+                </div>
               </div>
             ) : (
               visibleCompGroups.map((group, idx) => (
@@ -748,6 +1044,7 @@ function ComputerTreeBlock({
                   connection={connection}
                   activeSessionId={activeSessionId}
                   activeComputerKey={activeComputerKey}
+                  pinnedSessionIds={pinnedSessionIds}
                   onOpenSession={onOpenSession}
                   onNewInProject={onNewInProject}
                   minuteTick={minuteTick}
@@ -763,6 +1060,7 @@ function ComputerTreeBlock({
 
 export function Sidebar({
   isPeekDrawer = false,
+  exiting = false,
   onToggleSidebar,
   onNavigateDone,
   onRequestNewSession,
@@ -785,12 +1083,50 @@ export function Sidebar({
   const activeConnection = useStore(engine.state, (s) => s.connection);
   const names = useStore(computerNames.store);
   const scope = useStore(projectScopeStore, (s) => s.scope);
+  const sortMode = useStore(sidebarSortStore, (s) => s.sortMode);
+  const pinnedKeys = usePinnedSessions();
+  const [showAllRecent, setShowAllRecent] = useState(false);
+  const sortSectionRef = useRef<HTMLElement | null>(null);
   const mgmt = useLocalHostState();
 
   const activeComputer: Computer | undefined =
     activeConnection?.computer ?? localComputer ?? computers[0];
   const activeComputerKey = activeComputer?.key ?? DESKTOP_LOCAL;
   const activeIsRemote = Boolean(activeComputer && !isLocalComputer(activeComputer));
+
+  const pinnedKeySet = useMemo(() => new Set(pinnedKeys), [pinnedKeys]);
+  const pinnedIdsByComputer = useMemo(() => {
+    const byComp = new Map<string, Set<string>>();
+    for (const key of pinnedKeys) {
+      for (const comp of computers) {
+        const prefix = `${comp.key}:`;
+        if (key.startsWith(prefix)) {
+          const sid = key.slice(prefix.length);
+          if (!sid) continue;
+          let set = byComp.get(comp.key);
+          if (!set) {
+            set = new Set<string>();
+            byComp.set(comp.key, set);
+          }
+          set.add(sid);
+        }
+      }
+      const activePrefix = `${activeComputerKey}:`;
+      if (key.startsWith(activePrefix)) {
+        const sid = key.slice(activePrefix.length);
+        if (sid) {
+          let set = byComp.get(activeComputerKey);
+          if (!set) {
+            set = new Set<string>();
+            byComp.set(activeComputerKey, set);
+          }
+          set.add(sid);
+        }
+      }
+    }
+    return byComp;
+  }, [pinnedKeys, computers, activeComputerKey]);
+  const activePinnedIds = pinnedIdsByComputer.get(activeComputerKey);
 
   const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
   const projectsList = useConnectionStore(activeConnection, (s) => s.projects);
@@ -806,8 +1142,12 @@ export function Sidebar({
     [sessions],
   );
   const tree = useMemo(
-    () => desktopSessionTree(projectsList, sessions, { homeDir: machineHome }),
-    [projectsList, sessions, machineHome],
+    () =>
+      desktopSessionTree(projectsList, sessions, {
+        homeDir: machineHome,
+        pinnedSessionIds: activePinnedIds,
+      }),
+    [projectsList, sessions, machineHome, activePinnedIds],
   );
 
   const isAllScope = scope === "all";
@@ -816,18 +1156,26 @@ export function Sidebar({
   // Retain live metadata connections when "All Computers" project scope is enabled
   const retainedMap = useRetainedMetadataConnections(computers, isAllScope);
 
+  const computerSessionInputs = useMemo(
+    () =>
+      isAllScope
+        ? buildComputerSessionInputs(
+            computers,
+            activeConnection,
+            retainedMap,
+            names,
+            locale,
+          )
+        : [],
+    [isAllScope, computers, activeConnection, retainedMap, names, locale],
+  );
+
   const allTrees = useMemo(() => {
     if (!isAllScope) return null;
-    return computerSessionTrees(
-      buildComputerSessionInputs(
-        computers,
-        activeConnection,
-        retainedMap,
-        names,
-        locale,
-      ),
-    );
-  }, [isAllScope, computers, activeConnection, retainedMap, names, locale]);
+    return computerSessionTrees(computerSessionInputs, {
+      pinnedSessionKeys: pinnedKeySet,
+    });
+  }, [isAllScope, computerSessionInputs, pinnedKeySet]);
 
   const activeEntries = useMemo(() => {
     if (isAllScope && allTrees) {
@@ -898,6 +1246,49 @@ export function Sidebar({
     }
     return result;
   }, [allTrees, activeSessionKeys]);
+
+  const visibleRecentEntries = useMemo(() => {
+    if (sortMode !== "recent") return [];
+    const entries = isAllScope
+      ? sortComputerSessionsByRecentActivity(computerSessionInputs, {
+          pinnedSessionKeys: pinnedKeySet,
+        })
+      : recentSessionEntries(activeComputerKey, projectsList, sessions, {
+          homeDir: machineHome,
+          pinnedSessionIds: activePinnedIds,
+        });
+    return entries.filter(
+      (entry) => !activeSessionKeys.has(`${entry.computerKey}\n${entry.session.id}`),
+    );
+  }, [
+    sortMode,
+    isAllScope,
+    computerSessionInputs,
+    activeComputerKey,
+    projectsList,
+    sessions,
+    machineHome,
+    activeSessionKeys,
+    pinnedKeySet,
+    activePinnedIds,
+  ]);
+
+  const visibleRecentSlice = showAllRecent
+    ? visibleRecentEntries
+    : visibleRecentEntries.slice(0, INITIAL_VISIBLE_RECENT);
+  const hiddenRecentCount = Math.max(
+    0,
+    visibleRecentEntries.length - INITIAL_VISIBLE_RECENT,
+  );
+  const allComputersSyncing = Boolean(
+    isAllScope && allTrees?.computers.some((c) => c.syncing),
+  );
+  const hasMainListContent =
+    sortMode === "recent"
+      ? visibleRecentEntries.length > 0 || allComputersSyncing
+      : isAllScope
+        ? visibleAllComputers.length > 0
+        : visibleGroups.length > 0;
 
   const placesProjectCount =
     isAllScope && allTrees ? allTrees.totalProjects : tree.groups.length;
@@ -1022,9 +1413,24 @@ export function Sidebar({
         : t("desktop.fleet.localUnreachableTitle")}
     </div>
   ) : listState === "loading" ? (
-    <div className="sidebar-empty-hint" data-state="loading">
-      <DesktopIcon name="spinner" size="xs" />
-      <span>{t("desktop.shell.connectingTo", { name: activeComputerTitle })}</span>
+    <div
+      className="sidebar-skeleton-list"
+      data-state="loading"
+      role="status"
+      aria-label={t("desktop.shell.connectingTo", { name: activeComputerTitle })}
+    >
+      <div className="sidebar-skeleton-row">
+        <Skeleton width={15} height={15} radius="xs" />
+        <Skeleton width="72%" height={12} radius="xs" />
+      </div>
+      <div className="sidebar-skeleton-row">
+        <Skeleton width={15} height={15} radius="xs" />
+        <Skeleton width="58%" height={12} radius="xs" />
+      </div>
+      <div className="sidebar-skeleton-row">
+        <Skeleton width={15} height={15} radius="xs" />
+        <Skeleton width="64%" height={12} radius="xs" />
+      </div>
     </div>
   ) : listState === "offline" ? (
     <div className="sidebar-empty-hint" data-state="offline">
@@ -1039,7 +1445,9 @@ export function Sidebar({
       aria-label={t("desktop.workspace")}
       className={isPeekDrawer ? "desktop-sidebar-peek" : "desktop-sidebar"}
       data-open={isPeekDrawer ? "true" : undefined}
+      data-exiting={exiting ? "true" : undefined}
       data-native-overlay={isPeekDrawer ? "" : undefined}
+      inert={exiting || undefined}
       onKeyDown={handleTreeKeyDown}
     >
       {isPeekDrawer ? (
@@ -1273,6 +1681,11 @@ export function Sidebar({
               >
                 {t("desktop.nav.scopeAll")}
               </button>
+              <span
+                className="sidebar-scope-switch__indicator"
+                aria-hidden="true"
+                role="presentation"
+              />
             </div>
           </div>
         ) : null}
@@ -1338,17 +1751,136 @@ export function Sidebar({
           </section>
         ) : null}
 
-        {/* Workspaces & Session Tree (recency-ordered By Project; omits rows already shown in Active) */}
-        {(isAllScope ? visibleAllComputers.length > 0 : visibleGroups.length > 0) ||
-        activeEntries.length === 0 ? (
-          <section className="sidebar-section" aria-label={t("desktop.nav.projects")}>
+        {/* Workspaces & Session Tree (By Project or By Recent Activity; omits rows already shown in Active) */}
+        {hasMainListContent || activeEntries.length === 0 ? (
+          <section
+            ref={sortSectionRef}
+            className="sidebar-section"
+            data-sort-mode={sortMode}
+            aria-label={
+              sortMode === "recent"
+                ? t("desktop.shell.recentActivity")
+                : t("desktop.nav.projects")
+            }
+          >
             <div className="sidebar-section__header">
               <span className="sidebar-section__title">
-                <span>{t("desktop.shell.byProject")}</span>
+                <span>
+                  {sortMode === "recent"
+                    ? t("desktop.shell.recentActivity")
+                    : t("desktop.shell.byProject")}
+                </span>
               </span>
+
+              <Menu
+                placement="bottom-end"
+                label={t("desktop.shell.sortSessions")}
+                trigger={
+                  <button
+                    type="button"
+                    className="sidebar-sort-trigger"
+                    data-sort-mode={sortMode}
+                    aria-label={t("desktop.shell.sortSessions")}
+                    title={t("desktop.shell.sortSessions")}
+                  >
+                    <DesktopIcon name="sliders" size="xs" />
+                  </button>
+                }
+              >
+                <MenuLabel>{t("desktop.shell.sortSessions")}</MenuLabel>
+                <MenuRadioGroup
+                  value={sortMode}
+                  label={t("desktop.shell.sortSessions")}
+                  onValueChange={(next) => {
+                    void startScopedViewTransition(sortSectionRef.current, () => {
+                      setSidebarSortMode(next as SidebarSortMode);
+                      setShowAllRecent(false);
+                    });
+                  }}
+                >
+                  <MenuRadioItem value="project" icon="folder">
+                    {t("desktop.shell.sortByProject")}
+                  </MenuRadioItem>
+                  <MenuRadioItem value="recent" icon="clock">
+                    {t("desktop.shell.sortByRecent")}
+                  </MenuRadioItem>
+                </MenuRadioGroup>
+              </Menu>
             </div>
 
-            {isAllScope && allTrees ? (
+            {sortMode === "recent" ? (
+              visibleRecentSlice.length > 0 ? (
+                <div className="sidebar-recent-list">
+                  {visibleRecentSlice.map((entry) => {
+                    const entryConn =
+                      entry.computerKey === activeConnection?.computer.key
+                        ? activeConnection
+                        : retainedMap[entry.computerKey];
+                    const entryComp = computers.find(
+                      (c) => c.key === entry.computerKey,
+                    );
+                    const entryBadge = isAllScope
+                      ? displayComputerName(entryComp, names, locale)
+                      : undefined;
+                    return (
+                      <SidebarSessionRow
+                        key={`recent-${entry.computerKey}-${entry.session.id}`}
+                        session={entry.session}
+                        computerKey={entry.computerKey}
+                        connection={entryConn}
+                        projectLabel={entry.projectName}
+                        computerBadge={entryBadge}
+                        isActiveRoute={
+                          activeSessionId === entry.session.id &&
+                          activeSessionComputer === entry.computerKey
+                        }
+                        onOpen={handleOpenSession}
+                        minuteTick={minuteTick}
+                      />
+                    );
+                  })}
+
+                  {hiddenRecentCount > 0 ? (
+                    <button
+                      type="button"
+                      className="tree-show-more"
+                      onClick={() => setShowAllRecent((prev) => !prev)}
+                    >
+                      <DesktopIcon
+                        name={showAllRecent ? "chevron-up" : "chevron-down"}
+                        size="xs"
+                      />
+                      <span>
+                        {showAllRecent
+                          ? t("desktop.nav.showLess")
+                          : t("desktop.nav.showMore", {
+                              count: hiddenRecentCount,
+                            })}
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : allComputersSyncing ? (
+                <div
+                  className="sidebar-skeleton-list"
+                  role="status"
+                  aria-label={t("desktop.shell.loadingSessions")}
+                >
+                  <div className="sidebar-skeleton-row">
+                    <Skeleton width={15} height={15} radius="xs" />
+                    <Skeleton width="70%" height={12} radius="xs" />
+                  </div>
+                  <div className="sidebar-skeleton-row">
+                    <Skeleton width={15} height={15} radius="xs" />
+                    <Skeleton width="54%" height={12} radius="xs" />
+                  </div>
+                </div>
+              ) : isAllScope ? (
+                <div className="sidebar-empty-hint">{t("desktop.shell.noSessions")}</div>
+              ) : (
+                emptyHint
+              )
+            ) : isAllScope && allTrees ? (
               visibleAllComputers.length > 0 ? (
                 visibleAllComputers.map((compTree) => {
                   const comp = computers.find((c) => c.key === compTree.key);
@@ -1366,6 +1898,7 @@ export function Sidebar({
                       connection={conn}
                       activeSessionId={activeSessionId}
                       activeComputerKey={activeSessionComputer}
+                      pinnedSessionIds={pinnedIdsByComputer.get(compTree.key)}
                       onOpenSession={handleOpenSession}
                       onNewInProject={handleNewInProject}
                       onNewOnComputer={handleNewOnComputer}
@@ -1386,6 +1919,7 @@ export function Sidebar({
                   connection={activeConnection}
                   activeSessionId={activeSessionId}
                   activeComputerKey={activeSessionComputer}
+                  pinnedSessionIds={activePinnedIds}
                   onOpenSession={handleOpenSession}
                   onNewInProject={handleNewInProject}
                   minuteTick={minuteTick}

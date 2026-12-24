@@ -12,6 +12,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Text } from "@/components/fixed-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { Icon } from "@/components/icon";
+import { AppMenu } from "@/components/app-menu";
 import { AttentionIsland } from "@/components/attention-island";
 import { isHostLowBattery } from "@/components/computer-metrics";
 import { ConnectionBanner } from "@/components/connection-banner";
@@ -30,9 +31,13 @@ import { reconnectRelays } from "@/lib/computers";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { Welcome } from "@/components/welcome";
 import { haptics } from "@/lib/haptics";
+import { buildHomeProjectGroups, type HomeSortMode } from "@/lib/home-sort";
+import { setHomeSortMode, toggleProjectGroupFolded, useHomeSortMode, useProjectGroupFolds } from "@/lib/home-sort-store";
 import { useLocale } from "@/lib/locale";
 import { useMachineMetrics } from "@/lib/machine-metrics";
+import { AnimatedChevron } from "@/lib/motion";
 import { toggleArchived } from "@/lib/session-actions";
+import { showToast } from "@/lib/toast";
 import {
   buildLiveActivityPayload,
   homeListLiveSignature,
@@ -50,7 +55,7 @@ import { useFloatingTabInset, useHideFloatingTabs } from "@/components/floating-
 import { PadPaneGlide, PadPaneResizer, PadSidebarHeader, usePadTerminalTabs, usePadToolWidth } from "@/components/pad";
 import { useContentWidth } from "@/lib/content-width";
 import { NEW_SESSION } from "@/components/new-session-action";
-import { PageSearch } from "@/components/page-header";
+import { PageSearch, StatusBarFade } from "@/components/page-header";
 import { SessionContent } from "./session-screen";
 import { MountedMotionPane, type PaneFrame } from "@/components/mounted-motion-pane";
 import { useLayoutGeometry } from "@/lib/use-layout-geometry";
@@ -60,6 +65,7 @@ import { useNavChrome } from "@/lib/use-nav-chrome";
 import { SessionFoldLayoutContext } from "@/lib/session-fold-layout";
 import { baseName } from "@/lib/format";
 import { Glass } from "@/components/glass";
+import { barsNeedMaterial } from "@/lib/bar-material";
 import { LayoutProbe } from "../../modules/link-layout";
 import { AdaptivePage, ConsumedTopInset, usePageInsets } from "@/components/adaptive-page";
 import { HeaderActions, type HeaderAction } from "@/components/header-actions";
@@ -73,21 +79,34 @@ type Item =
       count?: number;
       warn?: boolean;
     }
+  | {
+      type: "project-header";
+      key: string;
+      groupKey: string;
+      name: string;
+      cwd: string;
+      generated: boolean;
+      count: number;
+      runningCount: number;
+      errorCount: number;
+      collapsed: boolean;
+    }
   | { type: "need"; key: string; session: SessionSummary }
   | {
       type: "row";
       key: string;
       session: SessionSummary;
       position: RowPosition;
+      showProject?: boolean;
     }
-  | { type: "terminal"; key: string; terminal: TerminalInfo; position: RowPosition };
+  | { type: "terminal"; key: string; terminal: TerminalInfo; position: RowPosition; showProject?: boolean };
 
 type Entry = { kind: "session"; session: SessionSummary; at: number } | { kind: "terminal"; terminal: TerminalInfo; at: number };
 
-function rowOf(entry: Entry, position: RowPosition, prefix: string): Item {
+function rowOf(entry: Entry, position: RowPosition, prefix: string, showProject = true): Item {
   return entry.kind === "session"
-    ? { type: "row", key: `${prefix}-${entry.session.id}`, session: entry.session, position }
-    : { type: "terminal", key: `${prefix}-t-${entry.terminal.id}`, terminal: entry.terminal, position };
+    ? { type: "row", key: `${prefix}-${entry.session.id}`, session: entry.session, position, showProject }
+    : { type: "terminal", key: `${prefix}-t-${entry.terminal.id}`, terminal: entry.terminal, position, showProject };
 }
 
 const newest = (a: SessionSummary, b: SessionSummary) => b.updatedAt - a.updatedAt;
@@ -152,6 +171,8 @@ function buildItems(
     pinnedIds?: string[];
     snoozedMap?: Record<string, number>;
     filter?: HomeFilterMode;
+    sortMode?: HomeSortMode;
+    foldedGroups?: Readonly<Record<string, boolean>>;
   } = {},
 ): {
   items: Item[];
@@ -165,6 +186,8 @@ function buildItems(
   const pinnedSet = new Set(options.pinnedIds ?? []);
   const snoozedMap = options.snoozedMap ?? {};
   const filter = options.filter ?? "all";
+  const sortMode = options.sortMode ?? "recent";
+  const foldedGroups = options.foldedGroups ?? {};
 
   const liveAll = sessions.filter((s) => !s.archived);
   const snoozedSessions = liveAll.filter((s) => isSessionSnoozed(s, now, snoozedMap)).sort(newest);
@@ -237,33 +260,66 @@ function buildItems(
     if (failed.length) {
       items.push({ type: "header", key: "h-fail", title: copy.fail, count: failed.length, warn: true });
       failed.forEach((session, index) =>
-        items.push({ type: "row", key: `err-${session.id}`, session, position: positionOf(index, failed.length) }),
+        items.push({ type: "row", key: `err-${session.id}`, session, position: positionOf(index, failed.length), showProject: true }),
       );
     }
-    if (running.length) {
-      items.push({ type: "header", key: "h-run", title: copy.run, count: running.length });
-      running.forEach((entry, index) => items.push(rowOf(entry, positionOf(index, running.length), "r")));
-    }
-    if (pinned.length) {
-      items.push({ type: "header", key: "h-pin", title: copy.pin, count: pinned.length });
-      pinned.forEach((session, index) =>
-        items.push({ type: "row", key: `pin-${session.id}`, session, position: positionOf(index, pinned.length) }),
-      );
-    }
-    const todayStart = startOfDay(now);
-    const buckets = new Map<string, Entry[]>();
-    for (const entry of recent) {
-      const bucket = dayBucket(entry.at, todayStart, locale);
-      let list = buckets.get(bucket);
-      if (!list) {
-        list = [];
-        buckets.set(bucket, list);
+    if (sortMode === "project") {
+      if (pinned.length) {
+        items.push({ type: "header", key: "h-pin", title: copy.pin, count: pinned.length });
+        pinned.forEach((session, index) =>
+          items.push({ type: "row", key: `pin-${session.id}`, session, position: positionOf(index, pinned.length), showProject: true }),
+        );
       }
-      list.push(entry);
-    }
-    for (const [title, group] of buckets) {
-      items.push({ type: "header", key: `h-${title}`, title });
-      group.forEach((entry, index) => items.push(rowOf(entry, positionOf(index, group.length), "c")));
+      const groupedSessions = live.filter(
+        (s) => !needsAttention(s) && s.state !== "error" && !pinnedSet.has(s.id),
+      );
+      const groups = buildHomeProjectGroups(groupedSessions, terminals, pinnedSet);
+      for (const group of groups) {
+        const collapsed = Boolean(foldedGroups[group.key]);
+        items.push({
+          type: "project-header",
+          key: `pg-${group.key}`,
+          groupKey: group.key,
+          name: group.name,
+          cwd: group.cwd,
+          generated: group.generated,
+          count: group.entries.length,
+          runningCount: group.runningCount,
+          errorCount: group.errorCount,
+          collapsed,
+        });
+        if (!collapsed) {
+          group.entries.forEach((entry, index) =>
+            items.push(rowOf(entry, positionOf(index, group.entries.length), `p-${group.key}`, false)),
+          );
+        }
+      }
+    } else {
+      if (running.length) {
+        items.push({ type: "header", key: "h-run", title: copy.run, count: running.length });
+        running.forEach((entry, index) => items.push(rowOf(entry, positionOf(index, running.length), "r", true)));
+      }
+      if (pinned.length) {
+        items.push({ type: "header", key: "h-pin", title: copy.pin, count: pinned.length });
+        pinned.forEach((session, index) =>
+          items.push({ type: "row", key: `pin-${session.id}`, session, position: positionOf(index, pinned.length), showProject: true }),
+        );
+      }
+      const todayStart = startOfDay(now);
+      const buckets = new Map<string, Entry[]>();
+      for (const entry of recent) {
+        const bucket = dayBucket(entry.at, todayStart, locale);
+        let list = buckets.get(bucket);
+        if (!list) {
+          list = [];
+          buckets.set(bucket, list);
+        }
+        list.push(entry);
+      }
+      for (const [title, group] of buckets) {
+        items.push({ type: "header", key: `h-${title}`, title });
+        group.forEach((entry, index) => items.push(rowOf(entry, positionOf(index, group.length), "c", true)));
+      }
     }
   }
 
@@ -852,6 +908,8 @@ function HomeWorkspace() {
           </ConsumedTopInset>
         </MountedMotionPane>
       </View>
+      {/* Before iOS 26 nothing backs the clock on a page without a bar: the projects page's fade. */}
+      {Platform.OS === "ios" && !padTabs && effectiveInlineControls && barsNeedMaterial() ? <StatusBarFade /> : null}
     </View>
   );
 }
@@ -1025,6 +1083,7 @@ function WorkspacePaneHeader({
 const SwipeableSessionRow = memo(function SwipeableSessionRow({
   session,
   position,
+  showProject = true,
   now,
   onSelect,
   selected,
@@ -1033,6 +1092,7 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
 }: {
   session: SessionSummary;
   position: RowPosition;
+  showProject?: boolean;
   now: number;
   onSelect: (id: string) => void;
   selected: boolean;
@@ -1066,7 +1126,14 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
 
   const handlePin = () => {
     haptics.selection();
-    toggleSessionPinned(session.id);
+    const nextPinned = toggleSessionPinned(session.id);
+    showToast({
+      id: `pin:${session.id}`,
+      message: nextPinned
+        ? pick({ zh: "已置顶会话", en: "Session pinned", ja: "セッションをピン留めしました" })
+        : pick({ zh: "已取消置顶", en: "Session unpinned", ja: "ピン留めを解除しました" }),
+      durationMs: 2200,
+    });
     swipeRef.current?.close();
   };
 
@@ -1115,6 +1182,7 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
       <SessionRow
         session={session}
         position={position}
+        showProject={showProject}
         now={now}
         onPress={handlePress}
         selected={selected}
@@ -1177,6 +1245,8 @@ function HomeList({
   const pinnedIds = usePinnedSessionIds();
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const snoozedMap = useSnoozedSessions();
+  const sortMode = useHomeSortMode();
+  const foldedGroups = useProjectGroupFolds();
 
   const day = new Date(now).toDateString();
   const liveSigRef = useRef<string | null>(null);
@@ -1209,10 +1279,10 @@ function HomeList({
   const frozenLiveActivityRef = useRef<ReturnType<typeof buildLiveActivityPayload> | null>(null);
   const liveActivityPayload = useMemo(() => {
     if (!focused && frozenLiveActivityRef.current !== null) return frozenLiveActivityRef.current;
-    const next = buildLiveActivityPayload(computerName, allSessions, terminals, online, views, promptProgress);
+    const next = buildLiveActivityPayload(computerName, allSessions, terminals, online, views, promptProgress, undefined, locale);
     frozenLiveActivityRef.current = next;
     return next;
-  }, [focused, computerName, allSessions, terminals, online, views, promptProgress]);
+  }, [focused, computerName, allSessions, terminals, online, views, promptProgress, locale]);
 
   const frozenBuiltRef = useRef<ReturnType<typeof buildItems> | null>(null);
   // A snooze ends by the clock, not by anything the computer sends: while one runs, the list follows the clock.
@@ -1223,11 +1293,13 @@ function HomeList({
       pinnedIds,
       snoozedMap,
       filter,
+      sortMode,
+      foldedGroups,
     });
     frozenBuiltRef.current = next;
     return next;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `day` invalidates date buckets on midnight rollover.
-  }, [focused, allSessions, sidebarTerminals, day, locale, pinnedIds, snoozedMap, filter, snoozeNow]);
+  }, [focused, allSessions, sidebarTerminals, day, locale, pinnedIds, snoozedMap, filter, sortMode, foldedGroups, snoozeNow]);
   const empty = loaded && Object.keys(sessionsById).length === 0 && sidebarTerminals.length === 0;
   const frozenResultsRef = useRef<Item[] | null>(null);
   const results = useMemo(() => {
@@ -1282,6 +1354,79 @@ function HomeList({
       switch (item.type) {
         case "header":
           return <SectionHeader title={item.title} count={item.count} tone={item.warn ? colors.danger : undefined} />;
+        case "project-header":
+          return (
+            <View style={{ flexDirection: "row", alignItems: "center", paddingTop: 16, paddingBottom: 6, paddingHorizontal: 4, gap: 6 }}>
+              <Pressable
+                onPress={() => {
+                  haptics.selection();
+                  toggleProjectGroupFolded(item.groupKey);
+                }}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: !item.collapsed }}
+                accessibilityLabel={pick({
+                  zh: `${item.name}，${item.count} 个会话`,
+                  en: `${item.name}, ${item.count} sessions`,
+                  ja: `${item.name}、${item.count} 件のセッション`,
+                })}
+                hitSlop={4}
+                style={({ pressed }) => ({
+                  flex: 1,
+                  minWidth: 0,
+                  minHeight: 32,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  opacity: pressed ? 0.6 : 1,
+                })}
+              >
+                <AnimatedChevron open={!item.collapsed} direction="right" size={11} color={colors.tertiaryLabel} />
+                {item.runningCount > 0 ? (
+                  <StatusDot color={colors.running} />
+                ) : item.errorCount > 0 ? (
+                  <StatusDot color={colors.danger} />
+                ) : (
+                  <Icon
+                    sf={item.generated ? "bubble.left.and.bubble.right" : "folder"}
+                    md={item.generated ? "forum" : "folder"}
+                    size={13}
+                    color={colors.tertiaryLabel}
+                  />
+                )}
+                <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, fontWeight: "600", color: colors.secondaryLabel }]}>
+                  {item.name}
+                </Text>
+                <Text style={[type.caption, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: "500" }]}>
+                  {item.count}
+                </Text>
+              </Pressable>
+              {!item.generated ? (
+                <Pressable
+                  onPress={() => {
+                    haptics.selection();
+                    router.push({ pathname: "/new", params: { cwd: item.cwd } });
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={pick({
+                    zh: `在 ${item.name} 新建会话`,
+                    en: `New session in ${item.name}`,
+                    ja: `${item.name} で新規セッション`,
+                  })}
+                  hitSlop={8}
+                  style={({ pressed }) => ({
+                    width: 28,
+                    height: 28,
+                    borderRadius: radius.chip,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: pressed ? 0.6 : 1,
+                  })}
+                >
+                  <Icon sf="plus" md="add" size={13} color={colors.tertiaryLabel} weight="semibold" />
+                </Pressable>
+              ) : null}
+            </View>
+          );
         case "need":
           return (
             <View style={{ paddingBottom: 12 }}>
@@ -1294,6 +1439,7 @@ function HomeList({
               <SwipeableSessionRow
                 session={item.session}
                 position={compact ? "only" : item.position}
+                showProject={item.showProject}
                 now={now}
                 onSelect={onSelect}
                 selected={selectedId === item.session.id}
@@ -1305,12 +1451,12 @@ function HomeList({
         case "terminal":
           return (
             <View style={compact && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
-              <TerminalRow terminal={item.terminal} position={compact ? "only" : item.position} now={now} />
+              <TerminalRow terminal={item.terminal} showProject={item.showProject} position={compact ? "only" : item.position} now={now} />
             </View>
           );
       }
     },
-    [now, compact, onSelect, selectedId, pinnedSet, snoozedMap],
+    [now, compact, onSelect, selectedId, pinnedSet, snoozedMap, pick],
   );
 
   const openHeroFromIsland = useCallback(() => {
@@ -1355,7 +1501,7 @@ function HomeList({
         keyExtractor={(item) => item.key}
         getItemType={(item) => item.type}
         renderItem={renderItem}
-        extraData={`${selectedId ?? ""}:${now}:${filter}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}`}
+        extraData={`${selectedId ?? ""}:${now}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}`}
         estimatedItemSize={64}
         recycleItems
         contentInsetAdjustmentBehavior="never"
@@ -1383,6 +1529,8 @@ function HomeList({
                 filter={filter}
                 onChangeFilter={setFilter}
                 filterChips={filterChips}
+                sortMode={sortMode}
+                onChangeSortMode={setHomeSortMode}
               />
             ) : (
             <View
@@ -1396,6 +1544,60 @@ function HomeList({
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Summary small={inlineControls} batteryPercent={power?.onBattery ? power.percent : null} lowBattery={lowBattery} />
                 </View>
+                {loaded && !empty && !searching ? (
+                  <AppMenu
+                    title={pick({ zh: "会话排序方式", en: "Sort & group sessions", ja: "セッションの並び替え" })}
+                    shouldOpenOnLongPress={false}
+                    onOpenMenu={() => haptics.selection()}
+                    actions={[
+                      {
+                        id: "project",
+                        title: pick({ zh: "按项目分组", en: "Group by Project", ja: "プロジェクト別" }),
+                        image: "folder",
+                        state: sortMode === "project" ? "on" : "off",
+                      },
+                      {
+                        id: "recent",
+                        title: pick({ zh: "按最近活跃时间", en: "Sort by Recent Activity", ja: "最近のアクティビティ順" }),
+                        image: "clock",
+                        state: sortMode === "recent" ? "on" : "off",
+                      },
+                    ]}
+                    onPressAction={({ nativeEvent }) => setHomeSortMode(nativeEvent.event as HomeSortMode)}
+                  >
+                    <View
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        sortMode === "project"
+                          ? pick({ zh: "当前：按项目分组，切换排序方式", en: "Grouped by project. Change sort", ja: "プロジェクト別表示。並び替えを変更" })
+                          : pick({ zh: "当前：按最近活跃时间，切换排序方式", en: "Sorted by recent activity. Change sort", ja: "最近のアクティビティ順。並び替えを変更" })
+                      }
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 5,
+                        minHeight: inlineControls ? 28 : 30,
+                        paddingHorizontal: 9,
+                        borderRadius: radius.control,
+                        borderCurve: "continuous",
+                        backgroundColor: colors.fill,
+                      }}
+                    >
+                      <Icon
+                        sf={sortMode === "project" ? "folder" : "clock"}
+                        md={sortMode === "project" ? "folder_open" : "schedule"}
+                        size={12}
+                        color={colors.secondaryLabel}
+                      />
+                      <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                        {sortMode === "project"
+                          ? pick({ zh: "按项目", en: "By Project", ja: "プロジェクト別" })
+                          : pick({ zh: "按活跃", en: "Recent", ja: "最近順" })}
+                      </Text>
+                      <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} />
+                    </View>
+                  </AppMenu>
+                ) : null}
                 {Platform.OS !== "ios" && !inlineControls ? (
                   <Pressable
                     accessibilityRole="button"

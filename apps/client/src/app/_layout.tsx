@@ -17,7 +17,9 @@ import { LanDiscoverySync } from "@/components/lan-discovery-sync";
 import { LiveActivityActionNavigation } from "@/components/live-activity-action-navigation";
 import { NotificationActionSync } from "@/components/notification-action-sync";
 import { ShortcutUrlHandler } from "@/components/shortcut-url-handler";
+import { ToastHost } from "@/components/toast-host";
 import { useLocale } from "@/lib/locale";
+import { headerBarMaterial } from "@/lib/bar-material";
 import { initObservability } from "@/lib/observability";
 import { colors, palette } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
@@ -93,14 +95,18 @@ export default function RootLayout() {
                 <Stack.Screen name="session/[id]/index" options={{ title: "", headerTransparent: true, headerStyle: { backgroundColor: "transparent" }, headerShadowVisible: false }} />
                 <Stack.Screen name="session/[id]/workflow/[call]" options={{ title: pick({ zh: "工作流", en: "Workflow", ja: "ワークフロー" }) }} />
                 <Stack.Screen name="session/[id]/workflows" options={{ title: pick({ zh: "工作流", en: "Workflows", ja: "ワークフロー" }) }} />
-                <Stack.Screen name="session/[id]/workflow-agent/[call]" options={{ title: pick({ zh: "Agent 详情", en: "Agent Detail", ja: "Agent 詳細" }), headerShadowVisible: false }} />
+                <Stack.Screen name="session/[id]/workflow-agent/[call]" options={{ title: pick({ zh: "Agent 详情", en: "Agent Detail", ja: "サブエージェントの詳細" }), headerShadowVisible: false }} />
                 <Stack.Screen
                   name="session/[id]/changes"
-                  options={{ title: t("nav.changes"), headerTransparent: Platform.OS === "ios", headerShadowVisible: false }}
+                  options={{ title: t("nav.changes"), headerTransparent: Platform.OS === "ios", headerShadowVisible: false, ...headerBarMaterial() }}
                 />
                 <Stack.Screen
                   name="session/[id]/mcp"
                   options={{ title: pick({ zh: "MCP 应用", en: "MCP Apps", ja: "MCP アプリ" }) }}
+                />
+                <Stack.Screen
+                  name="session/[id]/swarm"
+                  options={{ title: pick({ zh: "Swarm 看板", en: "Swarm Board", ja: "Swarm ボード" }) }}
                 />
                 <Stack.Screen
                   name="session/[id]/agent/[call]"
@@ -270,6 +276,7 @@ export default function RootLayout() {
                   }}
                 />
               </Stack>
+              <ToastHost />
             </ScreenSessionProvider>
           </ClientProvider>
           </ErrorBoundary>

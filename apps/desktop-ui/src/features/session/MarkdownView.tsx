@@ -29,6 +29,7 @@ import {
 import { CopyButton, usePrimitiveLabels } from "@/primitives";
 import { DesktopIcon } from "@/icons";
 import { CopyImageButton, downloadImageFile } from "./ImageLightboxDialog";
+import { supportsCustomHighlights } from "./session-search";
 import {
   basenameOfPath,
   formatFileTargetTooltip,
@@ -255,7 +256,9 @@ export const CodeFence = memo(function CodeFence({
   const labels = usePrimitiveLabels();
   const [wrapped, setWrapped] = useState(false);
   const trimmedCode = code.replace(/\n$/, "");
-  const highlighted = useHighlight(trimmedCode, language, !streaming && !searchQuery);
+  // Never disable Shiki syntax highlighting while searching: modern engines highlight matches via
+  // `CSS.highlights` with zero DOM mutation, and the legacy fallback walks inside Shiki spans.
+  const highlighted = useHighlight(trimmedCode, language, !streaming);
   // On a remount the tokens are already cached, and thousands of coloured spans built inside the
   // mounting commit are a long frame while the reader scrolls. Plain text has the same size, so
   // it goes first and the colours follow in an interruptible render.
@@ -266,13 +269,16 @@ export const CodeFence = memo(function CodeFence({
   );
   const deferred = useDeferredValue(highlightedFor, undefined);
   const tokens = deferred?.code === trimmedCode ? deferred.tokens : undefined;
+  const fallbackSearchQuery =
+    searchQuery?.trim() && !supportsCustomHighlights() ? searchQuery : undefined;
 
   const rendered = useMemo(() => {
-    if (searchQuery?.trim()) {
-      return highlightTextNodes(trimmedCode, searchQuery);
+    const base = tokens ? renderHighlightedTokens(tokens) : trimmedCode;
+    if (fallbackSearchQuery) {
+      return highlightTextNodes(base, fallbackSearchQuery);
     }
-    return tokens ? renderHighlightedTokens(tokens) : trimmedCode;
-  }, [searchQuery, tokens, trimmedCode]);
+    return base;
+  }, [fallbackSearchQuery, tokens, trimmedCode]);
 
   const wrapLabel = wrapped ? labels.unwrapLines : labels.wrapLines;
 
@@ -515,6 +521,12 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
   searchQuery,
   onOpenImage,
 }: MarkdownBlockProps) {
+  // When `CSS.highlights` is available, `TimelineView` paints search matches on text nodes without
+  // mutating the DOM or invalidating the Markdown parse cache. Legacy / JSDOM environments keep
+  // `<mark className="ls-search-mark">` fallback highlighting.
+  const domMarkQuery =
+    searchQuery?.trim() && !supportsCustomHighlights() ? searchQuery : undefined;
+
   const components = useMemo<Components>(
     () => ({
       pre({ children }) {
@@ -530,7 +542,7 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
               code={rawText}
               language={langMatch?.[1]}
               streaming={streaming}
-              searchQuery={searchQuery}
+              searchQuery={domMarkQuery}
             />
           );
         }
@@ -567,11 +579,11 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
                 }
               }}
             >
-              {searchQuery ? highlightTextNodes(children, searchQuery) : children}
+              {domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}
             </code>
           );
         }
-        return <code>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</code>;
+        return <code>{domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}</code>;
       },
       img({ src, alt }) {
         return (
@@ -594,8 +606,8 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
           (!safeHref ? resolveFileHrefTarget(plainText, cwd) : null);
         const fileTarget = computerKey ? resolvedTarget : null;
         const isExternal = /^(?:https?:|mailto:|tel:)/i.test(safeHref);
-        const content = searchQuery
-          ? highlightTextNodes(children, searchQuery)
+        const content = domMarkQuery
+          ? highlightTextNodes(children, domMarkQuery)
           : children;
         if (!fileTarget && !isExternal) {
           return <span>{content}</span>;
@@ -630,22 +642,22 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
         return <MarkdownTable>{children}</MarkdownTable>;
       },
       p({ children }) {
-        return <p>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</p>;
+        return <p>{domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}</p>;
       },
       li({ children }) {
-        return <li>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</li>;
+        return <li>{domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}</li>;
       },
       h1({ children }) {
-        return <h1>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</h1>;
+        return <h1>{domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}</h1>;
       },
       h2({ children }) {
-        return <h2>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</h2>;
+        return <h2>{domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}</h2>;
       },
       h3({ children }) {
-        return <h3>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</h3>;
+        return <h3>{domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}</h3>;
       },
       h4({ children }) {
-        return <h4>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</h4>;
+        return <h4>{domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}</h4>;
       },
       td({ children, style }) {
         const plain = extractPlainText(children).trim();
@@ -656,19 +668,19 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
           );
         return (
           <td style={style} data-numeric={isNumeric ? "true" : undefined}>
-            {searchQuery ? highlightTextNodes(children, searchQuery) : children}
+            {domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}
           </td>
         );
       },
       th({ children, style }) {
         return (
           <th style={style}>
-            {searchQuery ? highlightTextNodes(children, searchQuery) : children}
+            {domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}
           </th>
         );
       },
     }),
-    [computerKey, connection, cwd, onOpenImage, searchQuery, sessionId, streaming],
+    [computerKey, connection, cwd, domMarkQuery, onOpenImage, sessionId, streaming],
   );
 
   const useMath = Boolean(mathPlugins && block.includes("$$"));
@@ -687,9 +699,9 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
         // changes on every delta and is never looked up again.
         streaming
           ? null
-          : [computerKey, connection, cwd, onOpenImage, searchQuery, sessionId, useMath ? mathPlugins : null],
+          : [computerKey, connection, cwd, onOpenImage, domMarkQuery, sessionId, useMath ? mathPlugins : null],
       ),
-    [block, components, computerKey, connection, cwd, mathPlugins, onOpenImage, searchQuery, sessionId, streaming, useMath],
+    [block, components, computerKey, connection, cwd, domMarkQuery, mathPlugins, onOpenImage, sessionId, streaming, useMath],
   );
 });
 

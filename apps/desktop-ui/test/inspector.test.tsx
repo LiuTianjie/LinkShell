@@ -2735,4 +2735,141 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     ).toEqual(["beta", "newVal"]);
   });
 
+  it("opens multiple flat terminal tabs directly in the single top tab bar with zero nested tablist, closes host PTY on tab close, and keeps BottomTerminalDock persistently mounted for smooth open/close", async () => {
+    const rig = createMockConnectionRig({
+      terminals: [
+        {
+          id: "term-1",
+          cwd: "/Users/dev/project",
+          sessionId: "sess-1",
+          cols: 80,
+          rows: 24,
+          createdAt: Date.now(),
+          activeAt: Date.now(),
+          title: "zsh-main",
+        },
+      ],
+    });
+
+    openInspectorTab("comp-local", "sess-1", {
+      id: "terminal",
+      kind: "terminal",
+    });
+
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DialogProvider>
+            <div className="desktop-workbench">
+              <InspectorWorkbench
+                computerKey="comp-local"
+                sessionId="sess-1"
+                cwd="/Users/dev/project"
+              />
+              <BottomTerminalDock
+                computerKey="comp-local"
+                sessionId="sess-1"
+                cwd="/Users/dev/project"
+              />
+            </div>
+          </DialogProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushAsync();
+
+    const inspector = container.querySelector<HTMLElement>("aside.inspector-workbench")!;
+    // Single-layer tab bar ONLY inside inspector workbench — never a nested .inspector-terminal-bar!
+    expect(inspector.querySelectorAll('[role="tablist"]')).toHaveLength(1);
+    expect(inspector.querySelector(".inspector-terminal-bar")).toBeNull();
+    expect(inspector.querySelector(".inspector-terminal-tabs")).toBeNull();
+
+    // Legacy placeholder promoted seamlessly to flat `terminal:term-1` tab with its shell title
+    const initialTabs = Array.from(
+      inspector.querySelectorAll<HTMLElement>(".ls-inspector-tab"),
+    );
+    expect(initialTabs.map((el) => el.dataset.tabId)).toEqual(["terminal:term-1"]);
+    expect(initialTabs[0]?.textContent).toContain("zsh-main");
+
+    // BottomTerminalDock stays persistently mounted with data-open="false" for smooth CSS transitions
+    // and inherits live `--bottom-dock-h` from `.desktop-workbench` without shadowing it inline.
+    const bottomDock = container.querySelector<HTMLElement>(
+      "section.inspector-bottom-dock",
+    )!;
+    expect(bottomDock).not.toBeNull();
+    expect(bottomDock.dataset.open).toBe("false");
+    expect(bottomDock.getAttribute("aria-hidden")).toBe("true");
+    expect(bottomDock.style.getPropertyValue("--bottom-dock-h")).toBe("");
+    expect(bottomDock.style.blockSize).toContain("var(--bottom-dock-h");
+
+    // Clicking "新建终端" in inspector header creates a second PTY directly as a flat top tab
+    const newTermBtn = inspector.querySelector<HTMLButtonElement>(
+      '.ls-inspector-header__actions button[aria-label="新建终端"]',
+    )!;
+    expect(newTermBtn).not.toBeNull();
+    await act(async () => {
+      newTermBtn.click();
+    });
+    await flushAsync();
+
+    const twoTabs = Array.from(
+      inspector.querySelectorAll<HTMLElement>(".ls-inspector-tab"),
+    );
+    expect(twoTabs).toHaveLength(2);
+    expect(twoTabs[0]?.dataset.tabId).toBe("terminal:term-1");
+    expect(twoTabs[1]?.dataset.tabId).toMatch(/^terminal:term-/);
+    expect(twoTabs[1]?.dataset.active).toBe("true");
+    expect(inspector.querySelectorAll('[role="tablist"]')).toHaveLength(1);
+
+    const secondTermId = twoTabs[1]!.dataset.tabId!.replace(/^terminal:/, "");
+    const controller = getTerminalStageController("comp-local");
+    expect(controller.store.getState().activeId).toBe(secondTermId);
+
+    // Switching back to the first flat tab selects term-1 without losing state
+    await act(async () => {
+      twoTabs[0]!.querySelector<HTMLButtonElement>('[role="tab"]')!.click();
+    });
+    await flushAsync();
+    expect(controller.store.getState().activeId).toBe("term-1");
+
+    // Closing the second flat tab closes it on the host and leaves term-1 active
+    await act(async () => {
+      twoTabs[1]!.querySelector<HTMLButtonElement>(".ls-inspector-tab__close")!.click();
+    });
+    await flushAsync();
+
+    expect(rig.callSpy).toHaveBeenCalledWith("terminals.close", {
+      terminalId: secondTermId,
+    });
+    const remainingTabs = Array.from(
+      inspector.querySelectorAll<HTMLElement>(".ls-inspector-tab"),
+    );
+    expect(remainingTabs.map((el) => el.dataset.tabId)).toEqual(["terminal:term-1"]);
+    expect(remainingTabs[0]?.dataset.active).toBe("true");
+  });
+
+  it("enforces calm neutral focus rings, physics-aware motion tokens, origin-aware popovers, and smooth bottom dock CSS invariants", () => {
+    const stylesDir = resolve(process.cwd(), "src/styles");
+    const tokensCss = readFileSync(resolve(stylesDir, "tokens.css"), "utf8");
+    const primitivesCss = readFileSync(resolve(stylesDir, "primitives.css"), "utf8");
+    const inspectorCss = readFileSync(resolve(stylesDir, "inspector.css"), "utf8");
+
+    // Req #3: calm warm-ink focus indicator (no harsh solid var(--ls-accent) ring)
+    expect(tokensCss).not.toContain("--ls-focus-ring: 0 0 0 2px var(--ls-accent);");
+    expect(tokensCss).not.toContain("--ls-focus-outline: 2px solid var(--ls-accent);");
+    expect(tokensCss).toContain("--ls-input-focus-ring:");
+    expect(tokensCss).toContain('[tabindex="-1"]:focus-visible');
+    expect(inspectorCss).toContain(".inspector-terminal-stage:focus-visible");
+
+    // Req #7 & #8: physics-aware easing tokens, origin-aware popovers, allow-discrete, smooth bottom dock
+    expect(tokensCss).toContain("--ls-ease-enter:");
+    expect(tokensCss).toContain("--ls-ease-exit:");
+    expect(tokensCss).toContain("--ls-ease-move:");
+    expect(primitivesCss).toContain("transform-origin: top left;");
+    expect(primitivesCss).toContain("transform-origin: bottom right;");
+    expect(primitivesCss).toContain("transition-behavior: allow-discrete;");
+    expect(primitivesCss).toContain(".desktop-bottom-dock-slot");
+    expect(inspectorCss).toContain('.inspector-bottom-dock[data-open="true"]');
+  });
+
 });

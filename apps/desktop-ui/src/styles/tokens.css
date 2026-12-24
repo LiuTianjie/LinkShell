@@ -97,8 +97,10 @@
     --ls-rim-light: none;
     --ls-rim-island: none;
 
-    --ls-focus-ring: 0 0 0 2px var(--ls-accent);
-    --ls-focus-outline: 2px solid var(--ls-accent);
+    /* Calm high-contrast warm-ink focus indicator (>= 3:1 non-text WCAG 1.4.11) without jarring orange borders */
+    --ls-focus-ring: 0 0 0 2px color-mix(in oklab, var(--ls-fg) 42%, transparent);
+    --ls-focus-outline: 2px solid color-mix(in oklab, var(--ls-fg) 46%, transparent);
+    --ls-input-focus-ring: 0 0 0 3px var(--ls-fill);
     --ls-backdrop: light-dark(rgba(26, 25, 24, 0.30), rgba(0, 0, 0, 0.56));
 
     --ls-shadow-control: none;
@@ -125,6 +127,9 @@
 
     /* Unified Motion Tokens (max duration <= 200ms) */
     --ls-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --ls-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+    --ls-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+    --ls-ease-move: cubic-bezier(0.25, 0.1, 0.25, 1);
     --ls-ease-snappy: cubic-bezier(0.2, 0.9, 0.3, 1);
     --ls-dur-fast: 110ms;
     --ls-dur-base: 160ms;
@@ -274,6 +279,21 @@
     text-rendering: optimizeLegibility;
   }
 
+  /* Brand terracotta text selection aligned with xterm light/dark selectionBackground */
+  ::selection {
+    background: light-dark(rgba(172, 74, 45, 0.18), rgba(227, 132, 102, 0.24));
+    color: inherit;
+  }
+
+  /* Optical typographic wrapping for dialog/sheet headings and descriptions */
+  dialog :is(h1, h2, h3, h4) {
+    text-wrap: balance;
+  }
+
+  dialog p {
+    text-wrap: pretty;
+  }
+
   /* Thin AA-compliant scrollbars; never animate scrollbar-color */
   * {
     scrollbar-width: thin;
@@ -321,8 +341,13 @@
 
   /* Crisp keyboard-only focus indicator */
   :focus-visible {
-    outline: 2px solid var(--ls-accent);
+    outline: var(--ls-focus-outline);
     outline-offset: 1px;
+  }
+
+  /* Non-control containers focused programmatically (dialogs, tabpanels, canvases) never flash a focus ring */
+  [tabindex="-1"]:focus-visible {
+    outline: none;
   }
 
   @media (forced-colors: active) {

@@ -12,6 +12,7 @@ import { BranchTag } from "@/components/branch-tag";
 import { haptics } from "@/lib/haptics";
 import { Icon } from "@/components/icon";
 import { useLocale, type Locale } from "@/lib/locale";
+import { headerBarMaterial } from "@/lib/bar-material";
 import { pickLocaleText } from "@/lib/locale-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { StatusDot } from "@/components/status";
@@ -201,7 +202,7 @@ export function ProjectsScreen() {
 
   return (
     <>
-      <Stack.Screen options={{ title: "", headerShown: !chrome.inlineControls, headerTransparent: true, headerLargeTitleEnabled: false }} />
+      <Stack.Screen options={{ title: "", headerShown: !chrome.inlineControls, headerTransparent: true, headerLargeTitleEnabled: false, ...headerBarMaterial() }} />
       <ScrollView
         contentInsetAdjustmentBehavior={autoInset ? "automatic" : "never"}
         keyboardDismissMode="on-drag"

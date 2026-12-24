@@ -659,6 +659,7 @@ export class HostRpcServer {
       "sessions.subagent": (params: P<"sessions.subagent">) => ({
         events: hub.subagent(params.sessionId, params.toolCallId).map((event) => slimEvent(event, { lazyImages: params.lazyImages })),
       }),
+      "sessions.swarm": (params: P<"sessions.swarm">) => hub.swarm(params.sessionId, params),
       "sessions.side": (params: P<"sessions.side">) => ({ side: hub.side(params.sessionId, params.sideId, params.text) }),
       "sessions.sides": (params: P<"sessions.sides">) => ({ sides: hub.listSides(params.sessionId) }),
       "sessions.sideCancel": (params: P<"sessions.sideCancel">) => {

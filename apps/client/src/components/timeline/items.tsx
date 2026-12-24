@@ -12,11 +12,17 @@ import type { UserContext } from "@linkshell/wire";
 import * as Clipboard from "expo-clipboard";
 import { memo, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
+import Animated, { useReducedMotion } from "react-native-reanimated";
 import { Text } from "@/components/fixed-text";
+import { OwnedFloatingMenu, type FloatingMenuHandle } from "@/components/app-menu";
+import { QuoteCard } from "@/components/quote-card";
+import { parseQuotedUserMessage } from "@/lib/composer-quotes";
 import { duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { pickLocaleText, type Locale } from "@/lib/locale-text";
+import { AnimatedChevron, fadeEntering, fadeExiting } from "@/lib/motion";
+import { showToast } from "@/lib/toast";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 import { Icon } from "../icon";
@@ -24,7 +30,7 @@ import { Markdown } from "../markdown";
 import { Attachments, LinkChip } from "./attachments";
 import { GLYPH } from "./tool-call";
 import { AgentInbox } from "./agent-inbox";
-import { useTimelineFork, useTimelineQuestions, useTimelineSession, useTimelineSide, useTimelineWaiting } from "./context";
+import { useTimelineComposerActions, useTimelineFork, useTimelineQuestions, useTimelineSession, useTimelineSide, useTimelineWaiting } from "./context";
 import { useClient } from "@/lib/client";
 import { automationMessage, cleanAgentHeartbeatText, questionReplies, userEventLabel, userMessageView } from "@/lib/user-message";
 
@@ -57,28 +63,60 @@ export const UserMessage = memo(function UserMessage({
   item: Of<"user">;
   onFailedPress?: (item: Of<"user">) => void;
 }) {
-  const { pick, locale } = useLocale();
+  const { pick, locale, t } = useLocale();
+  const reduced = useReducedMotion();
+  const composerActions = useTimelineComposerActions();
+  const fork = useTimelineFork();
   // The way this message asked the agent to work its turn (Boost, Swarm, Teamwork…).
   const sessionId = useTimelineSession();
   const reportedMode = useClient((state) => (sessionId ? state.views[sessionId]?.turnModes?.[item.id] : undefined));
   const turnMode = turnModeOf(reportedMode ? { turnModes: { [item.id]: reportedMode } } : undefined, item);
-  // Key expansion by `item.id` so LegendList view recycling never leaks state across rows.
+  // Key local toggle state by `item.id` so LegendList view recycling never leaks state across rows.
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [actionsOpenId, setActionsOpenId] = useState<string | null>(null);
+  const menuRef = useRef<FloatingMenuHandle>(null);
   const expanded = expandedId === item.id;
+  const actionsOpen = actionsOpenId === item.id;
   const toggleExpanded = () => setExpandedId((current) => (current === item.id ? null : item.id));
+  const toggleActions = () => setActionsOpenId((current) => (current === item.id ? null : item.id));
   const automation = automationMessage(item.blocks);
   // The words, not the envelope around them; what came with them shows as chips above the bubble.
   const view = userMessageView(item.blocks);
   const raw = view.text;
   const replies = questionReplies(raw);
   const text = replies ? replies.map((reply) => reply.answer || pick({ zh: "已跳过", en: "Skipped", ja: "スキップ" })).join("\n\n") : raw;
+  const parsedQuotes = useMemo(() => (replies ? { quotes: [] as string[], body: text } : parseQuotedUserMessage(text)), [replies, text]);
+  const bodyText = parsedQuotes.body;
   const isImageLink = (block: (typeof item.blocks)[number]) =>
     block.type === "resource_link" && block.kind !== "skill" && isImageResource(block.uri, block.mimeType);
   const images = item.blocks.filter((block) => block.type === "image" || block.type === "audio" || block.type === "resource" || isImageLink(block));
   const links = item.blocks.filter((block) => block.type === "resource_link" && !isImageLink(block));
   // A slash command or skill the user ran: `/review src`, `/pdf`.
-  const command = /^\/[\w:.-]+/.exec(text);
-  const long = text.length > 900 || text.split("\n").length > LONG_MESSAGE_LINES;
+  const command = /^\/[\w:.-]+/.exec(bodyText);
+  const long = bodyText.length > 900 || bodyText.split("\n").length > LONG_MESSAGE_LINES;
+  const actionText = (bodyText || text).trim();
+  const canShowActions = !item.failed && !item.pending && actionText.length > 0;
+
+  const handleCopy = () => {
+    if (!actionText) return;
+    void Clipboard.setStringAsync(actionText);
+    haptics.success();
+    showToast({ id: "user-copy", message: t("common.copied"), tone: "ok", durationMs: 1800 });
+    setActionsOpenId(null);
+  };
+  const handleQuote = () => {
+    if (!actionText || !composerActions) return;
+    haptics.selection();
+    composerActions.quote(actionText);
+    setActionsOpenId(null);
+  };
+  const handleReuse = () => {
+    if (!actionText || !composerActions) return;
+    haptics.selection();
+    composerActions.reuse(actionText);
+    setActionsOpenId(null);
+  };
+
   if (item.agentMessages?.length) return <View style={{ gap: 10 }}>{item.agentMessages.map((message, index) => <AgentInbox key={`${message.sender}:${index}`} message={message} />)}</View>;
   if (view.event) return <Text style={[type.caption, { color: colors.tertiaryLabel, textAlign: "center", paddingVertical: 4 }]}>{userEventLabel(view.event)}</Text>;
   if (view.shell || view.output !== undefined) {
@@ -87,20 +125,114 @@ export const UserMessage = memo(function UserMessage({
     return (
       <View style={{ alignItems: "flex-end", gap: 6 }}>
         {view.shell?.command ? (
-          <View style={{ maxWidth: "86%", backgroundColor: colors.userBubble, borderRadius: radius.card, borderCurve: "continuous", paddingHorizontal: 12, paddingVertical: 7 }}>
-            <Text selectable style={{ fontFamily: mono, fontSize: 13, lineHeight: 18, color: colors.label }}>
+          <View style={{ maxWidth: "86%", backgroundColor: colors.userBubble, borderRadius: radius.card, borderBottomRightRadius: radius.chip, borderCurve: "continuous", borderWidth: StyleSheet.hairlineWidth, borderColor: colors.separator, paddingHorizontal: 12, paddingVertical: 7 }}>
+            <Text selectable style={{ fontFamily: mono, fontSize: 13, lineHeight: 18, color: colors.label, textAlign: "left" }}>
               <Text style={{ color: colors.secondaryLabel }}>! </Text>{view.shell.command}
             </Text>
           </View>
         ) : null}
         {output ? (
-          <View style={{ maxWidth: "86%", backgroundColor: colors.inset, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 12, paddingVertical: 8 }}>
-            <Text selectable numberOfLines={expanded ? undefined : LONG_MESSAGE_LINES} onPress={toggleExpanded} style={{ fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.secondaryLabel }}>{output}</Text>
+          <View style={{ maxWidth: "86%", backgroundColor: colors.inset, borderRadius: radius.control, borderCurve: "continuous", borderWidth: StyleSheet.hairlineWidth, borderColor: colors.separator, paddingHorizontal: 12, paddingVertical: 8 }}>
+            <Text selectable numberOfLines={expanded ? undefined : LONG_MESSAGE_LINES} onPress={toggleExpanded} style={{ fontFamily: mono, fontSize: 12, lineHeight: 17, color: colors.secondaryLabel, textAlign: "left" }}>{output}</Text>
           </View>
         ) : null}
       </View>
     );
   }
+
+  const menuActions = [
+    ...(actionText ? [{ id: "copy", title: t("common.copy"), image: "doc.on.doc" }] : []),
+    ...(actionText && composerActions ? [{ id: "quote", title: pick({ zh: "引用", en: "Quote", ja: "引用" }), image: "quote.opening" }] : []),
+    ...(actionText && composerActions ? [{ id: "reuse", title: pick({ zh: "重新填入编辑", en: "Edit in composer", ja: "入力欄に再入力" }), image: "square.and.pencil" }] : []),
+    ...(fork && !item.pending && !item.failed ? [{ id: "fork", title: pick({ zh: "从这里分叉", en: "Fork from here", ja: "ここからフォーク" }), image: "arrow.triangle.branch" }] : []),
+    ...(long ? [{ id: "expand", title: expanded ? pick({ zh: "收起", en: "Show less", ja: "閉じる" }) : pick({ zh: "展开全部", en: "Show all", ja: "すべて表示" }), image: expanded ? "chevron.up" : "chevron.down" }] : []),
+  ];
+
+  const bubbleContent = (
+    <Pressable
+      disabled={!item.failed && !long && !canShowActions}
+      onPress={() => {
+        if (item.failed) {
+          onFailedPress?.(item);
+        } else if (long) {
+          haptics.selection();
+          toggleExpanded();
+        } else if (canShowActions) {
+          haptics.selection();
+          toggleActions();
+        }
+      }}
+      onLongPress={
+        menuActions.length > 0
+          ? () => {
+              haptics.medium();
+              menuRef.current?.open();
+            }
+          : undefined
+      }
+      style={{ flexDirection: "row", alignItems: "center", gap: 8, maxWidth: "86%" }}
+    >
+      {item.failed ? <Icon sf="exclamationmark.circle.fill" md="error" size={20} color={colors.danger} /> : null}
+      <View
+        style={{
+          flexShrink: 1,
+          minWidth: 0,
+          backgroundColor: colors.userBubble,
+          borderRadius: radius.card,
+          borderBottomRightRadius: radius.chip,
+          borderCurve: "continuous",
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: colors.separator,
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          opacity: item.pending && !item.accepted ? 0.65 : 1,
+          gap: 7,
+        }}
+      >
+        {automation ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+            <Icon sf="clock.arrow.circlepath" md="schedule" size={12} color={colors.secondaryLabel} />
+            <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600", flexShrink: 1 }]}>
+              {automation.title || (automation.automationId
+                ? `${pick({ zh: "定时任务", en: "Scheduled task", ja: "定期タスク" })} · ${automation.automationId}`
+                : pick({ zh: "定时任务", en: "Scheduled task", ja: "定期タスク" }))}
+            </Text>
+          </View>
+        ) : null}
+        {links.map((link, index) => (link.type === "resource_link" ? <LinkChip key={index} block={link} onBubble /> : null))}
+        {replies?.map((reply, index) => (
+          <Text key={index} numberOfLines={2} style={[type.footnote, { color: colors.secondaryLabel, textAlign: "left" }]}>
+            {reply.question}
+          </Text>
+        ))}
+        {parsedQuotes.quotes.length > 0 ? (
+          <View style={{ gap: 5 }}>
+            {parsedQuotes.quotes.map((quoteText, index) => (
+              <QuoteCard key={index} text={quoteText} variant="bubble" animated={false} />
+            ))}
+          </View>
+        ) : null}
+        {bodyText ? (
+          <Text
+            selectable={!long || expanded}
+            numberOfLines={long && !expanded ? LONG_MESSAGE_LINES : undefined}
+            style={[type.chat, { color: colors.label, textAlign: "left" }]}
+          >
+            {command ? (
+              <Text style={{ fontWeight: "700" }}>{command[0]}</Text>
+            ) : null}
+            {command ? bodyText.slice(command[0].length) : bodyText}
+          </Text>
+        ) : null}
+        {long ? (
+          <Text style={[type.footnote, { color: colors.accent, fontWeight: "600", textAlign: "left" }]}>
+            {expanded ? pick({ zh: "收起", en: "Show less", ja: "閉じる" }) : pick({ zh: "展开全部", en: "Show all", ja: "すべて表示" })}
+          </Text>
+        ) : null}
+      </View>
+    </Pressable>
+  );
+
   return (
     <View style={{ alignItems: "flex-end", gap: 4 }}>
       {turnMode ? <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>{turnModeLabel(turnMode, locale)}</Text> : null}
@@ -116,60 +248,99 @@ export const UserMessage = memo(function UserMessage({
       ) : null}
       {images.length ? <Attachments blocks={images} align="end" thumb={116} /> : null}
       {text || links.length || automation ? (
-        <Pressable
-          disabled={!item.failed && !long}
-          onPress={() => {
-            if (item.failed) onFailedPress?.(item);
-            else {
-              haptics.selection();
-              toggleExpanded();
-            }
-          }}
-          style={{ flexDirection: "row", alignItems: "center", gap: 8, maxWidth: "86%" }}
-        >
-          {item.failed ? <Icon sf="exclamationmark.circle.fill" md="error" size={20} color={colors.danger} /> : null}
-          <View
-            style={{
-              flexShrink: 1,
-              backgroundColor: colors.userBubble,
-              borderRadius: radius.card,
-              borderBottomRightRadius: radius.chip,
-              borderCurve: "continuous",
-              paddingHorizontal: 14,
-              paddingVertical: 9,
-              opacity: item.pending && !item.accepted ? 0.65 : 1,
-              gap: 6,
+        menuActions.length > 0 ? (
+          <OwnedFloatingMenu
+            handle={menuRef}
+            actions={menuActions}
+            onPressAction={({ nativeEvent }) => {
+              if (nativeEvent.event === "copy") handleCopy();
+              else if (nativeEvent.event === "quote") handleQuote();
+              else if (nativeEvent.event === "reuse") handleReuse();
+              else if (nativeEvent.event === "fork") fork?.(item.id);
+              else if (nativeEvent.event === "expand") toggleExpanded();
             }}
           >
-            {automation ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                <Icon sf="clock.arrow.circlepath" md="schedule" size={12} color={colors.secondaryLabel} />
-                <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600", flexShrink: 1 }]}>
-                  {automation.title || (automation.automationId
-                    ? `${pick({ zh: "定时任务", en: "Scheduled task", ja: "定期タスク" })} · ${automation.automationId}`
-                    : pick({ zh: "定时任务", en: "Scheduled task", ja: "定期タスク" }))}
+            {bubbleContent}
+          </OwnedFloatingMenu>
+        ) : (
+          bubbleContent
+        )
+      ) : null}
+      {actionsOpen && canShowActions ? (
+        <Animated.View
+          entering={fadeEntering(reduced)}
+          exiting={fadeExiting(reduced)}
+          style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6, paddingTop: 2 }}
+        >
+          <Pressable
+            onPress={handleCopy}
+            accessibilityRole="button"
+            accessibilityLabel={t("common.copy")}
+            hitSlop={6}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              height: 28,
+              paddingHorizontal: 9,
+              borderRadius: radius.chip,
+              borderCurve: "continuous",
+              backgroundColor: colors.fill,
+              opacity: pressed ? 0.6 : 1,
+            })}
+          >
+            <Icon sf="doc.on.doc" md="content_copy" size={12} color={colors.secondaryLabel} />
+            <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>{t("common.copy")}</Text>
+          </Pressable>
+          {composerActions ? (
+            <>
+              <Pressable
+                onPress={handleQuote}
+                accessibilityRole="button"
+                accessibilityLabel={pick({ zh: "引用消息", en: "Quote message", ja: "メッセージを引用" })}
+                hitSlop={6}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  height: 28,
+                  paddingHorizontal: 9,
+                  borderRadius: radius.chip,
+                  borderCurve: "continuous",
+                  backgroundColor: colors.fill,
+                  opacity: pressed ? 0.6 : 1,
+                })}
+              >
+                <Icon sf="quote.opening" md="format_quote" size={12} color={colors.secondaryLabel} />
+                <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>
+                  {pick({ zh: "引用", en: "Quote", ja: "引用" })}
                 </Text>
-              </View>
-            ) : null}
-            {links.map((link, index) => (link.type === "resource_link" ? <LinkChip key={index} block={link} onBubble /> : null))}
-            {replies?.map((reply, index) => (
-              <Text key={index} numberOfLines={2} style={[type.footnote, { color: colors.secondaryLabel }]}>
-                {reply.question}
-              </Text>
-            ))}
-            {text ? (
-              <Text selectable={!long || expanded} numberOfLines={long && !expanded ? LONG_MESSAGE_LINES : undefined} style={[type.chat, { color: colors.label }]}>
-                {command ? (
-                  <Text style={{ fontWeight: "700" }}>{command[0]}</Text>
-                ) : null}
-                {command ? text.slice(command[0].length) : text}
-              </Text>
-            ) : null}
-            {long ? (
-              <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{expanded ? pick({ zh: "收起", en: "Show less", ja: "閉じる" }) : pick({ zh: "展开全部", en: "Show all", ja: "すべて表示" })}</Text>
-            ) : null}
-          </View>
-        </Pressable>
+              </Pressable>
+              <Pressable
+                onPress={handleReuse}
+                accessibilityRole="button"
+                accessibilityLabel={pick({ zh: "重新填入编辑", en: "Edit in composer", ja: "入力欄に再入力" })}
+                hitSlop={6}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  height: 28,
+                  paddingHorizontal: 9,
+                  borderRadius: radius.chip,
+                  borderCurve: "continuous",
+                  backgroundColor: colors.fill,
+                  opacity: pressed ? 0.6 : 1,
+                })}
+              >
+                <Icon sf="square.and.pencil" md="edit" size={12} color={colors.secondaryLabel} />
+                <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>
+                  {pick({ zh: "编辑", en: "Edit", ja: "編集" })}
+                </Text>
+              </Pressable>
+            </>
+          ) : null}
+        </Animated.View>
       ) : null}
       {item.failed ? (
         <Text style={[type.caption, { color: colors.danger }]}>{pick({ zh: "发送失败 · 轻点重试", en: "Failed to send · Tap to retry", ja: "送信に失敗 · タップで再試行" })}</Text>
@@ -182,10 +353,21 @@ export const UserMessage = memo(function UserMessage({
 
 export const AgentMessage = memo(function AgentMessage({ item, last = false }: { item: Of<"agent">; last?: boolean }) {
   const side = useTimelineSide();
+  const composerActions = useTimelineComposerActions();
   const { pick } = useLocale();
   const sideLabel = pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" });
-  // Select a passage, then ask about it beside the conversation.
-  const menu = useMemo(() => side ? [{ text: sideLabel, icon: "bubble.left.and.text.bubble.right", onPress: ({ text }: { text: string }) => side(text) }] : undefined, [side, sideLabel]);
+  const quoteLabel = pick({ zh: "引用到输入框", en: "Quote in reply", ja: "入力欄に引用" });
+  // Select a passage to quote into the composer or ask about it beside the conversation.
+  const menu = useMemo(() => {
+    const items: Array<{ text: string; icon: string; onPress: (payload: { text: string }) => void }> = [];
+    if (composerActions) {
+      items.push({ text: quoteLabel, icon: "quote.opening", onPress: ({ text }) => composerActions.quote(text) });
+    }
+    if (side) {
+      items.push({ text: sideLabel, icon: "bubble.left.and.text.bubble.right", onPress: ({ text }) => side(text) });
+    }
+    return items.length > 0 ? items : undefined;
+  }, [composerActions, quoteLabel, side, sideLabel]);
   const { text: displayText } = cleanAgentHeartbeatText(item.text);
   const hasText = displayText.trim().length > 0;
   if (!hasText && !item.attachments?.length) return null;
@@ -289,9 +471,10 @@ function AsyncQuestions({ itemId, questions }: { itemId: string; questions: NonN
   );
 }
 
-/** Under the reply that ends a turn: copy it, or fork the session from here. */
+/** Under the reply that ends a turn: copy, quote into composer, or fork from here. */
 const ReplyActions = memo(function ReplyActions({ itemId, text }: { itemId: string; text: string }) {
   const fork = useTimelineFork();
+  const composerActions = useTimelineComposerActions();
   const { pick } = useLocale();
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -318,6 +501,20 @@ const ReplyActions = memo(function ReplyActions({ itemId, text }: { itemId: stri
       >
         <Icon sf={copied ? "checkmark" : "doc.on.doc"} md={copied ? "check" : "content_copy"} size={15} color={copied ? colors.ok : colors.secondaryLabel} />
       </Pressable>
+      {composerActions ? (
+        <Pressable
+          onPress={() => {
+            haptics.selection();
+            composerActions.quote(text.trim());
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={pick({ zh: "引用这条回复", en: "Quote reply", ja: "返信を引用" })}
+          hitSlop={4}
+          style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+        >
+          <Icon sf="quote.opening" md="format_quote" size={15} color={colors.secondaryLabel} />
+        </Pressable>
+      ) : null}
       {fork ? (
         <Pressable
           onPress={() => {
@@ -369,9 +566,7 @@ export const Thought = memo(function Thought({ item }: { item: Of<"thought"> }) 
         </View>
         <Text style={[type.subhead, { flexShrink: 1, color: colors.secondaryLabel }]}>{label}</Text>
         {item.streaming ? null : (
-          <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}>
-            <Icon sf="chevron.right" md="chevron_right" size={10} color={colors.tertiaryLabel} weight="semibold" />
-          </View>
+          <AnimatedChevron open={open} direction="right" size={10} color={colors.tertiaryLabel} />
         )}
       </Pressable>
       {open ? (

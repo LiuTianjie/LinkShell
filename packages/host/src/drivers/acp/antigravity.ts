@@ -13,11 +13,13 @@ import {
   type BackgroundTask,
   type ContentBlock,
   type GoalChange,
+  type MethodResult,
   type Question,
   type QuestionAnswer,
   type SessionConfigOption,
   type SessionGoal,
   type SessionUpdate,
+  type SubagentInfo,
   type ToolCallContent,
   type ToolDetail,
   type ToolKind,
@@ -32,6 +34,7 @@ import type { AcpQuestionMapper } from "./questions.js";
 import { nestUnder } from "../nesting.js";
 import { AgySideRunner, resolveAgyBinary } from "./agy-side.js";
 import { conversationApp, isDirectory, ListedSessions, readArchivedConversations, summaryTime } from "./antigravity/storage.js";
+import { readAntigravitySwarm } from "./antigravity/swarm.js";
 import { AcpDriver, type AcpAgentSpec } from "./driver.js";
 import {
   isPrivateBoundaryError,
@@ -1520,6 +1523,30 @@ function lostCalls(open: { stepIndex: number; calls: TranscriptToolCall[]; consu
     updates.push({ sessionUpdate: "tool_call_update", toolCallId: call.id || `agy:tc:${open.stepIndex}:${idx}`, status: "failed" });
   }
   return updates.length > 0 ? { itemId: `agy:tc-lost:${open.stepIndex}:${open.consumed}`, updates } : undefined;
+}
+
+/** Human-readable title of the latest unreturned tool call on a running watcher/child transcript. */
+function activeToolTitle(open: TranscriptParseState["openCalls"]): string | undefined {
+  if (!open) return undefined;
+  for (let idx = open.calls.length - 1; idx >= open.consumed; idx--) {
+    const call = open.calls[idx];
+    if (!call?.name || call.name === "swarm_wait") continue;
+    const args = parseToolArgs(call.args);
+    if (call.name === "update_focus") {
+      const focus = str(args.focus);
+      if (focus) return focus.slice(0, 120);
+    }
+    const summary = str(args.toolSummary) ?? str(args.toolAction);
+    if (summary) return summary.slice(0, 120);
+    if (call.name === "run_command") {
+      const cmd = str(args.CommandLine);
+      if (cmd) return cmd.split("\n")[0]!.slice(0, 120);
+    }
+    const pathArg = str(args.Path) ?? str(args.AbsolutePath) ?? str(args.TargetFile);
+    if (pathArg) return `${call.name} ${basename(pathArg)}`.slice(0, 120);
+    return call.name;
+  }
+  return undefined;
 }
 
 /**
@@ -4527,6 +4554,46 @@ export class AntigravityDriver extends AcpDriver {
       return nextGoal;
     }
     return watcher?.goal ?? null;
+  }
+
+  readSwarm(
+    nativeId: string,
+    opts: {
+      afterSeq?: number;
+      postSeq?: number;
+      screenshotPath?: string;
+      subagents?: readonly SubagentInfo[];
+      activeToolByNativeId?: ReadonlyMap<string, string>;
+    },
+  ): MethodResult<"sessions.swarm"> {
+    const activeToolByNativeId = new Map<string, string>(opts.activeToolByNativeId);
+    const watcher = this.desktopWatchers.get(nativeId);
+    if (watcher) {
+      if (watcher.running) {
+        const title = activeToolTitle(watcher.tail.state.openCalls);
+        if (title) activeToolByNativeId.set(nativeId, title);
+      }
+      for (const follow of watcher.children.values()) {
+        if (!follow.running) continue;
+        const title = activeToolTitle(follow.tail?.state.openCalls);
+        if (title) activeToolByNativeId.set(follow.id, title);
+      }
+    }
+
+    const readOpts = { ...opts, activeToolByNativeId };
+    const desktopDataDir = this.desktop()?.dataDir;
+    if (desktopDataDir) {
+      const result = readAntigravitySwarm(desktopDataDir, nativeId, readOpts);
+      if (result.swarm) return result;
+    }
+
+    const env = this.options.env ?? process.env;
+    const home = env.HOME || env.USERPROFILE || homedir();
+    const agyDataDir = join(home, ".gemini", "antigravity-cli");
+    if (agyDataDir !== desktopDataDir) {
+      return readAntigravitySwarm(agyDataDir, nativeId, readOpts);
+    }
+    return { swarm: null };
   }
 
   private echoDesktopMessage(nativeId: string, clientMessageId: string, blocks: ContentBlock[]): void {

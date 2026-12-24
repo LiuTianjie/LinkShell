@@ -118,6 +118,20 @@ describe("Live Activity simulator scenarios", () => {
       .toMatchObject({ agent: "terminal", agents: ["terminal", "codex"], phase: "running", waitingCount: 0, runningCount: 2 });
   });
 
+  it("words the capsule in the app's language", () => {
+    const english = session({ title: "Fix the build", activity: { kind: "thinking" } });
+    const cjk = /[\u3040-\u30ff\u4e00-\u9fff]/;
+    const zh = buildLiveActivityPayload("Mac", [english], [], true, undefined, undefined, "computer-1", "zh");
+    const en = buildLiveActivityPayload("Mac", [english], [], true, undefined, undefined, "computer-1", "en");
+    expect(JSON.stringify(zh)).toMatch(cjk);
+    expect(JSON.stringify(en)).not.toMatch(cjk);
+    // Waiting for an approval: the words the payload says itself, not the agent's.
+    const asking = session({ title: "Fix the build", state: "waiting", pendingPermissions: 1 });
+    expect(buildLiveActivityPayload("Mac", [asking], [], true, undefined, undefined, "computer-1", "ja").subtitle).not.toBe(
+      buildLiveActivityPayload("Mac", [asking], [], true, undefined, undefined, "computer-1", "zh").subtitle,
+    );
+  });
+
   it("does not leave actionable choices on stale content", () => {
     const payload = buildLiveActivityPayload("Mac", [waiting], [], false, undefined, undefined, "computer-1");
     expect(payload).toMatchObject({ phase: "stale", actions: [], hasMoreActions: false });

@@ -20,6 +20,27 @@
 export type DesktopAppearance = "light" | "dark" | "system";
 export type DesktopHostMode = "app" | "service";
 export type DesktopKeepAwakeMode = "smart" | "always" | "off";
+export type DesktopTaskbarProgressState = "none" | "running" | "waiting";
+
+export interface DesktopWindowMeta {
+  title?: string;
+  representedPath?: string | null;
+  documentEdited?: boolean;
+}
+
+export interface DesktopMenuBarAttentionItem {
+  id: string;
+  label: string;
+  kind: "waiting" | "running";
+  computerKey: string;
+  sessionId: string;
+}
+
+export interface DesktopMenuBarAttentionSummary {
+  waitingCount: number;
+  runningCount: number;
+  items: DesktopMenuBarAttentionItem[];
+}
 
 // ── Page → main, nothing comes back (`linkshell:message`) ────────────────────────────────
 
@@ -49,6 +70,9 @@ export type DesktopMessage =
   | { action: "focusWindow" }
   | { action: "notify"; id: string; computerKey: string; sessionId: string; title: string; body: string }
   | { action: "badge"; count: number }
+  | ({ action: "setWindowMeta" } & DesktopWindowMeta)
+  | { action: "setTaskbarProgress"; state: DesktopTaskbarProgressState; value?: number }
+  | ({ action: "setMenuBarAttention" } & DesktopMenuBarAttentionSummary)
   | DesktopScreenMessage
   | { action: "screenKeys"; captured: boolean }
   | { action: "screenFullScreen"; enabled: boolean; immersive?: true }

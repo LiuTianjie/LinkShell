@@ -23,6 +23,7 @@ import {
   EmptyState,
   IconButton,
   Input,
+  Skeleton,
   StatusDot,
   useDialogs,
 } from "../../primitives";
@@ -491,6 +492,11 @@ export function ArchiveView() {
                 >
                   {t("desktop.nav.scopeAll")}
                 </button>
+                <span
+                  className="sidebar-scope-switch__indicator"
+                  aria-hidden="true"
+                  role="presentation"
+                />
               </div>
             </div>
           ) : null}
@@ -512,11 +518,19 @@ export function ArchiveView() {
 
         {!isAllScope ? (
           isSingleInitialLoading ? (
-            <div className="ls-entity-list" role="status" aria-live="polite">
-              <div className="ls-computer-section__sync-row">
-                <DesktopIcon name="spinner" size="sm" />
-                <span>{loadingText}</span>
-              </div>
+            <div
+              className="ls-entity-list ls-skeleton-list"
+              role="status"
+              aria-live="polite"
+              aria-label={loadingText}
+            >
+              {Array.from({ length: 4 }, (_, index) => (
+                <div key={index} className="ls-entity-row ls-entity-row--skeleton">
+                  <Skeleton width={16} height={16} radius="sm" />
+                  <Skeleton width={index % 2 === 0 ? "42%" : "56%"} height={13} radius="xs" />
+                  <Skeleton width="24%" height={11} radius="xs" />
+                </div>
+              ))}
             </div>
           ) : singleArchivedSessions.length > 0 ? (
             renderSessionList(
@@ -583,11 +597,18 @@ export function ArchiveView() {
                       bucket.nextBeforeId,
                     )
                   ) : (
-                    <div className="ls-entity-list">
-                      <div className="ls-computer-section__sync-row">
-                        <DesktopIcon name="spinner" size="sm" />
-                        <span>{loadingText}</span>
-                      </div>
+                    <div
+                      className="ls-entity-list ls-skeleton-list"
+                      role="status"
+                      aria-label={loadingText}
+                    >
+                      {Array.from({ length: 2 }, (_, index) => (
+                        <div key={index} className="ls-entity-row ls-entity-row--skeleton">
+                          <Skeleton width={16} height={16} radius="sm" />
+                          <Skeleton width={index === 0 ? "46%" : "36%"} height={13} radius="xs" />
+                          <Skeleton width="22%" height={11} radius="xs" />
+                        </div>
+                      ))}
                     </div>
                   )}
                 </section>

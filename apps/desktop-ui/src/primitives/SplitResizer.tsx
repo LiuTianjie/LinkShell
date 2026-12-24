@@ -83,6 +83,17 @@ export function SplitResizer({
     return handle.parentElement;
   };
 
+  const resolvePaneElement = (handle: HTMLElement): HTMLElement | null => {
+    if (!paneSelector) return null;
+    const scope = targetSelector
+      ? handle.closest<HTMLElement>(targetSelector)
+      : handle.parentElement;
+    return scope?.matches(paneSelector)
+      ? scope
+      : (scope?.querySelector<HTMLElement>(paneSelector) ??
+        document.querySelector<HTMLElement>(paneSelector));
+  };
+
   const measureCurrent = (handle: HTMLElement): number => {
     const targetEl = resolveTargetElement(handle);
     if (cssVariable && targetEl) {
@@ -92,19 +103,11 @@ export function SplitResizer({
         return parsed;
       }
     }
-    if (paneSelector) {
-      const scope = targetSelector
-        ? handle.closest<HTMLElement>(targetSelector)
-        : handle.parentElement;
-      const pane = scope?.matches(paneSelector)
-        ? scope
-        : (scope?.querySelector<HTMLElement>(paneSelector) ??
-          document.querySelector<HTMLElement>(paneSelector));
-      if (pane) {
-        const rect = pane.getBoundingClientRect();
-        const measured = orientation === "vertical" ? rect.width : rect.height;
-        if (measured > 0) return measured;
-      }
+    const pane = resolvePaneElement(handle);
+    if (pane) {
+      const rect = pane.getBoundingClientRect();
+      const measured = orientation === "vertical" ? rect.width : rect.height;
+      if (measured > 0) return measured;
     }
     return size;
   };
@@ -172,6 +175,7 @@ export function SplitResizer({
           orientation === "vertical" ? event.clientX : event.clientY;
         const startSize = clamp(measureCurrent(handle));
         const targetEl = resolveTargetElement(handle);
+        const paneEl = resolvePaneElement(handle);
 
         if (typeof handle.setPointerCapture === "function") {
           try {
@@ -220,6 +224,13 @@ export function SplitResizer({
           const previewSize = isCollapsed ? liveMin : liveClamp(requested);
           latest = previewSize;
           handle.dataset.collapseArmed = isCollapsed ? "true" : "false";
+          if (paneEl) {
+            if (isCollapsed) {
+              paneEl.dataset.collapseArmed = "true";
+            } else {
+              delete paneEl.dataset.collapseArmed;
+            }
+          }
 
           // Update CSS custom property synchronously at 0ms input latency.
           applyFrame(previewSize);
@@ -303,6 +314,9 @@ export function SplitResizer({
 
           delete handle.dataset.dragging;
           delete handle.dataset.collapseArmed;
+          if (paneEl) {
+            delete paneEl.dataset.collapseArmed;
+          }
           delete document.documentElement.dataset.resizing;
           if (targetEl) {
             delete targetEl.dataset.resizing;

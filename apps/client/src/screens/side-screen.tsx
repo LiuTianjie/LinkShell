@@ -1,18 +1,21 @@
 import type { SideChat, SideMessage } from "@linkshell/wire";
 import { useLocalSearchParams } from "expo-router";
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Alert, Platform, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { ActivityIndicator, Alert, Platform, Pressable, ScrollView, StyleSheet, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { KeyboardAvoidingView, useKeyboardState } from "react-native-keyboard-controller";
-import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
+import Animated, { useReducedMotion } from "react-native-reanimated";
 import { usePageInsets } from "@/components/adaptive-page";
+import { AppMenu } from "@/components/app-menu";
 import { RoundButton } from "@/components/composer";
 import { Text, TextInput } from "@/components/fixed-text";
 import { Glass } from "@/components/glass";
 import { Icon } from "@/components/icon";
 import { Markdown } from "@/components/markdown";
+import { QuoteCard } from "@/components/quote-card";
 import { SheetHeader } from "@/components/sheet-header";
 import { StatusDot } from "@/components/status";
 import { LinkBase } from "@/lib/links";
+import { AnimatedChevron, fadeEntering, fadeExiting } from "@/lib/motion";
 import { splitQuote, takeSideQuote, useSideQuotes, withQuote } from "@/lib/side-quote";
 import { useActions, useClient, useSessionSubscription } from "@/lib/client";
 import { haptics } from "@/lib/haptics";
@@ -67,6 +70,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
   const online = useClient((state) => state.status === "online");
   const actions = useActions();
   const { locale, pick } = useLocale();
+  const reduced = useReducedMotion();
   const insets = usePageInsets();
   const keyboardHeight = useKeyboardState((state) => state.height);
   // Nothing picked shows the latest one: coming back after closing the sheet
@@ -164,34 +168,79 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
     <>
       {embedded ? null : <SheetHeader title={pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" })} actions={[{ key: "close", label: pick({ zh: "结束这个旁支", en: "End side chat", ja: "サイド会話を終了" }), icon: { sf: "xmark.bin", md: "delete" }, onPress: close, disabled: !current }]} />}
       <KeyboardAvoidingView behavior="padding" automaticOffset style={{ flex: 1 }}>
-        {/* Shown with even one open, so a new question never hides the one there is; above the scroll, so switching needs no scrolling back. */}
+        {/* Avoid double-layered tabs when embedded inside SessionTools: use a single compact dropdown picker instead of a second horizontal tab strip. */}
         {sides.length > 0 ? (
-          // iOS's sheet bar leaves room under it; Android's header sits right on the content.
-          <View style={{ flexDirection: "row", alignItems: "center", paddingTop: Platform.OS === "android" ? 14 : 4, paddingBottom: 10 }}>
-            {/* Pinned ahead of the conversations, so it never scrolls out of reach. */}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 16 }}>
-              <SideChip label={pick({ zh: "＋ 新的", en: "+ New", ja: "＋ 新規" })} accessibilityLabel={pick({ zh: "新的旁支", en: "New side chat", ja: "新しいサイド会話" })} picked={!current} onPress={() => setSideId(NEW)} />
-              {/* Where the scrolling chips start: a cut chip reads as scrolled, not broken. */}
-              <View style={{ width: 1, height: 18, backgroundColor: colors.separator }} />
-            </View>
-            <ScrollView ref={chips} horizontal showsHorizontalScrollIndicator={false} onContentSizeChange={chipsGrew} style={{ flex: 1 }} contentContainerStyle={{ gap: 8, paddingLeft: 8, paddingRight: 16 }}>
-              {sides.map((entry, index) => (
-                <SideChip
-                  key={entry.sideId}
-                  label={chipLabel(entry.messages[0]?.text) || pick({ zh: `旁支 ${index + 1}`, en: `Side ${index + 1}`, ja: `サイド ${index + 1}` })}
-                  picked={entry.sideId === current?.sideId}
-                  running={entry.running}
-                  onPress={() => setSideId(entry.sideId)}
-                />
-              ))}
-            </ScrollView>
-            {/* A panel has no sheet bar to hold this. Always there, so the chips don't shift when it can't be used. */}
-            {embedded ? (
-              <Pressable onPress={close} disabled={!current} accessibilityRole="button" accessibilityLabel={pick({ zh: "结束这个旁支", en: "End side chat", ja: "サイド会話を終了" })} accessibilityState={{ disabled: !current }} hitSlop={4} style={({ pressed }) => ({ width: 44, height: 44, marginRight: 8, marginVertical: -7, alignItems: "center", justifyContent: "center", opacity: !current ? 0.3 : pressed ? 0.6 : 1 })}>
-                <Icon sf="xmark.bin" md="delete" size={17} color={colors.secondaryLabel} />
+          embedded ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
+              <AppMenu
+                title={pick({ zh: "切换旁支对话", en: "Switch side chat", ja: "サイド会話を切り替え" })}
+                shouldOpenOnLongPress={false}
+                onOpenMenu={() => haptics.selection()}
+                actions={[
+                  {
+                    id: NEW,
+                    title: pick({ zh: "新的旁支对话", en: "New side chat", ja: "新しいサイド会話" }),
+                    image: "plus",
+                    state: !current ? "on" : "off",
+                  },
+                  ...sides.map((entry, index) => ({
+                    id: entry.sideId,
+                    title: chipLabel(entry.messages[0]?.text) || pick({ zh: `旁支 ${index + 1}`, en: `Side ${index + 1}`, ja: `サイド ${index + 1}` }),
+                    state: entry.sideId === current?.sideId ? ("on" as const) : ("off" as const),
+                  })),
+                ]}
+                onPressAction={({ nativeEvent }) => setSideId(nativeEvent.event)}
+              >
+                <View
+                  accessibilityRole="button"
+                  accessibilityLabel={pick({ zh: "切换旁支对话", en: "Switch side chat", ja: "サイド会話を切り替え" })}
+                  style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, minHeight: 34, paddingHorizontal: 10, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.fill }}
+                >
+                  {current?.running ? <StatusDot /> : null}
+                  <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600" }]}>
+                    {current
+                      ? chipLabel(current.messages[0]?.text) || pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" })
+                      : pick({ zh: "新的旁支对话", en: "New side chat", ja: "新しいサイド会話" })}
+                  </Text>
+                  <Text style={[type.caption2, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
+                    ({sides.length})
+                  </Text>
+                  <Icon sf="chevron.up.chevron.down" md="unfold_more" size={11} color={colors.tertiaryLabel} />
+                </View>
+              </AppMenu>
+              <Pressable
+                onPress={() => { haptics.selection(); setSideId(NEW); }}
+                accessibilityRole="button"
+                accessibilityLabel={pick({ zh: "新的旁支", en: "New side chat", ja: "新しいサイド会話" })}
+                hitSlop={4}
+                style={({ pressed }) => ({ width: 34, height: 34, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.fill, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+              >
+                <Icon sf="plus" md="add" size={15} color={colors.label} />
               </Pressable>
-            ) : null}
-          </View>
+              <Pressable onPress={close} disabled={!current} accessibilityRole="button" accessibilityLabel={pick({ zh: "结束这个旁支", en: "End side chat", ja: "サイド会話を終了" })} accessibilityState={{ disabled: !current }} hitSlop={4} style={({ pressed }) => ({ width: 34, height: 34, alignItems: "center", justifyContent: "center", opacity: !current ? 0.3 : pressed ? 0.6 : 1 })}>
+                <Icon sf="xmark.bin" md="delete" size={16} color={colors.secondaryLabel} />
+              </Pressable>
+            </View>
+          ) : (
+            // Standalone sheet: no parent tab bar, so single-layer chips are crisp and fast.
+            <View style={{ flexDirection: "row", alignItems: "center", paddingTop: Platform.OS === "android" ? 14 : 4, paddingBottom: 10 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 16 }}>
+                <SideChip label={pick({ zh: "＋ 新的", en: "+ New", ja: "＋ 新規" })} accessibilityLabel={pick({ zh: "新的旁支", en: "New side chat", ja: "新しいサイド会話" })} picked={!current} onPress={() => setSideId(NEW)} />
+                <View style={{ width: 1, height: 18, backgroundColor: colors.separator }} />
+              </View>
+              <ScrollView ref={chips} horizontal showsHorizontalScrollIndicator={false} onContentSizeChange={chipsGrew} style={{ flex: 1 }} contentContainerStyle={{ gap: 8, paddingLeft: 8, paddingRight: 16 }}>
+                {sides.map((entry, index) => (
+                  <SideChip
+                    key={entry.sideId}
+                    label={chipLabel(entry.messages[0]?.text) || pick({ zh: `旁支 ${index + 1}`, en: `Side ${index + 1}`, ja: `サイド ${index + 1}` })}
+                    picked={entry.sideId === current?.sideId}
+                    running={entry.running}
+                    onPress={() => setSideId(entry.sideId)}
+                  />
+                ))}
+              </ScrollView>
+            </View>
+          )
         ) : null}
         <View style={{ flex: 1 }}>
           <LinkBase value={session?.cwd ?? ""}>
@@ -217,7 +266,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
             </ScrollView>
           </LinkBase>
           {!atEnd && current ? (
-            <Animated.View entering={FadeIn.duration(160)} exiting={FadeOut.duration(120)} pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, bottom: 8, alignItems: "center" }}>
+            <Animated.View entering={fadeEntering(reduced)} exiting={fadeExiting(reduced)} pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, bottom: 8, alignItems: "center" }}>
               <Pressable onPress={toEnd} accessibilityRole="button" accessibilityLabel={pick({ zh: "回到最新", en: "Jump to latest", ja: "最新へ移動" })} hitSlop={8}>
                 <Glass interactive style={{ width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center" }}>
                   <Icon sf="arrow.down" md="arrow_downward" size={16} color={colors.label} weight="semibold" />
@@ -231,11 +280,8 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
           {!online ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 8 }]}>{pick({ zh: "电脑离线，连上后才能提问。", en: "The computer is offline. You can ask once it reconnects.", ja: "コンピュータがオフラインです。接続後に質問できます。" })}</Text> : null}
           <View style={{ padding: 6, paddingLeft: 4, borderRadius: radius.panel, borderCurve: "continuous", backgroundColor: colors.sheetCard }}>
           {quote ? (
-            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 4, paddingLeft: 10, paddingTop: 4 }}>
-              <QuoteText text={quote} lines={3} fill />
-              <Pressable onPress={() => { haptics.selection(); setQuote(undefined); }} accessibilityRole="button" accessibilityLabel={pick({ zh: "不引用这段", en: "Remove quote", ja: "引用を外す" })} hitSlop={6} style={{ width: 32, height: 32, marginTop: -4, alignItems: "center", justifyContent: "center" }}>
-                <Icon sf="xmark.circle.fill" md="cancel" size={17} color={colors.tertiaryLabel} />
-              </Pressable>
+            <View style={{ paddingHorizontal: 4, paddingTop: 2, paddingBottom: 4 }}>
+              <QuoteCard text={quote} variant="composer" maxLines={3} onRemove={() => setQuote(undefined)} />
             </View>
           ) : null}
           <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 6 }}>
@@ -302,17 +348,6 @@ function chipLabel(text: string | undefined): string {
   return question || quote || "";
 }
 
-/** A passage quoted from a reply: a bar on the left, the passage in the reply's colour. */
-function QuoteText({ text, lines, fill = false }: { text: string; lines?: number; fill?: boolean }) {
-  // Fills a row (the composer's) only when told: in a bubble's column, flex would stretch it tall.
-  return (
-    <View style={{ flex: fill ? 1 : undefined, flexShrink: 1, minWidth: 0, flexDirection: "row", gap: 8 }}>
-      <View style={{ width: 3, borderRadius: 1.5, backgroundColor: colors.accent, opacity: 0.6 }} />
-      <Text selectable numberOfLines={lines} style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel }]}>{text}</Text>
-    </View>
-  );
-}
-
 function SideChip({ label, accessibilityLabel, picked, running, onPress }: { label: string; accessibilityLabel?: string; picked: boolean; running?: boolean; onPress: () => void }) {
   return (
     <Pressable
@@ -348,7 +383,7 @@ function SideActivity({ lines, live }: { lines: string[]; live: boolean }) {
       >
         {live ? <StatusDot /> : null}
         <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel }]}>{summary}</Text>
-        <Icon sf={open ? "chevron.up" : "chevron.down"} md={open ? "expand_less" : "expand_more"} size={11} color={colors.tertiaryLabel} weight="semibold" />
+        <AnimatedChevron open={open} size={11} color={colors.tertiaryLabel} />
       </Pressable>
       {open ? (
         <View style={{ gap: 3, paddingLeft: 2, borderLeftWidth: 2, borderLeftColor: colors.fill, marginLeft: 2 }}>
@@ -366,9 +401,23 @@ function SideMessageView({ message, answering }: { message: SideMessage; answeri
   if (message.role === "user") {
     const { quote, question } = splitQuote(message.text);
     return (
-      <View style={{ alignSelf: "flex-end", maxWidth: "88%", gap: 6, paddingHorizontal: 14, paddingVertical: 9, borderRadius: radius.card, backgroundColor: colors.userBubble }}>
-        {quote ? <QuoteText text={quote} lines={4} /> : null}
-        {question ? <Text selectable style={[type.body, { color: colors.label }]}>{question}</Text> : null}
+      <View
+        style={{
+          alignSelf: "flex-end",
+          maxWidth: "88%",
+          gap: 7,
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          borderRadius: radius.card,
+          borderBottomRightRadius: radius.chip,
+          borderCurve: "continuous",
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: colors.separator,
+          backgroundColor: colors.userBubble,
+        }}
+      >
+        {quote ? <QuoteCard text={quote} variant="bubble" maxLines={4} animated={false} /> : null}
+        {question ? <Text selectable style={[type.body, { color: colors.label, textAlign: "left" }]}>{question}</Text> : null}
       </View>
     );
   }

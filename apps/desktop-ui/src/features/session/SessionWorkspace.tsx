@@ -1,5 +1,5 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { emptyView } from "@linkshell/client-core";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { cardsAtTurnEnd, emptyView } from "@linkshell/client-core";
 import type { SessionNotice, SessionSummary } from "@linkshell/wire";
 import { DESKTOP_LOCAL, DESKTOP_SHORTCUTS, FOCUS_COMPOSER_EVENT, matchesShortcut } from "@/bridge";
 import { isLocalHostUnavailable, useLocalHostState, useT, type Connection } from "@/core";
@@ -8,15 +8,25 @@ import { Button, ErrorBoundary, IconButton, Input, isImeComposing } from "@/prim
 import { LocalHostRecovery } from "../shell/LocalHostRecovery";
 import { SessionComposer } from "./SessionComposer";
 import { TimelineView } from "./TimelineView";
+import { collectSessionSearchMatches } from "./session-search";
 import {
+  desktopTimelineItems,
   sessionKeyOf,
   sessionUiStore,
-  timelineItemMatchesQuery,
   useClientSelector,
   useSessionConnection,
   useSessionCopy,
   useSessionUi,
 } from "./session-helpers";
+
+function dataTransferHasFiles(transfer: DataTransfer | null | undefined): boolean {
+  if (!transfer) return false;
+  if (transfer.files && transfer.files.length > 0) return true;
+  if (transfer.types) {
+    return Array.from(transfer.types).includes("Files");
+  }
+  return false;
+}
 
 const EMPTY_NOTICES: (SessionNotice & { id: string })[] = [];
 
@@ -36,6 +46,32 @@ export function SessionWorkspace({
   const ui = useSessionUi(computerKey, sessionId);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [systemNote, setSystemNote] = useState<string | undefined>();
+  const [canvasDragging, setCanvasDragging] = useState(false);
+  const dragDepthRef = useRef(0);
+  const attachDroppedFilesRef = useRef<((files: File[]) => void) | null>(null);
+
+  const registerFileDrop = useCallback((handler: ((files: File[]) => void) | null) => {
+    attachDroppedFilesRef.current = handler;
+  }, []);
+
+  const resetCanvasDrag = useCallback(() => {
+    dragDepthRef.current = 0;
+    setCanvasDragging(false);
+  }, []);
+
+  useEffect(() => {
+    if (!canvasDragging || typeof window === "undefined") return undefined;
+    window.addEventListener("dragend", resetCanvasDrag);
+    window.addEventListener("blur", resetCanvasDrag);
+    return () => {
+      window.removeEventListener("dragend", resetCanvasDrag);
+      window.removeEventListener("blur", resetCanvasDrag);
+    };
+  }, [canvasDragging, resetCanvasDrag]);
+
+  useEffect(() => {
+    resetCanvasDrag();
+  }, [computerKey, resetCanvasDrag, sessionId]);
 
   // Acquire ref-counted session event stream subscription on mount.
   useEffect(() => {
@@ -138,10 +174,54 @@ export function SessionWorkspace({
     );
   }
 
+  const handleCanvasDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setCanvasDragging(true);
+  };
+
+  const handleCanvasDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    if (!canvasDragging) setCanvasDragging(true);
+  };
+
+  const handleCanvasDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!canvasDragging) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (
+      dragDepthRef.current === 0 ||
+      !event.currentTarget.contains(event.relatedTarget as Node | null)
+    ) {
+      resetCanvasDrag();
+    }
+  };
+
+  const handleCanvasDropCapture = () => {
+    resetCanvasDrag();
+  };
+
+  const handleCanvasDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    resetCanvasDrag();
+    const dropped = Array.from(event.dataTransfer?.files ?? []);
+    if (dropped.length > 0) {
+      attachDroppedFilesRef.current?.(dropped);
+    }
+  };
+
   return (
     <div
       ref={workspaceRef}
       className="ls-session-workspace"
+      data-canvas-dragging={canvasDragging ? "true" : undefined}
+      onDragEnter={handleCanvasDragEnter}
+      onDragOver={handleCanvasDragOver}
+      onDragLeave={handleCanvasDragLeave}
+      onDropCapture={handleCanvasDropCapture}
+      onDrop={handleCanvasDrop}
       onKeyDown={(event) => {
         if (matchesShortcut(event.nativeEvent, DESKTOP_SHORTCUTS.findInSession)) {
           event.preventDefault();
@@ -150,6 +230,23 @@ export function SessionWorkspace({
         }
       }}
     >
+      {canvasDragging && (
+        <div
+          className="ls-session-drop-overlay"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="ls-session-drop-overlay__card">
+            <DesktopIcon name="upload" size="lg" />
+            <span className="ls-session-drop-overlay__title">
+              {copy.canvasDropFilesTitle}
+            </span>
+            <span className="ls-session-drop-overlay__sub">
+              {copy.canvasDropFilesSubtitle}
+            </span>
+          </div>
+        </div>
+      )}
       {/* In-session Find bar (`⌘/Ctrl+F`): only subscribes to `views[sessionId]` while open */}
       {ui.searchOpen && (
         <SessionFindBar
@@ -242,6 +339,7 @@ export function SessionWorkspace({
           connection={connection}
           session={fallbackSession}
           onSystemFeedback={setSystemNote}
+          onRegisterFileDrop={registerFileDrop}
         />
       </ErrorBoundary>
     </div>
@@ -266,32 +364,76 @@ function SessionFindBar({
   const t = useT();
   const copy = useSessionCopy();
   const deferredQuery = useDeferredValue(searchQuery);
-  const items = useClientSelector(
+  const view = useClientSelector(
     connection,
-    (s) => s.views[sessionId]?.items,
+    (s) => s.views[sessionId],
     undefined,
   );
-  const searchMatches = useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
-    if (!q || !items) return [] as string[];
-    return items
-      .filter((item) => timelineItemMatchesQuery(item, q))
-      .map((item) => item.id);
-  }, [deferredQuery, items]);
+  const subagents = useClientSelector(
+    connection,
+    (s) => s.subagents?.[sessionId],
+    undefined,
+  );
+  const workflows = useClientSelector(
+    connection,
+    (s) => s.workflows?.[sessionId],
+    undefined,
+  );
+  const orderedItems = useMemo(
+    () =>
+      view
+        ? desktopTimelineItems(
+            cardsAtTurnEnd(view.items, view.turnBreaks),
+            workflows,
+            subagents,
+          )
+        : undefined,
+    [subagents, view, workflows],
+  );
+  const searchMatches = useMemo(
+    () => collectSessionSearchMatches(orderedItems, deferredQuery),
+    [deferredQuery, orderedItems],
+  );
   const [searchIndex, setSearchIndex] = useState(0);
 
-  const firstMatchId = searchMatches[0];
+  const firstMatch = searchMatches[0];
+  const lastAutoScrolledRef = useRef<string | null>(null);
   useEffect(() => {
     setSearchIndex(0);
-    if (firstMatchId) sessionUiStore.getState().requestScrollToItem(sessionKey, firstMatchId);
-  }, [deferredQuery, firstMatchId, sessionKey]);
+    lastAutoScrolledRef.current = null;
+  }, [deferredQuery, sessionKey]);
+
+  useEffect(() => {
+    const queryKey = `${sessionKey}\0${deferredQuery.trim().toLowerCase()}`;
+    if (!firstMatch) {
+      sessionUiStore.getState().setActiveSearchMatch(sessionKey, undefined);
+      return;
+    }
+    if (lastAutoScrolledRef.current === queryKey) return;
+    lastAutoScrolledRef.current = queryKey;
+    const ui = sessionUiStore.getState();
+    ui.setActiveSearchMatch(sessionKey, firstMatch);
+    ui.requestScrollToItem(sessionKey, firstMatch.itemId);
+  }, [deferredQuery, firstMatch, sessionKey]);
+
+  const safeSearchIndex =
+    searchMatches.length > 0 ? Math.min(searchIndex, searchMatches.length - 1) : 0;
+  const activeMatch = searchMatches[safeSearchIndex];
+
+  useEffect(() => {
+    sessionUiStore.getState().setActiveSearchMatch(sessionKey, activeMatch);
+  }, [activeMatch, sessionKey]);
 
   const stepMatch = (delta: number) => {
     if (searchMatches.length === 0) return;
-    const next = (searchIndex + delta + searchMatches.length) % searchMatches.length;
+    const next = (safeSearchIndex + delta + searchMatches.length) % searchMatches.length;
     setSearchIndex(next);
     const target = searchMatches[next];
-    if (target) sessionUiStore.getState().requestScrollToItem(sessionKey, target);
+    if (target) {
+      const ui = sessionUiStore.getState();
+      ui.setActiveSearchMatch(sessionKey, target);
+      ui.requestScrollToItem(sessionKey, target.itemId);
+    }
   };
 
   return (
@@ -319,10 +461,7 @@ function SessionFindBar({
       {deferredQuery.trim() && (
         <span className="ls-session-find-count" aria-live="polite">
           {searchMatches.length > 0
-            ? copy.matchPosition(
-                Math.min(searchIndex, searchMatches.length - 1) + 1,
-                searchMatches.length,
-              )
+            ? copy.matchPosition(safeSearchIndex + 1, searchMatches.length)
             : copy.noMatches}
         </span>
       )}

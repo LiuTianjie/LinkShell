@@ -794,6 +794,7 @@ const DiffFileCard = memo(function DiffFileCard({
         open={isOpen}
         onOpenChange={handleOpenChange}
         className="inspector-diff-card"
+        summaryClassName="inspector-diff-card__summary"
         title={
           <span className="inspector-diff-card__title">
             <FileExtBadge path={entry.path} />

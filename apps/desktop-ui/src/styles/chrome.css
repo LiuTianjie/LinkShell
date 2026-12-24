@@ -262,6 +262,7 @@
       .desktop-sidebar,
       .desktop-main-header,
       .desktop-surface-tabs,
+      .desktop-bottom-dock-slot,
       .desktop-bottom-dock,
       .desktop-inspector
     ) {
@@ -362,7 +363,25 @@
     flex-direction: column;
   }
 
-  /* Dockable Bottom Terminal Drawer inside L2 */
+  /* Dockable Bottom Terminal Drawer Slot inside L2 (clipped outer height avoids 60fps xterm reflow) */
+  .desktop-bottom-dock-slot {
+    flex: 0 0 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .desktop-bottom-dock-slot[data-open="true"] {
+    block-size: var(--bottom-dock-h, 260px);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
   .desktop-bottom-dock {
     min-inline-size: 0;
     min-block-size: 0;
@@ -386,6 +405,14 @@
     contain: layout style;
     container-name: inspector-pane;
     container-type: inline-size;
+  }
+
+  .desktop-inspector__body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
   }
 
   .desktop-root:not([data-inspector-open="true"]) .desktop-inspector {
@@ -486,6 +513,22 @@
       transition: none;
     }
 
+    .desktop-bottom-dock-slot {
+      transition-property: block-size, opacity, visibility;
+      transition-duration: 190ms, 140ms, 190ms;
+      transition-timing-function: var(--ls-ease-enter, var(--ls-ease-out)), ease-out, step-end;
+      transition-behavior: allow-discrete;
+    }
+
+    .desktop-bottom-dock-slot[data-open="true"] {
+      transition-timing-function: var(--ls-ease-enter, var(--ls-ease-out)), ease-out, step-start;
+    }
+
+    :root[data-resizing] .desktop-bottom-dock-slot,
+    .desktop-workbench[data-resizing="true"] .desktop-bottom-dock-slot {
+      transition: none;
+    }
+
     .desktop-sidebar {
       opacity: 1;
       transform: translateX(0);
@@ -493,6 +536,13 @@
       transition-duration: 180ms;
       transition-timing-function: var(--ls-ease-out);
       transition-behavior: allow-discrete;
+    }
+
+    @starting-style {
+      .desktop-root:not([data-sidebar-collapsed="true"]) .desktop-sidebar {
+        opacity: 0;
+        transform: translateX(-8px);
+      }
     }
 
     .desktop-root[data-sidebar-collapsed="true"] .desktop-sidebar {
@@ -509,6 +559,22 @@
       transition-behavior: allow-discrete;
     }
 
+    .desktop-inspector__body {
+      opacity: 1;
+      transform: translateX(0);
+      transition:
+        opacity 180ms var(--ls-ease-out),
+        transform 180ms var(--ls-ease-out);
+    }
+
+    @starting-style {
+      .desktop-root[data-inspector-open="true"] .desktop-inspector,
+      .desktop-root[data-inspector-open="true"] .desktop-inspector__body {
+        opacity: 0;
+        transform: translateX(8px);
+      }
+    }
+
     .desktop-root:not([data-inspector-open="true"]) .desktop-inspector {
       opacity: 0;
       transform: translateX(8px);
@@ -521,20 +587,13 @@
     .desktop-stage-enter[data-stage-kind="screen"] {
       animation: ls-stage-fade 140ms var(--ls-ease-out);
     }
-
-    .desktop-bottom-dock {
-      animation: ls-dock-enter var(--ls-dur-base) var(--ls-ease-out);
-    }
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .desktop-workbench,
+    .desktop-bottom-dock-slot,
     .desktop-sidebar,
-    .desktop-inspector,
-    .desktop-stage-enter,
-    .desktop-bottom-dock {
-      transition-duration: 0.01ms;
-      animation-duration: 0.01ms;
+    .desktop-inspector {
+      transition: opacity 90ms ease-out;
     }
   }
 

@@ -1,10 +1,12 @@
 import { useState, type ReactNode } from "react";
 import { ScrollView, StyleSheet, View } from "react-native";
+import { AppMenu } from "@/components/app-menu";
 import { Text } from "@/components/fixed-text";
 import { Icon } from "@/components/icon";
 import { NEW_SESSION } from "@/components/new-session-action";
 import { PageSearch } from "@/components/page-header";
 import { haptics } from "@/lib/haptics";
+import type { HomeSortMode } from "@/lib/home-sort";
 import { useLocale } from "@/lib/locale";
 import type { HomeFilterMode } from "@/lib/session-attention";
 import { colors } from "@/theme/colors";
@@ -30,6 +32,8 @@ export function PadSidebarHeader({
   filter,
   onChangeFilter,
   filterChips,
+  sortMode,
+  onChangeSortMode,
 }: {
   summary: ReactNode;
   lowBatteryBanner: ReactNode;
@@ -39,8 +43,10 @@ export function PadSidebarHeader({
   filter: HomeFilterMode;
   onChangeFilter: (next: HomeFilterMode) => void;
   filterChips: SidebarFilterChip[];
+  sortMode: HomeSortMode;
+  onChangeSortMode: (next: HomeSortMode) => void;
 }) {
-  const { t } = useLocale();
+  const { t, pick } = useLocale();
   const [searchOpen, setSearchOpen] = useState(false);
   const expanded = searchOpen || searching || filter !== "all";
 
@@ -49,6 +55,52 @@ export function PadSidebarHeader({
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 46 }}>
         <View style={{ flex: 1, minWidth: 0 }}>{summary}</View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          <AppMenu
+            title={pick({ zh: "会话排序方式", en: "Sort & group sessions", ja: "セッションの並び替え" })}
+            shouldOpenOnLongPress={false}
+            onOpenMenu={() => haptics.selection()}
+            actions={[
+              {
+                id: "project",
+                title: pick({ zh: "按项目分组", en: "Group by Project", ja: "プロジェクト別" }),
+                image: "folder",
+                state: sortMode === "project" ? "on" : "off",
+              },
+              {
+                id: "recent",
+                title: pick({ zh: "按最近活跃时间", en: "Sort by Recent Activity", ja: "最近のアクティビティ順" }),
+                image: "clock",
+                state: sortMode === "recent" ? "on" : "off",
+              },
+            ]}
+            onPressAction={({ nativeEvent }) => onChangeSortMode(nativeEvent.event as HomeSortMode)}
+          >
+            <View
+              accessibilityRole="button"
+              accessibilityLabel={
+                sortMode === "project"
+                  ? pick({ zh: "按项目分组", en: "Group by Project", ja: "プロジェクト別" })
+                  : pick({ zh: "按最近活跃时间", en: "Sort by Recent Activity", ja: "最近のアクティビティ順" })
+              }
+              hitSlop={4}
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: sortMode === "project" ? colors.accentSoft : colors.fill,
+              }}
+            >
+              <Icon
+                sf={sortMode === "project" ? "folder" : "arrow.up.arrow.down"}
+                md={sortMode === "project" ? "folder_open" : "sort"}
+                size={14}
+                color={sortMode === "project" ? colors.accent : colors.secondaryLabel}
+              />
+            </View>
+          </AppMenu>
           <PadSpringPressable
             accessibilityRole="button"
             accessibilityState={{ expanded }}

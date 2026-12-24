@@ -4,17 +4,26 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ClipboardEvent,
   type CSSProperties,
   type DragEvent,
   type JSX,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { useStore } from "zustand";
-import { openExternalUrl } from "../../bridge/desktop-bridge";
+import {
+  openExternalUrl,
+  type NativeContextMenuItem,
+} from "../../bridge/desktop-bridge";
 import {
   DESKTOP_SHORTCUTS,
   formatShortcut,
+  isImeComposing,
+  matchesShortcut,
+  requestComposerFocus,
 } from "../../bridge/shortcuts";
+import { draftKeyFor } from "../../core/composer-draft";
 import type { Connection } from "../../core/connections";
 import { routerStore } from "../../core/router-store";
 import {
@@ -25,18 +34,60 @@ import { DesktopIcon } from "../../icons";
 import {
   Badge,
   Button,
+  ContextMenu,
   EmptyState,
   ErrorBoundary,
   IconButton,
+  MenuItem,
+  MenuSeparator,
   SplitResizer,
   Toolbar,
+  showToast,
   useDialogs,
 } from "../../primitives";
+import { composerQuotes } from "../session/composer-quotes";
 import { canOpenOnThisComputer } from "./FileViewerTabPanel";
 import { useInspectorI18n } from "./i18n-inspector";
-import { requestOpenPortInInspector } from "./inspector-tabs-store";
-import { getTerminalStageController } from "./terminal-runtime";
+import {
+  openTerminalTabInInspector,
+  requestOpenPortInInspector,
+} from "./inspector-tabs-store";
+import {
+  getTerminalStageController,
+  type TerminalSearchMatch,
+} from "./terminal-runtime";
 import { useInspectorConnection } from "./use-inspector-connection";
+
+function focusSessionComposer(): void {
+  requestComposerFocus();
+  const focusTextarea = (): boolean => {
+    const area = document.querySelector<HTMLTextAreaElement>(
+      ".ls-composer-box textarea",
+    );
+    if (!area) return false;
+    area.focus();
+    const end = area.value.length;
+    try {
+      area.setSelectionRange(end, end);
+    } catch {
+      // Ignore selection errors in detached test elements.
+    }
+    area.scrollTop = area.scrollHeight;
+    return document.activeElement === area;
+  };
+  if (focusTextarea()) return;
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      const area = document.querySelector<HTMLTextAreaElement>(
+        ".ls-composer-box textarea",
+      );
+      if (!area) return;
+      const activeEl = document.activeElement;
+      if (activeEl && activeEl !== document.body && activeEl !== area) return;
+      focusTextarea();
+    });
+  }
+}
 
 interface TerminalStageHostProps {
   stageKey: string;
@@ -46,6 +97,8 @@ interface TerminalStageHostProps {
   sessionId?: string;
   cwd?: string;
   dockPosition: "right" | "bottom" | "standalone";
+  /** When hosted inside a flat inspector tab, pins this stage to that tab's terminal id. */
+  forcedTerminalId?: string;
   active?: boolean;
   /** Opened by its shortcut: the caret goes into the shell as soon as there is one. */
   focusOnOpen?: boolean;
@@ -61,6 +114,7 @@ export function TerminalStageHost({
   sessionId,
   cwd,
   dockPosition,
+  forcedTerminalId,
   active = true,
   focusOnOpen = false,
   onToggleDock,
@@ -69,12 +123,20 @@ export function TerminalStageHost({
   const { t, ti } = useInspectorI18n();
   const dialogs = useDialogs();
   const slotRef = useRef<HTMLDivElement | null>(null);
+  const stageOwnerRef = useRef<object>({});
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findMatches, setFindMatches] = useState<TerminalSearchMatch[]>([]);
+  const [activeFindIdx, setActiveFindIdx] = useState(0);
+  const [ctxSelection, setCtxSelection] = useState("");
 
   const controller = useMemo(
     () => getTerminalStageController(stageKey, computerKey),
     [stageKey, computerKey],
   );
   const snap = useStore(controller.store);
+  const activeTermId = forcedTerminalId ?? snap.activeId;
   const activeRestore = snap.activeId ? snap.restore[snap.activeId] : undefined;
 
   const showError = useCallback(
@@ -122,19 +184,33 @@ export function TerminalStageHost({
   }, [controller, connection, online, active, cwd, sessionId]);
 
   // Atomic DOM reparenting (`Element.prototype.moveBefore()`): moves the live stage element
-  // into whichever active slot (Inspector vs BottomTerminalDock) currently owns it without unmounting xterm!
+  // into whichever active slot (Inspector tab vs BottomTerminalDock) currently owns it without unmounting xterm!
   useLayoutEffect(() => {
     if (!active) return undefined;
     const slot = slotRef.current;
     if (!slot) return undefined;
-    controller.attachToSlot(slot);
-    if (dockPosition === "bottom") {
-      return () => {
-        controller.parkBeforeUnmount(slot);
-      };
+    if (forcedTerminalId && controller.store.getState().activeId !== forcedTerminalId) {
+      controller.selectTerminal(forcedTerminalId);
     }
-    return undefined;
-  }, [controller, active, dockPosition, snap.terminals.length, snap.activeId]);
+    controller.attachToSlot(slot);
+    return () => {
+      controller.parkBeforeUnmount(slot);
+    };
+  }, [controller, active, dockPosition, forcedTerminalId]);
+
+  // Keep active terminal selection and xterm dimensions in sync without re-parking the stage.
+  useLayoutEffect(() => {
+    if (!active) return;
+    if (forcedTerminalId && controller.store.getState().activeId !== forcedTerminalId) {
+      controller.selectTerminal(forcedTerminalId);
+    }
+    const slot = slotRef.current;
+    if (slot && controller.stageEl.parentElement !== slot) {
+      controller.attachToSlot(slot);
+    } else {
+      controller.fitActive();
+    }
+  }, [controller, active, forcedTerminalId, snap.terminals.length, snap.activeId]);
 
   // Once per opening: a shell that is still being created has no surface yet, so this waits for
   // the active terminal and then leaves focus alone (clicking elsewhere must stick).
@@ -189,12 +265,170 @@ export function TerminalStageHost({
     [uploadFiles],
   );
 
+  // Keep stage visibility synced so background bells and non-zero exits mark inactive tabs.
+  useEffect(() => {
+    const owner = stageOwnerRef.current;
+    controller.setStageActive(owner, active, activeTermId);
+    return () => {
+      controller.setStageActive(owner, false);
+    };
+  }, [active, activeTermId, controller]);
+
+  const openFindBar = useCallback(() => {
+    if (!activeTermId) return;
+    setFindOpen(true);
+    queueMicrotask(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, [activeTermId]);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    controller.selectTerminalMatch(null, activeTermId);
+    controller.focusActive();
+  }, [activeTermId, controller]);
+
+  useEffect(() => {
+    if (!findOpen) return;
+    const matches = controller.searchTerminal(findQuery, activeTermId);
+    setFindMatches(matches);
+    setActiveFindIdx(0);
+    controller.selectTerminalMatch(matches[0] ?? null, activeTermId);
+  }, [activeTermId, controller, findOpen, findQuery]);
+
+  const stepFindMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (findMatches.length === 0) return;
+      const nextIdx =
+        ((activeFindIdx + delta) % findMatches.length + findMatches.length) %
+        findMatches.length;
+      setActiveFindIdx(nextIdx);
+      controller.selectTerminalMatch(findMatches[nextIdx] ?? null, activeTermId);
+    },
+    [activeFindIdx, activeTermId, controller, findMatches],
+  );
+
+  const handleShellKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (!active || isImeComposing(event)) return;
+      if (matchesShortcut(event.nativeEvent, DESKTOP_SHORTCUTS.findInSession)) {
+        if (activeTermId) {
+          event.preventDefault();
+          event.stopPropagation();
+          openFindBar();
+        }
+        return;
+      }
+      if (event.key === "Escape" && findOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeFindBar();
+      }
+    },
+    [active, activeTermId, closeFindBar, findOpen, openFindBar],
+  );
+
+  const quoteSelectionToChat = useCallback(
+    (rawText: string) => {
+      const trimmed = rawText.trim();
+      if (!trimmed) return;
+      composerQuotes
+        .getState()
+        .add(draftKeyFor(computerKey || "default", sessionId), trimmed, "Terminal");
+      focusSessionComposer();
+      showToast({ message: ti("quotedToChatToast"), tone: "ok" });
+    },
+    [computerKey, sessionId, ti],
+  );
+
+  const handleCopySelection = useCallback((text: string) => {
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).catch(() => undefined);
+  }, []);
+
+  const handlePasteClipboard = useCallback(() => {
+    void navigator.clipboard
+      ?.readText()
+      .then((text) => {
+        if (text) void controller.pasteToActive(text);
+      })
+      .catch(() => undefined);
+  }, [controller]);
+
+  const handleToggleDockPosition = useCallback(() => {
+    if (onToggleDock) {
+      onToggleDock();
+    } else if (dockPosition === "right") {
+      routerStore.getState().toggleBottomDock(true);
+    } else if (dockPosition === "bottom") {
+      routerStore.getState().toggleBottomDock(false);
+    }
+  }, [dockPosition, onToggleDock]);
+
+  const buildTerminalNativeMenu = useCallback((): NativeContextMenuItem[] => {
+    const selection = controller.getSelectionText(activeTermId);
+    const hasSelection = selection.trim().length > 0;
+    return [
+      { id: "copy", label: ti("copySelection"), enabled: Boolean(selection) },
+      { id: "paste", label: ti("paste") },
+      ...(hasSelection
+        ? [{ id: "quote", label: ti("quoteToChat") }]
+        : []),
+      { id: "sep-1", label: "", type: "separator" },
+      { id: "find", label: ti("findInTerminal"), enabled: Boolean(activeTermId) },
+      { id: "clear", label: ti("clearTerminal"), enabled: Boolean(activeTermId) },
+      ...(dockPosition !== "standalone"
+        ? [
+            { id: "sep-2", label: "", type: "separator" as const },
+            {
+              id: "dock-toggle",
+              label:
+                dockPosition === "bottom" ? ti("dockToRight") : ti("dockToBottom"),
+            },
+          ]
+        : []),
+    ];
+  }, [activeTermId, controller, dockPosition, ti]);
+
+  const handleTerminalNativeAction = useCallback(
+    (actionId: string) => {
+      if (actionId === "copy") {
+        handleCopySelection(controller.getSelectionText(activeTermId));
+      } else if (actionId === "paste") {
+        handlePasteClipboard();
+      } else if (actionId === "quote") {
+        quoteSelectionToChat(controller.getSelectionText(activeTermId));
+      } else if (actionId === "find") {
+        openFindBar();
+      } else if (actionId === "clear") {
+        controller.clearTerminal(activeTermId);
+      } else if (actionId === "dock-toggle") {
+        handleToggleDockPosition();
+      }
+    },
+    [
+      activeTermId,
+      controller,
+      handleCopySelection,
+      handlePasteClipboard,
+      handleToggleDockPosition,
+      openFindBar,
+      quoteSelectionToChat,
+    ],
+  );
+
   const dockShortcut = formatShortcut(DESKTOP_SHORTCUTS.terminal);
+  const findShortcut = formatShortcut(DESKTOP_SHORTCUTS.findInSession);
+  // In the right inspector workbench, each terminal is a flat top-level tab in `.ls-inspector-tabstrip`
+  // — NEVER render a second nested tab bar inside the terminal panel!
+  const showInnerTabBar = dockPosition !== "right";
 
   return (
     <div
       className="inspector-terminal-shell"
       data-dock-position={dockPosition}
+      onKeyDown={handleShellKeyDown}
       onDragOver={(e) => {
         if (e.dataTransfer?.types?.includes("Files")) {
           e.preventDefault();
@@ -203,111 +437,241 @@ export function TerminalStageHost({
       onDrop={handleDrop}
       onPaste={handlePaste}
     >
-      <div className="inspector-terminal-bar">
-        <div
-          className="inspector-terminal-tabs"
-          role="tablist"
-          aria-label={t("desktop.inspector.terminal")}
-        >
-          {snap.terminals.map((term, idx) => {
-            const isActive = snap.activeId === term.id;
-            const titleText =
-              term.title?.trim() ||
-              ti("terminalTabLabel", { index: idx + 1 });
-            return (
-              <div
-                key={term.id}
-                data-active={isActive ? "true" : undefined}
-                className="inspector-terminal-tab"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  className="inspector-terminal-tab__select"
-                  onClick={() => {
-                    controller.selectTerminal(term.id);
-                    controller.focusActive();
-                  }}
+      {showInnerTabBar ? (
+        <div className="inspector-terminal-bar">
+          <div
+            className="inspector-terminal-tabs"
+            role="tablist"
+            aria-label={t("desktop.inspector.terminal")}
+          >
+            {snap.terminals.map((term, idx) => {
+              const isActive = snap.activeId === term.id;
+              const titleText =
+                term.title?.trim() ||
+                ti("terminalTabLabel", { index: idx + 1 });
+              return (
+                <div
+                  key={term.id}
+                  data-active={isActive ? "true" : undefined}
+                  className="inspector-terminal-tab"
                 >
-                  <DesktopIcon name="terminal" size="xs" />
-                  <span className="ls-truncate">{titleText}</span>
-                  {term.exitCode !== undefined && term.exitCode !== null ? (
-                    <Badge variant="tag" tone="neutral" data-tabular="">
-                      {term.exitCode}
-                    </Badge>
-                  ) : null}
-                </button>
-                <IconButton
-                  icon="close"
-                  size="icon-sm"
-                  label={ti("closeTerminal")}
-                  onClick={() => {
-                    void controller.closeTerminal(term.id);
-                  }}
-                />
-              </div>
-            );
-          })}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    className="inspector-terminal-tab__select"
+                    onClick={() => {
+                      controller.selectTerminal(term.id);
+                      controller.focusActive();
+                    }}
+                  >
+                    <DesktopIcon name="terminal" size="xs" />
+                    <span className="ls-truncate">{titleText}</span>
+                    {term.exitCode !== undefined && term.exitCode !== null ? (
+                      <Badge variant="tag" tone="neutral" data-tabular="">
+                        {term.exitCode}
+                      </Badge>
+                    ) : null}
+                  </button>
+                  <IconButton
+                    icon="close"
+                    size="icon-sm"
+                    label={ti("closeTerminal")}
+                    onClick={() => {
+                      void controller.closeTerminal(term.id);
+                    }}
+                  />
+                </div>
+              );
+            })}
 
+            <IconButton
+              icon="plus"
+              size="icon-sm"
+              label={ti("newTerminal")}
+              disabled={!online}
+              disabledReason={!online ? ti("offlineTitle") : undefined}
+              onClick={createTerminal}
+            />
+          </div>
+
+          <Toolbar label={t("desktop.inspector.terminal")}>
+            <IconButton
+              icon="minus"
+              size="icon-sm"
+              label={ti("fontSmaller")}
+              disabled={snap.fontSize <= MIN_TERMINAL_FONT_SIZE}
+              onClick={() => controller.setFontSize(snap.fontSize - 1)}
+            />
+            <Badge variant="tag" tone="neutral" data-tabular="">
+              {`${snap.fontSize}px`}
+            </Badge>
+            <IconButton
+              icon="plus"
+              size="icon-sm"
+              label={ti("fontLarger")}
+              disabled={snap.fontSize >= MAX_TERMINAL_FONT_SIZE}
+              onClick={() => controller.setFontSize(snap.fontSize + 1)}
+            />
+
+            {onToggleDock ? (
+              <IconButton
+                icon={
+                  dockPosition === "bottom" ? "inspector-toggle" : "bottom-dock"
+                }
+                size="icon-sm"
+                shortcut={dockShortcut}
+                label={
+                  dockPosition === "bottom"
+                    ? ti("dockToRight")
+                    : ti("dockToBottom")
+                }
+                onClick={onToggleDock}
+              />
+            ) : null}
+
+            {onCloseDock ? (
+              <IconButton
+                icon="close"
+                size="icon-sm"
+                shortcut={dockShortcut}
+                label={ti("closeBottomDock")}
+                onClick={onCloseDock}
+              />
+            ) : null}
+          </Toolbar>
+        </div>
+      ) : null}
+
+      {findOpen ? (
+        <div
+          className="ls-terminal-find-bar"
+          role="search"
+          data-testid="terminal-find-bar"
+        >
+          <input
+            ref={findInputRef}
+            type="search"
+            className="ls-file-find-input"
+            aria-label={ti("findInTerminal")}
+            placeholder={ti("findInTerminalPlaceholder")}
+            value={findQuery}
+            onChange={(e) => setFindQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeComposing(e)) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                stepFindMatch(e.shiftKey ? -1 : 1);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                closeFindBar();
+              }
+            }}
+          />
+          <span
+            className="ls-file-find-count"
+            data-tabular=""
+            data-testid="terminal-find-count"
+          >
+            {!findQuery.trim()
+              ? ""
+              : findMatches.length === 0
+                ? ti("noMatches")
+                : `${(((activeFindIdx % findMatches.length) + findMatches.length) % findMatches.length) + 1} / ${findMatches.length}`}
+          </span>
           <IconButton
-            icon="plus"
+            icon="chevron-up"
             size="icon-sm"
-            label={ti("newTerminal")}
-            disabled={!online}
-            disabledReason={!online ? ti("offlineTitle") : undefined}
-            onClick={createTerminal}
+            label={ti("previousMatch")}
+            disabled={findMatches.length === 0}
+            onClick={() => stepFindMatch(-1)}
+          />
+          <IconButton
+            icon="chevron-down"
+            size="icon-sm"
+            label={ti("nextMatch")}
+            disabled={findMatches.length === 0}
+            onClick={() => stepFindMatch(1)}
+          />
+          <IconButton
+            icon="close"
+            size="icon-sm"
+            label={ti("cancel")}
+            onClick={closeFindBar}
           />
         </div>
+      ) : null}
 
-        <Toolbar label={t("desktop.inspector.terminal")}>
-          <IconButton
-            icon="minus"
-            size="icon-sm"
-            label={ti("fontSmaller")}
-            disabled={snap.fontSize <= MIN_TERMINAL_FONT_SIZE}
-            onClick={() => controller.setFontSize(snap.fontSize - 1)}
-          />
-          <Badge variant="tag" tone="neutral" data-tabular="">
-            {`${snap.fontSize}px`}
-          </Badge>
-          <IconButton
-            icon="plus"
-            size="icon-sm"
-            label={ti("fontLarger")}
-            disabled={snap.fontSize >= MAX_TERMINAL_FONT_SIZE}
-            onClick={() => controller.setFontSize(snap.fontSize + 1)}
-          />
-
-          {onToggleDock && dockPosition !== "right" ? (
-            <IconButton
-              icon={
-                dockPosition === "bottom" ? "inspector-toggle" : "bottom-dock"
-              }
-              size="icon-sm"
-              shortcut={dockShortcut}
-              label={
-                dockPosition === "bottom"
-                  ? ti("dockToRight")
-                  : ti("dockToBottom")
-              }
-              onClick={onToggleDock}
-            />
-          ) : null}
-
-          {onCloseDock ? (
-            <IconButton
-              icon="close"
-              size="icon-sm"
-              shortcut={dockShortcut}
-              label={ti("closeBottomDock")}
-              onClick={onCloseDock}
-            />
-          ) : null}
-        </Toolbar>
-      </div>
-
-      <div ref={slotRef} className="inspector-terminal-slot" />
+      <ContextMenu
+        label={t("desktop.inspector.terminal")}
+        nativeItems={buildTerminalNativeMenu}
+        onNativeSelect={handleTerminalNativeAction}
+        menu={
+          <>
+            <MenuItem
+              icon="copy"
+              disabled={!ctxSelection}
+              onSelect={() => handleCopySelection(ctxSelection)}
+            >
+              {ti("copySelection")}
+            </MenuItem>
+            <MenuItem icon="clipboard" onSelect={handlePasteClipboard}>
+              {ti("paste")}
+            </MenuItem>
+            {ctxSelection.trim() ? (
+              <MenuItem
+                icon="quote"
+                onSelect={() => quoteSelectionToChat(ctxSelection)}
+              >
+                {ti("quoteToChat")}
+              </MenuItem>
+            ) : null}
+            <MenuSeparator />
+            <MenuItem
+              icon="search"
+              shortcut={findShortcut}
+              disabled={!activeTermId}
+              onSelect={openFindBar}
+            >
+              {ti("findInTerminal")}
+            </MenuItem>
+            <MenuItem
+              icon="trash"
+              disabled={!activeTermId}
+              onSelect={() => controller.clearTerminal(activeTermId)}
+            >
+              {ti("clearTerminal")}
+            </MenuItem>
+            {dockPosition !== "standalone" ? (
+              <>
+                <MenuSeparator />
+                <MenuItem
+                  icon={
+                    dockPosition === "bottom"
+                      ? "inspector-toggle"
+                      : "bottom-dock"
+                  }
+                  shortcut={dockShortcut}
+                  onSelect={handleToggleDockPosition}
+                >
+                  {dockPosition === "bottom"
+                    ? ti("dockToRight")
+                    : ti("dockToBottom")}
+                </MenuItem>
+              </>
+            ) : null}
+          </>
+        }
+      >
+        <div
+          ref={slotRef}
+          className="inspector-terminal-slot"
+          onContextMenu={() => {
+            setCtxSelection(controller.getSelectionText(activeTermId));
+          }}
+        />
+      </ContextMenu>
 
       {activeRestore && snap.activeId ? (
         <div
@@ -367,6 +731,8 @@ interface TerminalPanelProps {
   online: boolean;
   sessionId?: string;
   cwd?: string;
+  terminalId?: string;
+  active?: boolean;
 }
 
 export function TerminalPanel({
@@ -375,6 +741,8 @@ export function TerminalPanel({
   online,
   sessionId,
   cwd,
+  terminalId,
+  active = true,
 }: TerminalPanelProps) {
   const { ti } = useInspectorI18n();
   const bottomDockOpen = useStore(routerStore, (s) => s.bottomDockOpen);
@@ -393,7 +761,8 @@ export function TerminalPanel({
           sessionId={sessionId}
           cwd={cwd}
           dockPosition="right"
-          active={!bottomDockOpen}
+          forcedTerminalId={terminalId}
+          active={active && !bottomDockOpen}
         />
       </div>
 
@@ -443,18 +812,17 @@ export function BottomTerminalDock({
     withView: false,
   });
 
-  if (!bottomDockOpen) {
-    return <></>;
-  }
-
+  // Stay mounted inside `.desktop-bottom-dock-slot` so open/close glides smoothly without
+  // abrupt unmount or 60fps xterm ResizeObserver reflow thrashing.
   return (
     <section
       aria-label={t("desktop.inspector.terminal")}
+      aria-hidden={!bottomDockOpen || undefined}
+      data-open={bottomDockOpen ? "true" : "false"}
       className="desktop-bottom-dock inspector-bottom-dock"
       style={
         {
-          "--bottom-dock-h": `${bottomDockHeight}px`,
-          height: "var(--bottom-dock-h)",
+          blockSize: `var(--bottom-dock-h, ${bottomDockHeight}px)`,
         } as CSSProperties
       }
     >
@@ -466,7 +834,7 @@ export function BottomTerminalDock({
         max={640}
         defaultSize={260}
         cssVariable="--bottom-dock-h"
-        targetSelector=".desktop-bottom-dock"
+        targetSelector=".desktop-workbench"
         paneSelector=".desktop-bottom-dock"
         label={ti("resizeBottomDock")}
         className="inspector-bottom-resizer"
@@ -486,11 +854,24 @@ export function BottomTerminalDock({
           sessionId={sessionId}
           cwd={cwd}
           dockPosition="bottom"
-          active
-          focusOnOpen
+          active={bottomDockOpen}
+          focusOnOpen={bottomDockOpen}
           onToggleDock={() => {
+            const controller = getTerminalStageController(
+              computerKey || "default",
+              computerKey || "default",
+            );
+            const snap = controller.store.getState();
+            const activeTerm = snap.terminals.find((item) => item.id === snap.activeId);
             routerStore.getState().toggleBottomDock(false);
-            routerStore.getState().toggleInspector(true);
+            if (activeTerm) {
+              openTerminalTabInInspector(computerKey, sessionId, {
+                id: activeTerm.id,
+                title: activeTerm.title,
+              });
+            } else {
+              routerStore.getState().toggleInspector(true, "terminal");
+            }
           }}
           onCloseDock={() => routerStore.getState().toggleBottomDock(false)}
         />

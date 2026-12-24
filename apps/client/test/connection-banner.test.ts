@@ -78,6 +78,7 @@ vi.mock("@/lib/session-attention", () => ({
   },
   useNativeAppLanguage: () => {},
 }));
+vi.mock("@/lib/system-locale-refresh", () => ({ useSystemLocaleRefresh: () => {} }));
 vi.mock("@/lib/watch-sync", () => ({
   useIOSWatchSync: (...args: unknown[]) => {
     attentionHarness.watchArgs = args;

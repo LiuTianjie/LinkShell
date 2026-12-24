@@ -57,8 +57,11 @@ import {
   type TurnTimelineRow,
 } from "@linkshell/client-core";
 import { RpcError, type AppErrorCode, type ContentBlock, type SessionSummary } from "@linkshell/wire";
+import { requestComposerFocus } from "@/bridge";
 import {
   changeStat,
+  composerDrafts,
+  draftKeyFor,
   reportDesktopError,
   routerStore,
   sessionTitle,
@@ -75,10 +78,12 @@ import {
   CopyButton,
   ErrorBoundary,
   IconButton,
+  Skeleton,
   StatusDot,
   Tooltip,
 } from "@/primitives";
 import { ApprovalCard, AsyncQuestionsBar } from "./ApprovalQuestionCards";
+import { composerQuotes } from "./composer-quotes";
 import { DiffBlock, DiffStatBadge } from "./DiffBlock";
 import { CopyImageButton, ImageLightboxDialog } from "./ImageLightboxDialog";
 import { MarkdownView, desktopHostImageCache } from "./MarkdownView";
@@ -89,8 +94,15 @@ import {
 } from "../inspector";
 import { SelectionActions } from "./SelectionActions";
 import {
+  applySessionHighlights,
+  clearSessionHighlights,
+  scrollHighlightRangeIntoView,
+  supportsCustomHighlights,
+} from "./session-search";
+import {
   describeActionError,
   desktopTimelineItems,
+  formatExactTimestamp,
   formatTimelineClock,
   openFileInInspector,
   reportOnFailure,
@@ -98,6 +110,7 @@ import {
   sessionKeyOf,
   sessionUiStore,
   summarizeSubagentActivity,
+  timelineItemHasCodeBlock,
   timelineItemMatchesQuery,
   useClientSelector,
   useSessionCopy,
@@ -226,7 +239,7 @@ function firstVisibleRow(track: HTMLElement, viewTop: number, viewBottom: number
 }
 
 type DisplayEntry =
-  | { kind: "time"; key: string; label: string }
+  | { kind: "time"; key: string; label: string; ts: number }
   | { kind: "row"; row: TurnTimelineRow; index: number }
   | { kind: "nested-group"; key: string; rows: { row: TurnTimelineRow; index: number }[] }
   | { kind: "subagent-group"; key: string; items: ToolItem[]; lastIndex: number };
@@ -594,6 +607,7 @@ export function TimelineView({
         entries.push({
           kind: "time",
           key: `time-${row.item.id}`,
+          ts: row.item.ts,
           label: formatTimelineClock(
             row.item.ts,
             clockNowRef.current,
@@ -1144,7 +1158,15 @@ export function TimelineView({
     pendingJumpRef.current = null;
     followRef.current = false;
     markAtBottom(false);
-    if (typeof target.scrollIntoView === "function") {
+    let scrolledRange = false;
+    if (searchQuery && supportsCustomHighlights() && itemId === ui.activeSearchItemId) {
+      const range = applySessionHighlights(trackRef.current, searchQuery, {
+        itemId: ui.activeSearchItemId,
+        occurrenceInItem: ui.activeSearchOccurrence,
+      });
+      scrolledRange = scrollHighlightRangeIntoView(scroller, range);
+    }
+    if (!scrolledRange && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ block: "center" });
     }
     noteAnchor();
@@ -1158,9 +1180,68 @@ export function TimelineView({
     noteAnchor,
     pinnedEntryIndex,
     rows,
+    searchQuery,
     syncViewportMetrics,
+    ui.activeSearchItemId,
+    ui.activeSearchOccurrence,
     ui.scrollNonce,
     writeScrollTop,
+  ]);
+
+  // DOM-layer lossless search highlights via CSS Custom Highlight API (`CSS.highlights`):
+  // paints all visible matches + active match without mutating DOM or breaking Shiki colors.
+  // A search-only MutationObserver refreshes ranges whenever async Shiki tokens or expanded logs land.
+  useLayoutEffect(() => {
+    if (!supportsCustomHighlights()) return undefined;
+    const track = trackRef.current;
+    if (!track || !searchQuery) {
+      clearSessionHighlights();
+      return undefined;
+    }
+
+    const paint = () => {
+      applySessionHighlights(track, searchQuery, {
+        itemId: ui.activeSearchItemId,
+        occurrenceInItem: ui.activeSearchOccurrence,
+      });
+    };
+
+    paint();
+
+    if (typeof MutationObserver === "undefined") {
+      return () => clearSessionHighlights();
+    }
+
+    let rafId: number | null = null;
+    const observer = new MutationObserver(() => {
+      if (typeof requestAnimationFrame !== "function") {
+        paint();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        paint();
+      });
+    });
+    observer.observe(track, { childList: true, subtree: true, characterData: true });
+
+    return () => {
+      observer.disconnect();
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      clearSessionHighlights();
+    };
+  }, [
+    effectiveOpenSteps,
+    rows,
+    searchQuery,
+    ui.activeSearchIndex,
+    ui.activeSearchItemId,
+    ui.activeSearchOccurrence,
+    virtualWindow.endIdx,
+    virtualWindow.startIdx,
   ]);
 
   const handleScroll = () => {
@@ -1222,6 +1303,19 @@ export function TimelineView({
   // instead of collapsing to 72px and poisoning `heightCacheRef`.
   const allowHistoricalCV = !isVirtualized && !lowerSearchQuery;
   const showLiveRow = turnActive || promptPhase !== undefined;
+  const hasPendingApproval =
+    view.permissions.length > 0 || Boolean(session.asyncQuestions?.length);
+  const jumpBottomStatus: "waiting" | "running" | "idle" = hasPendingApproval
+    ? "waiting"
+    : showLiveRow
+      ? "running"
+      : "idle";
+  const jumpBottomLabel =
+    jumpBottomStatus === "waiting"
+      ? copy.jumpBottomWaiting
+      : jumpBottomStatus === "running"
+        ? copy.jumpBottomStreaming
+        : t("desktop.timeline.jumpToBottom");
 
   const renderTimelineRow = (
     row: TurnTimelineRow,
@@ -1346,13 +1440,31 @@ export function TimelineView({
             )}
 
             {rows.length === 0 && view.permissions.length === 0 && (
-              <div className="ls-timeline-empty" role="status">
+              <div
+                className="ls-timeline-empty"
+                data-loading={!ready ? "true" : undefined}
+                role="status"
+              >
                 {ready ? (
                   copy.emptyTimeline
                 ) : (
                   <>
-                    <DesktopIcon name="spinner" size="sm" />
-                    <span>{copy.loadingHistory}</span>
+                    <span className="ls-sr-only">{copy.loadingHistory}</span>
+                    <div className="ls-timeline-skeleton" aria-hidden="true">
+                      <div className="ls-timeline-skeleton__user">
+                        <Skeleton width="44%" height={40} radius="lg" />
+                      </div>
+                      <div className="ls-timeline-skeleton__agent">
+                        <Skeleton width="88%" lines={3} height={14} radius="xs" />
+                        <Skeleton width="34%" height={18} radius="sm" />
+                      </div>
+                      <div className="ls-timeline-skeleton__user">
+                        <Skeleton width="32%" height={36} radius="lg" />
+                      </div>
+                      <div className="ls-timeline-skeleton__agent">
+                        <Skeleton width="76%" lines={2} height={14} radius="xs" />
+                      </div>
+                    </div>
                   </>
                 )}
               </div>
@@ -1371,6 +1483,7 @@ export function TimelineView({
               .map((entry) => {
                 const key = displayEntryKey(entry);
                 if (entry.kind === "time") {
+                  const exactTime = formatExactTimestamp(entry.ts, locale);
                   return (
                     <div
                       key={entry.key}
@@ -1378,7 +1491,14 @@ export function TimelineView({
                       className="ls-timeline-item ls-timeline-time-sep"
                       data-row-kind="time"
                     >
-                      <span>{entry.label}</span>
+                      <Tooltip content={exactTime || undefined}>
+                        <time
+                          dateTime={entry.ts > 0 ? new Date(entry.ts).toISOString() : undefined}
+                          title={exactTime || undefined}
+                        >
+                          {entry.label}
+                        </time>
+                      </Tooltip>
                     </div>
                   );
                 }
@@ -1487,11 +1607,17 @@ export function TimelineView({
               type="button"
               className="ls-jump-bottom-btn"
               data-visible={!isAtBottom}
+              data-status={jumpBottomStatus}
               tabIndex={isAtBottom ? -1 : undefined}
               onClick={scrollToBottom}
             >
+              {jumpBottomStatus === "waiting" ? (
+                <StatusDot tone="waiting" />
+              ) : jumpBottomStatus === "running" ? (
+                <StatusDot tone="running" />
+              ) : null}
               <DesktopIcon name="arrow-down" size="xs" />
-              <span>{t("desktop.timeline.jumpToBottom")}</span>
+              <span>{jumpBottomLabel}</span>
             </button>
           </div>
         </div>
@@ -1747,6 +1873,7 @@ const TimelineItemRow = memo(function TimelineItemRow({
   onSwitchModel,
   onOpenImage,
 }: TimelineItemRowProps) {
+  const hasCode = useMemo(() => timelineItemHasCodeBlock(item), [item]);
   if (item.kind === "turn-end" && item.stopReason === "end_turn") return null;
   return (
     <div
@@ -1755,6 +1882,7 @@ const TimelineItemRow = memo(function TimelineItemRow({
       data-turn-item-id={item.id}
       data-row-kind={rowKindOf(item)}
       data-historical={historical ? "true" : undefined}
+      data-has-code={hasCode ? "true" : undefined}
     >
       <TimelineEntryBoundary resetKey={item}>
         {item.kind === "user" && (
@@ -1913,6 +2041,39 @@ const UserTurnRow = memo(function UserTurnRow({
     }
   };
 
+  const focusComposerEnd = () => {
+    requestComposerFocus();
+    requestAnimationFrame(() => {
+      const area = document.querySelector<HTMLTextAreaElement>(".ls-composer-box textarea");
+      if (!area) return;
+      const end = area.value.length;
+      area.setSelectionRange(end, end);
+      area.scrollTop = area.scrollHeight;
+    });
+  };
+
+  const handleQuoteMessage = () => {
+    if (!parsedView.text) return;
+    composerQuotes
+      .getState()
+      .add(draftKeyFor(connection.computer.key, sessionId), parsedView.text);
+    focusComposerEnd();
+  };
+
+  const handleReuseMessage = () => {
+    if (!parsedView.text) return;
+    composerDrafts
+      .getState()
+      .update(draftKeyFor(connection.computer.key, sessionId), parsedView.text);
+    focusComposerEnd();
+  };
+
+  const exactTimestamp = item.ts > 0 ? formatExactTimestamp(item.ts, locale) : "";
+  const compactTimestamp =
+    item.ts > 0
+      ? formatTimelineClock(item.ts, Date.now(), locale, copy.yesterdayLabel)
+      : "";
+
   return (
     <div className="ls-turn-user">
       {turnMode && (
@@ -1997,8 +2158,39 @@ const UserTurnRow = memo(function UserTurnRow({
           </>
         )}
         {!item.pending && !item.failed && (
-          <>
+          <span className="ls-turn-user-actions">
+            {exactTimestamp && (
+              <Tooltip content={exactTimestamp}>
+                <time
+                  className="ls-turn-timestamp"
+                  dateTime={new Date(item.ts).toISOString()}
+                  title={exactTimestamp}
+                >
+                  {compactTimestamp}
+                </time>
+              </Tooltip>
+            )}
             {parsedView.text && <CopyButton value={parsedView.text} />}
+            {parsedView.text && (
+              <Tooltip content={copy.quoteMessage}>
+                <IconButton
+                  icon="quote"
+                  size="icon-sm"
+                  label={copy.quoteMessage}
+                  onClick={handleQuoteMessage}
+                />
+              </Tooltip>
+            )}
+            {parsedView.text && (
+              <Tooltip content={copy.reuseMessage}>
+                <IconButton
+                  icon="edit"
+                  size="icon-sm"
+                  label={copy.reuseMessage}
+                  onClick={handleReuseMessage}
+                />
+              </Tooltip>
+            )}
             <Tooltip content={copy.forkFromHere}>
               <IconButton
                 icon="session-fork"
@@ -2008,7 +2200,7 @@ const UserTurnRow = memo(function UserTurnRow({
                 onClick={() => void handleForkHere()}
               />
             </Tooltip>
-          </>
+          </span>
         )}
       </div>
     </div>
@@ -2163,7 +2355,14 @@ const AgentTurnRow = memo(function AgentTurnRow({
   showQuestions: boolean;
   onOpenImage: (src: string, alt: string) => void;
 }) {
+  const { locale } = useI18n();
+  const copy = useSessionCopy();
   const cleaned = useMemo(() => cleanAgentHeartbeatText(item.text), [item.text]);
+  const exactTimestamp = item.ts > 0 ? formatExactTimestamp(item.ts, locale) : "";
+  const compactTimestamp =
+    item.ts > 0
+      ? formatTimelineClock(item.ts, Date.now(), locale, copy.yesterdayLabel)
+      : "";
   const attachmentImages = useMemo(
     () =>
       (item.attachments ?? []).flatMap((b): Extract<ContentBlock, { type: "image" }>[] => {
@@ -2217,6 +2416,17 @@ const AgentTurnRow = memo(function AgentTurnRow({
       {!item.streaming && cleaned.text && (
         <div className="ls-turn-agent-actions">
           <CopyButton value={cleaned.text} revealOnHover />
+          {exactTimestamp && (
+            <Tooltip content={exactTimestamp}>
+              <time
+                className="ls-turn-timestamp ls-turn-timestamp--reveal"
+                dateTime={new Date(item.ts).toISOString()}
+                title={exactTimestamp}
+              >
+                {compactTimestamp}
+              </time>
+            </Tooltip>
+          )}
         </div>
       )}
     </div>

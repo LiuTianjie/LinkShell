@@ -3,7 +3,7 @@ import { router, useLocalSearchParams } from "expo-router";
 import Storage from "expo-sqlite/kv-store";
 import { randomUUID } from "expo-crypto";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, ScrollView, StyleSheet, Switch, View } from "react-native";
+import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
 import { usePageInsets } from "@/components/adaptive-page";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
@@ -32,8 +32,11 @@ const LAST_AGENT_KEY = "new.agent";
 /** The "agent" choice that opens a plain terminal instead. */
 const TERMINAL = "terminal";
 
-/** One choice in the "用什么" row: an agent, or the terminal. */
-function ChoiceCard({
+/**
+ * Compact neutral pill for Agent / Terminal selection docked directly at the top
+ * of the launch composer card. Uses calm neutral elevation — zero thick orange borders.
+ */
+function AgentPill({
   selected,
   disabled = false,
   label,
@@ -58,28 +61,35 @@ function ChoiceCard({
       accessibilityRole="radio"
       accessibilityLabel={note ? `${label}，${note}` : label}
       accessibilityState={{ selected, disabled }}
-      style={{
-        minWidth: 78,
-        paddingHorizontal: 8,
+      style={({ pressed }) => ({
+        flexDirection: "row",
         alignItems: "center",
         gap: 7,
-        paddingVertical: 11,
-        borderRadius: radius.card,
+        minHeight: 36,
+        paddingLeft: 7,
+        paddingRight: 11,
+        paddingVertical: 5,
+        borderRadius: radius.control,
         borderCurve: "continuous",
-        backgroundColor: selected ? colors.accentSoft : colors.sheetCard,
-        borderWidth: 1.5,
-        borderColor: selected ? colors.accent : "transparent",
-        opacity: disabled ? 0.5 : 1,
-      }}
+        backgroundColor: selected ? colors.fillStrong : pressed ? colors.fill : "transparent",
+        opacity: disabled ? 0.45 : 1,
+      })}
     >
       {children}
-      <Text numberOfLines={1} style={[type.footnote, { color: colors.label, fontWeight: selected ? "600" : "500" }]}>
-        {label}
-      </Text>
-      {note ? <Text style={[type.caption, { color: colors.secondaryLabel }]}>{note}</Text> : null}
+      <View style={{ gap: 0 }}>
+        <Text numberOfLines={1} style={[type.footnote, { color: colors.label, fontWeight: selected ? "600" : "500" }]}>
+          {label}
+        </Text>
+        {note ? (
+          <Text numberOfLines={1} style={[type.caption2, { color: colors.tertiaryLabel }]}>
+            {note}
+          </Text>
+        ) : null}
+      </View>
     </Pressable>
   );
 }
+
 function lastAgent(): string | null {
   try {
     return Storage.getItemSync(LAST_AGENT_KEY);
@@ -92,10 +102,11 @@ function usable(agent: AgentInfo): boolean {
   return agent.installed && agent.auth?.state !== "missing" && agent.tier !== "terminal";
 }
 
-function Label({ children }: { children: string }) {
-  return <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", paddingHorizontal: 4 }]}>{children}</Text>;
-}
-
+/**
+ * Unified mobile New Session composer: Agent picker, workspace directory / worktree toggle,
+ * task prompt, and model/mode controls all sit inside one cohesive launch card so picking
+ * what runs, where it runs, and what to ask never feels split apart.
+ */
 export function NewSessionScreen() {
   const insets = usePageInsets();
   const params = useLocalSearchParams<{ cwd?: string; agent?: string }>();
@@ -112,7 +123,10 @@ export function NewSessionScreen() {
     ? agentPick?.agent ?? params.agent ?? remembered.agent ?? lastAgent()
     : params.agent ?? remembered.agent ?? lastAgent();
   const agentId = preferredAgent === TERMINAL ? TERMINAL : (agents.find((a) => a.id === preferredAgent && usable(a)) ?? agents.find(usable))?.id;
-  const setAgentId = (agent: string) => { setAgentPick({ machineId: machine?.machineId, agent }); sessionPreferences.remember(machine?.machineId, agent); };
+  const setAgentId = (agent: string) => {
+    setAgentPick({ machineId: machine?.machineId, agent });
+    sessionPreferences.remember(machine?.machineId, agent);
+  };
   const terminal = agentId === TERMINAL;
   const selectedAgent = terminal ? undefined : (agents.find((agent) => agent.id === agentId) ?? agents.find(usable));
   const { link } = useConnection();
@@ -192,7 +206,7 @@ export function NewSessionScreen() {
     }
   };
 
-  // One id per thing asked for: after a timeout or a dropped link, tapping 开始 again repeats
+  // One id per thing asked for: after a timeout or a dropped link, tapping Start again repeats
   // the same request, which the computer answers with the session it already made.
   const createRequest = useRef<{ key: string; id: string }>(undefined);
   const starting = useRef(false);
@@ -245,306 +259,577 @@ export function NewSessionScreen() {
     }
   };
 
+  const capabilityTags = !terminal && selectedAgent ? agentCapabilityTags(selectedAgent) : [];
+
   return (
     <View style={{ flex: 1 }}>
-      <SheetHeader title={pick({ zh: "新会话", en: "New Session", ja: "新規セッション" })} actions={[{ key: "start", label: terminal ? pick({ zh: "打开终端", en: "Open Terminal", ja: "ターミナルを開く" }) : pick({ zh: "开始", en: "Start", ja: "開始" }), icon: { sf: "arrow.up", md: "arrow_upward" }, onPress: () => void start(), disabled: !ready, prominent: true }]} />
+      <SheetHeader
+        title={pick({ zh: "新会话", en: "New Session", ja: "新規セッション" })}
+        actions={[
+          {
+            key: "start",
+            label: terminal ? pick({ zh: "打开终端", en: "Open Terminal", ja: "ターミナルを開く" }) : pick({ zh: "开始", en: "Start", ja: "開始" }),
+            icon: { sf: "arrow.up", md: "arrow_upward" },
+            onPress: () => void start(),
+            disabled: !ready,
+            prominent: true,
+          },
+        ]}
+      />
 
       {/* Wrapped: a sheet stretches a scroll view that's a direct child of the screen over the whole sheet. */}
       <View style={{ flex: 1, overflow: "hidden" }}>
-      <KeyboardAwareScrollView
-        contentInsetAdjustmentBehavior="never"
-        bottomOffset={24}
-        keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-        style={{ flex: 1 }}
-        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: insets.bottom + 24, gap: 22 }}
-      >
-        {selectedAgent ? <AgentInteractions agent={selectedAgent.id} /> : null}
-        <View style={{ gap: 10 }}>
-          <Label>{pick({ zh: "用什么", en: "Run with", ja: "使うもの" })}</Label>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            // Runs to the sheet's edges so the row visibly continues.
-            style={{ marginHorizontal: -16 }}
-            contentContainerStyle={{ gap: 8, paddingHorizontal: 16, alignItems: "center" }}
+        <KeyboardAwareScrollView
+          contentInsetAdjustmentBehavior="never"
+          bottomOffset={24}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          style={{ flex: 1 }}
+          contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: insets.bottom + 24, gap: 16 }}
+        >
+          {selectedAgent ? <AgentInteractions agent={selectedAgent.id} /> : null}
+
+          {/* Unified Launch Card: Agent + Directory + Prompt + Model/Config + Start button */}
+          <View
+            style={{
+              backgroundColor: colors.sheetCard,
+              borderRadius: radius.panel,
+              borderCurve: "continuous",
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: colors.separator,
+              overflow: "hidden",
+            }}
           >
-            <ChoiceCard selected={terminal} label={pick({ zh: "终端", en: "Terminal", ja: "ターミナル" })} onPress={() => setAgentId(TERMINAL)}>
-              <TerminalTile size={36} />
-            </ChoiceCard>
-            <View style={{ width: StyleSheet.hairlineWidth * 2, height: 48, backgroundColor: colors.separator, marginHorizontal: 2 }} />
-            {agents.map((agent) => {
-              const selected = !terminal && agent.id === selectedAgent?.id;
-              const ok = usable(agent);
-              return (
-                <ChoiceCard
-                  key={agent.id}
-                  selected={selected}
-                  disabled={!ok}
-                  label={agentLook(agent.id, agent.label).short}
-                  note={ok ? undefined : pick({ zh: "未登录", en: "Signed out", ja: "未ログイン" })}
-                  onPress={() => setAgentId(agent.id)}
-                >
-                  <AgentTile agent={agent.id} size={36} />
-                </ChoiceCard>
-              );
-            })}
-          </ScrollView>
-          {terminal ? (
-            <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "在这台电脑上运行任何命令 · 断开后也会继续运行", en: "Run any command on this computer · keeps running after you disconnect", ja: "このコンピュータで任意のコマンドを実行 · 切断後も動き続けます" })}</Text>
-          ) : agents.length === 0 ? (
-            <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>
-              {online ? pick({ zh: "这台电脑上还没有可用的 Agent", en: "No agents available on this computer yet", ja: "このコンピュータには使える Agent がまだありません" }) : pick({ zh: "连上电脑后才能新建会话", en: "Connect to the computer to start a session", ja: "コンピュータに接続するとセッションを作成できます" })}
-            </Text>
-          ) : null}
-          {!online && (terminal || agents.length > 0) ? (
-            <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "电脑现在连不上，连上后才能开始", en: "Can't reach the computer. You can start once it's connected.", ja: "コンピュータに接続できません。接続後に開始できます" })}</Text>
-          ) : null}
-          {missingAuth ? (
-            <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>
-              {missingAuth.hint
-                ? pick({ zh: `${missingAuth.names} 还没登录：${missingAuth.hint}`, en: `${missingAuth.names} not signed in: ${missingAuth.hint}`, ja: `${missingAuth.names} は未ログイン：${missingAuth.hint}` })
-                : pick({ zh: `${missingAuth.names} 还没登录，请先在电脑上登录`, en: `${missingAuth.names} not signed in. Sign in on the computer first.`, ja: `${missingAuth.names} は未ログインです。先にコンピュータでログインしてください` })}
-            </Text>
-          ) : null}
-          {!terminal && selectedAgent ? (
-            <View style={{ gap: 6, paddingHorizontal: 4 }}>
-              <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
-                {tierCopy[selectedAgent.tier].label} · {tierCopy[selectedAgent.tier].line}
-              </Text>
-              {(() => {
-                const tags = agentCapabilityTags(selectedAgent);
-                if (!tags.length) return null;
+            {/* Row 1: Agent & Terminal strip */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={{ alignItems: "center", gap: 4, paddingHorizontal: 10, paddingVertical: 8 }}
+            >
+              {agents.map((agent) => {
+                const selected = !terminal && agent.id === selectedAgent?.id;
+                const ok = usable(agent);
                 return (
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                    {tags.map((tag) => (
+                  <AgentPill
+                    key={agent.id}
+                    selected={selected}
+                    disabled={!ok}
+                    label={agentLook(agent.id, agent.label).short}
+                    note={ok ? undefined : pick({ zh: "未登录", en: "Signed out", ja: "未ログイン" })}
+                    onPress={() => setAgentId(agent.id)}
+                  >
+                    <AgentTile agent={agent.id} size={22} />
+                  </AgentPill>
+                );
+              })}
+              {agents.length > 0 ? (
+                <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: colors.separator, marginHorizontal: 4 }} />
+              ) : null}
+              <AgentPill selected={terminal} label={pick({ zh: "终端", en: "Terminal", ja: "ターミナル" })} onPress={() => setAgentId(TERMINAL)}>
+                <TerminalTile size={22} />
+              </AgentPill>
+            </ScrollView>
+
+            <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
+
+            {/* Row 2: Workspace directory + Git branch + Worktree toggle right inside the same card */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 8 }}>
+              <AppMenu
+                title={pick({ zh: "在哪个目录里运行", en: "Run in which folder", ja: "実行するフォルダ" })}
+                shouldOpenOnLongPress={false}
+                onOpenMenu={() => haptics.selection()}
+                actions={[
+                  {
+                    id: QUICK_SESSION_ACTION,
+                    title: pick({ zh: "快速会话", en: "Quick Session", ja: "クイックセッション" }),
+                    subtitle: pick({ zh: "无需选择项目，在个人目录中开始", en: "No project needed: starts in your home folder", ja: "プロジェクトを選ばず、ホームフォルダで開始" }),
+                    image: "bubble.left.and.bubble.right",
+                    state: quick ? "on" : "off",
+                    attributes: { disabled: !machine?.home },
+                  },
+                  ...recent.map((project) => ({
+                    id: project.cwd,
+                    title: project.name,
+                    subtitle: shortPath(project.cwd),
+                    state: project.cwd === cwd ? ("on" as const) : ("off" as const),
+                  })),
+                  {
+                    id: BROWSE_DIRECTORY_ACTION,
+                    title: pick({ zh: "浏览电脑上的目录…", en: "Browse folders on the computer…", ja: "コンピュータのフォルダを参照…" }),
+                    image: "folder.badge.plus",
+                  },
+                ]}
+                onPressAction={({ nativeEvent }) => {
+                  if (nativeEvent.event === BROWSE_DIRECTORY_ACTION) router.push("/browse");
+                  else if (nativeEvent.event === QUICK_SESSION_ACTION) setCwd(undefined);
+                  else setCwd(nativeEvent.event);
+                }}
+              >
+                <View
+                  accessibilityRole="button"
+                  accessibilityLabel={pick({
+                    zh: `项目：${quick ? "快速会话" : cwd ? baseName(cwd) : "未选择"}`,
+                    en: `Project: ${quick ? "Quick Session" : cwd ? baseName(cwd) : "None"}`,
+                    ja: `プロジェクト：${quick ? "クイックセッション" : cwd ? baseName(cwd) : "未選択"}`,
+                  })}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    minHeight: 34,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 7,
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: radius.chip,
+                    borderCurve: "continuous",
+                    backgroundColor: colors.fill,
+                  }}
+                >
+                  <Icon sf="folder" md="folder_open" size={14} color={colors.secondaryLabel} />
+                  <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: cwd ? colors.label : colors.tertiaryLabel, fontWeight: "600" }]}>
+                    {quick
+                      ? pick({ zh: "快速会话", en: "Quick Session", ja: "クイックセッション" })
+                      : cwd
+                        ? baseName(cwd)
+                        : pick({ zh: "选择项目", en: "Choose Project", ja: "プロジェクトを選択" })}
+                  </Text>
+                  {branch ? <BranchTag branch={branch} font={type.caption2} max={14} /> : null}
+                  <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} weight="semibold" />
+                </View>
+              </AppMenu>
+
+              {git && !terminal ? (
+                <Pressable
+                  onPress={() => {
+                    haptics.selection();
+                    setWorktree((value) => !value);
+                  }}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: worktree }}
+                  accessibilityLabel={pick({ zh: "在新的 worktree 里开始", en: "Start in a new worktree", ja: "新しい worktree で開始" })}
+                  hitSlop={4}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    minHeight: 34,
+                    paddingHorizontal: 10,
+                    borderRadius: radius.chip,
+                    borderCurve: "continuous",
+                    backgroundColor: worktree ? colors.accentSoft : colors.fill,
+                    opacity: pressed ? 0.6 : 1,
+                  })}
+                >
+                  <Icon sf="arrow.triangle.branch" md="fork_right" size={13} color={worktree ? colors.accent : colors.secondaryLabel} />
+                  <Text style={[type.caption, { color: worktree ? colors.accent : colors.secondaryLabel, fontWeight: "600" }]}>
+                    Worktree
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+
+            {cwd && !quick ? (
+              <Text numberOfLines={1} ellipsizeMode="middle" style={[type.caption2, { color: colors.tertiaryLabel, paddingHorizontal: 16, paddingBottom: 6 }]}>
+                {shortPath(cwd)}
+                {worktree && git
+                  ? ` · ${branch ? pick({ zh: `从 ${branchLabel(branch, 18)} 分出新目录`, en: `New branch from ${branchLabel(branch, 18)}`, ja: `${branchLabel(branch, 18)} から分離` }) : pick({ zh: "独立分支目录", en: "Isolated branch", ja: "独立ブランチ" })}${git.dirty ? pick({ zh: "（不含未提交改动）", en: " (clean)", ja: "（未コミット除外）" }) : ""}`
+                  : ""}
+              </Text>
+            ) : null}
+
+            <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
+
+            {/* Row 3: Task / Command Input directly inside the launch card */}
+            <TextInput
+              value={prompt}
+              onChangeText={setPrompt}
+              multiline={!terminal}
+              autoCapitalize={terminal ? "none" : "sentences"}
+              // A command is ASCII: no input method in the way.
+              keyboardType={terminal ? (Platform.OS === "android" ? "visible-password" : "ascii-capable") : "default"}
+              autoCorrect={!terminal}
+              spellCheck={!terminal}
+              returnKeyType={terminal ? "go" : "default"}
+              onSubmitEditing={terminal ? () => void start() : undefined}
+              placeholder={
+                terminal
+                  ? pick({ zh: "输入启动命令（可选，例如 npm run dev）", en: "Command (optional, e.g. npm run dev)", ja: "起動コマンド（任意、例：npm run dev）" })
+                  : pick({
+                      zh: `告诉 ${selectedAgent ? agentLook(selectedAgent.id).short : "Agent"} 你想做什么（可留空直接开始）`,
+                      en: `Tell ${selectedAgent ? agentLook(selectedAgent.id).short : "the agent"} what to do (or start empty)`,
+                      ja: `${selectedAgent ? agentLook(selectedAgent.id).short : "Agent"} に依頼したいことを入力（空でも開始可）`,
+                    })
+              }
+              placeholderTextColor={colors.placeholder as string}
+              selectionColor={colors.accent}
+              style={[
+                type.callout,
+                // Mono only for a typed command: the Chinese placeholder in a mono face falls back unevenly.
+                terminal && prompt ? { fontFamily: mono, fontSize: 15 } : null,
+                {
+                  minHeight: terminal ? 58 : 116,
+                  maxHeight: 220,
+                  color: colors.label,
+                  paddingHorizontal: 14,
+                  paddingTop: 12,
+                  paddingBottom: 10,
+                  textAlignVertical: "top",
+                },
+              ]}
+            />
+
+            {/* Row 4: Integrated bottom toolbar — compact Model / Mode / Effort chips + Primary Start button */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingBottom: 10, paddingTop: 4 }}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                style={{ flex: 1, minWidth: 0 }}
+                contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6, paddingRight: 6 }}
+              >
+                {!terminal && online && agentKey && !listing ? (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 8, height: 32 }}>
+                    <ActivityIndicator size="small" color={colors.tertiaryLabel} style={{ transform: [{ scale: 0.75 }] }} />
+                    <Text style={[type.caption, { color: colors.secondaryLabel }]}>
+                      {pick({ zh: "读取模型…", en: "Loading models…", ja: "読み込み中…" })}
+                    </Text>
+                  </View>
+                ) : null}
+
+                {listing?.error ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busy}
+                    onPress={() => setModelsRevision((value) => value + 1)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      height: 32,
+                      paddingHorizontal: 9,
+                      borderRadius: radius.chip,
+                      borderCurve: "continuous",
+                      backgroundColor: colors.fill,
+                      opacity: pressed ? 0.6 : 1,
+                    })}
+                  >
+                    <Icon sf="arrow.clockwise" md="refresh" size={12} color={colors.accent} />
+                    <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>
+                      {pick({ zh: "重试读取模型", en: "Retry models", ja: "再読み込み" })}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                {models && !listing?.error ? (
+                  models.models.length > 0 ? (
+                    <AppMenu
+                      title={pick({ zh: "用哪个模型", en: "Choose a model", ja: "使うモデル" })}
+                      shouldOpenOnLongPress={false}
+                      onOpenMenu={() => haptics.selection()}
+                      actions={models.models.map((entry) => ({
+                        id: entry.value,
+                        title: modelLabel(entry),
+                        subtitle: [entry.value === models.current ? pick({ zh: "默认", en: "Default", ja: "デフォルト" }) : undefined, entry.description].filter(Boolean).join(" · ") || undefined,
+                        state: entry.value === model ? ("on" as const) : ("off" as const),
+                        attributes: { disabled: busy },
+                      }))}
+                      onPressAction={({ nativeEvent }) => {
+                        if (!agentKey) return;
+                        setPickedModel({ link, agent: agentKey, model: nativeEvent.event });
+                        sessionPreferences.remember(machine?.machineId, agentKey, { model: nativeEvent.event });
+                      }}
+                    >
                       <View
-                        key={tag}
+                        accessibilityRole="button"
+                        accessibilityLabel={pick({ zh: "选择模型", en: "Choose model", ja: "モデルを選択" })}
                         style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 2,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          height: 32,
+                          paddingHorizontal: 9,
                           borderRadius: radius.chip,
                           borderCurve: "continuous",
                           backgroundColor: colors.fill,
                         }}
                       >
-                        <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>{tag}</Text>
+                        <Icon sf="cpu" md="memory" size={12} color={colors.secondaryLabel} />
+                        <Text numberOfLines={1} style={[type.caption, { color: colors.label, fontWeight: "600", maxWidth: 140 }]}>
+                          {shownModel ? modelLabel(shownModel) : pick({ zh: "默认模型", en: "Default", ja: "デフォルト" })}
+                        </Text>
+                        <Icon sf="chevron.down" md="expand_more" size={9} color={colors.tertiaryLabel} weight="semibold" />
                       </View>
-                    ))}
-                  </View>
-                );
-              })()}
-            </View>
-          ) : null}
-        </View>
-
-        {!terminal && online && agentKey && !listing ? <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "正在读取模型与设置…", en: "Loading models and settings…", ja: "モデルと設定を読み込み中…" })}</Text> : null}
-        {unavailableModel ? <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "此前选择的模型已不可用，将使用 Agent 的默认模型；也可以重新选择。", en: "The model you chose before is no longer available. The agent's default will be used, or pick another.", ja: "以前選んだモデルは使えなくなりました。Agent のデフォルトモデルを使います。選び直すこともできます。" })}</Text> : null}
-        {listing?.error ? (
-          <View style={{ gap: 6 }}>
-            <Text selectable style={[type.footnote, { color: colors.danger, paddingHorizontal: 4 }]}>{pick({ zh: `模型与设置加载失败：${listing.error}`, en: `Couldn't load models and settings: ${listing.error}`, ja: `モデルと設定を読み込めませんでした：${listing.error}` })}</Text>
-            <Pressable accessibilityRole="button" disabled={busy} onPress={() => setModelsRevision((value) => value + 1)} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 4 }}><Text style={[type.subhead, { color: colors.accent }]}>{pick({ zh: "重新读取模型与设置", en: "Reload models and settings", ja: "モデルと設定を再読み込み" })}</Text></Pressable>
-          </View>
-        ) : null}
-        {models && !listing?.error ? (
-          <View style={{ gap: 10 }}>
-            <Label>{pick({ zh: "模型", en: "Model", ja: "モデル" })}</Label>
-            {models.models.length ? (
-              <AppMenu
-                title={pick({ zh: "用哪个模型", en: "Choose a model", ja: "使うモデル" })}
-                shouldOpenOnLongPress={false}
-                onOpenMenu={() => haptics.selection()}
-                actions={models.models.map((entry) => ({
-                  id: entry.value,
-                  title: modelLabel(entry),
-                  subtitle: [entry.value === models.current ? pick({ zh: "默认", en: "Default", ja: "デフォルト" }) : undefined, entry.description].filter(Boolean).join(" · ") || undefined,
-                  state: entry.value === model ? ("on" as const) : ("off" as const),
-                  attributes: { disabled: busy },
-                }))}
-                onPressAction={({ nativeEvent }) => {
-                  if (!agentKey) return;
-                  setPickedModel({ link, agent: agentKey, model: nativeEvent.event });
-                  sessionPreferences.remember(machine?.machineId, agentKey, { model: nativeEvent.event });
-                }}
-              >
-                <ModelRow name={shownModel ? modelLabel(shownModel) : pick({ zh: "默认模型", en: "Default model", ja: "デフォルトモデル" })} note={shownModel?.description} menu />
-              </AppMenu>
-            ) : (
-              <Pressable accessibilityRole="button" accessibilityLabel={pick({ zh: "重新读取模型", en: "Reload models", ja: "モデルを再読み込み" })} disabled={busy} onPress={() => setModelsRevision((value) => value + 1)}>
-                <ModelRow name={pick({ zh: "默认模型", en: "Default model", ja: "デフォルトモデル" })} note={pick({ zh: "Agent 尚未提供可预选的模型，轻点重新读取；也可以使用默认设置开始", en: "The agent hasn't offered models to pick yet. Tap to reload, or start with the defaults.", ja: "Agent はまだ選べるモデルを提供していません。タップして再読み込みするか、デフォルト設定で開始できます" })} />
-              </Pressable>
-            )}
-          </View>
-        ) : null}
-
-        {configOptions.map((option) => (
-          <View key={option.id} style={{ gap: 10 }}>
-            <Label>{optionLabel(option, locale)}</Label>
-            <AppMenu
-              title={optionLabel(option, locale)}
-              shouldOpenOnLongPress={false}
-              onOpenMenu={() => haptics.selection()}
-              actions={option.values.map((entry) => ({ id: entry.value, title: valueLabel(option, entry.value, locale), subtitle: valueHint(option, entry.value, locale), state: entry.value === option.current ? ("on" as const) : ("off" as const), attributes: { disabled: busy } }))}
-              onPressAction={({ nativeEvent }) => {
-                setConfigPick({ link, key: configKey, values: { ...pickedConfig, [option.id]: nativeEvent.event } });
-                if (agentKey) sessionPreferences.remember(machine?.machineId, agentKey, { config: { [option.id]: nativeEvent.event } });
-              }}
-            >
-              <ModelRow label={optionLabel(option, locale)} category={option.category === "effort" ? "effort" : "mode"} name={valueLabel(option, option.current, locale)} note={valueHint(option, option.current, locale)} menu />
-            </AppMenu>
-          </View>
-        ))}
-
-        <View style={{ gap: 10 }}>
-          <Label>{pick({ zh: "项目", en: "Project", ja: "プロジェクト" })}</Label>
-          <AppMenu
-            title={pick({ zh: "在哪个目录里运行", en: "Run in which folder", ja: "実行するフォルダ" })}
-            shouldOpenOnLongPress={false}
-            onOpenMenu={() => haptics.selection()}
-            actions={[
-              { id: QUICK_SESSION_ACTION, title: pick({ zh: "快速会话", en: "Quick Session", ja: "クイックセッション" }), subtitle: pick({ zh: "无需选择项目，在个人目录中开始", en: "No project needed: starts in your home folder", ja: "プロジェクトを選ばず、ホームフォルダで開始" }), image: "bubble.left.and.bubble.right", state: quick ? "on" : "off", attributes: { disabled: !machine?.home } },
-              ...recent.map((project) => ({
-                id: project.cwd,
-                title: project.name,
-                subtitle: shortPath(project.cwd),
-                state: project.cwd === cwd ? ("on" as const) : ("off" as const),
-              })),
-              { id: BROWSE_DIRECTORY_ACTION, title: pick({ zh: "浏览电脑上的目录…", en: "Browse folders on the computer…", ja: "コンピュータのフォルダを参照…" }), image: "folder.badge.plus" },
-            ]}
-            onPressAction={({ nativeEvent }) => {
-              if (nativeEvent.event === BROWSE_DIRECTORY_ACTION) router.push("/browse");
-              else if (nativeEvent.event === QUICK_SESSION_ACTION) setCwd(undefined);
-              else setCwd(nativeEvent.event);
-            }}
-          >
-            <View
-              accessibilityRole="button"
-              accessibilityLabel={pick({ zh: `项目：${quick ? "快速会话" : cwd ? baseName(cwd) : "未选择"}`, en: `Project: ${quick ? "Quick Session" : cwd ? baseName(cwd) : "None"}`, ja: `プロジェクト：${quick ? "クイックセッション" : cwd ? baseName(cwd) : "未選択"}` })}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 12,
-                paddingHorizontal: 14,
-                paddingVertical: 12,
-                borderRadius: radius.card,
-                borderCurve: "continuous",
-                backgroundColor: colors.sheetCard,
-              }}
-            >
-              <Icon sf="folder.fill" md="folder" size={20} color={colors.accent} />
-              <View style={{ flex: 1, gap: 1 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <Text numberOfLines={1} style={[type.callout, { flexShrink: 1, color: cwd ? colors.label : colors.tertiaryLabel, fontWeight: "600" }]}>
-                    {quick ? pick({ zh: "快速会话", en: "Quick Session", ja: "クイックセッション" }) : cwd ? baseName(cwd) : pick({ zh: "选择项目", en: "Choose Project", ja: "プロジェクトを選択" })}
-                  </Text>
-                  {branch ? <BranchTag branch={branch} font={type.footnote} max={20} /> : null}
-                </View>
-                {cwd ? (
-                  <Text numberOfLines={1} style={[type.caption, { color: colors.tertiaryLabel }]}>
-                    {shortPath(cwd)}
-                  </Text>
+                    </AppMenu>
+                  ) : (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => setModelsRevision((value) => value + 1)}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        height: 32,
+                        paddingHorizontal: 9,
+                        borderRadius: radius.chip,
+                        borderCurve: "continuous",
+                        backgroundColor: colors.fill,
+                        opacity: pressed ? 0.6 : 1,
+                      })}
+                    >
+                      <Icon sf="cpu" md="memory" size={12} color={colors.secondaryLabel} />
+                      <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>
+                        {pick({ zh: "默认模型", en: "Default model", ja: "デフォルト" })}
+                      </Text>
+                    </Pressable>
+                  )
                 ) : null}
-              </View>
-              <Icon sf="chevron.up.chevron.down" md="unfold_more" size={13} color={colors.tertiaryLabel} weight="semibold" />
+
+                {configOptions.map((option) => (
+                  <AppMenu
+                    key={option.id}
+                    title={optionLabel(option, locale)}
+                    shouldOpenOnLongPress={false}
+                    onOpenMenu={() => haptics.selection()}
+                    actions={option.values.map((entry) => ({
+                      id: entry.value,
+                      title: valueLabel(option, entry.value, locale),
+                      subtitle: valueHint(option, entry.value, locale),
+                      state: entry.value === option.current ? ("on" as const) : ("off" as const),
+                      attributes: { disabled: busy },
+                    }))}
+                    onPressAction={({ nativeEvent }) => {
+                      setConfigPick({ link, key: configKey, values: { ...pickedConfig, [option.id]: nativeEvent.event } });
+                      if (agentKey) sessionPreferences.remember(machine?.machineId, agentKey, { config: { [option.id]: nativeEvent.event } });
+                    }}
+                  >
+                    <View
+                      accessibilityRole="button"
+                      accessibilityLabel={`${optionLabel(option, locale)}: ${valueLabel(option, option.current, locale)}`}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        height: 32,
+                        paddingHorizontal: 9,
+                        borderRadius: radius.chip,
+                        borderCurve: "continuous",
+                        backgroundColor: colors.fill,
+                      }}
+                    >
+                      <Icon
+                        sf={option.category === "effort" ? "gauge.medium" : "lock.shield"}
+                        md={option.category === "effort" ? "psychology" : "shield"}
+                        size={12}
+                        color={colors.secondaryLabel}
+                      />
+                      <Text numberOfLines={1} style={[type.caption, { color: colors.label, fontWeight: "600", maxWidth: 110 }]}>
+                        {valueLabel(option, option.current, locale)}
+                      </Text>
+                      <Icon sf="chevron.down" md="expand_more" size={9} color={colors.tertiaryLabel} weight="semibold" />
+                    </View>
+                  </AppMenu>
+                ))}
+              </ScrollView>
+
+              <Pressable
+                onPress={() => void start()}
+                disabled={!ready}
+                accessibilityRole="button"
+                accessibilityLabel={terminal ? pick({ zh: "打开终端", en: "Open Terminal", ja: "ターミナルを開く" }) : pick({ zh: "开始会话", en: "Start Session", ja: "セッションを開始" })}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 5,
+                  minHeight: 36,
+                  paddingHorizontal: 14,
+                  borderRadius: 18,
+                  backgroundColor: ready ? colors.accentFill : colors.fillStrong,
+                  opacity: pressed ? 0.6 : 1,
+                })}
+              >
+                {busy ? (
+                  <ActivityIndicator size="small" color={colors.onAccent} />
+                ) : (
+                  <>
+                    <Text style={[type.footnote, { color: ready ? colors.onAccent : colors.tertiaryLabel, fontWeight: "600" }]}>
+                      {terminal ? pick({ zh: "打开", en: "Open", ja: "開く" }) : pick({ zh: "开始", en: "Start", ja: "開始" })}
+                    </Text>
+                    <Icon sf="arrow.up" md="arrow_upward" size={14} color={ready ? colors.onAccent : colors.tertiaryLabel} weight="bold" />
+                  </>
+                )}
+              </Pressable>
             </View>
-          </AppMenu>
-          {git && !terminal ? (
-            <Pressable
-              onPress={() => {
-                haptics.selection();
-                setWorktree((value) => !value);
-              }}
-              accessibilityRole="switch"
-              accessibilityState={{ checked: worktree }}
-              accessibilityLabel={pick({ zh: "在新的 worktree 里开始", en: "Start in a new worktree", ja: "新しい worktree で開始" })}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 12,
-                paddingHorizontal: 14,
-                paddingVertical: 10,
-                borderRadius: radius.card,
-                borderCurve: "continuous",
-                backgroundColor: colors.sheetCard,
-              }}
-            >
-              <Icon sf="arrow.triangle.branch" md="fork_right" size={18} color={worktree ? colors.accent : colors.secondaryLabel} />
-              <View style={{ flex: 1, gap: 1 }}>
-                <Text style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>{pick({ zh: "在新的 worktree 里开始", en: "Start in a new worktree", ja: "新しい worktree で開始" })}</Text>
-                <Text style={[type.caption, { color: colors.secondaryLabel }]}>
-                  {branch ? pick({ zh: `从 ${branchLabel(branch, 24)} 分出独立的目录和分支`, en: `Its own folder and branch, from ${branchLabel(branch, 24)}`, ja: `${branchLabel(branch, 24)} から独立したフォルダとブランチを作成` }) : pick({ zh: "独立的目录和分支，不影响当前工作区", en: "Its own folder and branch; your working copy stays untouched", ja: "独立したフォルダとブランチ。現在の作業ツリーには影響しません" })}
-                  {git.dirty ? pick({ zh: "；未提交的改动不会带过去", en: "; uncommitted changes stay behind", ja: "。未コミットの変更は引き継がれません" }) : ""}
-                </Text>
-              </View>
-              <View pointerEvents="none">
-                <Switch value={worktree} trackColor={{ true: colors.accent as string }} />
-              </View>
-            </Pressable>
+          </View>
+
+          {/* Quick 1-tap recent projects row */}
+          {recent.length > 0 ? (
+            <View style={{ gap: 8 }}>
+              <Text style={[type.caption, { color: colors.tertiaryLabel, fontWeight: "600", paddingHorizontal: 4 }]}>
+                {pick({ zh: "最近项目", en: "Recent projects", ja: "最近のプロジェクト" })}
+              </Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                style={{ marginHorizontal: -16 }}
+                contentContainerStyle={{ gap: 7, paddingHorizontal: 16 }}
+              >
+                {machine?.home ? (
+                  <Pressable
+                    onPress={() => {
+                      haptics.selection();
+                      setCwd(undefined);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: quick }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      height: 32,
+                      paddingHorizontal: 11,
+                      borderRadius: radius.control,
+                      borderCurve: "continuous",
+                      backgroundColor: quick ? colors.fillStrong : colors.sheetCard,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: colors.separator,
+                      opacity: pressed ? 0.6 : 1,
+                    })}
+                  >
+                    <Icon sf="bubble.left.and.bubble.right" md="forum" size={12} color={quick ? colors.label : colors.secondaryLabel} />
+                    <Text style={[type.caption, { color: quick ? colors.label : colors.secondaryLabel, fontWeight: quick ? "600" : "500" }]}>
+                      {pick({ zh: "快速会话", en: "Quick Session", ja: "クイック" })}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {recent.map((project) => {
+                  const active = project.cwd === cwd;
+                  return (
+                    <Pressable
+                      key={project.cwd}
+                      onPress={() => {
+                        haptics.selection();
+                        setCwd(project.cwd);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 5,
+                        height: 32,
+                        paddingHorizontal: 11,
+                        borderRadius: radius.control,
+                        borderCurve: "continuous",
+                        backgroundColor: active ? colors.fillStrong : colors.sheetCard,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: colors.separator,
+                        opacity: pressed ? 0.6 : 1,
+                      })}
+                    >
+                      <Icon sf="folder" md="folder" size={12} color={active ? colors.label : colors.secondaryLabel} />
+                      <Text numberOfLines={1} style={[type.caption, { color: active ? colors.label : colors.secondaryLabel, fontWeight: active ? "600" : "500", maxWidth: 150 }]}>
+                        {project.name}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                <Pressable
+                  onPress={() => {
+                    haptics.selection();
+                    router.push("/browse");
+                  }}
+                  accessibilityRole="button"
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    height: 32,
+                    paddingHorizontal: 11,
+                    borderRadius: radius.control,
+                    borderCurve: "continuous",
+                    backgroundColor: colors.sheetCard,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: colors.separator,
+                    opacity: pressed ? 0.6 : 1,
+                  })}
+                >
+                  <Icon sf="folder.badge.plus" md="create_new_folder" size={12} color={colors.secondaryLabel} />
+                  <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>
+                    {pick({ zh: "浏览…", en: "Browse…", ja: "参照…" })}
+                  </Text>
+                </Pressable>
+              </ScrollView>
+            </View>
           ) : null}
-        </View>
 
-        <View style={{ gap: 10 }}>
-          <Label>{terminal ? pick({ zh: "启动命令（可选）", en: "Command (optional)", ja: "起動コマンド（任意）" }) : pick({ zh: "要做什么（可选）", en: "Task (optional)", ja: "やること（任意）" })}</Label>
-          <TextInput
-            value={prompt}
-            onChangeText={setPrompt}
-            multiline={!terminal}
-            autoCapitalize={terminal ? "none" : "sentences"}
-            // A command is ASCII: no input method in the way.
-            keyboardType={terminal ? (Platform.OS === "android" ? "visible-password" : "ascii-capable") : "default"}
-            autoCorrect={!terminal}
-            spellCheck={!terminal}
-            returnKeyType={terminal ? "go" : "default"}
-            onSubmitEditing={terminal ? () => void start() : undefined}
-            placeholder={terminal ? pick({ zh: "例如 npm run dev，不填就打开一个空终端", en: "e.g. npm run dev, or leave empty for a blank terminal", ja: "例：npm run dev（空欄なら空のターミナル）" }) : pick({ zh: `告诉 ${selectedAgent ? agentLook(selectedAgent.id).short : "Agent"} 你想做什么`, en: `Tell ${selectedAgent ? agentLook(selectedAgent.id).short : "the agent"} what to do`, ja: `${selectedAgent ? agentLook(selectedAgent.id).short : "Agent"} にやってほしいことを入力` })}
-            placeholderTextColor={colors.placeholder as string}
-            style={[
-              type.callout,
-              // Mono only for a typed command: the Chinese placeholder in a mono face falls back unevenly.
-              terminal && prompt ? { fontFamily: mono, fontSize: 15 } : null,
-              {
-                minHeight: terminal ? 50 : 96,
-                maxHeight: 200,
-                color: colors.label,
-                backgroundColor: colors.sheetCard,
-                borderRadius: radius.card,
-                borderCurve: "continuous",
-                paddingHorizontal: 14,
-                paddingTop: 12,
-                paddingBottom: 12,
-                textAlignVertical: "top",
-              },
-            ]}
-          />
-        </View>
+          {/* Quiet contextual notes */}
+          <View style={{ gap: 6, paddingHorizontal: 4 }}>
+            {terminal ? (
+              <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
+                {pick({ zh: "在这台电脑上运行任何命令 · 断开后也会继续运行", en: "Run any command on this computer · keeps running after you disconnect", ja: "このコンピュータで任意のコマンドを実行 · 切断後も動き続けます" })}
+              </Text>
+            ) : agents.length === 0 ? (
+              <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
+                {online
+                  ? pick({ zh: "这台电脑上还没有可用的 Agent", en: "No agents available on this computer yet", ja: "このコンピュータには使える Agent がまだありません" })
+                  : pick({ zh: "连上电脑后才能新建会话", en: "Connect to the computer to start a session", ja: "コンピュータに接続するとセッションを作成できます" })}
+              </Text>
+            ) : selectedAgent ? (
+              <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
+                {[
+                  `${tierCopy[selectedAgent.tier].label} · ${tierCopy[selectedAgent.tier].line}`,
+                  capabilityTags.length > 0 ? capabilityTags.join(" · ") : undefined,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </Text>
+            ) : null}
 
-        {busy ? <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>{terminal ? pick({ zh: "正在打开终端…", en: "Opening terminal…", ja: "ターミナルを開いています…" }) : pick({ zh: "正在创建会话…", en: "Creating session…", ja: "セッションを作成中…" })}</Text> : null}
-        {error ? (
-          <Text selectable style={[type.footnote, { color: colors.danger, paddingHorizontal: 4 }]}>
-            {error}
-          </Text>
-        ) : null}
-      </KeyboardAwareScrollView>
+            {!online && (terminal || agents.length > 0) ? (
+              <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
+                {pick({ zh: "电脑现在连不上，连上后才能开始", en: "Can't reach the computer. You can start once it's connected.", ja: "コンピュータに接続できません。接続後に開始できます" })}
+              </Text>
+            ) : null}
+
+            {missingAuth ? (
+              <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
+                {missingAuth.hint
+                  ? pick({ zh: `${missingAuth.names} 还没登录：${missingAuth.hint}`, en: `${missingAuth.names} not signed in: ${missingAuth.hint}`, ja: `${missingAuth.names} は未ログイン：${missingAuth.hint}` })
+                  : pick({ zh: `${missingAuth.names} 还没登录，请先在电脑上登录`, en: `${missingAuth.names} not signed in. Sign in on the computer first.`, ja: `${missingAuth.names} は未ログインです。先にコンピュータでログインしてください` })}
+              </Text>
+            ) : null}
+
+            {unavailableModel ? (
+              <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.secondaryLabel }]}>
+                {pick({ zh: "此前选择的模型已不可用，将使用 Agent 的默认模型。", en: "Your previous model is no longer available; using the agent's default.", ja: "以前選んだモデルは利用できないため、デフォルトを使用します。" })}
+              </Text>
+            ) : null}
+
+            {listing?.error ? (
+              <Text selectable style={[type.footnote, { color: colors.danger }]}>
+                {pick({ zh: `模型与设置加载失败：${listing.error}`, en: `Couldn't load models and settings: ${listing.error}`, ja: `モデルと設定を読み込めませんでした：${listing.error}` })}
+              </Text>
+            ) : null}
+
+            {busy ? (
+              <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.secondaryLabel }]}>
+                {terminal ? pick({ zh: "正在打开终端…", en: "Opening terminal…", ja: "ターミナルを開いています…" }) : pick({ zh: "正在创建会话…", en: "Creating session…", ja: "セッションを作成中…" })}
+              </Text>
+            ) : null}
+
+            {error ? (
+              <Text selectable style={[type.footnote, { color: colors.danger }]}>
+                {error}
+              </Text>
+            ) : null}
+          </View>
+        </KeyboardAwareScrollView>
       </View>
-    </View>
-  );
-}
-
-/** The model row: the one chosen and a line about it, styled as the project row below it. */
-function ModelRow({ name, note, menu = false, label, category = "model" }: { name: string; note?: string; menu?: boolean; label?: string; category?: "model" | "effort" | "mode" }) {
-  const { pick } = useLocale();
-  const title = label ?? pick({ zh: "模型", en: "Model", ja: "モデル" });
-  return (
-    <View
-      accessibilityRole={menu ? "button" : undefined}
-      accessibilityLabel={pick({ zh: `${title}：${name}${note && !menu ? `，${note}` : ""}`, en: `${title}: ${name}${note && !menu ? `, ${note}` : ""}`, ja: `${title}：${name}${note && !menu ? `、${note}` : ""}` })}
-      style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 12, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.sheetCard }}
-    >
-      <Icon sf={category === "effort" ? "brain" : category === "mode" ? "lock.shield" : "cpu"} md={category === "effort" ? "psychology" : category === "mode" ? "shield" : "memory"} size={20} color={colors.accent} />
-      <View style={{ flex: 1, gap: 1 }}>
-        <Text numberOfLines={1} style={[type.callout, { color: colors.label, fontWeight: "600" }]}>{name}</Text>
-        {note ? <Text numberOfLines={2} style={[type.caption, { color: colors.tertiaryLabel }]}>{note}</Text> : null}
-      </View>
-      {menu ? <Icon sf="chevron.up.chevron.down" md="unfold_more" size={13} color={colors.tertiaryLabel} weight="semibold" /> : null}
     </View>
   );
 }

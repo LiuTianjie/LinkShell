@@ -35,6 +35,9 @@ import {
   requestCloseTab,
   requestComposerFocus,
   requestGoToFile,
+  requestGoToLine,
+  requestQuoteSelection,
+  requestReopenTab,
   useDesktopCommand,
   type DesktopShortcutId,
   type ShortcutBinding,
@@ -96,6 +99,46 @@ import { WorkspaceTopBar } from "./WorkspaceTopBar";
 
 function RenderSlot({ render }: { render: () => ReactNode }) {
   return <>{render()}</>;
+}
+
+const PANEL_EXIT_MS = 180;
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+/**
+ * Keeps a collapsing pane mounted for `delayMs` so its CSS close transition glides cleanly
+ * before DOM teardown, while allowing callers to force immediate unmount (e.g. route change
+ * or hover-peek takeover).
+ */
+function useExitDelayedMount(
+  open: boolean,
+  delayMs = PANEL_EXIT_MS,
+  immediateCollapse = false,
+): boolean {
+  const [mounted, setMounted] = useState(open);
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      return undefined;
+    }
+    if (immediateCollapse || delayMs <= 0 || prefersReducedMotion()) {
+      setMounted(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setMounted(false);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [open, delayMs, immediateCollapse]);
+
+  return open || (!immediateCollapse && mounted);
 }
 
 const NOTICE_DISMISS_MS = 6_000;
@@ -664,8 +707,52 @@ export function DesktopAppShell({
   }, []);
 
   useDesktopCommand((command) => {
-    if (command.command === "close-tab") handleCloseTab();
-    else if (command.command === "composer") requestComposerFocus();
+    switch (command.command) {
+      case "close-tab":
+        handleCloseTab();
+        break;
+      case "composer":
+        requestComposerFocus();
+        break;
+      case "reopen-closed-tab":
+        if (routerStore.getState().activeRoute.kind === "session") {
+          requestReopenTab();
+        }
+        break;
+      case "go-back":
+        back();
+        break;
+      case "go-forward":
+        forward();
+        break;
+      case "open-session":
+        openSessionOnComputer(command.computerKey, command.sessionId);
+        break;
+      case "command-center": {
+        const r = routerStore.getState();
+        if (!r.commandCenterOpen) {
+          if (r.systemModal.open) r.closeSystemModal();
+          if (r.shortcutSheetOpen) r.setShortcutSheetOpen(false);
+        }
+        r.setCommandCenterOpen(!r.commandCenterOpen);
+        break;
+      }
+      case "toggle-inspector":
+        if (routerStore.getState().activeRoute.kind === "session") {
+          toggleInspector();
+        }
+        break;
+      case "toggle-bottom-terminal":
+        if (routerStore.getState().activeRoute.kind === "session") {
+          toggleBottomDock();
+        }
+        break;
+      case "shortcuts-help": {
+        const r = routerStore.getState();
+        r.setShortcutSheetOpen(!r.shortcutSheetOpen);
+        break;
+      }
+    }
   });
 
   // Global keyboard shortcuts (honoring remote-screen capture & CJK IME composition guards)
@@ -723,6 +810,9 @@ export function DesktopAppShell({
       previousSession: () => stepSession(-1),
       nextSession: () => stepSession(1),
       closeTab: () => handleCloseTab(),
+      reopenTab: () => {
+        requestReopenTab();
+      },
       toggleSidebar: () => handleToggleSidebar(),
       terminal: () => {
         // Closing the terminal hands the keyboard back to the conversation, not to nothing.
@@ -731,10 +821,23 @@ export function DesktopAppShell({
         if (wasOpen) requestComposerFocus();
       },
       toggleInspector: () => toggleInspector(),
-      focusComposer: () => requestComposerFocus(),
+      focusComposer: () => {
+        // ⌘L quotes any active timeline/file selection into the composer first, then focuses composer.
+        if (!requestQuoteSelection()) {
+          requestComposerFocus();
+        }
+      },
+      quoteSelection: () => {
+        if (!requestQuoteSelection()) {
+          requestComposerFocus();
+        }
+      },
       goToFile: () => {
         toggleInspector(true, "files");
         requestGoToFile();
+      },
+      goToLine: () => {
+        requestGoToLine();
       },
       findInSession: () => {
         const isMac = getActiveDesktopPlatform() === "macos";
@@ -881,11 +984,28 @@ export function DesktopAppShell({
   );
 
   // Right Side Panel & Bottom Terminal ONLY follow active session routes (#73 C.2)
-  const showInspector = inspectorOpen && activeRoute.kind === "session";
-  const showBottomDock = bottomDockOpen && activeRoute.kind === "session";
+  const isSessionRoute = activeRoute.kind === "session";
+  const showInspector = inspectorOpen && isSessionRoute;
+  const showBottomDock = bottomDockOpen && isSessionRoute;
   const isStandaloneRemoteScreen =
     activeRoute.kind === "screen" && Boolean(renderRemoteScreenWorkspace);
   const isScreenFullscreen = activeRoute.kind === "screen" && isFullscreen;
+
+  // Exit-delayed unmount (180ms) so Sidebar and Inspector glide closed smoothly before DOM teardown.
+  // Strict invariants:
+  // - Leaving a session route tears down Inspector immediately (no stale session panel on other routes).
+  // - Opening the hover-peek drawer immediately unmounts any exiting docked Sidebar so at most ONE
+  //   <Sidebar /> instance ever exists in the DOM (`visibleSidebarSessions()` & E2E hooks).
+  const dockedSidebarMounted = useExitDelayedMount(
+    !sidebarHidden && !isScreenFullscreen,
+    PANEL_EXIT_MS,
+    peekOpen || isScreenFullscreen,
+  );
+  const inspectorMounted = useExitDelayedMount(
+    showInspector,
+    PANEL_EXIT_MS,
+    !isSessionRoute || isScreenFullscreen,
+  );
 
   const currentCwd =
     routedSessionCwd ??
@@ -1113,9 +1233,10 @@ export function DesktopAppShell({
           />
         ) : null}
 
-        {/* Column 1: L1 Deep Carbon Left Sidebar Rail (unmounted while collapsed so hover-peek never mounts a duplicate Sidebar) */}
-        {!sidebarHidden ? (
+        {/* Column 1: L1 Left Sidebar Rail (exit-delayed unmount for smooth 180ms collapse; strictly single <Sidebar /> instance) */}
+        {dockedSidebarMounted ? (
           <Sidebar
+            exiting={sidebarHidden}
             onToggleSidebar={handleToggleSidebar}
             onNavigateDone={() => {
               if (
@@ -1213,22 +1334,28 @@ export function DesktopAppShell({
             ) : null}
           </div>
 
-          {/* BottomTerminalDock owns its own horizontal <SplitResizer> + .desktop-bottom-dock (#31 §3, session-only per #73 C.2) */}
-          {showBottomDock && renderBottomTerminal ? (
-            <ErrorBoundary
-              fallbackTitle={t("desktop.shell.dockCrashed")}
-              resetKeys={[activeComputerKey, currentSessionId]}
+          {/* Persistent clipped slot so BottomTerminalDock glides open/closed smoothly without unmounting xterm */}
+          {activeRoute.kind === "session" && renderBottomTerminal ? (
+            <div
+              className="desktop-bottom-dock-slot"
+              data-open={showBottomDock ? "true" : "false"}
+              inert={!showBottomDock || undefined}
             >
-              <RenderSlot
-                render={() =>
-                  renderBottomTerminal({
-                    computerKey: activeComputerKey,
-                    sessionId: currentSessionId,
-                    cwd: currentCwd,
-                  })
-                }
-              />
-            </ErrorBoundary>
+              <ErrorBoundary
+                fallbackTitle={t("desktop.shell.dockCrashed")}
+                resetKeys={[activeComputerKey, currentSessionId]}
+              >
+                <RenderSlot
+                  render={() =>
+                    renderBottomTerminal({
+                      computerKey: activeComputerKey,
+                      sessionId: currentSessionId,
+                      cwd: currentCwd,
+                    })
+                  }
+                />
+              </ErrorBoundary>
+            </div>
           ) : null}
         </main>
 
@@ -1237,22 +1364,25 @@ export function DesktopAppShell({
           role="region"
           aria-label={t("desktop.toggleInspector")}
           className="desktop-inspector"
+          inert={!showInspector || undefined}
         >
-          {showInspector && renderInspector ? (
-            <ErrorBoundary
-              fallbackTitle={t("desktop.shell.inspectorCrashed")}
-              resetKeys={[activeComputerKey, currentSessionId]}
-            >
-              <RenderSlot
-                render={() =>
-                  renderInspector({
-                    computerKey: activeComputerKey,
-                    sessionId: currentSessionId,
-                    cwd: currentCwd,
-                  })
-                }
-              />
-            </ErrorBoundary>
+          {inspectorMounted && renderInspector ? (
+            <div className="desktop-inspector__body">
+              <ErrorBoundary
+                fallbackTitle={t("desktop.shell.inspectorCrashed")}
+                resetKeys={[activeComputerKey, currentSessionId]}
+              >
+                <RenderSlot
+                  render={() =>
+                    renderInspector({
+                      computerKey: activeComputerKey,
+                      sessionId: currentSessionId,
+                      cwd: currentCwd,
+                    })
+                  }
+                />
+              </ErrorBoundary>
+            </div>
           ) : null}
         </div>
       </div>

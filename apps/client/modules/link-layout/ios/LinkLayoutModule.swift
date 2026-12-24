@@ -183,6 +183,12 @@ public class LinkLayoutModule: Module {
       scene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
     }.runOnQueue(.main)
 
+    // The system's languages, most preferred first, for the app's "follow the system" choice. Not
+    // the bundle's localization: iOS resolves that against the languages the app declares, so
+    // Hermes' Intl can report English for an app whose words are all chosen in JavaScript.
+    Function("preferredLanguages") { () -> [String] in
+      Locale.preferredLanguages
+    }
     // The app's language for what iOS draws without JavaScript (Live Activity, notification buttons,
     // these replies); nil follows the system again.
     AsyncFunction("setAppLanguage") { (locale: String?) in

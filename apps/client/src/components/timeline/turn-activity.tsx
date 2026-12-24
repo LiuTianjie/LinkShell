@@ -1,4 +1,4 @@
-import { ELAPSED_FROM, formatElapsed } from "@linkshell/client-core";
+import { ELAPSED_FROM, formatElapsedIn } from "@linkshell/client-core";
 import { useIsFocused } from "expo-router/react-navigation";
 import { useEffect, useState } from "react";
 import { AppState, View } from "react-native";
@@ -6,6 +6,7 @@ import Animated, { FadeInDown, useReducedMotion } from "react-native-reanimated"
 import type { TurnActivityState } from "@/lib/turn-activity";
 import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
+import { useLocale } from "@/lib/locale";
 import { Text } from "../fixed-text";
 import { StatusDot } from "../status";
 
@@ -19,6 +20,7 @@ const working = {
 
 /** How long the turn has run, counted on the phone: the clock needs nothing from the computer. */
 function Elapsed({ since, visible }: { since: number; visible: boolean }) {
+  const { locale } = useLocale();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!visible) return;
@@ -28,7 +30,7 @@ function Elapsed({ since, visible }: { since: number; visible: boolean }) {
   }, [visible]);
   const elapsed = now - since;
   if (elapsed < ELAPSED_FROM) return null;
-  return <Text style={[type.footnote, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{formatElapsed(elapsed)}</Text>;
+  return <Text style={[type.footnote, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{formatElapsedIn(elapsed, locale)}</Text>;
 }
 
 /** Lives below the latest message, outside the saved conversation. */

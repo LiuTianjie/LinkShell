@@ -1,10 +1,13 @@
+import { randomUUID } from "expo-crypto";
 import Storage from "expo-sqlite/kv-store";
 import { useCallback, type SetStateAction } from "react";
 import { useStore } from "zustand";
 import { useConnection } from "./client";
 import { composerDraftKey, createComposerDrafts, EMPTY_DRAFT, type DraftAttachment } from "./composer-drafts";
+import { createComposerQuotes, type ComposerQuoteItem } from "./composer-quotes";
 
 const DRAFTS_KEY = "composer.drafts.v1";
+const QUOTES_KEY = "composer.quotes.v1";
 
 const drafts = createComposerDrafts({
   load() {
@@ -18,25 +21,105 @@ const drafts = createComposerDrafts({
   },
 });
 
+const quotes = createComposerQuotes(
+  {
+    load() {
+      const raw = Storage.getItemSync(QUOTES_KEY);
+      const parsed: unknown = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" ? (parsed as Record<string, ComposerQuoteItem[]>) : {};
+    },
+    save(entries) {
+      if (Object.keys(entries).length) Storage.setItemSync(QUOTES_KEY, JSON.stringify(entries));
+      else Storage.removeItemSync(QUOTES_KEY);
+    },
+  },
+  randomUUID,
+);
+
+const focusListeners = new Map<string, Set<() => void>>();
+
+/** Requests focus on the active session's composer input (used by Quote / Edit actions). */
+export function requestComposerFocus(sessionId: string): void {
+  const listeners = focusListeners.get(sessionId);
+  if (!listeners) return;
+  for (const listener of listeners) listener();
+}
+
+export function subscribeComposerFocus(sessionId: string, listener: () => void): () => void {
+  let set = focusListeners.get(sessionId);
+  if (!set) {
+    set = new Set();
+    focusListeners.set(sessionId, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set && set.size === 0) focusListeners.delete(sessionId);
+  };
+}
+
+export function addComposerQuote(computerKey: string, sessionId: string, text: string, source?: string): ComposerQuoteItem | undefined {
+  return quotes.getState().add(composerDraftKey(computerKey, sessionId), text, source);
+}
+
+export function setComposerDraftText(computerKey: string, sessionId: string, text: string): void {
+  drafts.getState().update(composerDraftKey(computerKey, sessionId), (current) => ({ ...current, text }));
+}
+
 /** The welcome view only needs presence, not a re-render for every keystroke. */
 export function useHasComposerDraft(sessionId: string) {
   const { computer } = useConnection();
   const key = composerDraftKey(computer.key, sessionId);
-  return useStore(drafts, (state) => {
+  const hasDraft = useStore(drafts, (state) => {
     const draft = state.entries[key];
     return !!(draft?.text.trim() || draft?.attachments.length);
   });
+  const hasQuotes = useStore(quotes, (state) => (state.entries[key]?.length ?? 0) > 0);
+  return hasDraft || hasQuotes;
+}
+
+/** Lightweight per-row draft/quote indicators for the session list. */
+export function useSessionDraftIndicators(sessionId: string): { hasDraft: boolean; hasQuotes: boolean } {
+  const { computer } = useConnection();
+  const key = composerDraftKey(computer.key, sessionId);
+  const hasDraft = useStore(drafts, (state) => {
+    const draft = state.entries[key];
+    return !!(draft?.text.trim() || draft?.attachments.length);
+  });
+  const hasQuotes = useStore(quotes, (state) => (state.entries[key]?.length ?? 0) > 0);
+  return { hasDraft, hasQuotes };
 }
 
 export function useComposerDraft(sessionId: string) {
   const { computer } = useConnection();
   const key = composerDraftKey(computer.key, sessionId);
   const draft = useStore(drafts, (state) => state.entries[key] ?? EMPTY_DRAFT);
-  const setText = useCallback((next: SetStateAction<string>) => {
-    drafts.getState().update(key, (current) => ({ ...current, text: typeof next === "function" ? next(current.text) : next }));
-  }, [key]);
-  const setAttachments = useCallback((next: SetStateAction<DraftAttachment[]>) => {
-    drafts.getState().update(key, (current) => ({ ...current, attachments: typeof next === "function" ? next(current.attachments) : next }));
-  }, [key]);
+  const setText = useCallback(
+    (next: SetStateAction<string>) => {
+      drafts.getState().update(key, (current) => ({ ...current, text: typeof next === "function" ? next(current.text) : next }));
+    },
+    [key],
+  );
+  const setAttachments = useCallback(
+    (next: SetStateAction<DraftAttachment[]>) => {
+      drafts.getState().update(key, (current) => ({ ...current, attachments: typeof next === "function" ? next(current.attachments) : next }));
+    },
+    [key],
+  );
   return { ...draft, setText, setAttachments };
+}
+
+export function useComposerQuotes(sessionId: string) {
+  const { computer } = useConnection();
+  const key = composerDraftKey(computer.key, sessionId);
+  const items = useStore(quotes, (state) => state.read(key));
+  const addQuote = useCallback((text: string, source?: string) => quotes.getState().add(key, text, source), [key]);
+  const removeQuote = useCallback((id: string) => quotes.getState().remove(key, id), [key]);
+  const setQuotes = useCallback(
+    (change: ComposerQuoteItem[] | ((current: ComposerQuoteItem[]) => ComposerQuoteItem[])) =>
+      quotes.getState().update(key, change),
+    [key],
+  );
+  const clearQuotes = useCallback(() => quotes.getState().clear(key), [key]);
+  return { quotes: items, addQuote, removeQuote, setQuotes, clearQuotes };
 }

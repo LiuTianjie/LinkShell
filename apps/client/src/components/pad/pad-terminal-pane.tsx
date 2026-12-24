@@ -1,6 +1,7 @@
 import type { TerminalInfo } from "@linkshell/wire";
 import { useCallback } from "react";
-import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Alert, Pressable, StyleSheet, View } from "react-native";
+import { AppMenu } from "@/components/app-menu";
 import { Button } from "@/components/button";
 import { Text } from "@/components/fixed-text";
 import { Icon } from "@/components/icon";
@@ -81,7 +82,9 @@ export function PadTerminalPane({
   }, [link, onCloseTerminal, pick, pickNextAfterClose, t, terminalId]);
 
   if (terminalId) {
-    const activeEntry = cwdTerminals.find((entry) => entry.id === terminalId);
+    const activeIndex = Math.max(0, cwdTerminals.findIndex((entry) => entry.id === terminalId));
+    const activeEntry = cwdTerminals[activeIndex];
+    const activeLabel = activeEntry?.title || activeEntry?.command || `${fallbackLabel} ${activeIndex + 1}`;
     const showSwitcher = cwdTerminals.length > 1;
     return (
       <View style={{ flex: 1 }}>
@@ -98,62 +101,50 @@ export function PadTerminalPane({
             borderBottomColor: colors.separator,
           }}
         >
+          {/* Avoid double-layer tabs beneath SessionTools: switch multiple terminals via a single compact menu trigger. */}
           {showSwitcher ? (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={{ flex: 1, minWidth: 0 }}
-              contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+            <AppMenu
+              title={pick({ zh: "切换终端", en: "Switch terminal", ja: "ターミナルを切り替え" })}
+              shouldOpenOnLongPress={false}
+              onOpenMenu={() => haptics.selection()}
+              actions={cwdTerminals.map((entry, index) => ({
+                id: entry.id,
+                title: entry.title || entry.command || `${fallbackLabel} ${index + 1}`,
+                state: entry.id === terminalId ? ("on" as const) : ("off" as const),
+              }))}
+              onPressAction={({ nativeEvent }) => select?.(nativeEvent.event)}
             >
-              {cwdTerminals.map((entry, index) => {
-                const isSelected = entry.id === terminalId;
-                const label = entry.title || entry.command || `${fallbackLabel} ${index + 1}`;
-                return (
-                  <PadSpringPressable
-                    key={entry.id}
-                    onPress={() => {
-                      haptics.selection();
-                      select?.(entry.id);
-                    }}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected: isSelected }}
-                    accessibilityLabel={label}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      height: 26,
-                      maxWidth: 160,
-                      paddingHorizontal: 9,
-                      borderRadius: radius.chip,
-                      borderCurve: "continuous",
-                      backgroundColor: isSelected ? colors.fillStrong : colors.fill,
-                    }}
-                  >
-                    <Icon
-                      sf="terminal"
-                      md="terminal"
-                      size={11}
-                      color={isSelected ? colors.label : colors.secondaryLabel}
-                    />
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        type.caption,
-                        { color: isSelected ? colors.label : colors.secondaryLabel, fontWeight: isSelected ? "600" : "500", flexShrink: 1 },
-                      ]}
-                    >
-                      {label}
-                    </Text>
-                  </PadSpringPressable>
-                );
-              })}
-            </ScrollView>
+              <View
+                accessibilityRole="button"
+                accessibilityLabel={pick({ zh: `切换终端：${activeLabel}`, en: `Switch terminal: ${activeLabel}`, ja: `ターミナルを切り替え：${activeLabel}` })}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  height: 28,
+                  paddingHorizontal: 8,
+                  borderRadius: radius.chip,
+                  borderCurve: "continuous",
+                  backgroundColor: colors.fill,
+                }}
+              >
+                <Icon sf="terminal" md="terminal" size={12} color={colors.secondaryLabel} />
+                <Text numberOfLines={1} style={[type.caption, { color: colors.label, fontWeight: "600", flexShrink: 1 }]}>
+                  {activeLabel}
+                </Text>
+                <Text style={[type.caption2, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
+                  {activeIndex + 1}/{cwdTerminals.length}
+                </Text>
+                <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} />
+              </View>
+            </AppMenu>
           ) : (
             <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 4 }}>
               <Icon sf="terminal" md="terminal" size={12} color={colors.secondaryLabel} />
               <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500", flexShrink: 1 }]}>
-                {activeEntry?.title || activeEntry?.command || fallbackLabel}
+                {activeLabel}
               </Text>
             </View>
           )}

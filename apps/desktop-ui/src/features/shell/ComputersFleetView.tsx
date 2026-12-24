@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
+import type { MachineMetrics } from "@linkshell/wire";
 import { DESKTOP_LOCAL, hasDesktopSidecar } from "../../bridge/desktop-bridge";
 import {
   canUseFusionMode,
@@ -44,8 +45,155 @@ import {
   formatSessionCountLabel,
   isLocalComputer,
   reportShellError,
+  shortenHomePath,
   switchToComputer,
 } from "./shell-helpers";
+
+function diskPercent(disk: MachineMetrics["disk"]): number | null {
+  if (!disk || !Number.isFinite(disk.totalBytes) || disk.totalBytes <= 0) return null;
+  return Math.min(100, Math.max(0, (disk.usedBytes / disk.totalBytes) * 100));
+}
+
+function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  const tb = 1024 ** 4;
+  const gb = 1024 ** 3;
+  const mb = 1024 ** 2;
+  if (bytes >= tb) {
+    const val = bytes / tb;
+    return `${val >= 100 ? Math.round(val) : val.toFixed(1)} TB`;
+  }
+  if (bytes >= gb) {
+    const val = bytes / gb;
+    return `${val >= 100 ? Math.round(val) : val.toFixed(1)} GB`;
+  }
+  if (bytes >= mb) {
+    return `${Math.round(bytes / mb)} MB`;
+  }
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+function buildSparklinePoints(
+  values: ReadonlyArray<number | null>,
+  width: number,
+  height: number,
+  padY: number,
+): string {
+  const usableHeight = Math.max(1, height - padY * 2);
+  const count = values.length;
+  const segments: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const raw = values[i];
+    if (raw === null || !Number.isFinite(raw)) continue;
+    const clamped = Math.min(100, Math.max(0, raw));
+    const x = count === 1 ? width : (i / (count - 1)) * width;
+    const y = padY + ((100 - clamped) / 100) * usableHeight;
+    segments.push(`${segments.length === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`);
+  }
+  return segments.join(" ");
+}
+
+function FleetResourceSparkline({
+  samples,
+  cpuLabel,
+  memoryLabel,
+  chartLabel,
+  caption,
+}: {
+  samples: readonly MachineMetrics[];
+  cpuLabel: string;
+  memoryLabel: string;
+  chartLabel: string;
+  caption: string;
+}) {
+  const width = 480;
+  const height = 56;
+  const padY = 5;
+  const cpuValues = samples.map((s) => (typeof s.cpu.usage === "number" ? s.cpu.usage : null));
+  const memValues = samples.map((s) => memoryPercent(s));
+  const cpuPath = buildSparklinePoints(cpuValues, width, height, padY);
+  const memPath = buildSparklinePoints(memValues, width, height, padY);
+  const latestCpu = cpuValues[cpuValues.length - 1] ?? null;
+  const latestMem = memValues[memValues.length - 1] ?? null;
+  const toY = (val: number) =>
+    padY + ((100 - Math.min(100, Math.max(0, val))) / 100) * (height - padY * 2);
+
+  return (
+    <div className="fleet-resource-chart">
+      <div className="fleet-resource-chart__legend">
+        <span className="fleet-resource-chart__series fleet-resource-chart__series--cpu">
+          <span className="fleet-resource-chart__swatch" aria-hidden="true" />
+          <span>
+            {cpuLabel}
+            {latestCpu !== null ? ` ${Math.round(latestCpu)}%` : ""}
+          </span>
+        </span>
+        <span className="fleet-resource-chart__series fleet-resource-chart__series--mem">
+          <span className="fleet-resource-chart__swatch" aria-hidden="true" />
+          <span>
+            {memoryLabel}
+            {latestMem !== null ? ` ${Math.round(latestMem)}%` : ""}
+          </span>
+        </span>
+        <span className="fleet-resource-chart__caption">{caption}</span>
+      </div>
+      <svg
+        className="fleet-resource-chart__svg"
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="xMinYMid meet"
+        role="img"
+        aria-label={chartLabel}
+      >
+        <line x1={0} y1={padY} x2={width} y2={padY} stroke="var(--ls-border-subtle)" strokeWidth={1} />
+        <line
+          x1={0}
+          y1={height / 2}
+          x2={width}
+          y2={height / 2}
+          stroke="var(--ls-border-subtle)"
+          strokeDasharray="2 3"
+          strokeWidth={1}
+        />
+        <line
+          x1={0}
+          y1={height - padY}
+          x2={width}
+          y2={height - padY}
+          stroke="var(--ls-border-subtle)"
+          strokeWidth={1}
+        />
+        {memPath ? (
+          <path
+            d={memPath}
+            fill="none"
+            stroke="var(--ls-fg-3)"
+            strokeWidth={1.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            data-series="memory"
+          />
+        ) : null}
+        {cpuPath ? (
+          <path
+            d={cpuPath}
+            fill="none"
+            stroke="var(--ls-accent)"
+            strokeWidth={1.75}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            data-series="cpu"
+          />
+        ) : null}
+        {latestMem !== null ? (
+          <circle cx={width} cy={toY(latestMem)} r={2.25} fill="var(--ls-fg-3)" />
+        ) : null}
+        {latestCpu !== null ? (
+          <circle cx={width} cy={toY(latestCpu)} r={2.5} fill="var(--ls-accent)" />
+        ) : null}
+      </svg>
+    </div>
+  );
+}
 
 interface ComputersFleetViewProps {
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
@@ -78,6 +226,7 @@ function FleetComputerRow({
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [renameError, setRenameError] = useState<string | undefined>();
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [metricsState, setMetricsState] = useState<MachineMetricsState>({ history: [] });
   const [sessionCount, setSessionCount] = useState(0);
 
@@ -131,7 +280,15 @@ function FleetComputerRow({
 
   const metrics = metricsState.metrics;
   const memPct = metrics ? memoryPercent(metrics) : null;
+  const diskPct = metrics ? diskPercent(metrics.disk) : null;
   const osLabel = formatPlatformLabel(computer.machine.platform);
+  const samples =
+    metricsState.history.length > 0
+      ? metricsState.history
+      : metrics
+        ? [metrics]
+        : [];
+  const hasResourceDetails = isOnline && (Boolean(metrics) || samples.length > 0);
 
   const inlineTelemetry = (() => {
     if (!computer.machine.online && !isLocal) {
@@ -145,6 +302,13 @@ function FleetComputerRow({
     }
     if (metrics && memPct !== null) {
       parts.push(`${t("desktop.fleet.memory")} ${Math.round(memPct)}%`);
+    }
+    if (metrics) {
+      parts.push(
+        diskPct !== null
+          ? `${t("desktop.fleet.disk")} ${Math.round(diskPct)}%`
+          : `${t("desktop.fleet.disk")} ${t("desktop.fleet.notProvided")}`,
+      );
     }
     return parts.join(" · ");
   })();
@@ -199,13 +363,22 @@ function FleetComputerRow({
   const localSettingsLabel = t("desktop.localManagement");
   const moreActionsLabel = t("desktop.shell.computerActions", { name: displayName });
 
+  const resourceToggleLabel = detailsOpen
+    ? t("desktop.fleet.hideResourceDetails")
+    : t("desktop.fleet.resourceDetails");
+
   return (
     <div
       role="listitem"
-      className="ls-entity-row"
-      data-selected={isSelected ? "true" : undefined}
+      className="ls-entity-group"
+      data-open={detailsOpen ? "true" : "false"}
       data-computer-key={computer.key}
     >
+      <div
+        className="ls-entity-row"
+        data-selected={isSelected ? "true" : undefined}
+        data-computer-key={computer.key}
+      >
       {renaming ? (
         <div className="ls-entity-row__main ls-entity-row__main--static">
           <span className="ls-entity-row__lead" aria-hidden="true">
@@ -303,6 +476,18 @@ function FleetComputerRow({
       ) : null}
 
       <div className="ls-entity-row__actions">
+        {hasResourceDetails ? (
+          <IconButton
+            icon="activity"
+            size="icon-sm"
+            variant={detailsOpen ? "subtle" : "ghost"}
+            aria-expanded={detailsOpen}
+            label={resourceToggleLabel}
+            tooltip={resourceToggleLabel}
+            onClick={() => setDetailsOpen((prev) => !prev)}
+          />
+        ) : null}
+
         {isLocal ? (
           <Button
             size="sm"
@@ -434,6 +619,67 @@ function FleetComputerRow({
           ) : null}
         </Menu>
       </div>
+      </div>
+
+      {hasResourceDetails ? (
+        <div
+          className="ls-collapse-grid"
+          data-open={detailsOpen ? "true" : "false"}
+        >
+          <div className="ls-collapse-grid__inner" inert={!detailsOpen || undefined}>
+            <div className="fleet-resource-detail">
+              {samples.length > 0 ? (
+                <FleetResourceSparkline
+                  samples={samples}
+                  cpuLabel={t("desktop.fleet.cpu")}
+                  memoryLabel={t("desktop.fleet.memory")}
+                  chartLabel={t("desktop.fleet.historyChartLabel")}
+                  caption={t("desktop.fleet.historyCaption", { count: samples.length })}
+                />
+              ) : (
+                <div className="fleet-resource-detail__waiting">
+                  {t("desktop.fleet.waitingHistory")}
+                </div>
+              )}
+
+              {metrics ? (
+                <div className="fleet-resource-breakdown">
+                  <div className="fleet-resource-breakdown__row">
+                    <span className="fleet-resource-breakdown__label">
+                      {t("desktop.fleet.memory")}
+                    </span>
+                    <span className="fleet-resource-breakdown__value">
+                      {t("desktop.fleet.memoryDetail", {
+                        used: formatStorageBytes(metrics.memory.usedBytes),
+                        total: formatStorageBytes(metrics.memory.totalBytes),
+                        avail: formatStorageBytes(
+                          Math.max(0, metrics.memory.totalBytes - metrics.memory.usedBytes),
+                        ),
+                      })}
+                    </span>
+                  </div>
+                  <div className="fleet-resource-breakdown__row">
+                    <span className="fleet-resource-breakdown__label">
+                      {metrics.disk?.path
+                        ? `${t("desktop.fleet.disk")} (${shortenHomePath(metrics.disk.path)})`
+                        : t("desktop.fleet.disk")}
+                    </span>
+                    <span className="fleet-resource-breakdown__value">
+                      {metrics.disk && metrics.disk.totalBytes > 0
+                        ? t("desktop.fleet.diskDetail", {
+                            used: formatStorageBytes(metrics.disk.usedBytes),
+                            total: formatStorageBytes(metrics.disk.totalBytes),
+                            avail: formatStorageBytes(metrics.disk.availableBytes),
+                          })
+                        : t("desktop.fleet.notProvided")}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

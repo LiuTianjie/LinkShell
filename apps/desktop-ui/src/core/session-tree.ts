@@ -75,6 +75,35 @@ function byRecencyDesc(a: SessionSummary, b: SessionSummary): number {
   );
 }
 
+function byPinnedThenRecency(
+  pinnedSessionIds?: ReadonlySet<string>,
+): (a: SessionSummary, b: SessionSummary) => number {
+  if (!pinnedSessionIds || pinnedSessionIds.size === 0) return byRecencyDesc;
+  return (a, b) => {
+    const aPinned = pinnedSessionIds.has(a.id);
+    const bPinned = pinnedSessionIds.has(b.id);
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
+    return byRecencyDesc(a, b);
+  };
+}
+
+function pinnedIdsForComputer(
+  computerKey: string,
+  pinnedSessionKeys?: ReadonlySet<string>,
+): Set<string> | undefined {
+  if (!pinnedSessionKeys || pinnedSessionKeys.size === 0) return undefined;
+  const prefix = `${computerKey}:`;
+  let ids: Set<string> | undefined;
+  for (const key of pinnedSessionKeys) {
+    if (!key.startsWith(prefix)) continue;
+    const sessionId = key.slice(prefix.length);
+    if (!sessionId) continue;
+    if (!ids) ids = new Set<string>();
+    ids.add(sessionId);
+  }
+  return ids;
+}
+
 /**
  * Selects genuinely active top-level sessions for the sidebar's Active section:
  * only sessions waiting for user action (`waiting`) or actively running (`running`).
@@ -466,6 +495,10 @@ interface DesktopSessionTreeOptions {
   now?: number;
   /** The computer's real `$HOME` directory (`machine.home`), so non-standard homes never swallow child projects. */
   homeDir?: string;
+  /** Pinned session IDs on this computer, sorted gracefully ahead of unpinned sessions. */
+  pinnedSessionIds?: ReadonlySet<string>;
+  /** Cross-computer pinned session keys (`computerKey:sessionId`). */
+  pinnedSessionKeys?: ReadonlySet<string>;
 }
 
 /**
@@ -645,9 +678,15 @@ export function desktopSessionTree(
     entry.group.sessions.push(session);
   }
 
-  const rankedGroups: Array<{ group: DesktopProjectGroup; sortTimestamp: number }> = [];
+  const pinnedSessionIds = options?.pinnedSessionIds;
+  const sessionComparator = byPinnedThenRecency(pinnedSessionIds);
+  const rankedGroups: Array<{
+    group: DesktopProjectGroup;
+    sortTimestamp: number;
+    hasPinned: boolean;
+  }> = [];
   for (const [mapKey, entry] of byGroupKey.entries()) {
-    const ordered = [...entry.group.sessions].sort(byRecencyDesc);
+    const ordered = [...entry.group.sessions].sort(sessionComparator);
     const archivedInGroup = archivedCountByGroup.get(mapKey) ?? 0;
     const effectiveProjectCount = Math.max(
       0,
@@ -670,8 +709,14 @@ export function desktopSessionTree(
       ordered.length > 0
         ? (entry.maxLiveSortTimestamp ?? lastActiveAt)
         : lastActiveAt;
+    const hasPinned = Boolean(
+      pinnedSessionIds &&
+        pinnedSessionIds.size > 0 &&
+        ordered.some((session) => pinnedSessionIds.has(session.id)),
+    );
     rankedGroups.push({
       sortTimestamp,
+      hasPinned,
       group: {
         ...entry.group,
         createdAt,
@@ -685,6 +730,7 @@ export function desktopSessionTree(
 
   rankedGroups.sort(
     (a, b) =>
+      (a.hasPinned !== b.hasPinned ? (a.hasPinned ? -1 : 1) : 0) ||
       b.sortTimestamp - a.sortTimestamp ||
       (b.group.createdAt ?? 0) - (a.group.createdAt ?? 0) ||
       a.group.key.localeCompare(b.group.key),
@@ -696,13 +742,121 @@ export function desktopSessionTree(
   };
 }
 
+export interface RecentSessionEntry {
+  computerKey: string;
+  session: SessionSummary;
+  projectName: string;
+  projectCwd: string;
+}
+
+/**
+ * Returns non-archived top-level sessions ordered by most recent activity descending,
+ * preserving the 1-minute running bucket so active streams never jump mid-turn.
+ * Subagent children whose parent session is live are omitted; forked sessions remain visible.
+ */
+export function sortSessionsByRecentActivity(
+  sessions: readonly SessionSummary[],
+  pinnedSessionIds?: ReadonlySet<string>,
+): SessionSummary[] {
+  const live = sessions.filter((session) => !session.archived);
+  const liveIds = new Set(live.map((session) => session.id));
+  return live
+    .filter((session) => !(session.parentId && liveIds.has(session.parentId)))
+    .sort(byPinnedThenRecency(pinnedSessionIds));
+}
+
+/**
+ * Builds a flat recency-ordered list of sessions for one computer, pairing each session with
+ * its consolidated smart project name (e.g. `teachvideo` instead of a run-shard leaf `01`)
+ * without mutating `SessionSummary.cwd`.
+ */
+export function recentSessionEntries(
+  computerKey: string,
+  projects: ProjectSummary[],
+  sessions: SessionSummary[],
+  options?: DesktopSessionTreeOptions,
+): RecentSessionEntry[] {
+  const effectivePinnedIds =
+    options?.pinnedSessionIds ?? pinnedIdsForComputer(computerKey, options?.pinnedSessionKeys);
+  const tree = desktopSessionTree(projects, sessions, {
+    ...options,
+    pinnedSessionIds: effectivePinnedIds,
+  });
+  const projectBySessionId = new Map<string, { name: string; cwd: string }>();
+  for (const group of tree.groups) {
+    for (const session of group.sessions) {
+      projectBySessionId.set(session.id, { name: group.name, cwd: group.cwd });
+    }
+  }
+  const ordered = sortSessionsByRecentActivity(sessions, effectivePinnedIds);
+  return ordered.map((session) => {
+    const resolved = projectBySessionId.get(session.id);
+    if (resolved) {
+      return {
+        computerKey,
+        session,
+        projectName: resolved.name,
+        projectCwd: resolved.cwd,
+      };
+    }
+    const fallbackRoot = consolidateProjectRoot(
+      session.worktree?.source ?? session.cwd,
+      undefined,
+      options?.homeDir,
+    );
+    return {
+      computerKey,
+      session,
+      projectName: fallbackRoot.name,
+      projectCwd: fallbackRoot.cwd,
+    };
+  });
+}
+
+/**
+ * Builds a cross-computer flat recency-ordered session list for `scope === "all"`.
+ */
+export function sortComputerSessionsByRecentActivity(
+  inputs: readonly ComputerSessionInput[],
+  options?: DesktopSessionTreeOptions,
+): RecentSessionEntry[] {
+  const pinnedKeys = options?.pinnedSessionKeys;
+  const entries: RecentSessionEntry[] = [];
+  for (const input of inputs) {
+    const compPinnedIds = pinnedIdsForComputer(input.key, pinnedKeys);
+    const compEntries = recentSessionEntries(
+      input.key,
+      input.projects,
+      input.sessions,
+      {
+        ...options,
+        ...(input.homeDir !== undefined ? { homeDir: input.homeDir } : {}),
+        pinnedSessionIds: compPinnedIds,
+      },
+    );
+    entries.push(...compEntries);
+  }
+  entries.sort((a, b) => {
+    if (pinnedKeys && pinnedKeys.size > 0) {
+      const aPinned = pinnedKeys.has(`${a.computerKey}:${a.session.id}`);
+      const bPinned = pinnedKeys.has(`${b.computerKey}:${b.session.id}`);
+      if (aPinned !== bPinned) return aPinned ? -1 : 1;
+    }
+    return byRecencyDesc(a.session, b.session) || a.computerKey.localeCompare(b.computerKey);
+  });
+  return entries;
+}
+
 interface SessionFamily {
   root: SessionSummary;
   children: SessionSummary[];
 }
 
 /** Nests forked and subagent child sessions (`parentId ?? forkedFrom`) under their oldest visible ancestor. */
-export function sessionFamilies(sessions: SessionSummary[]): SessionFamily[] {
+export function sessionFamilies(
+  sessions: SessionSummary[],
+  pinnedSessionIds?: ReadonlySet<string>,
+): SessionFamily[] {
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const rootOf = (session: SessionSummary): SessionSummary => {
     const visited = new Set([session.id]);
@@ -722,10 +876,11 @@ export function sessionFamilies(sessions: SessionSummary[]): SessionFamily[] {
     if (session !== root) family.children.push(session);
     byRoot.set(root.id, family);
   }
+  const comparator = byPinnedThenRecency(pinnedSessionIds);
   for (const family of byRoot.values()) {
-    family.children.sort(byRecencyDesc);
+    family.children.sort(comparator);
   }
-  return [...byRoot.values()].sort((a, b) => byRecencyDesc(a.root, b.root));
+  return [...byRoot.values()].sort((a, b) => comparator(a.root, b.root));
 }
 
 interface ProjectComputerInput {
@@ -834,10 +989,15 @@ export function computerSessionTrees(
     const isLocal = input.isLocal ?? input.key === DESKTOP_LOCAL;
     const online = Boolean(input.online);
     const loaded = Boolean(input.loaded);
+    const compPinnedIds = pinnedIdsForComputer(input.key, options?.pinnedSessionKeys);
     const tree = desktopSessionTree(
       input.projects,
       input.sessions,
-      input.homeDir !== undefined ? { ...options, homeDir: input.homeDir } : options,
+      {
+        ...options,
+        ...(input.homeDir !== undefined ? { homeDir: input.homeDir } : {}),
+        pinnedSessionIds: compPinnedIds,
+      },
     );
 
     const liveSessions = input.sessions.filter((s) => !s.archived);

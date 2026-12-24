@@ -1,5 +1,8 @@
+import { setDesktopWindowMeta } from "../bridge/desktop-bridge";
+
 const unsavedEntries = new Map<symbol, string>();
 let beforeUnloadAttached = false;
+let lastReportedEdited = false;
 
 function handleBeforeUnload(event: BeforeUnloadEvent): void {
   if (unsavedEntries.size === 0) return;
@@ -8,11 +11,16 @@ function handleBeforeUnload(event: BeforeUnloadEvent): void {
 }
 
 function syncBeforeUnloadListener(): void {
+  const hasUnsaved = unsavedEntries.size > 0;
+  if (hasUnsaved !== lastReportedEdited) {
+    lastReportedEdited = hasUnsaved;
+    setDesktopWindowMeta({ documentEdited: hasUnsaved });
+  }
   if (typeof window === "undefined") return;
-  if (unsavedEntries.size > 0 && !beforeUnloadAttached) {
+  if (hasUnsaved && !beforeUnloadAttached) {
     window.addEventListener("beforeunload", handleBeforeUnload);
     beforeUnloadAttached = true;
-  } else if (unsavedEntries.size === 0 && beforeUnloadAttached) {
+  } else if (!hasUnsaved && beforeUnloadAttached) {
     window.removeEventListener("beforeunload", handleBeforeUnload);
     beforeUnloadAttached = false;
   }

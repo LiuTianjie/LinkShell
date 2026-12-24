@@ -1,0 +1,830 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { createStore } from "zustand/vanilla";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  emptyView,
+  type ClientActions,
+  type ClientState,
+} from "@linkshell/client-core";
+import type { MethodResult, SessionSummary } from "@linkshell/wire";
+import {
+  DESKTOP_LOCAL,
+  composerDrafts,
+  composerPastedDrafts,
+  composerPendingSubmissions,
+  draftKeyFor,
+  engine,
+  setComposerSendKey,
+  type Computer,
+  type Connection,
+} from "../src/core";
+import { requestQuoteSelection } from "../src/bridge";
+import { DialogProvider, clearToasts, toastStore } from "../src/primitives";
+import {
+  NewSessionWorkspace,
+  SessionHeaderActions,
+  SessionWorkspace,
+  sessionKeyOf,
+  sessionUiStore,
+} from "../src/features/session";
+import { SessionComposer } from "../src/features/session/SessionComposer";
+import {
+  composeTextWithQuotes,
+  composerQuotes,
+} from "../src/features/session/composer-quotes";
+import {
+  FIND_ALL_HIGHLIGHT_NAME,
+  FIND_CURRENT_HIGHLIGHT_NAME,
+} from "../src/features/session/session-search";
+import { formatExactTimestamp } from "../src/features/session/session-helpers";
+
+(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+const SESSION_CSS_PATH = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "src",
+  "styles",
+  "session.css",
+);
+
+function makeMockConnection(overrides?: {
+  state?: Partial<ClientState>;
+  actions?: Partial<ClientActions>;
+}) {
+  const computer: Computer = {
+    key: DESKTOP_LOCAL,
+    gateway: DESKTOP_LOCAL,
+    machine: {
+      id: "machine-ux-1",
+      name: "MacBook Pro",
+      platform: "darwin",
+      online: true,
+      via: "paired",
+    },
+  };
+
+  const sendSpy = vi.fn(async () => "sent");
+  const agentModelsSpy = vi.fn(
+    async (): Promise<MethodResult<"agents.models">> => ({
+      current: "gpt-5.4",
+      models: [{ value: "gpt-5.4", name: "GPT-5.4" }],
+      config: [],
+    }),
+  );
+
+  const session: SessionSummary = {
+    id: "codex:ux-1",
+    agent: "codex",
+    nativeId: "ux-1",
+    cwd: "/Users/dev/claude-remote",
+    title: "Session UX Test",
+    state: "idle",
+    pendingPermissions: 0,
+    createdAt: 1000,
+    updatedAt: 2000,
+    lastSeq: 1,
+    archived: false,
+  };
+
+  const initialState: ClientState = {
+    status: "online",
+    statusDetail: undefined,
+    machine: {
+      machineId: "machine-ux-1",
+      name: "MacBook Pro",
+      platform: "darwin",
+      home: "/Users/dev",
+      agents: [
+        { id: "codex", label: "Codex", installed: true, tier: "multi_client" },
+        { id: "claude", label: "Claude", installed: true, tier: "handoff" },
+      ],
+    } as ClientState["machine"],
+    projects: [
+      { cwd: "/Users/dev/claude-remote", name: "claude-remote", lastActiveAt: 3000 },
+      { cwd: "/Users/dev/bidai-expo", name: "bidai-expo", lastActiveAt: 2000 },
+    ] as ClientState["projects"],
+    sessions: { [session.id]: session },
+    views: { [session.id]: emptyView(session.id) },
+    open: {},
+    ready: { [session.id]: true },
+    loadingEarlier: {},
+    outbox: {},
+    queueing: {},
+    promptProgress: {},
+    interactions: {},
+    subagents: {},
+    subagentViews: {},
+    notices: {},
+    workflows: {},
+    tasks: {},
+    sides: {},
+    ...overrides?.state,
+  } as ClientState;
+
+  const actions = {
+    send: sendSpy,
+    agentModels: agentModelsSpy,
+    gitInfo: vi.fn(async () => ({ root: "/Users/dev/claude-remote", branch: "main", dirty: false })),
+    createSession: vi.fn(async () => session),
+    cancel: vi.fn(async () => {}),
+    setConfig: vi.fn(async () => {}),
+    takeover: vi.fn(async () => {}),
+    forkSession: vi.fn(async () => session),
+    ...overrides?.actions,
+  } as unknown as ClientActions;
+
+  const store = createStore<ClientState & ClientActions>(() => ({
+    ...initialState,
+    ...actions,
+  }));
+
+  const connection = {
+    computer,
+    store,
+    link: { call: vi.fn(async () => ({})) },
+    sessions: { acquire: vi.fn(() => () => {}) },
+  } as unknown as Connection;
+
+  engine.state.setState({
+    computers: [computer],
+    localComputer: computer,
+    connection,
+    ready: true,
+    locked: false,
+  });
+
+  return { connection, session, sendSpy };
+}
+
+describe("session conversation & composer UX redesign", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const defaultDraftKey = draftKeyFor(DESKTOP_LOCAL, "codex:ux-1");
+    composerDrafts.getState().update(defaultDraftKey, "");
+    composerQuotes.getState().clear(defaultDraftKey);
+    composerDrafts.getState().resetCache();
+    composerPastedDrafts.getState().resetCache();
+    composerPendingSubmissions.getState().resetCache();
+    composerQuotes.getState().resetCache();
+    sessionUiStore.setState({ byKey: {} });
+    setComposerSendKey("enter");
+    clearToasts();
+    window.localStorage.clear();
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    setComposerSendKey("enter");
+    clearToasts();
+    vi.restoreAllMocks();
+  });
+
+  it("serializes structured quotes into Markdown blockquotes and isolates them per draft key", () => {
+    const keyA = draftKeyFor(DESKTOP_LOCAL, "codex:a");
+    const keyB = draftKeyFor(DESKTOP_LOCAL, "codex:b");
+
+    const q1 = composerQuotes.getState().add(keyA, "First line\nSecond line");
+    const dup = composerQuotes.getState().add(keyA, "  First line\r\nSecond line  ");
+    expect(q1).toBeDefined();
+    expect(dup?.id).toBe(q1?.id);
+    expect(composerQuotes.getState().read(keyA)).toHaveLength(1);
+    expect(composerQuotes.getState().read(keyB)).toHaveLength(0);
+
+    expect(composeTextWithQuotes(composerQuotes.getState().read(keyA), "Please explain")).toBe(
+      "> First line\n> Second line\n\nPlease explain",
+    );
+    expect(composeTextWithQuotes(composerQuotes.getState().read(keyA), "   ")).toBe(
+      "> First line\n> Second line",
+    );
+
+    composerQuotes.getState().remove(keyA, q1!.id);
+    expect(composerQuotes.getState().read(keyA)).toHaveLength(0);
+  });
+
+  it("renders quote cards inside SessionComposer, supports expand & remove, and sends Markdown quotes on submit", async () => {
+    const { connection, session, sendSpy } = makeMockConnection();
+    const key = draftKeyFor(DESKTOP_LOCAL, session.id);
+
+    composerQuotes.getState().add(key, "Line one\nLine two");
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionComposer connection={connection} session={session} />
+        </DialogProvider>,
+      );
+    });
+
+    const card = container.querySelector(".ls-composer-quote-card");
+    expect(card).not.toBeNull();
+    expect(card?.querySelector(".ls-composer-quote-card__text")?.textContent).toBe(
+      "Line one\nLine two",
+    );
+    expect(card?.querySelector(".ls-composer-quote-card__meta")?.textContent).toContain("2");
+
+    // Quote-only payload enables the send button even with an empty textarea.
+    const sendBtn = container.querySelector<HTMLButtonElement>(".ls-composer-send-btn")!;
+    expect(sendBtn.disabled).toBe(false);
+
+    // Expanding moves Markdown into the textarea and removes the card.
+    const expandBtn = card!.querySelector<HTMLButtonElement>(".ls-composer-quote-card__btn")!;
+    await act(async () => {
+      expandBtn.click();
+    });
+    expect(container.querySelector(".ls-composer-quote-card")).toBeNull();
+    expect(composerDrafts.getState().read(key)).toBe("> Line one\n> Line two\n\n");
+
+    // Attach another quote + reply text, then submit: sends Markdown quote + clears quote card.
+    composerDrafts.getState().update(key, "What does this mean?");
+    composerQuotes.getState().add(key, "Quoted snippet");
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionComposer connection={connection} session={session} />
+        </DialogProvider>,
+      );
+    });
+    expect(container.querySelectorAll(".ls-composer-quote-card")).toHaveLength(1);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".ls-composer-send-btn")!.click();
+    });
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    const [, sentBlocks] = sendSpy.mock.calls[0] as unknown as [string, Array<{ type: string; text?: string }>];
+    expect(sentBlocks).toEqual([{ type: "text", text: "> Quoted snippet\n\nWhat does this mean?" }]);
+    expect(composerQuotes.getState().read(key)).toHaveLength(0);
+    expect(composerDrafts.getState().read(key)).toBe("");
+  });
+
+  it("preserves attached quote cards when message delivery fails", async () => {
+    const { connection, session } = makeMockConnection({
+      actions: { send: vi.fn(async () => "failed") },
+    });
+    const key = draftKeyFor(DESKTOP_LOCAL, session.id);
+    composerQuotes.getState().add(key, "Important excerpt");
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionComposer connection={connection} session={session} />
+        </DialogProvider>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".ls-composer-send-btn")!.click();
+    });
+
+    expect(composerQuotes.getState().read(key)).toHaveLength(1);
+    expect(container.querySelectorAll(".ls-composer-quote-card")).toHaveLength(1);
+  });
+
+  it("unifies Agent and Workspace Folder inside the composer header on NewSessionWorkspace with recent picks below", async () => {
+    makeMockConnection();
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <NewSessionWorkspace
+            computerKey={DESKTOP_LOCAL}
+            initialCwd="/Users/dev/claude-remote"
+          />
+        </DialogProvider>,
+      );
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const composerBox = container.querySelector(".ls-composer-box");
+    expect(composerBox).not.toBeNull();
+
+    const header = composerBox!.querySelector(".ls-composer-header .ls-start-context-header");
+    expect(header).not.toBeNull();
+    // Both agent selector and workspace folder live inside the unified top context header.
+    expect(header!.querySelectorAll(".ls-start-agent-pill")).toHaveLength(2);
+    expect(header!.querySelector(".ls-start-context-bar .ls-start-context-path")?.textContent).toBe(
+      "~/claude-remote",
+    );
+
+    // Recent projects sit cleanly outside/below the composer box and switch the active folder on click.
+    const recent = container.querySelector(".ls-start-recent");
+    expect(recent).not.toBeNull();
+    expect(composerBox!.contains(recent)).toBe(false);
+
+    const recentChips = [...recent!.querySelectorAll<HTMLButtonElement>(".ls-start-recent-chip")];
+    expect(recentChips).toHaveLength(2);
+    await act(async () => {
+      recentChips[1]!.click();
+    });
+    expect(header!.querySelector(".ls-start-context-path")?.textContent).toBe("~/bidai-expo");
+
+    // E2E invariant: Start button stays enabled when prompt is empty.
+    const startBtn = container.querySelector<HTMLButtonElement>('button[aria-label="开始会话"]')!;
+    expect(startBtn.disabled).toBe(false);
+  });
+
+  it("keeps user messages right-aligned and removes orange focus-within border in session.css", () => {
+    const css = readFileSync(SESSION_CSS_PATH, "utf8");
+
+    const userTurnBlock = css.match(/\.ls-turn-user\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(userTurnBlock).toContain("align-items: flex-end");
+
+    const userMetaBlock = css.match(/\.ls-turn-user-meta\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(userMetaBlock).toContain("align-self: flex-end");
+
+    const composerFocusBlock = css.match(/\.ls-composer-box:focus-within\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(composerFocusBlock).toContain("var(--ls-border-strong)");
+    expect(composerFocusBlock).not.toContain("--ls-accent");
+
+    expect(css).toContain(".ls-composer-quote-card");
+    expect(css).toContain(".ls-turn-user-bubble .ls-markdown blockquote");
+  });
+
+  it("enforces Stage 2 geometry, anchor-scoped agent pill, sticky code headers, Custom Highlight styles, container queries, drop overlay, and touch visibility in session.css", () => {
+    const css = readFileSync(SESSION_CSS_PATH, "utf8");
+
+    // 1. Composer chip uses 6px radius (not 999px pill)
+    const composerChipBlock = css.match(/\.ls-composer-chip,\s*\n\s*\.composer-chip\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(composerChipBlock).toContain("border-radius: var(--ls-radius-sm)");
+    expect(composerChipBlock).not.toContain("999px");
+
+    // 2. Agent strip uses constant weight 500 + CSS Anchor Positioning sliding pill + reduced-motion guard
+    const selectedPillBlock =
+      css.match(/\.ls-new-session\.ls-start \.ls-start-agent-pill\[data-selected="true"\]\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(selectedPillBlock).toContain("font-weight: 500");
+    expect(selectedPillBlock).not.toContain("font-weight: 600");
+    expect(css).toContain("anchor-scope: --ls-agent-active");
+    expect(css).toContain("anchor-name: --ls-agent-active");
+    expect(css).toContain("position-anchor: --ls-agent-active");
+
+    // 3. Touch visibility fallback
+    expect(css).toContain("@media (hover: none)");
+    expect(css).toContain(".ls-turn-user-actions");
+
+    // 4. Lossless Custom Highlight API pseudo-elements
+    expect(css).toContain("::highlight(ls-find-all)");
+    expect(css).toContain("::highlight(ls-find-current)");
+
+    // 5. Sticky code block header & content-visibility lift on code turns (scroller top padding 0 so scrolled code never leaks above header)
+    expect(css).toContain('.ls-timeline-item[data-historical="true"][data-has-code="true"]');
+    expect(css).toContain("content-visibility: visible");
+    const scrollerBlock = css.match(/\.ls-timeline-scroller\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(scrollerBlock).toContain("padding-block: 0");
+    const trackBlock = css.match(/\.ls-timeline-track\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(trackBlock).toContain("padding-block: 20px 52px");
+    const codeHeaderBlock = css.match(/\.ls-code-header\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(codeHeaderBlock).toContain("position: sticky");
+    expect(codeHeaderBlock).toContain("inset-block-start: 0");
+    expect(codeHeaderBlock).toContain("background: var(--ls-code)");
+
+    // 6. Container-query responsive composer toolbar, non-wrapping quote meta & full-canvas drop overlay
+    expect(css).toContain("container-type: inline-size");
+    expect(css).toContain("@container composer-box (max-width: 440px)");
+    const quoteMetaBlock = css.match(/\.ls-composer-quote-card__meta\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(quoteMetaBlock).toContain("white-space: nowrap");
+    expect(css).toContain(".ls-session-drop-overlay");
+  });
+
+  it("highlights in-session search matches via CSS.highlights without mutating DOM, tracks exact multi-occurrence i/N counts, and marks code turns with data-has-code", async () => {
+    const registry = new Map<string, { ranges: AbstractRange[] }>();
+    class MockHighlight {
+      ranges: AbstractRange[];
+      constructor(...ranges: AbstractRange[]) {
+        this.ranges = ranges;
+      }
+    }
+    const prevCss = (globalThis as { CSS?: unknown }).CSS;
+    const prevHighlight = (globalThis as { Highlight?: unknown }).Highlight;
+    (globalThis as { CSS?: unknown }).CSS = {
+      ...(typeof prevCss === "object" && prevCss !== null ? prevCss : {}),
+      highlights: registry,
+    };
+    (globalThis as { Highlight?: unknown }).Highlight = MockHighlight;
+
+    try {
+      const sessionId = "codex:ux-1";
+      const now = 1_735_000_000_000;
+      const view = {
+        ...emptyView(sessionId),
+        items: [
+          {
+            kind: "user" as const,
+            id: "u-search-1",
+            blocks: [{ type: "text" as const, text: "Check alpha once" }],
+            ts: now,
+          },
+          {
+            kind: "agent" as const,
+            id: "a-search-1",
+            text: "Alpha appears here:\n```ts\nconst alpha = 1;\n```\nAnd alpha again.",
+            streaming: false,
+            ts: now + 5_000,
+          },
+        ],
+      };
+
+      makeMockConnection({
+        state: {
+          views: { [sessionId]: view },
+          ready: { [sessionId]: true },
+        },
+      });
+
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+          </DialogProvider>,
+        );
+      });
+
+      // Text-only user turn does NOT set data-has-code; fenced-code agent turn DOES.
+      expect(
+        container.querySelector('[data-turn-item-id="u-search-1"]')?.getAttribute("data-has-code"),
+      ).toBeNull();
+      expect(
+        container.querySelector('[data-turn-item-id="a-search-1"]')?.getAttribute("data-has-code"),
+      ).toBe("true");
+
+      // Open Find bar and search for "alpha" (4 occurrences across 2 items).
+      const key = sessionKeyOf(DESKTOP_LOCAL, sessionId);
+      await act(async () => {
+        sessionUiStore.getState().setSearchOpen(key, true);
+        sessionUiStore.getState().setSearchQuery(key, "alpha");
+      });
+
+      expect(container.querySelector(".ls-session-find-count")?.textContent).toBe("1 / 4");
+      // Zero DOM `<mark>` mutation when `CSS.highlights` is active.
+      expect(container.querySelector("mark.ls-search-mark")).toBeNull();
+      expect(registry.get(FIND_CURRENT_HIGHLIGHT_NAME)?.ranges).toHaveLength(1);
+      expect(registry.get(FIND_ALL_HIGHLIGHT_NAME)?.ranges).toHaveLength(3);
+
+      // Stepping Next advances through individual occurrences (2 / 4 -> 3 / 4).
+      const findInput = container.querySelector<HTMLInputElement>('.ls-session-find-bar input[type="search"]')!;
+      await act(async () => {
+        findInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      });
+      expect(container.querySelector(".ls-session-find-count")?.textContent).toBe("2 / 4");
+
+      await act(async () => {
+        findInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      });
+      expect(container.querySelector(".ls-session-find-count")?.textContent).toBe("3 / 4");
+
+      // Closing Find clears both highlight registrations.
+      await act(async () => {
+        sessionUiStore.getState().setSearchOpen(key, false);
+      });
+      expect(registry.has(FIND_ALL_HIGHLIGHT_NAME)).toBe(false);
+      expect(registry.has(FIND_CURRENT_HIGHLIGHT_NAME)).toBe(false);
+    } finally {
+      if (prevCss === undefined) delete (globalThis as { CSS?: unknown }).CSS;
+      else (globalThis as { CSS?: unknown }).CSS = prevCss;
+      if (prevHighlight === undefined) delete (globalThis as { Highlight?: unknown }).Highlight;
+      else (globalThis as { Highlight?: unknown }).Highlight = prevHighlight;
+    }
+  });
+
+  it("renders structured Skeleton blocks while loading, exact hover timestamps, user Quote/Reuse quick actions, status-aware jump-to-bottom pill, ⌘L quote event, and header toasts", async () => {
+    const sessionId = "codex:ux-1";
+    const tsUser = 1_735_000_000_000;
+    const tsAgent = 1_735_000_065_000;
+
+    // 1. Structured Skeleton loading while session is hydrating (ready = false)
+    const { connection } = makeMockConnection({
+      state: {
+        views: { [sessionId]: emptyView(sessionId) },
+        ready: { [sessionId]: false },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionHeaderActions computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+
+    const loadingEmpty = container.querySelector('.ls-timeline-empty[data-loading="true"]');
+    expect(loadingEmpty).not.toBeNull();
+    expect(loadingEmpty!.querySelectorAll(".ls-skeleton").length).toBeGreaterThanOrEqual(4);
+    expect(loadingEmpty!.querySelector('[data-icon="spinner"]')).toBeNull();
+
+    // 2. Populated timeline: exact hover timestamps + Quote / Reuse quick actions + status-aware Jump pill
+    await act(async () => {
+      connection.store.setState({
+        ready: { [sessionId]: true },
+        views: {
+          [sessionId]: {
+            ...emptyView(sessionId),
+            turnActive: true,
+            state: "running",
+            items: [
+              {
+                kind: "user",
+                id: "u-craft-1",
+                blocks: [{ type: "text", text: "Refactor the parser carefully" }],
+                ts: tsUser,
+              },
+              {
+                kind: "agent",
+                id: "a-craft-1",
+                text: "Here is the refactored parser implementation.",
+                streaming: false,
+                ts: tsAgent,
+              },
+            ],
+          },
+        },
+      });
+    });
+
+    // Exact YYYY-MM-DD HH:mm:ss timestamps on user & agent turns
+    const userTime = container.querySelector<HTMLElement>(".ls-turn-user .ls-turn-timestamp");
+    const agentTime = container.querySelector<HTMLElement>(".ls-turn-agent .ls-turn-timestamp");
+    expect(userTime?.getAttribute("title")).toBe(formatExactTimestamp(tsUser));
+    expect(agentTime?.getAttribute("title")).toBe(formatExactTimestamp(tsAgent));
+    expect(userTime?.getAttribute("title")).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+
+    // Status-aware Jump-to-Bottom pill reflects running state, then waiting approval state
+    const jumpBtn = container.querySelector<HTMLButtonElement>(".ls-jump-bottom-btn")!;
+    expect(jumpBtn.getAttribute("data-status")).toBe("running");
+    expect(jumpBtn.textContent).toMatch(/正在输出|Generating|出力中/);
+
+    await act(async () => {
+      connection.store.setState({
+        views: {
+          [sessionId]: {
+            ...connection.store.getState().views[sessionId]!,
+            permissions: [
+              {
+                requestId: "perm-1",
+                title: "Approve build",
+                options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+              },
+            ],
+          },
+        },
+      });
+    });
+    expect(jumpBtn.getAttribute("data-status")).toBe("waiting");
+    expect(jumpBtn.textContent).toMatch(/待处理审批|Approval needed|承認待ち/);
+
+    // User bubble quick actions: Quote attaches to composerQuotes; Re-edit prefills composer draft
+    const draftKey = draftKeyFor(DESKTOP_LOCAL, sessionId);
+    composerQuotes.getState().clear(draftKey);
+    composerDrafts.getState().update(draftKey, "");
+    const quoteBtn = container.querySelector<HTMLButtonElement>(
+      '.ls-turn-user-actions button[aria-label="引用到回复"], .ls-turn-user-actions button[aria-label="Quote in reply"], .ls-turn-user-actions button[aria-label="返信に引用"]',
+    )!;
+    expect(quoteBtn).not.toBeNull();
+    await act(async () => {
+      quoteBtn.click();
+    });
+    expect(composerQuotes.getState().read(draftKey)).toHaveLength(1);
+    expect(composerQuotes.getState().read(draftKey)[0]?.text).toBe("Refactor the parser carefully");
+
+    const reuseBtn = container.querySelector<HTMLButtonElement>(
+      '.ls-turn-user-actions button[aria-label="重新编辑"], .ls-turn-user-actions button[aria-label="Reuse in composer"], .ls-turn-user-actions button[aria-label="入力欄に再入力"]',
+    )!;
+    expect(reuseBtn).not.toBeNull();
+    await act(async () => {
+      reuseBtn.click();
+    });
+    expect(composerDrafts.getState().read(draftKey)).toBe("Refactor the parser carefully");
+
+    // 3. QUOTE_SELECTION_EVENT (`⌘L`) claims timeline selection, attaches quote, and fires toast
+    composerQuotes.getState().clear(draftKey);
+    clearToasts();
+    expect(requestQuoteSelection()).toBe(false);
+
+    const agentParagraph = container.querySelector(".ls-turn-agent .ls-markdown p")!;
+    const selRange = document.createRange();
+    selRange.selectNodeContents(agentParagraph);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(selRange);
+
+    let claimed = false;
+    await act(async () => {
+      claimed = requestQuoteSelection();
+    });
+    expect(claimed).toBe(true);
+    expect(composerQuotes.getState().read(draftKey)[0]?.text).toContain("refactored parser");
+    expect(toastStore.getState().toasts.length).toBeGreaterThanOrEqual(1);
+
+    // 4. SessionHeaderActions fires toast confirmations on copy & Markdown export
+    clearToasts();
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const prevCreateObjectUrl = URL.createObjectURL;
+    const prevRevokeObjectUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-md");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const moreBtn = container.querySelector<HTMLButtonElement>(
+        '.ls-session-header-actions button[aria-label="更多会话操作"], .ls-session-header-actions button[aria-label="Session actions"]',
+      )!;
+      await act(async () => {
+        moreBtn.click();
+      });
+      const menuItems = [
+        ...document.querySelectorAll<HTMLButtonElement>(
+          '.ls-menu-popover[data-state="open"] [role="menuitem"]',
+        ),
+      ];
+      const exportItem = menuItems.find((item) => /Markdown/i.test(item.textContent ?? ""))!;
+      expect(exportItem).toBeDefined();
+      await act(async () => {
+        exportItem.click();
+      });
+      expect(toastStore.getState().toasts.some((item) => /Markdown/i.test(item.message))).toBe(true);
+    } finally {
+      URL.createObjectURL = prevCreateObjectUrl;
+      URL.revokeObjectURL = prevRevokeObjectUrl;
+    }
+  });
+
+  it("supports composer prompt history recall (↑/↓), conflict-free ⌘Enter send mode, and full-canvas file drop overlay", async () => {
+    const sessionId = "codex:ux-1";
+    const { sendSpy } = makeMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "codex",
+            nativeId: "ux-1",
+            cwd: "/Users/dev/claude-remote",
+            title: "Power Composer",
+            state: "running",
+            pendingPermissions: 0,
+            createdAt: 1000,
+            updatedAt: 2000,
+            lastSeq: 3,
+            archived: false,
+          },
+        },
+        views: {
+          [sessionId]: {
+            ...emptyView(sessionId),
+            state: "running",
+            turnActive: true,
+            items: [
+              {
+                kind: "user",
+                id: "u-hist-1",
+                blocks: [{ type: "text", text: "First historical prompt" }],
+                ts: 1000,
+              },
+              {
+                kind: "user",
+                id: "u-hist-2",
+                blocks: [{ type: "text", text: "Second historical prompt" }],
+                ts: 2000,
+              },
+            ],
+          },
+        },
+        ready: { [sessionId]: true },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+
+    const textarea = container.querySelector<HTMLTextAreaElement>(".ls-composer-textarea")!;
+
+    // 1. Prompt history recall (`↑` / `↓`) when empty at caret offset 0 (ignores IME)
+    textarea.setSelectionRange(0, 0);
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowUp", isComposing: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(textarea.value).toBe("");
+
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe("Second historical prompt");
+
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe("First historical prompt");
+
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe("Second historical prompt");
+
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe("");
+
+    // Non-empty draft is never overwritten by ArrowUp
+    await act(async () => {
+      composerDrafts.getState().update(draftKeyFor(DESKTOP_LOCAL, sessionId), "Unsent work");
+    });
+    textarea.setSelectionRange(0, 0);
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe("Unsent work");
+
+    // 2. Conflict-free `mod-enter` send key mode
+    await act(async () => {
+      setComposerSendKey("mod-enter");
+      composerDrafts.getState().update(draftKeyFor(DESKTOP_LOCAL, sessionId), "Queued follow-up");
+    });
+
+    // Plain Enter does NOT send in mod-enter mode (inserts newline instead)
+    const plainEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    await act(async () => {
+      textarea.dispatchEvent(plainEnter);
+    });
+    expect(plainEnter.defaultPrevented).toBe(false);
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Mod+Enter sends / queues (`now: false`)
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy.mock.calls[0]![2]).toMatchObject({ now: false });
+
+    // Shift+Mod+Enter interrupts / steers immediately (`now: true`, `steer: true`)
+    await act(async () => {
+      composerDrafts.getState().update(draftKeyFor(DESKTOP_LOCAL, sessionId), "Urgent steer");
+    });
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    expect(sendSpy.mock.calls[1]![2]).toMatchObject({ now: true, steer: true });
+
+    // 3. Full-canvas file drop overlay shows on dragenter and attaches dropped file once
+    const workspace = container.querySelector<HTMLDivElement>(".ls-session-workspace")!;
+    const sampleFile = new File(["console.log('hi');"], "notes.txt", { type: "text/plain" });
+    const dragEnterEvent = new Event("dragenter", { bubbles: true, cancelable: true });
+    Object.defineProperty(dragEnterEvent, "dataTransfer", {
+      value: { types: ["Files"], files: [sampleFile] },
+    });
+    await act(async () => {
+      workspace.dispatchEvent(dragEnterEvent);
+    });
+    expect(container.querySelector(".ls-session-drop-overlay")).not.toBeNull();
+
+    const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(dropEvent, "dataTransfer", {
+      value: { types: ["Files"], files: [sampleFile] },
+    });
+    await act(async () => {
+      workspace.dispatchEvent(dropEvent);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(container.querySelector(".ls-session-drop-overlay")).toBeNull();
+    const attachmentPills = container.querySelectorAll(".ls-attachment-pill");
+    expect(attachmentPills).toHaveLength(1);
+    expect(attachmentPills[0]?.textContent).toContain("notes.txt");
+  });
+});

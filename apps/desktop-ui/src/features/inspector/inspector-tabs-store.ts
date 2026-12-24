@@ -14,7 +14,8 @@ export type InspectorTabKind =
   | "side"
   | "tasks"
   | "subagent"
-  | "mcp";
+  | "mcp"
+  | "swarm";
 
 export interface InspectorTabItem {
   id: string;
@@ -22,6 +23,7 @@ export interface InspectorTabItem {
   title?: string;
   toolCallId?: string;
   appId?: string;
+  terminalId?: string;
   port?: number;
   path?: string;
   lineSpec?: string;
@@ -46,8 +48,10 @@ interface InspectorFileDraft {
 interface InspectorTabsState {
   byScope: Record<string, InspectorScopeTabs>;
   drafts: Record<string, InspectorFileDraft>;
+  closedByScope: Record<string, InspectorTabItem[]>;
 }
 
+const MAX_CLOSED_TABS = 15;
 const NEW_TAB_ITEM: InspectorTabItem = { id: "new-tab", kind: "new-tab" };
 
 const DEFAULT_SCOPE_TABS: InspectorScopeTabs = {
@@ -57,6 +61,7 @@ const DEFAULT_SCOPE_TABS: InspectorScopeTabs = {
 
 const INSPECTOR_OPEN_PORT_EVENT = "linkshell-inspector-open-port";
 export const INSPECTOR_FOCUS_FILE_SEARCH_EVENT = "linkshell-inspector-focus-file-search";
+export const INSPECTOR_NAVIGATE_FOLDER_EVENT = "linkshell-inspector-navigate-folder";
 /** A file was written from the viewer: lists showing its folder have a stale size and time. */
 export const INSPECTOR_FILE_SAVED_EVENT = "linkshell-inspector-file-saved";
 /** Files or folders were renamed or deleted: explorer trees and search lists refresh. */
@@ -83,6 +88,7 @@ function kindToRouterTab(kind: InspectorTabKind): InspectorTab | undefined {
     case "terminal":
     case "tasks":
     case "side":
+    case "swarm":
       return kind;
     case "file":
       return "files";
@@ -98,6 +104,7 @@ export function routerTabToTabItem(tab: InspectorTab): InspectorTabItem {
 export const inspectorTabsStore = createStore<InspectorTabsState>(() => ({
   byScope: {},
   drafts: {},
+  closedByScope: {},
 }));
 
 // One window-close guard for every draft, whether or not its panel is mounted.
@@ -184,6 +191,12 @@ function isTabDirty(scopeKey: string, tabId: string): boolean {
 type InspectorDiscardConfirm = (tab: InspectorTabItem) => Promise<boolean>;
 let discardConfirm: InspectorDiscardConfirm | undefined;
 
+type InspectorTerminalCloseHandler = (
+  computerKey: string,
+  terminalId: string,
+) => void;
+let terminalCloseHandler: InspectorTerminalCloseHandler | undefined;
+
 /** The mounted workbench supplies its dialog, so closing from a menu or shortcut asks too. */
 export function setInspectorDiscardConfirm(
   confirm: InspectorDiscardConfirm | undefined,
@@ -191,6 +204,16 @@ export function setInspectorDiscardConfirm(
   discardConfirm = confirm;
   return () => {
     if (discardConfirm === confirm) discardConfirm = undefined;
+  };
+}
+
+/** The mounted workbench wires host terminal closure when a flat terminal tab is closed. */
+export function setInspectorTerminalCloseHandler(
+  handler: InspectorTerminalCloseHandler | undefined,
+): () => void {
+  terminalCloseHandler = handler;
+  return () => {
+    if (terminalCloseHandler === handler) terminalCloseHandler = undefined;
   };
 }
 
@@ -287,11 +310,25 @@ export function activateInspectorTab(
   }
 }
 
+function toRestorableClosedTab(tab: InspectorTabItem): InspectorTabItem | null {
+  if (tab.kind === "new-tab") return null;
+  if (tab.kind === "terminal") {
+    // Reopening a closed terminal tab should open/attach a live shell rather than a dead PTY id.
+    return {
+      id: "terminal",
+      kind: "terminal",
+      ...(tab.title ? { title: tab.title } : {}),
+    };
+  }
+  return { ...tab };
+}
+
 /** Closes without asking; discards the tab's draft. Use `requestCloseInspectorTab` from UI. */
 export function closeInspectorTab(
   computerKey: string,
   sessionId: string | undefined,
   tabId: string,
+  options?: { recordClosed?: boolean },
 ): void {
   const key = inspectorScopeKey(computerKey, sessionId);
   const before = inspectorTabsStore.getState().byScope[key] ?? DEFAULT_SCOPE_TABS;
@@ -309,13 +346,26 @@ export function closeInspectorTab(
     const current = state.byScope[key] ?? DEFAULT_SCOPE_TABS;
     const closedIdx = current.tabs.findIndex((t) => t.id === tabId);
     if (closedIdx < 0) return state;
+    const closedTab = current.tabs[closedIdx]!;
     const drafts = { ...state.drafts };
     delete drafts[draftKey(key, tabId)];
+    const restorable =
+      options?.recordClosed === false ? null : toRestorableClosedTab(closedTab);
+    let closedByScope = state.closedByScope;
+    if (restorable) {
+      const existingHistory = state.closedByScope[key] ?? [];
+      const deduped = existingHistory.filter((item) => item.id !== restorable.id);
+      closedByScope = {
+        ...state.closedByScope,
+        [key]: [restorable, ...deduped].slice(0, MAX_CLOSED_TABS),
+      };
+    }
     const remaining = current.tabs.filter((t) => t.id !== tabId);
     if (remaining.length === 0) {
       nextActiveKind = "new-tab";
       return {
         drafts,
+        closedByScope,
         byScope: {
           ...state.byScope,
           [key]: DEFAULT_SCOPE_TABS,
@@ -329,6 +379,7 @@ export function closeInspectorTab(
     nextActiveKind = nextActive.kind;
     return {
       drafts,
+      closedByScope,
       byScope: {
         ...state.byScope,
         [key]: {
@@ -342,6 +393,116 @@ export function closeInspectorTab(
   if (routerTab && routerStore.getState().inspectorTab !== routerTab) {
     routerStore.setState({ inspectorTab: routerTab });
   }
+}
+
+/** Reopens the most recently closed tab in the given (or active) inspector scope. */
+export function reopenLastClosedInspectorTab(
+  computerKey?: string,
+  sessionId?: string,
+): boolean {
+  const target =
+    computerKey !== undefined
+      ? { computerKey, sessionId }
+      : activeScope;
+  if (!target) return false;
+  const key = inspectorScopeKey(target.computerKey, target.sessionId);
+  const stack = inspectorTabsStore.getState().closedByScope[key];
+  if (!stack || stack.length === 0) return false;
+  const [restored, ...rest] = stack;
+  if (!restored) return false;
+  inspectorTabsStore.setState((state) => ({
+    closedByScope: {
+      ...state.closedByScope,
+      [key]: rest,
+    },
+  }));
+  const itemToOpen: InspectorTabItem =
+    restored.kind === "file"
+      ? { ...restored, reloadNonce: (restored.reloadNonce ?? 0) + 1 }
+      : restored;
+  openInspectorTab(target.computerKey, target.sessionId, itemToOpen, {
+    openPanel: true,
+  });
+  return true;
+}
+
+export function useHasClosedInspectorTabs(
+  computerKey: string,
+  sessionId?: string,
+): boolean {
+  const key = inspectorScopeKey(computerKey, sessionId);
+  return useStore(
+    inspectorTabsStore,
+    (state) => (state.closedByScope[key]?.length ?? 0) > 0,
+  );
+}
+
+/** Reorders a tab from `fromId` to the position currently occupied by `toId`. */
+export function reorderInspectorTabs(
+  computerKey: string,
+  sessionId: string | undefined,
+  fromId: string,
+  toId: string,
+): void {
+  if (!fromId || !toId || fromId === toId) return;
+  const key = inspectorScopeKey(computerKey, sessionId);
+  inspectorTabsStore.setState((state) => {
+    const current = state.byScope[key];
+    if (!current || current.tabs.length < 2) return state;
+    const fromIdx = current.tabs.findIndex((t) => t.id === fromId);
+    const toIdx = current.tabs.findIndex((t) => t.id === toId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return state;
+    const nextTabs = current.tabs.slice();
+    const [moved] = nextTabs.splice(fromIdx, 1);
+    if (!moved) return state;
+    nextTabs.splice(toIdx, 0, moved);
+    return {
+      byScope: {
+        ...state.byScope,
+        [key]: {
+          ...current,
+          tabs: nextTabs,
+        },
+      },
+    };
+  });
+}
+
+/** Closes every tab in the scope except `keepTabId` (asking on unsaved drafts). */
+export async function requestCloseOtherInspectorTabs(
+  computerKey: string,
+  sessionId: string | undefined,
+  keepTabId: string,
+): Promise<number> {
+  const scope = getInspectorScopeTabs(computerKey, sessionId);
+  const targets = scope.tabs.filter((t) => t.id !== keepTabId).map((t) => t.id);
+  let closed = 0;
+  for (const id of targets) {
+    if (await requestCloseInspectorTab(computerKey, sessionId, id)) {
+      closed += 1;
+    }
+  }
+  activateInspectorTab(computerKey, sessionId, keepTabId);
+  return closed;
+}
+
+/** Closes all tabs positioned to the right of `pivotTabId` (asking on unsaved drafts). */
+export async function requestCloseInspectorTabsToRight(
+  computerKey: string,
+  sessionId: string | undefined,
+  pivotTabId: string,
+): Promise<number> {
+  const scope = getInspectorScopeTabs(computerKey, sessionId);
+  const pivotIdx = scope.tabs.findIndex((t) => t.id === pivotTabId);
+  if (pivotIdx < 0 || pivotIdx >= scope.tabs.length - 1) return 0;
+  const targets = scope.tabs.slice(pivotIdx + 1).map((t) => t.id);
+  let closed = 0;
+  for (const id of targets) {
+    if (await requestCloseInspectorTab(computerKey, sessionId, id)) {
+      closed += 1;
+    }
+  }
+  return closed;
 }
 
 /** Closes a tab, first asking when it holds an unsaved edit. Resolves whether it closed. */
@@ -362,6 +523,9 @@ export async function requestCloseInspectorTab(
     if (!(await discardConfirm(tab))) return false;
   }
   closeInspectorTab(computerKey, sessionId, tabId);
+  if (tab.kind === "terminal" && tab.terminalId) {
+    terminalCloseHandler?.(computerKey, tab.terminalId);
+  }
   return true;
 }
 
@@ -411,12 +575,49 @@ export function openInspectorGoToFile(): boolean {
 }
 
 let fileSearchFocusPending = false;
+let pendingFilesFolder: { computerKey: string; path: string } | undefined;
 
 /** The Files panel calls this once its search field exists; true when ⌘P is waiting for it. */
 export function takeFileSearchFocus(): boolean {
   const pending = fileSearchFocusPending;
   fileSearchFocusPending = false;
   return pending;
+}
+
+/** Switches to the Files tab and directs `FilesPanel` to open `folderPath`. */
+export function openFolderInInspectorFiles(
+  computerKey: string,
+  sessionId: string | undefined,
+  folderPath: string,
+): void {
+  const trimmed = folderPath.trim();
+  if (!trimmed) return;
+  const owner = computerKey || "default";
+  pendingFilesFolder = { computerKey: owner, path: trimmed };
+  openInspectorTab(
+    computerKey,
+    sessionId,
+    { id: "files", kind: "files" },
+    { openPanel: true },
+  );
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent(INSPECTOR_NAVIGATE_FOLDER_EVENT, {
+        detail: { computerKey: owner, path: trimmed },
+      }),
+    );
+  }
+}
+
+/** Consumes a pending folder-navigation request when `FilesPanel` mounts or hears the event. */
+export function takePendingFilesFolder(computerKey: string): string | undefined {
+  const owner = computerKey || "default";
+  if (!pendingFilesFolder || pendingFilesFolder.computerKey !== owner) {
+    return undefined;
+  }
+  const path = pendingFilesFolder.path;
+  pendingFilesFolder = undefined;
+  return path;
 }
 
 export function openSubagentInInspector(
@@ -527,6 +728,7 @@ export function retargetOpenTabsAfterRename(
     let changed = false;
     const nextByScope = { ...state.byScope };
     const nextDrafts = { ...state.drafts };
+    const nextClosedByScope = { ...state.closedByScope };
 
     for (const [scopeKey, scope] of Object.entries(state.byScope)) {
       if (!scopeKey.startsWith(prefix)) continue;
@@ -570,7 +772,33 @@ export function retargetOpenTabsAfterRename(
       }
     }
 
-    return changed ? { byScope: nextByScope, drafts: nextDrafts } : state;
+    for (const [scopeKey, closed] of Object.entries(state.closedByScope)) {
+      if (!scopeKey.startsWith(prefix)) continue;
+      let closedChanged = false;
+      const updated = closed.map((tab) => {
+        if (tab.kind !== "file" || !tab.path || !isSameOrDescendantPath(tab.path, oldPath)) {
+          return tab;
+        }
+        closedChanged = true;
+        changed = true;
+        const updatedPath = rebaseRenamedPath(tab.path, oldPath, newPath);
+        const updatedId = `file:${updatedPath}`;
+        return {
+          ...tab,
+          id: updatedId,
+          path: updatedPath,
+          lineSpec: updatedPath,
+          title: basenameOfFile(updatedPath),
+        };
+      });
+      if (closedChanged) {
+        nextClosedByScope[scopeKey] = updated;
+      }
+    }
+
+    return changed
+      ? { byScope: nextByScope, drafts: nextDrafts, closedByScope: nextClosedByScope }
+      : state;
   });
 }
 
@@ -592,8 +820,26 @@ export function closeOpenTabsForDeletedPath(
     }
   }
   for (const item of toClose) {
-    closeInspectorTab(computerKey || "default", item.sessionId, item.tabId);
+    closeInspectorTab(computerKey || "default", item.sessionId, item.tabId, {
+      recordClosed: false,
+    });
   }
+  inspectorTabsStore.setState((prev) => {
+    let changed = false;
+    const nextClosedByScope = { ...prev.closedByScope };
+    for (const [scopeKey, closed] of Object.entries(prev.closedByScope)) {
+      if (!scopeKey.startsWith(prefix)) continue;
+      const filtered = closed.filter(
+        (tab) =>
+          !(tab.kind === "file" && tab.path && isSameOrDescendantPath(tab.path, targetPath)),
+      );
+      if (filtered.length !== closed.length) {
+        nextClosedByScope[scopeKey] = filtered;
+        changed = true;
+      }
+    }
+    return changed ? { closedByScope: nextClosedByScope } : prev;
+  });
 }
 
 export function openFileTabInInspector(
@@ -681,8 +927,86 @@ export function requestOpenPortInInspector(
   }
 }
 
+export function openTerminalTabInInspector(
+  computerKey: string,
+  sessionId: string | undefined,
+  terminal: { id: string; title?: string },
+  options?: { replaceTabId?: string; openPanel?: boolean },
+): void {
+  const scope = getInspectorScopeTabs(computerKey, sessionId);
+  const placeholder = scope.tabs.find(
+    (t) => t.kind === "terminal" && !t.terminalId,
+  );
+  const replaceTabId = options?.replaceTabId ?? placeholder?.id;
+  openInspectorTab(
+    computerKey,
+    sessionId,
+    {
+      id: `terminal:${terminal.id}`,
+      kind: "terminal",
+      terminalId: terminal.id,
+      title: terminal.title,
+    },
+    {
+      replaceTabId,
+      openPanel: options?.openPanel ?? true,
+    },
+  );
+}
+
+/** Upgrades a legacy unbound `id: "terminal"` placeholder tab in-place to a concrete terminal tab. */
+export function promotePlaceholderTerminalTab(
+  computerKey: string,
+  sessionId: string | undefined,
+  terminal: { id: string; title?: string },
+): void {
+  const key = inspectorScopeKey(computerKey, sessionId);
+  const targetId = `terminal:${terminal.id}`;
+  inspectorTabsStore.setState((state) => {
+    const current = state.byScope[key];
+    if (!current) return state;
+    const placeholderIdx = current.tabs.findIndex(
+      (t) => t.kind === "terminal" && !t.terminalId,
+    );
+    if (placeholderIdx < 0) return state;
+    const placeholder = current.tabs[placeholderIdx]!;
+    const alreadyExists = current.tabs.some(
+      (t) => t.id === targetId || (t.kind === "terminal" && t.terminalId === terminal.id),
+    );
+    let nextTabs: InspectorTabItem[];
+    if (alreadyExists) {
+      nextTabs = current.tabs.filter((_, idx) => idx !== placeholderIdx);
+    } else {
+      nextTabs = current.tabs.map((t, idx) =>
+        idx === placeholderIdx
+          ? {
+              id: targetId,
+              kind: "terminal" as const,
+              terminalId: terminal.id,
+              title: terminal.title,
+            }
+          : t,
+      );
+    }
+    const nextActiveId =
+      current.activeId === placeholder.id ? targetId : current.activeId;
+    return {
+      byScope: {
+        ...state.byScope,
+        [key]: {
+          tabs: nextTabs,
+          activeId: nextActiveId,
+        },
+      },
+    };
+  });
+}
+
 export function resetInspectorTabsForTests(): void {
-  inspectorTabsStore.setState({ byScope: {}, drafts: {} });
+  inspectorTabsStore.setState({ byScope: {}, drafts: {}, closedByScope: {} });
   activeScope = undefined;
   discardConfirm = undefined;
+  terminalCloseHandler = undefined;
+  fileSearchFocusPending = false;
+  pendingFilesFolder = undefined;
 }

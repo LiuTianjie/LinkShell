@@ -7,8 +7,17 @@ import {
   type Locale,
 } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
-import { isElectronDesktop, postDesktopMessage, type DesktopMessage } from "../bridge/desktop-bridge";
+import {
+  isElectronDesktop,
+  postDesktopMessage,
+  setDesktopTaskbarProgress,
+  updateDesktopMenuBarAttention,
+  type DesktopMenuBarAttentionItem,
+  type DesktopMessage,
+  type DesktopTaskbarProgressState,
+} from "../bridge/desktop-bridge";
 import { computerName, computerNames, type Computer, type Connection } from "./connections";
+import { playGentleAttentionChime } from "./desktop-sound";
 import { engine } from "./engine";
 import { getDesktopLocale } from "./i18n";
 import { routerStore } from "./router-store";
@@ -35,6 +44,42 @@ const OUTCOME: Record<Locale, { finished: string; failed: string }> = {
 };
 
 const TITLE_BADGE_PREFIX = /^\(\d+\)\s+/;
+const DEFAULT_WINDOW_TITLE = "LinkShell";
+
+let baseWindowTitle = DEFAULT_WINDOW_TITLE;
+let hasExplicitBaseTitle = false;
+let activeWaitingCount = 0;
+const baseTitleListeners = new Set<(title: string) => void>();
+
+function normalizeBaseWindowTitle(title: string): string {
+  const cleaned = title.replace(TITLE_BADGE_PREFIX, "").trim();
+  return cleaned || DEFAULT_WINDOW_TITLE;
+}
+
+export function getBaseWindowTitle(): string {
+  return baseWindowTitle;
+}
+
+/**
+ * Sets the dynamic base window/document title (e.g. `"Session — Project — LinkShell"`).
+ * Composes cleanly with the `(N) ` unread badge prefix instead of being overwritten back to `"LinkShell"`.
+ */
+export function setBaseWindowTitle(title: string): void {
+  const next = normalizeBaseWindowTitle(title);
+  baseWindowTitle = next;
+  hasExplicitBaseTitle = true;
+  if (baseTitleListeners.size > 0) {
+    for (const listener of baseTitleListeners) listener(next);
+  } else if (typeof document !== "undefined") {
+    document.title = activeWaitingCount > 0 ? `(${activeWaitingCount}) ${next}` : next;
+  }
+}
+
+export function resetBaseWindowTitleForTests(): void {
+  baseWindowTitle = DEFAULT_WINDOW_TITLE;
+  hasExplicitBaseTitle = false;
+  activeWaitingCount = 0;
+}
 
 function folderName(cwd: string | undefined): string {
   const parts = (cwd ?? "").split(/[\\/]/).filter(Boolean);
@@ -226,7 +271,10 @@ function createBrowserAttentionSink(env: BrowserAttentionEnv = {}): {
       routerStore.getState().openSession(computerKey, sessionId);
     });
 
-  const baseTitle = (doc?.title ?? "").replace(TITLE_BADGE_PREFIX, "").trim() || "LinkShell";
+  const initialTitle =
+    (doc?.title ?? "").replace(TITLE_BADGE_PREFIX, "").trim() || DEFAULT_WINDOW_TITLE;
+  let currentBaseTitle = hasExplicitBaseTitle ? baseWindowTitle : initialTitle;
+  let currentCount = 0;
   const activeNotifications = new Map<string, BrowserNotificationInstance>();
   let touchedTitle = false;
 
@@ -238,15 +286,28 @@ function createBrowserAttentionSink(env: BrowserAttentionEnv = {}): {
   };
 
   const applyTitleBadge = (count: number) => {
+    currentCount = count;
     if (!doc) return;
     if (count > 0) {
-      doc.title = `(${count}) ${baseTitle}`;
+      doc.title = `(${count}) ${currentBaseTitle}`;
       touchedTitle = true;
-    } else if (touchedTitle || TITLE_BADGE_PREFIX.test(doc.title)) {
-      doc.title = baseTitle;
+    } else if (touchedTitle || TITLE_BADGE_PREFIX.test(doc.title) || hasExplicitBaseTitle) {
+      doc.title = currentBaseTitle;
       touchedTitle = false;
     }
   };
+
+  const onBaseTitleChange = (nextTitle: string) => {
+    currentBaseTitle = nextTitle;
+    if (!doc) return;
+    doc.title = currentCount > 0 ? `(${currentCount}) ${currentBaseTitle}` : currentBaseTitle;
+    touchedTitle = currentCount > 0;
+  };
+  baseTitleListeners.add(onBaseTitleChange);
+
+  if (hasExplicitBaseTitle && doc) {
+    doc.title = currentBaseTitle;
+  }
 
   return {
     post(message: Record<string, unknown>): boolean {
@@ -295,6 +356,7 @@ function createBrowserAttentionSink(env: BrowserAttentionEnv = {}): {
       return false;
     },
     dispose() {
+      baseTitleListeners.delete(onBaseTitleChange);
       for (const item of activeNotifications.values()) item.close?.();
       activeNotifications.clear();
       applyTitleBadge(0);
@@ -306,11 +368,13 @@ interface TrackedConnection {
   connection: Connection;
   phases: Map<string, AttentionPhase>;
   waiting: number;
+  running: number;
   detach: () => void;
 }
 
 export function startSessionAttention(deps: AttentionDeps = {}): () => void {
   const useNative = Boolean(deps.post) || hasNativeNotificationBridge();
+  const syncNativeShellExtras = !deps.post && hasNativeNotificationBridge();
   const browserSink = useNative ? undefined : createBrowserAttentionSink(deps.browser);
   const post = deps.post ?? (browserSink ? browserSink.post : postDesktopMessage);
 
@@ -322,15 +386,79 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
 
   const tracked = new Map<Connection, TrackedConnection>();
   let badge = -1;
+  let lastProgressState: DesktopTaskbarProgressState | undefined;
+  let lastMenuBarSignature = "";
+
   const setBadge = (count: number) => {
     if (count === badge) return;
     badge = count;
+    activeWaitingCount = count;
     post({ action: "badge", count });
   };
+
+  const syncNativeExtras = () => {
+    if (!syncNativeShellExtras) return;
+    let waitingCount = 0;
+    let runningCount = 0;
+    const waitingItems: Array<{ item: DesktopMenuBarAttentionItem; updatedAt: number }> = [];
+    const runningItems: Array<{ item: DesktopMenuBarAttentionItem; updatedAt: number }> = [];
+    const multiComputer = tracked.size > 1;
+    const names = multiComputer ? computerNames.store.getState() : undefined;
+
+    for (const entry of tracked.values()) {
+      waitingCount += entry.waiting;
+      runningCount += entry.running;
+      const computerKey = entry.connection.computer.key;
+      const machineLabel =
+        multiComputer && names && entry.connection.computer.machine
+          ? computerName(entry.connection.computer, names)
+          : "";
+      const sessions = entry.connection.store.getState().sessions ?? {};
+      for (const [sessionId, phase] of entry.phases) {
+        if (phase !== "waiting" && phase !== "running") continue;
+        const session = sessions[sessionId];
+        if (!session) continue;
+        const title = sessionTitle(session);
+        const label = machineLabel ? `${title} · ${machineLabel}` : title;
+        const item: DesktopMenuBarAttentionItem = {
+          id: `${computerKey}:${sessionId}`,
+          label,
+          kind: phase,
+          computerKey,
+          sessionId,
+        };
+        const updatedAt = typeof session.updatedAt === "number" ? session.updatedAt : 0;
+        if (phase === "waiting") waitingItems.push({ item, updatedAt });
+        else runningItems.push({ item, updatedAt });
+      }
+    }
+
+    waitingItems.sort((a, b) => b.updatedAt - a.updatedAt);
+    runningItems.sort((a, b) => b.updatedAt - a.updatedAt);
+    const items = [
+      ...waitingItems.map((entry) => entry.item),
+      ...runningItems.map((entry) => entry.item),
+    ].slice(0, 12);
+
+    const progressState: DesktopTaskbarProgressState =
+      waitingCount > 0 ? "waiting" : runningCount > 0 ? "running" : "none";
+    if (progressState !== lastProgressState) {
+      lastProgressState = progressState;
+      setDesktopTaskbarProgress(progressState);
+    }
+
+    const signature = JSON.stringify({ waitingCount, runningCount, items });
+    if (signature !== lastMenuBarSignature) {
+      lastMenuBarSignature = signature;
+      updateDesktopMenuBarAttention({ waitingCount, runningCount, items });
+    }
+  };
+
   const syncBadge = () => {
     let total = 0;
     for (const entry of tracked.values()) total += entry.waiting;
     setBadge(total);
+    syncNativeExtras();
   };
 
   const attachConnection = (connection: Connection): TrackedConnection => {
@@ -341,6 +469,7 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
       // network change shows up as one difference when the list is read again: still worth saying.
       phases: new Map<string, AttentionPhase>(),
       waiting: 0,
+      running: 0,
       detach: () => {},
     };
 
@@ -352,6 +481,7 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
           tracked.size > 1 && connection.computer.machine
             ? computerName(connection.computer, computerNames.store.getState())
             : "";
+        let chimeKind: "waiting" | "done" | undefined;
         for (const event of attentionEvents(entry.phases, next, state.sessions)) {
           const session = state.sessions[event.sessionId];
           if (!session) continue;
@@ -365,12 +495,22 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
             title: message.title,
             body,
           });
+          if (event.kind === "waiting") chimeKind = "waiting";
+          else if (!chimeKind) chimeKind = "done";
+        }
+        if (chimeKind) {
+          playGentleAttentionChime(chimeKind);
         }
       }
       entry.phases = next;
       let waiting = 0;
-      for (const phase of next.values()) if (phase === "waiting") waiting += 1;
+      let running = 0;
+      for (const phase of next.values()) {
+        if (phase === "waiting") waiting += 1;
+        else if (phase === "running") running += 1;
+      }
       entry.waiting = waiting;
+      entry.running = running;
       syncBadge();
     };
 
@@ -403,6 +543,17 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
     for (const entry of tracked.values()) entry.detach();
     tracked.clear();
     setBadge(0);
+    if (syncNativeShellExtras) {
+      if (lastProgressState !== "none") {
+        lastProgressState = "none";
+        setDesktopTaskbarProgress("none");
+      }
+      const emptySig = JSON.stringify({ waitingCount: 0, runningCount: 0, items: [] });
+      if (lastMenuBarSignature !== emptySig) {
+        lastMenuBarSignature = emptySig;
+        updateDesktopMenuBarAttention({ waitingCount: 0, runningCount: 0, items: [] });
+      }
+    }
     browserSink?.dispose();
   };
 }

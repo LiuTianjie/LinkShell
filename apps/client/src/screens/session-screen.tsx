@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, AppState, type NativeScrollEvent, type NativeSyntheticEvent, Platform, Pressable, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { useKeyboardState, useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
-import Animated, { useAnimatedStyle, useSharedValue } from "react-native-reanimated";
+import Animated, { useAnimatedStyle, useReducedMotion, useSharedValue } from "react-native-reanimated";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { speakNativeText, stopNativeSpeaking } from "../../modules/link-layout";
@@ -27,7 +27,8 @@ import { ScrollableState } from "@/components/scrollable-state";
 import { EmptyState, LoadingState, LockedComputer, WaitingForComputer } from "@/components/state-views";
 import { TimelineSkeleton } from "@/components/timeline/skeleton";
 import { Timeline, type TimelineRef } from "@/components/timeline/timeline";
-import { TimelineFork, TimelineQuestions, TimelineSession, TimelineSide, TimelineWaiting, TimelineWrapUp } from "@/components/timeline/context";
+import { TimelineComposerActions, TimelineFork, TimelineQuestions, TimelineSession, TimelineSide, TimelineWaiting, TimelineWrapUp } from "@/components/timeline/context";
+import { SwarmLiveBar, openSwarmBoard } from "@/components/swarm/swarm-banner";
 import {
   isCommuterTtsEnabled,
   setCommuterTtsEnabled,
@@ -36,6 +37,7 @@ import {
 import { quoteForSide } from "@/lib/side-quote";
 import { LinkBase } from "@/lib/links";
 import { describeActionError, useLocale } from "@/lib/locale";
+import { headerBarMaterial } from "@/lib/bar-material";
 import { isMcpAppsCapable } from "@/lib/mcp-app";
 import { useActions, useClient, useConnection, useConnectionSettling, useConnectionStatus, useSessionSubscription } from "@/lib/client";
 import { sessionTitle } from "@/lib/describe";
@@ -55,8 +57,11 @@ import { useSessionFoldLayout } from "@/lib/session-fold-layout";
 import { useIPadKeyboard } from "@/lib/use-ipad-keyboard";
 import { JUMP_TO_LATEST_HEIGHT, nextAtEnd } from "@/lib/composer-layout";
 import { ContentHeight } from "@/lib/content-height";
-import { useHasComposerDraft } from "@/lib/use-composer-draft";
+import { addComposerQuote, requestComposerFocus, setComposerDraftText, useHasComposerDraft } from "@/lib/use-composer-draft";
 import { useSessionCommands } from "@/lib/use-session-commands";
+import { useSwarmProbe } from "@/lib/use-swarm";
+import { fadeEntering, fadeExiting } from "@/lib/motion";
+import { showToast } from "@/lib/toast";
 import { GoalCard } from "@/components/goal-card";
 import { turnActivity } from "@/lib/turn-activity";
 
@@ -181,6 +186,7 @@ export function SessionContent({
   const workspace = useSessionWorkspace();
   const folded = useSessionFoldLayout();
   const { locale, speechLocale, t, pick } = useLocale();
+  const reduced = useReducedMotion();
   const summary = useClient((state) => state.sessions[id]);
   const view = useClient((state) => state.views[id]);
   const sessionsSynced = useClient((state) => state.sessionsSynced);
@@ -240,12 +246,48 @@ export function SessionContent({
   const commandSendRef = useRef(commandControls.send);
   commandSendRef.current = commandControls.send;
   const hasDraft = useHasComposerDraft(id);
-  const { computer, link } = useConnection();
-  const hasComputerPreviewRef = useRef(false);
-  const previewModeRef = useRef<"shown" | "collapsed" | "hidden">("shown");
   const insets = usePageInsets();
   const systemInsets = useSafeAreaInsets();
   const focused = useIsFocused();
+  const { computer, link } = useConnection();
+  const composerActions = useMemo(
+    () => ({
+      quote: (quotedText: string, source?: string) => {
+        const added = addComposerQuote(computer.key, id, quotedText, source);
+        if (!added) return;
+        requestComposerFocus(id);
+        showToast({
+          id: `quote:${id}`,
+          message: pick({ zh: "已添加到引用", en: "Added quote to composer", ja: "引用に追加しました" }),
+          durationMs: 2000,
+        });
+      },
+      reuse: (reuseText: string) => {
+        if (!reuseText.trim()) return;
+        setComposerDraftText(computer.key, id, reuseText);
+        requestComposerFocus(id);
+        showToast({
+          id: `reuse:${id}`,
+          message: pick({ zh: "已填入输入框", en: "Filled into composer", ja: "入力欄にセットしました" }),
+          durationMs: 1800,
+        });
+      },
+    }),
+    [computer.key, id, pick],
+  );
+  const currentTurnMode = liveTurnMode(view);
+  const hasSwarmHint =
+    currentTurnMode === "swarm" ||
+    (subagents?.some((entry) => /swarm/i.test(`${entry.name ?? ""} ${entry.agentType ?? ""}`)) ?? false);
+  const swarm = useSwarmProbe(id, {
+    enabled: Boolean(online && ready && focused),
+    hintActive: hasSwarmHint,
+  });
+  const hasSwarm = Boolean(swarm);
+  const swarmLive = Boolean(swarm?.live);
+  const openSwarm = useCallback(() => openSwarmBoard(id), [id]);
+  const hasComputerPreviewRef = useRef(false);
+  const previewModeRef = useRef<"shown" | "collapsed" | "hidden">("shown");
   const ipadKeyboard = useIPadKeyboard(focused);
   const keyboardHeight = useKeyboardState((state) => state.height);
   const reservedBottom = folded?.bottomReserved ?? consumedBottomInset;
@@ -583,9 +625,12 @@ export function SessionContent({
   const tier = agentInfo?.tier;
   const canFork = tier !== "terminal" && online;
   const subagentsLabel = taskCount
-    ? pick({ zh: `后台任务（${tasksRunning}）`, en: `Tasks (${tasksRunning})`, ja: `タスク (${tasksRunning})` })
+    ? // The number counts what still runs, and says so: the sheet also lists finished and stopped tasks.
+      tasksRunning
+      ? pick({ zh: `后台任务（${tasksRunning} 个运行中）`, en: `Tasks (${tasksRunning} running)`, ja: `タスク（${tasksRunning} 件実行中）` })
+      : pick({ zh: "后台任务", en: "Tasks", ja: "タスク" })
     : hasWorkflows
-      ? pick({ zh: "Agent 与工作流", en: "Agents & Workflows", ja: "Agent とワークフロー" })
+      ? pick({ zh: "Agent 与工作流", en: "Agents & Workflows", ja: "サブエージェントとワークフロー" })
       : subagentsRunning
         ? pick({ zh: `子智能体（${subagentsRunning}）`, en: `Subagents (${subagentsRunning})`, ja: `サブエージェント (${subagentsRunning})` })
         : pick({ zh: "子智能体", en: "Subagents", ja: "サブエージェント" });
@@ -676,6 +721,18 @@ export function SessionContent({
               title: subagentsLabel,
               icon: { sf: "square.stack.3d.up", md: "layers" } as const,
               onPress: () => router.push({ pathname: "/session/[id]/agents", params: { id } }),
+            },
+          ]
+        : []),
+      ...(hasSwarm
+        ? [
+            {
+              section: "look",
+              title: swarmLive
+                ? pick({ zh: "Swarm 看板（进行中）", en: "Swarm Board (Live)", ja: "Swarm ボード（実行中）" })
+                : pick({ zh: "Swarm 看板", en: "Swarm Board", ja: "Swarm ボード" }),
+              icon: { sf: "hexagon", md: "hub" } as const,
+              onPress: openSwarm,
             },
           ]
         : []),
@@ -821,6 +878,9 @@ export function SessionContent({
     openOutline,
     hasSubagents,
     subagentsLabel,
+    hasSwarm,
+    swarmLive,
+    openSwarm,
     openChanges,
     openScreen,
     paneOpenTerminal,
@@ -937,12 +997,13 @@ export function SessionContent({
             <AsyncQuestionCard sessionId={id} questions={summaryAsyncQuestions} agentName={look.name} disabled={!online} />
           ) : null}
           {viewGoal ? <GoalCard sessionId={id} goal={viewGoal} /> : null}
+          {swarm ? <SwarmLiveBar sessionId={id} swarm={swarm} /> : null}
           {tasksRunning > 0 || subagentsRunning > 0 || hasLiveWorkflow ? (
             <LiveWorkflowsBar sessionId={id} subagentsRunning={subagentsRunning} />
           ) : null}
         </>
       ) : null,
-    [summaryAgent, id, summaryAsyncQuestions, look.name, online, viewGoal, tasksRunning, subagentsRunning, hasLiveWorkflow],
+    [summaryAgent, id, summaryAsyncQuestions, look.name, online, viewGoal, swarm, tasksRunning, subagentsRunning, hasLiveWorkflow],
   );
 
   if (!summary) {
@@ -1060,6 +1121,9 @@ export function SessionContent({
           hasSubagents={hasSubagents}
           subagentsLive={subagentsRunning > 0 || tasksRunning > 0}
           subagentsLabel={subagentsLabel}
+          hasSwarm={hasSwarm}
+          swarmLive={swarmLive}
+          onOpenSwarm={openSwarm}
           hasMcpToolbar={hasMcpToolbar}
           mcpAppsCount={mcpAppsCount}
           moreMenuItems={moreMenuItems}
@@ -1081,7 +1145,7 @@ export function SessionContent({
                 options={{
                   scrollEdgeEffects: { top: "soft" },
                   ...(Platform.OS === "ios"
-                    ? {}
+                    ? headerBarMaterial()
                     : { headerTransparent: false, headerStyle: { backgroundColor: colors.plain as string }, headerShadowVisible: false }),
                   title: navigationTitle ?? sessionTitle(view?.title ? { title: view.title } : summary),
                   headerTitle:
@@ -1095,7 +1159,7 @@ export function SessionContent({
                             branch={branch}
                             ownBranch={!!summary.worktree}
                             live={turnActive}
-                            actions={(started ? 1 : 0) + (hasSubagents ? 1 : 0) + (changeCount > 0 ? 1 : 0) + (hasMcpToolbar ? 1 : 0) + 1}
+                            actions={(started ? 1 : 0) + (hasSubagents ? 1 : 0) + (hasSwarm ? 1 : 0) + (changeCount > 0 ? 1 : 0) + (hasMcpToolbar ? 1 : 0) + 1}
                           />
                         ),
                 }}
@@ -1151,6 +1215,18 @@ export function SessionContent({
                         },
                       ]
                     : []),
+                  ...(hasSwarm
+                    ? [
+                        {
+                          kind: "button" as const,
+                          key: "swarm",
+                          icon: { sf: "hexagon", md: "hub" } as const,
+                          label: pick({ zh: "Swarm 看板", en: "Swarm Board", ja: "Swarm ボード" }),
+                          live: swarmLive,
+                          onPress: openSwarm,
+                        },
+                      ]
+                    : []),
                   {
                     kind: "menu",
                     key: "more",
@@ -1166,6 +1242,7 @@ export function SessionContent({
           {loading ? null : (
             <LinkBase value={summary.cwd}>
               <TimelineSession.Provider value={id}>
+                <TimelineComposerActions.Provider value={composerActions}>
                 <TimelineFork.Provider value={canFork ? askFork : undefined}>
                   <TimelineQuestions.Provider value={questions}>
                     <TimelineSide.Provider value={askAboutQuote}>
@@ -1193,6 +1270,7 @@ export function SessionContent({
                     </TimelineSide.Provider>
                   </TimelineQuestions.Provider>
                 </TimelineFork.Provider>
+                </TimelineComposerActions.Provider>
               </TimelineSession.Provider>
             </LinkBase>
           )}
@@ -1225,20 +1303,64 @@ export function SessionContent({
           ) : null}
 
           <Animated.View pointerEvents="box-none" style={[{ position: "absolute", left: 0, right: 0, bottom: 0 }, composerKeyboardStyle]}>
-            {!atEnd && items.length > 0 ? (
-              <View pointerEvents="box-none" style={{ alignItems: "center", paddingBottom: 2 }}>
-                <Pressable
-                  onPress={scrollToEnd}
-                  accessibilityRole="button"
-                  accessibilityLabel={pick({ zh: "回到最新", en: "Jump to latest", ja: "最新へ移動" })}
-                  hitSlop={8}
+            {!atEnd && items.length > 0 ? (() => {
+              const firstPermission = view?.permissions[0];
+              const waitingAnswer =
+                Boolean(firstPermission?.questions?.length) ||
+                (!firstPermission && Boolean(summary.asyncQuestions?.length));
+              const waitingApproval = Boolean(firstPermission && !firstPermission.questions?.length);
+              const jumpTone =
+                waitingApproval || waitingAnswer
+                  ? "waiting"
+                  : turnActive || promptProgress !== undefined
+                    ? "running"
+                    : "idle";
+              const jumpLabel = waitingApproval
+                ? pick({ zh: "等你确认 · 跳到底部", en: "Needs approval · Jump to bottom", ja: "承認待ち · 最新へ" })
+                : waitingAnswer
+                  ? pick({ zh: "等你回答 · 跳到底部", en: "Needs answer · Jump to bottom", ja: "回答待ち · 最新へ" })
+                  : jumpTone === "running"
+                    ? pick({ zh: "正在输出 · 跳到底部", en: "Streaming · Jump to bottom", ja: "出力中 · 最新へ" })
+                    : pick({ zh: "回到底部", en: "Jump to bottom", ja: "最新へ移動" });
+              return (
+                <Animated.View
+                  entering={fadeEntering(reduced)}
+                  exiting={fadeExiting(reduced)}
+                  pointerEvents="box-none"
+                  style={{ alignItems: "center", paddingBottom: 4 }}
                 >
-                  <Glass interactive style={{ width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center" }}>
-                    <Icon sf="arrow.down" md="arrow_downward" size={16} color={colors.label} weight="semibold" />
-                  </Glass>
-                </Pressable>
-              </View>
-            ) : null}
+                  <Pressable
+                    onPress={scrollToEnd}
+                    accessibilityRole="button"
+                    accessibilityLabel={jumpLabel}
+                    hitSlop={8}
+                  >
+                    <Glass
+                      interactive
+                      style={{
+                        height: 36,
+                        paddingHorizontal: 13,
+                        borderRadius: 18,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 6,
+                      }}
+                    >
+                      {jumpTone === "waiting" ? (
+                        <StatusDot color={colors.waiting} />
+                      ) : jumpTone === "running" ? (
+                        <StatusDot color={colors.running} />
+                      ) : null}
+                      <Text numberOfLines={1} style={[type.caption, { color: colors.label, fontWeight: "600" }]}>
+                        {jumpLabel}
+                      </Text>
+                      <Icon sf="arrow.down" md="arrow_downward" size={13} color={colors.secondaryLabel} weight="semibold" />
+                    </Glass>
+                  </Pressable>
+                </Animated.View>
+              );
+            })() : null}
             <View onLayout={(event) => composerInset.set(event.nativeEvent.layout.height)} style={{ width: "100%", maxWidth: 820, alignSelf: "center" }}>
               <Composer
                 sessionId={id}

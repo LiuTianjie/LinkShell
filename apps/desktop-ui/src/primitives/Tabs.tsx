@@ -181,6 +181,13 @@ export function TabList({
       {...props}
     >
       {children}
+      {ctx.variant === "segmented" ? (
+        <span
+          className="ls-tab-list__indicator"
+          aria-hidden="true"
+          role="presentation"
+        />
+      ) : null}
     </div>
   );
 }

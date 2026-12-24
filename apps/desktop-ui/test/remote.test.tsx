@@ -26,7 +26,7 @@ import {
   RemoteScreenWorkspace,
 } from "../src/features/remote";
 import { RemoteModeSwitch } from "../src/features/remote/FusionControls";
-import { DialogProvider } from "../src/primitives";
+import { clearToasts, DialogProvider, toastStore } from "../src/primitives";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -2238,6 +2238,135 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
 
     expect(countControlPosts()).toBe(beforeLiveControls + 1);
     expect(container.textContent).toContain("11ms");
+  });
+
+  it("renders quiet inline connection quality pill (route + RTT + FPS + degraded state) and fires showToast on drag-and-drop upload feedback", async () => {
+    clearToasts();
+    const remoteMac = makeMockComputer(
+      "wss://gateway.itool.tech#quality-upload",
+      "darwin",
+      "Studio Mac",
+    );
+    const mockConn = makeMockConnection(remoteMac, async (method) => {
+      if (method === "screen.access") {
+        return { supported: true, recording: true, control: true };
+      }
+      if (method === "screen.privacy") {
+        return { curtain: false, lockOnDisconnect: false, supported: true };
+      }
+      if (method === "fs.write") {
+        return { ok: true };
+      }
+      if (method === "screen.start") {
+        return { port: 45123, token: "tok-q", displays: [{ index: 0, name: "Built-in" }] };
+      }
+      return {};
+    });
+    engine.state.setState({
+      computers: [remoteMac],
+      connection: mockConn,
+    });
+    installPreloadBridge("darwin");
+    vi.spyOn(transport, "openWebSocket").mockImplementation(
+      async (_streams, _port, _path, events) => {
+        queueMicrotask(() => events.open());
+        return { send() {}, close() {} };
+      },
+    );
+
+    await act(async () => {
+      routerStore.getState().openScreen(remoteMac.key);
+      root.render(
+        <DialogProvider>
+          <RemoteScreenWorkspace computerKey={remoteMac.key} />
+        </DialogProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const startMsg = postedMessages.find((m) => m.action === "screen" && m.type === "start");
+    expect(startMsg).toBeDefined();
+
+    // Simulate live good direct telemetry with RTT + FPS
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+          detail: {
+            id: startMsg!.id,
+            type: "status",
+            status: {
+              live: true,
+              transport: "native-udp",
+              renderer: "Metal",
+              path: "direct",
+              relayed: false,
+              width: 2560,
+              height: 1440,
+              rttMs: 14,
+              fps: 60,
+            },
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    const pill = container.querySelector<HTMLElement>(".ls-remote-quality-pill");
+    expect(pill).not.toBeNull();
+    expect(pill?.dataset.quality).toBe("good");
+    expect(pill?.textContent).toContain("直连");
+    expect(pill?.textContent).toContain("14ms");
+    expect(pill?.textContent).toContain("60 FPS");
+
+    // High RTT / TURN relay marks quality pill as degraded
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_NATIVE_SCREEN_EVENT, {
+          detail: {
+            id: startMsg!.id,
+            type: "status",
+            status: {
+              live: true,
+              transport: "native-udp",
+              renderer: "Metal",
+              path: "relay",
+              relayed: true,
+              width: 2560,
+              height: 1440,
+              rttMs: 165,
+              fps: 15,
+            },
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector<HTMLElement>(".ls-remote-quality-pill")?.dataset.quality).toBe(
+      "degraded",
+    );
+    expect(container.querySelector(".ls-remote-quality-pill")?.textContent).toContain("165ms");
+    expect(container.querySelector(".ls-remote-quality-pill")?.textContent).toContain("15 FPS");
+
+    // Drag-and-drop file upload fires showToast
+    const stageShell = container.querySelector<HTMLElement>(".ls-screen-stage-shell")!;
+    expect(stageShell).not.toBeNull();
+    const droppedFile = new File(["hello"], "notes.txt", { type: "text/plain" });
+    await act(async () => {
+      const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvent, "dataTransfer", {
+        value: { files: [droppedFile], types: ["Files"] },
+      });
+      stageShell.dispatchEvent(dropEvent);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const toasts = toastStore.getState().toasts;
+    expect(toasts.length).toBeGreaterThanOrEqual(1);
+    expect(toasts.some((item) => item.id === "screen-upload")).toBe(true);
+    clearToasts();
   });
 
   it("requests icons for every Fusion app, past the first batch of 32", async () => {

@@ -70,6 +70,15 @@ test("has the system open the menu bar process, sends it the menu, and hears its
     await until(() => agent.lines.length === 2);
     assert.deepEqual(agent.lines[1].items, [{ id: "quit", label: "退出 LinkShell" }]);
 
+    bar.show("LinkShell — 1 waiting", [{ header: true, label: "Waiting (1)" }, { id: "attention:s1", label: "Approve", enabled: true }], "waiting");
+    await until(() => agent.lines.length === 3);
+    assert.deepEqual(agent.lines[2], {
+      t: "menu",
+      tooltip: "LinkShell — 1 waiting",
+      badge: "waiting",
+      items: [{ header: true, label: "Waiting (1)" }, { id: "attention:s1", label: "Approve", enabled: true }],
+    });
+
     // A line may arrive in pieces.
     agent.socket.write('{"t":"click",');
     agent.socket.write('"id":"open"}\n{"t":"reopen"}\n');

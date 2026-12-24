@@ -6,6 +6,7 @@ import { sessionTitle } from "@/lib/describe";
 import { haptics } from "@/lib/haptics";
 import { describeActionError, mt } from "@/lib/locale";
 import { currentLocale, localText, pickLocaleText } from "@/lib/locale-text";
+import { showToast } from "@/lib/toast";
 import { branchLabel } from "@/lib/worktree";
 import { agentLook } from "@/theme/agents";
 
@@ -23,12 +24,44 @@ export function renameSession(session: SessionSummary) {
 }
 
 export async function toggleArchived(session: SessionSummary, actions: Actions): Promise<boolean> {
+  const wasArchived = Boolean(session.archived);
+  const nextArchived = !wasArchived;
   try {
-    await actions.archive(session.id, !session.archived);
+    await actions.archive(session.id, nextArchived);
     haptics.success();
+    const title = sessionTitle(session);
+    const shortTitle = title.length > 22 ? `${title.slice(0, 21)}…` : title;
+    showToast({
+      id: `archive:${session.id}`,
+      message: nextArchived
+        ? localText({ zh: `已归档「${shortTitle}」`, en: `Archived "${shortTitle}"`, ja: `「${shortTitle}」をアーカイブしました` })
+        : localText({ zh: `已恢复「${shortTitle}」`, en: `Restored "${shortTitle}"`, ja: `「${shortTitle}」を復元しました` }),
+      tone: "neutral",
+      action: {
+        label: localText({ zh: "撤销", en: "Undo", ja: "元に戻す" }),
+        onAction: async () => {
+          try {
+            await actions.archive(session.id, wasArchived);
+            haptics.success();
+          } catch (reason) {
+            failed(
+              wasArchived
+                ? localText({ zh: "没能归档", en: "Couldn't archive", ja: "アーカイブできませんでした" })
+                : localText({ zh: "没能恢复", en: "Couldn't restore", ja: "復元できませんでした" }),
+              reason,
+            );
+          }
+        },
+      },
+    });
     return true;
   } catch (reason) {
-    failed(session.archived ? localText({ zh: "没能取消归档", en: "Couldn't unarchive", ja: "アーカイブを解除できませんでした" }) : localText({ zh: "没能归档", en: "Couldn't archive", ja: "アーカイブできませんでした" }), reason);
+    failed(
+      wasArchived
+        ? localText({ zh: "没能取消归档", en: "Couldn't unarchive", ja: "アーカイブを解除できませんでした" })
+        : localText({ zh: "没能归档", en: "Couldn't archive", ja: "アーカイブできませんでした" }),
+      reason,
+    );
     return false;
   }
 }

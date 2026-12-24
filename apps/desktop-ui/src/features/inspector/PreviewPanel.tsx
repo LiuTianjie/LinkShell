@@ -39,9 +39,14 @@ import {
   PopoverContent,
   PopoverTrigger,
   StatusDot,
+  showToast,
   useDialogs,
 } from "../../primitives";
-import { inspectorText, useInspectorI18n } from "./i18n-inspector";
+import {
+  inspectorText,
+  useInspectorI18n,
+  type InspectorCopyKey,
+} from "./i18n-inspector";
 import { parsePortOrUrlInput } from "./InspectorNewTabView";
 import type { InspectorSessionActions } from "./use-inspector-connection";
 
@@ -814,6 +819,29 @@ export function samePortList(a: readonly PortInfo[], b: readonly PortInfo[]): bo
   return true;
 }
 
+export type PreviewViewportPreset = "responsive" | "desktop" | "tablet" | "mobile";
+
+interface PreviewViewportOption {
+  id: PreviewViewportPreset;
+  labelKey: InspectorCopyKey;
+  width?: number;
+  height?: number;
+  dimsLabel?: string;
+}
+
+const PREVIEW_VIEWPORT_OPTIONS: readonly PreviewViewportOption[] = [
+  { id: "responsive", labelKey: "viewportResponsive" },
+  { id: "desktop", labelKey: "viewportDesktop", width: 1280, dimsLabel: "1280" },
+  { id: "tablet", labelKey: "viewportTablet", width: 768, dimsLabel: "768" },
+  {
+    id: "mobile",
+    labelKey: "viewportMobile",
+    width: 390,
+    height: 844,
+    dimsLabel: "390×844",
+  },
+];
+
 interface PreviewPanelProps {
   computerKey: string;
   connection?: Connection;
@@ -872,6 +900,8 @@ export function PreviewPanel({
   const [errorsByPort, setErrorsByPort] = useState<
     Record<number, PreviewRuntimeError[]>
   >({});
+  const [viewport, setViewport] = useState<PreviewViewportPreset>("responsive");
+  const [errorsExpanded, setErrorsExpanded] = useState(false);
 
   useEffect(() => {
     ensureRemotePortProxyResponder();
@@ -943,6 +973,26 @@ export function PreviewPanel({
     () => (activePort ? (errorsByPort[activePort] ?? []) : []),
     [activePort, errorsByPort],
   );
+  const activeViewportOption = useMemo(
+    () =>
+      PREVIEW_VIEWPORT_OPTIONS.find((opt) => opt.id === viewport) ??
+      PREVIEW_VIEWPORT_OPTIONS[0]!,
+    [viewport],
+  );
+
+  useEffect(() => {
+    if (activeErrors.length === 0) {
+      setErrorsExpanded(false);
+    }
+  }, [activeErrors.length, activePort]);
+
+  const handleCopyPreviewUrl = useCallback(() => {
+    if (activePort === undefined) return;
+    const path = activeAddress.startsWith("/") ? activeAddress : `/${activeAddress}`;
+    const url = `http://localhost:${activePort}${path}`;
+    void navigator.clipboard?.writeText(url).catch(() => undefined);
+    showToast({ message: ti("copiedUrlToast"), tone: "ok" });
+  }, [activeAddress, activePort, ti]);
 
   const handleOpenPort = useCallback(
     (portNum: number, initialPath?: string) => {
@@ -1217,6 +1267,12 @@ export function PreviewPanel({
                 }}
               />
               <IconButton
+                icon="copy"
+                size="icon-sm"
+                label={ti("copyUrl")}
+                onClick={handleCopyPreviewUrl}
+              />
+              <IconButton
                 icon="refresh"
                 size="icon-sm"
                 label={ti("reloadPreview")}
@@ -1247,57 +1303,157 @@ export function PreviewPanel({
             ) : null}
           </div>
 
+          <div className="ls-preview-viewport-bar">
+            <div
+              className="inspector-segmented ls-preview-viewport-switcher"
+              role="group"
+              aria-label={ti("previewViewportLabel")}
+              data-testid="preview-viewport-switcher"
+            >
+              {PREVIEW_VIEWPORT_OPTIONS.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  className="inspector-segmented-btn"
+                  aria-pressed={viewport === option.id}
+                  data-viewport-preset={option.id}
+                  onClick={() => setViewport(option.id)}
+                >
+                  {ti(option.labelKey)}
+                </button>
+              ))}
+            </div>
+            {activeViewportOption.dimsLabel ? (
+              <span className="ls-preview-viewport-dims" data-tabular="">
+                {activeViewportOption.dimsLabel}
+              </span>
+            ) : null}
+          </div>
+
           {activeErrors.length > 0 ? (
             <div
               className="inspector-banner ls-preview-errors-banner"
               data-tone="danger"
+              data-expanded={errorsExpanded ? "true" : undefined}
               role="alert"
             >
-              <div className="ls-preview-errors-banner__text">
-                <strong data-tabular="">
-                  {ti("runtimeErrorsCount", { count: activeErrors.length })}
-                </strong>
-                <div className="ls-truncate ls-preview-errors-banner__message">
-                  {activeErrors[activeErrors.length - 1]?.message}
-                </div>
-              </div>
-              <div className="inspector-subbar-group">
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() =>
-                    setErrorsByPort((prev) => ({ ...prev, [activePort]: [] }))
+              <div className="ls-preview-errors-banner__head">
+                <button
+                  type="button"
+                  className="ls-preview-errors-banner__toggle"
+                  aria-expanded={errorsExpanded}
+                  aria-label={
+                    errorsExpanded ? ti("collapseErrors") : ti("expandErrors")
                   }
+                  data-testid="preview-errors-toggle"
+                  onClick={() => setErrorsExpanded((prev) => !prev)}
                 >
-                  {ti("dismissErrors")}
-                </Button>
-                {actions ? (
+                  <DesktopIcon
+                    name={errorsExpanded ? "chevron-down" : "chevron-right"}
+                    size="xs"
+                  />
+                  <span className="ls-preview-errors-banner__text">
+                    <strong data-tabular="">
+                      {ti("runtimeErrorsCount", { count: activeErrors.length })}
+                    </strong>
+                    {!errorsExpanded ? (
+                      <span className="ls-truncate ls-preview-errors-banner__message">
+                        {activeErrors[activeErrors.length - 1]?.message}
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+                <div className="inspector-subbar-group">
                   <Button
                     size="xs"
-                    variant="danger"
-                    leadingIcon="send-to-agent"
+                    variant="ghost"
                     onClick={() => {
-                      void handleSendErrorsToAgent();
+                      setErrorsExpanded(false);
+                      setErrorsByPort((prev) => ({ ...prev, [activePort]: [] }));
                     }}
                   >
-                    {t("desktop.inspector.sendErrorToAgent")}
+                    {ti("dismissErrors")}
                   </Button>
-                ) : null}
+                  {actions ? (
+                    <Button
+                      size="xs"
+                      variant="danger"
+                      leadingIcon="send-to-agent"
+                      onClick={() => {
+                        void handleSendErrorsToAgent();
+                      }}
+                    >
+                      {activeErrors.length > 1
+                        ? ti("sendAllErrorsToAgent")
+                        : t("desktop.inspector.sendErrorToAgent")}
+                    </Button>
+                  ) : null}
+                </div>
               </div>
+
+              {errorsExpanded ? (
+                <div
+                  className="ls-preview-errors-list"
+                  data-testid="preview-errors-list"
+                >
+                  {activeErrors.map((err, idx) => (
+                    <div key={err.id} className="ls-preview-error-item">
+                      <div className="ls-preview-error-item__head">
+                        <span className="ls-preview-error-item__idx" data-tabular="">
+                          #{idx + 1}
+                        </span>
+                        <Badge variant="tag" tone="danger">
+                          {err.source}
+                        </Badge>
+                        {err.url ? (
+                          <span className="ls-preview-error-item__url ls-truncate" title={err.url}>
+                            {err.url}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="ls-preview-error-item__msg">{err.message}</div>
+                      {err.stack ? (
+                        <pre className="ls-preview-error-item__stack">{err.stack}</pre>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : null}
 
-          <div className="inspector-preview-frame-wrap">
+          <div
+            className="inspector-preview-frame-wrap"
+            data-viewport={viewport}
+          >
             {tabsState.tabs.map((tab) => {
               const isSelected = tab.port === activeTab.port;
               const tabPath = pathByPort[tab.port] ?? "/";
+              const isConstrained = isSelected && viewport !== "responsive";
+              const constrainedStyle = isConstrained
+                ? {
+                    inlineSize: activeViewportOption.width
+                      ? `${activeViewportOption.width}px`
+                      : undefined,
+                    blockSize: activeViewportOption.height
+                      ? `${activeViewportOption.height}px`
+                      : undefined,
+                  }
+                : undefined;
               return (
                 <div
                   key={`${tab.port}-${tab.revision}`}
-                  className="inspector-panel-fill"
+                  className={
+                    isConstrained
+                      ? "ls-preview-device-frame"
+                      : "inspector-panel-fill"
+                  }
+                  data-testid={
+                    isSelected ? "preview-active-frame-container" : undefined
+                  }
                   style={
                     isSelected
-                      ? undefined
+                      ? constrainedStyle
                       : {
                           contentVisibility: "hidden",
                           blockSize: 0,

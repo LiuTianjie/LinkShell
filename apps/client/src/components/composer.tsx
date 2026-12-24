@@ -33,8 +33,11 @@ import { Text, TextInput } from "@/components/fixed-text";
 import { KeyboardAwareScrollView, useKeyboardState, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
 import { useContentHeight } from "@/lib/content-height";
 import { composerCardsHeight, composerCardsKeyboardOffset, composerViewport } from "@/lib/composer-layout";
-import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
-import { useComposerDraft } from "@/lib/use-composer-draft";
+import Animated, { useReducedMotion } from "react-native-reanimated";
+import { subscribeComposerFocus, useComposerDraft, useComposerQuotes } from "@/lib/use-composer-draft";
+import { composeTextWithQuotes } from "@/lib/composer-quotes";
+import { fadeEntering, fadeExiting } from "@/lib/motion";
+import { QuoteCard } from "./quote-card";
 import { useIsFocused } from "expo-router/react-navigation";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useActions, useClient, useConnection } from "@/lib/client";
@@ -193,6 +196,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const cardsHeight = composerCardsHeight(viewport.available, measuredInputHeight, bottomInset, keyboardHeight);
   const cardsScroll = useRef<KeyboardAwareScrollViewRef>(null);
   const { text, setText, attachments, setAttachments } = useComposerDraft(props.sessionId);
+  const { quotes, removeQuote, setQuotes, clearQuotes } = useComposerQuotes(props.sessionId);
+  const reduced = useReducedMotion();
   const [selectionEnd, setSelectionEnd] = useState<number | undefined>(undefined);
   const focused = useIsFocused();
   const [flash, setFlash] = useState<string | null>(null);
@@ -212,9 +217,16 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const canAttachImages = (props.agentInfo?.capabilities.images ?? false) || canUploadFiles;
   const canAttachAudio = (props.agentInfo?.capabilities.audio ?? false) || canUploadFiles;
   const canAttachFiles = (props.agentInfo?.capabilities.embeddedContext ?? false) || canUploadFiles;
-  const hasContent = trimmed.length > 0 || attachments.length > 0;
+  const hasContent = trimmed.length > 0 || attachments.length > 0 || quotes.length > 0;
   const input = useRef<TextInput>(null);
   const poseFocused = useRef(false);
+  useEffect(
+    () =>
+      subscribeComposerFocus(props.sessionId, () => {
+        requestAnimationFrame(() => input.current?.focus());
+      }),
+    [props.sessionId],
+  );
   const slashQuery = commandQuery(text);
   const suggestions = useMemo(
     () => (slashQuery === undefined ? [] : matchCommands(props.commands, slashQuery, locale)),
@@ -414,7 +426,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     const rawText = overrideText ?? text;
     const body = rawText.trim();
     const currentAttachments = attachments;
-    const canSend = body.length > 0 || currentAttachments.length > 0;
+    const currentQuotes = quotes;
+    const canSend = body.length > 0 || currentAttachments.length > 0 || currentQuotes.length > 0;
     if (!canSend || inputDisabled) return;
     haptics.light();
     sendingRef.current = true;
@@ -436,8 +449,9 @@ export const Composer = memo(function Composer(props: ComposerProps) {
           );
         }
       }
+      const composedBody = composeTextWithQuotes(currentQuotes, body);
       const content = await buildPromptContentBlocks({
-        text: body ? normalizeCommandText(body) : "",
+        text: composedBody ? normalizeCommandText(composedBody) : "",
         attachments: inputs,
         capabilities: props.agentInfo?.capabilities,
         uploadDir: props.cwd,
@@ -454,6 +468,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       // second tap on send would say them again.
       setText("");
       setAttachments([]);
+      clearQuotes();
       clearedInput = true;
       if (!props.online) {
         showFlash(pick({ zh: "已暂存到离线发件箱，重连后自动发送", en: "Saved to outbox; will send when reconnected", ja: "オフライン送信トレイに保存しました。再接続後に送信されます" }));
@@ -469,6 +484,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       if (clearedInput) {
         setText((current) => current || rawText);
         setAttachments((current) => (current.length ? current : currentAttachments));
+        setQuotes((current) => (current.length ? current : currentQuotes));
       }
       Alert.alert(pick({ zh: "命令未执行", en: "Command failed", ja: "送信できませんでした" }), describeActionError(error));
     } finally {
@@ -789,8 +805,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                 <Animated.Text
                   allowFontScaling={false}
                   maxFontSizeMultiplier={1}
-                  entering={FadeIn.duration(180)}
-                  exiting={FadeOut.duration(180)}
+                  entering={fadeEntering(reduced)}
+                  exiting={fadeExiting(reduced)}
                   style={[type.caption, { color: colors.accent, paddingHorizontal: 8, paddingTop: 6, fontWeight: "600" }]}
                 >
                   {flash}
@@ -879,7 +895,20 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             </ScrollView>
           </View>
         ) : (
-          <Glass style={{ borderRadius: radius.panel, paddingTop: 4, paddingBottom: 8, paddingHorizontal: 8 }}>
+          <Glass style={{ borderRadius: radius.panel, paddingTop: quotes.length > 0 ? 8 : 4, paddingBottom: 8, paddingHorizontal: 8 }}>
+            {quotes.length > 0 ? (
+              <View style={{ gap: 6, paddingHorizontal: 4, paddingBottom: 4 }}>
+                {quotes.map((entry) => (
+                  <QuoteCard
+                    key={entry.id}
+                    text={entry.text}
+                    source={entry.source}
+                    variant="composer"
+                    onRemove={() => removeQuote(entry.id)}
+                  />
+                ))}
+              </View>
+            ) : null}
             <View style={{ flexDirection: compact && !voice.recording ? "row" : "column", alignItems: compact && !voice.recording ? "center" : "stretch", gap: compact && !voice.recording ? 4 : 0 }}>
               <TextInput
                 ref={input}

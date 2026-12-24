@@ -40,9 +40,9 @@
     -webkit-app-region: no-drag;
     flex-shrink: 0;
     transition:
-      background-color 80ms ease-out,
-      color 80ms ease-out,
-      border-color 80ms ease-out;
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-btn[data-size="xs"] {
@@ -294,6 +294,11 @@
     border-radius: 999px;
     font-size: var(--ls-text-xs);
     line-height: var(--ls-leading-xs);
+    text-box: trim-both cap alphabetic;
+  }
+
+  .ls-badge[data-variant="count"] .ls-badge__label {
+    text-box: trim-both cap alphabetic;
   }
 
   .ls-badge[data-tone="accent"],
@@ -337,6 +342,7 @@
     line-height: var(--ls-leading-xs);
     font-weight: 500;
     font-variant-numeric: tabular-nums;
+    text-box: trim-both cap alphabetic;
     user-select: none;
     flex-shrink: 0;
   }
@@ -374,6 +380,7 @@
     color: var(--ls-fg);
     max-inline-size: 100%;
     overflow-wrap: anywhere;
+    text-wrap: balance;
   }
 
   .ls-empty-state__description {
@@ -383,6 +390,7 @@
     color: var(--ls-fg-2);
     max-inline-size: 100%;
     overflow-wrap: anywhere;
+    text-wrap: pretty;
   }
 
   .ls-empty-state__button-row {
@@ -653,6 +661,7 @@
     letter-spacing: -0.01em;
     color: var(--ls-fg);
     overflow-wrap: anywhere;
+    text-wrap: balance;
   }
 
   .ls-dialog__description {
@@ -661,6 +670,7 @@
     line-height: var(--ls-leading-base);
     color: var(--ls-fg-2);
     overflow-wrap: anywhere;
+    text-wrap: pretty;
   }
 
   .ls-dialog__body {
@@ -711,43 +721,67 @@
   .ls-popover[data-placement="bottom-start"] {
     position-area: block-end span-inline-end;
     position-try-fallbacks: flip-block, flip-inline;
+    transform-origin: top left;
+    --ls-pop-offset-y: -3px;
+    --ls-pop-offset-x: 0px;
   }
 
   .ls-popover[data-placement="bottom"] {
     position-area: block-end;
     position-try-fallbacks: flip-block;
+    transform-origin: top center;
+    --ls-pop-offset-y: -3px;
+    --ls-pop-offset-x: 0px;
   }
 
   .ls-popover[data-placement="bottom-end"] {
     position-area: block-end span-inline-start;
     position-try-fallbacks: flip-block, flip-inline;
+    transform-origin: top right;
+    --ls-pop-offset-y: -3px;
+    --ls-pop-offset-x: 0px;
   }
 
   .ls-popover[data-placement="top-start"] {
     position-area: block-start span-inline-end;
     position-try-fallbacks: flip-block, flip-inline;
+    transform-origin: bottom left;
+    --ls-pop-offset-y: 3px;
+    --ls-pop-offset-x: 0px;
   }
 
   .ls-popover[data-placement="top"] {
     position-area: block-start;
     position-try-fallbacks: flip-block;
+    transform-origin: bottom center;
+    --ls-pop-offset-y: 3px;
+    --ls-pop-offset-x: 0px;
   }
 
   .ls-popover[data-placement="top-end"] {
     position-area: block-start span-inline-start;
     position-try-fallbacks: flip-block, flip-inline;
+    transform-origin: bottom right;
+    --ls-pop-offset-y: 3px;
+    --ls-pop-offset-x: 0px;
   }
 
   .ls-popover[data-placement="right-start"] {
     margin: 0 6px;
     position-area: inline-end span-block-end;
     position-try-fallbacks: flip-inline, flip-block;
+    transform-origin: left top;
+    --ls-pop-offset-y: 0px;
+    --ls-pop-offset-x: -3px;
   }
 
   .ls-popover[data-placement="left-start"] {
     margin: 0 6px;
     position-area: inline-start span-block-end;
     position-try-fallbacks: flip-inline, flip-block;
+    transform-origin: right top;
+    --ls-pop-offset-y: 0px;
+    --ls-pop-offset-x: 3px;
   }
 
   /* Zero-size fixed placeholder for pointer-coordinate context menus (`menu` MWG guide) */
@@ -809,6 +843,9 @@
     text-align: start;
     cursor: pointer;
     user-select: none;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-menu__item:hover:not(:disabled),
@@ -1003,7 +1040,7 @@
 
   select.ls-select:focus-visible {
     outline: none;
-    border-color: var(--ls-accent);
+    border-color: var(--ls-border-strong);
     box-shadow: var(--ls-focus-ring);
   }
 
@@ -1269,6 +1306,9 @@
   }
 
   .ls-tab-list[data-variant="segmented"] {
+    position: relative;
+    isolation: isolate;
+    anchor-scope: --ls-seg-active;
     display: inline-flex;
     padding: 3px;
     gap: 2px;
@@ -1276,6 +1316,10 @@
     border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-inset);
+  }
+
+  .ls-tab-list__indicator {
+    display: none;
   }
 
   .ls-tab {
@@ -1295,7 +1339,10 @@
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
-    transition: color 80ms ease-out, background-color 80ms ease-out;
+    transition:
+      color var(--ls-dur-fast) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-tab:hover:not(:disabled) {
@@ -1315,23 +1362,55 @@
     border-radius: 1px;
     background-color: var(--ls-accent);
     opacity: 0;
-    transition: opacity 100ms ease-out;
+    transition: opacity var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-tab-list[data-variant="underline"] .ls-tab[aria-selected="true"]::after {
     opacity: 1;
   }
 
+  /* Concentric inner radius: 8px outer track - 3px padding = 5px inner tab */
   .ls-tab-list[data-variant="segmented"] .ls-tab {
     block-size: 26px;
     padding-inline: 10px;
     border: var(--ls-hairline) solid transparent;
-    border-radius: var(--ls-radius-sm);
+    border-radius: calc(var(--ls-radius-md) - 3px);
   }
 
   .ls-tab-list[data-variant="segmented"] .ls-tab[aria-selected="true"] {
     background-color: var(--ls-control-bg);
     border-color: var(--ls-border);
+  }
+
+  @supports (anchor-name: --a) and (inset-block-start: anchor(top)) {
+    .ls-tab-list[data-variant="segmented"] .ls-tab {
+      z-index: 1;
+    }
+
+    .ls-tab-list[data-variant="segmented"] .ls-tab[aria-selected="true"] {
+      anchor-name: --ls-seg-active;
+      background-color: transparent;
+      border-color: transparent;
+    }
+
+    .ls-tab-list[data-variant="segmented"]:has(.ls-tab[aria-selected="true"])
+      > .ls-tab-list__indicator {
+      display: block;
+      position: absolute;
+      z-index: 0;
+      pointer-events: none;
+      position-anchor: --ls-seg-active;
+      inset-block-start: anchor(top);
+      inset-block-end: anchor(bottom);
+      inset-inline-start: anchor(left);
+      inset-inline-end: anchor(right);
+      border-radius: calc(var(--ls-radius-md) - 3px);
+      background-color: var(--ls-control-bg);
+      border: var(--ls-hairline) solid var(--ls-border);
+      transition-property: inset-block-start, inset-block-end, inset-inline-start, inset-inline-end;
+      transition-duration: 180ms;
+      transition-timing-function: var(--ls-ease-move, var(--ls-ease-out));
+    }
   }
 
   .ls-tab:disabled {
@@ -1400,7 +1479,7 @@
   .ls-disclosure__chevron {
     display: inline-flex;
     color: var(--ls-fg-3);
-    transition: transform 140ms ease-out;
+    transition: transform var(--ls-dur-base) var(--ls-ease-out);
     flex-shrink: 0;
   }
 
@@ -1425,15 +1504,17 @@
 
   .ls-disclosure::details-content {
     block-size: 0;
+    opacity: 0;
     overflow: clip;
-    transition-property: block-size, content-visibility;
-    transition-duration: 150ms;
-    transition-timing-function: ease-out;
+    transition-property: block-size, opacity, content-visibility;
+    transition-duration: var(--ls-dur-base);
+    transition-timing-function: var(--ls-ease-enter);
     transition-behavior: allow-discrete;
   }
 
   .ls-disclosure[open]::details-content {
     block-size: auto;
+    opacity: 1;
   }
 
   .ls-disclosure__content {
@@ -1566,7 +1647,7 @@
     border-radius: 999px;
     background-color: #ffffff;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-    transition: transform 120ms ease-out;
+    transition: transform 140ms var(--ls-ease-enter);
   }
 
   .ls-switch[data-size="sm"]::before {
@@ -1619,6 +1700,7 @@
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     color: var(--ls-fg-2);
+    text-wrap: pretty;
   }
 
   /* CopyButton (`copy-button` + `natural-interactions`: opacity-only hide, external live status) */
@@ -1693,6 +1775,12 @@
     opacity: 1;
   }
 
+  @media (hover: none) {
+    .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn {
+      opacity: 1;
+    }
+  }
+
   .ls-copy-status {
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
@@ -1729,6 +1817,7 @@
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
     color: var(--ls-fg-3);
+    text-wrap: pretty;
   }
 
   .ls-field__error {
@@ -1787,8 +1876,8 @@
 
   .ls-input:focus-visible {
     outline: none;
-    border-color: var(--ls-accent);
-    box-shadow: var(--ls-focus-ring);
+    border-color: var(--ls-border-strong);
+    box-shadow: var(--ls-input-focus-ring);
   }
 
   .ls-input:user-invalid {
@@ -1835,8 +1924,8 @@
   }
 
   .ls-input-wrap:focus-within {
-    border-color: var(--ls-accent);
-    box-shadow: var(--ls-focus-ring);
+    border-color: var(--ls-border-strong);
+    box-shadow: var(--ls-input-focus-ring);
   }
 
   .ls-input-wrap:has(> .ls-input:user-invalid) {
@@ -2063,9 +2152,11 @@
   .ls-split-resizer::after {
     content: "";
     position: absolute;
-    background-color: var(--ls-accent);
+    background-color: var(--ls-border-strong);
     opacity: 0;
-    transition: opacity 80ms ease-out 0ms;
+    transition:
+      opacity var(--ls-dur-fast) var(--ls-ease-out) 0ms,
+      background-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-split-resizer[data-orientation="vertical"]::after {
@@ -2087,37 +2178,100 @@
 
   .ls-split-resizer[data-dragging="true"]::after,
   .ls-split-resizer:focus-visible::after {
+    background-color: color-mix(in oklab, var(--ls-accent) 72%, var(--ls-border-strong));
     opacity: 1;
     transition-delay: 0ms;
+  }
+
+  .ls-split-resizer[data-collapse-armed="true"]::after {
+    background-color: var(--ls-waiting);
+    opacity: 1;
+    transition-delay: 0ms;
+  }
+
+  .ls-split-resizer[data-orientation="vertical"][data-collapse-armed="true"]::after {
+    inline-size: 3px;
+    inset-inline-start: 0.5px;
+  }
+
+  .ls-split-resizer[data-orientation="horizontal"][data-collapse-armed="true"]::after {
+    block-size: 3px;
+    inset-block-start: 0.5px;
   }
 
   /* =========================================================================
    * 12. Top-Layer Entry/Exit Motion (`@starting-style`, `overlay`, `allow-discrete`)
    *     - MWG `animate-to-from-top-layer`: NEVER put `allow-discrete` in `transition` shorthand!
-   *     - MWG `motion`: Gated on `prefers-reduced-motion: no-preference`.
+   *     - MWG `motion`: Opt into spatial motion via `prefers-reduced-motion: no-preference`,
+   *       and keep gentle opacity fades on `reduce`.
    * ========================================================================= */
+  dialog.ls-dialog {
+    opacity: 0;
+    transition-property: opacity, overlay, display;
+    transition-duration: 90ms;
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
+  }
+
+  dialog.ls-dialog[open] {
+    opacity: 1;
+  }
+
+  dialog.ls-dialog::backdrop {
+    opacity: 0;
+    transition-property: opacity, overlay, display;
+    transition-duration: 90ms;
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
+  }
+
+  dialog.ls-dialog[open]::backdrop {
+    opacity: 1;
+  }
+
+  .ls-popover,
+  .ls-tooltip,
+  select.ls-select::picker(select) {
+    opacity: 0;
+    transition-property: opacity, overlay, display;
+    transition-duration: 90ms;
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
+  }
+
+  .ls-popover:popover-open,
+  .ls-popover[data-state="open"],
+  .ls-tooltip:popover-open,
+  .ls-tooltip[data-open="true"],
+  select.ls-select:open::picker(select) {
+    opacity: 1;
+  }
+
+  @starting-style {
+    dialog.ls-dialog[open],
+    dialog.ls-dialog[open]::backdrop,
+    .ls-popover:popover-open,
+    .ls-tooltip:popover-open,
+    select.ls-select:open::picker(select) {
+      opacity: 0;
+    }
+  }
+
   @media (prefers-reduced-motion: no-preference) {
     /* CRITICAL: NEVER set `transform` on `dialog.ls-dialog` itself — CSS Transform turns `<dialog>` into a
      * fixed-positioning containing block and traps `.modal-window-drag-strip` (`position: fixed; top: 0`)
      * at the dialog's top margin instead of OS window `y = 0`! Animate `opacity` on `<dialog>` and `transform`
      * strictly on `dialog.ls-dialog > .ls-dialog__surface`. */
     dialog.ls-dialog {
-      opacity: 0;
-      transition-property: opacity, overlay, display;
-      transition-duration: 140ms;
-      transition-timing-function: var(--ls-ease-out);
-      transition-behavior: allow-discrete;
-    }
-
-    dialog.ls-dialog[open] {
-      opacity: 1;
+      transition-duration: 150ms;
+      transition-timing-function: var(--ls-ease-enter);
     }
 
     dialog.ls-dialog > .ls-dialog__surface {
-      transform: scale(0.985);
+      transform: translateY(4px) scale(0.985);
       transition-property: transform, opacity;
-      transition-duration: 140ms;
-      transition-timing-function: var(--ls-ease-out);
+      transition-duration: 160ms;
+      transition-timing-function: var(--ls-ease-enter);
     }
 
     dialog.ls-dialog[open] > .ls-dialog__surface {
@@ -2127,11 +2281,10 @@
     .ls-popover,
     .ls-tooltip,
     select.ls-select::picker(select) {
-      opacity: 0;
-      transform: scale(0.985);
+      transform: translate3d(var(--ls-pop-offset-x, 0px), var(--ls-pop-offset-y, -3px), 0) scale(0.97);
       transition-property: opacity, transform, overlay, display;
-      transition-duration: 140ms;
-      transition-timing-function: var(--ls-ease-out);
+      transition-duration: 150ms;
+      transition-timing-function: var(--ls-ease-enter);
       transition-behavior: allow-discrete;
     }
 
@@ -2140,54 +2293,37 @@
     .ls-tooltip:popover-open,
     .ls-tooltip[data-open="true"],
     select.ls-select:open::picker(select) {
-      opacity: 1;
       transform: none;
     }
 
-    @starting-style {
-      dialog.ls-dialog[open] {
-        opacity: 0;
-      }
+    dialog.ls-dialog::backdrop {
+      transition-duration: 150ms;
+      transition-timing-function: var(--ls-ease-out);
+    }
 
+    @starting-style {
       dialog.ls-dialog[open] > .ls-dialog__surface {
-        transform: scale(0.985);
+        transform: translateY(4px) scale(0.985);
       }
 
       .ls-popover:popover-open,
       .ls-tooltip:popover-open,
       select.ls-select:open::picker(select) {
-        opacity: 0;
-        transform: scale(0.985);
-      }
-    }
-
-    dialog.ls-dialog::backdrop {
-      opacity: 0;
-      transition-property: opacity, overlay, display;
-      transition-duration: 140ms;
-      transition-timing-function: var(--ls-ease-out);
-      transition-behavior: allow-discrete;
-    }
-
-    dialog.ls-dialog[open]::backdrop {
-      opacity: 1;
-    }
-
-    @starting-style {
-      dialog.ls-dialog[open]::backdrop {
-        opacity: 0;
+        transform: translate3d(var(--ls-pop-offset-x, 0px), var(--ls-pop-offset-y, -3px), 0) scale(0.97);
       }
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
-    dialog.ls-dialog,
-    dialog.ls-dialog > .ls-dialog__surface,
-    dialog.ls-dialog::backdrop,
-    .ls-popover,
-    .ls-tooltip,
-    select.ls-select::picker(select) {
-      transition-duration: 0.01ms;
+    .ls-disclosure::details-content {
+      transition-property: opacity, content-visibility;
+      transition-duration: 90ms;
+    }
+
+    .ls-tab-list[data-variant="segmented"] > .ls-tab-list__indicator,
+    .ls-tab-list[data-variant="segmented"]:has(.ls-tab[aria-selected="true"])
+      > .ls-tab-list__indicator {
+      transition: none;
     }
   }
 
@@ -2196,13 +2332,281 @@
     .ls-popover,
     .ls-dialog__surface,
     .ls-switch,
-    .ls-badge {
+    .ls-badge,
+    .ls-toast {
       border: 1px solid CanvasText;
+    }
+
+    .ls-tab-list[data-variant="segmented"] > .ls-tab-list__indicator,
+    .ls-tab-list[data-variant="segmented"]:has(.ls-tab[aria-selected="true"])
+      > .ls-tab-list__indicator {
+      border: 1px solid Highlight;
+    }
+
+    .ls-skeleton {
+      border: 1px solid GrayText;
     }
 
     .ls-switch:checked {
       background-color: Highlight;
       border-color: Highlight;
+    }
+  }
+
+  /* =========================================================================
+   * 12b. Top-Layer Toast Stack (`.ls-toast-host`, `.ls-toast`)
+   *      - `popover="manual"` opened ONLY when `toasts.length > 0`
+   *      - Positioned below `--chrome-h` at inline-end so composer & bottom dock stay clear
+   *      - Smooth `@starting-style` + `transition-behavior: allow-discrete` (<= 180ms)
+   * ========================================================================= */
+  .ls-toast-host {
+    position: fixed;
+    inset: auto;
+    inset-block-start: calc(var(--chrome-h, 40px) + 12px);
+    inset-inline-end: 16px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--ls-fg);
+    overflow: visible;
+    inline-size: fit-content;
+    max-inline-size: min(400px, calc(100vw - 32px));
+    pointer-events: none;
+    -webkit-app-region: no-drag;
+    opacity: 0;
+    transition-property: opacity, overlay, display;
+    transition-duration: 140ms;
+    transition-timing-function: var(--ls-ease-out);
+    transition-behavior: allow-discrete;
+  }
+
+  .ls-toast-host:popover-open,
+  .ls-toast-host[data-state="open"] {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    opacity: 1;
+  }
+
+  .ls-toast {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-inline-size: 100%;
+    padding: 8px 10px 8px 12px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-popover);
+    color: var(--ls-fg);
+    box-shadow: var(--ls-shadow-popover);
+    pointer-events: auto;
+    opacity: 1;
+    transition-property: opacity, transform;
+    transition-duration: 150ms;
+    transition-timing-function: var(--ls-ease-enter);
+  }
+
+  .ls-toast[data-tone="ok"] {
+    border-color: color-mix(in oklab, var(--ls-ok) 30%, var(--ls-border-strong));
+  }
+
+  .ls-toast[data-tone="waiting"] {
+    border-color: color-mix(in oklab, var(--ls-waiting) 32%, var(--ls-border-strong));
+  }
+
+  .ls-toast[data-tone="danger"] {
+    border-color: color-mix(in oklab, var(--ls-danger) 32%, var(--ls-border-strong));
+  }
+
+  .ls-toast__icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-toast[data-tone="ok"] .ls-toast__icon {
+    color: var(--ls-ok);
+  }
+
+  .ls-toast[data-tone="waiting"] .ls-toast__icon {
+    color: var(--ls-waiting);
+  }
+
+  .ls-toast[data-tone="danger"] .ls-toast__icon {
+    color: var(--ls-danger);
+  }
+
+  .ls-toast__message {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 400;
+    color: var(--ls-fg);
+    overflow-wrap: anywhere;
+    text-wrap: pretty;
+  }
+
+  .ls-toast__action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    block-size: 24px;
+    padding-inline: 8px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-accent);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-toast__action:hover {
+    background-color: var(--ls-accent-soft);
+  }
+
+  .ls-toast__action:active {
+    background-color: var(--ls-active);
+  }
+
+  .ls-toast__dismiss {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    inline-size: 24px;
+    block-size: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-toast__dismiss:hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  @starting-style {
+    .ls-toast-host:popover-open {
+      opacity: 0;
+    }
+
+    .ls-toast {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .ls-toast {
+      transform: none;
+      transition-duration: 160ms;
+      transition-timing-function: var(--ls-ease-enter);
+    }
+
+    @starting-style {
+      .ls-toast {
+        opacity: 0;
+        transform: translateY(-6px) scale(0.98);
+      }
+    }
+  }
+
+  /* =========================================================================
+   * 12c. Warm Stone Loading Skeleton (`.ls-skeleton`, `.ls-skeleton-group`)
+   *      - Permitted ambient shimmer sweep (`visual-system.md:95`)
+   *      - Static warm fill under `prefers-reduced-motion: reduce`
+   * ========================================================================= */
+  @keyframes ls-skeleton-shimmer {
+    from {
+      transform: translateX(-100%);
+    }
+
+    to {
+      transform: translateX(100%);
+    }
+  }
+
+  .ls-skeleton-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .ls-skeleton {
+    position: relative;
+    display: block;
+    overflow: clip;
+    inline-size: 100%;
+    block-size: 14px;
+    border-radius: var(--ls-radius-sm);
+    background-color: var(--ls-fill);
+    flex-shrink: 0;
+  }
+
+  .ls-skeleton--line {
+    block-size: 12px;
+  }
+
+  .ls-skeleton--line:last-child {
+    inline-size: 68%;
+  }
+
+  .ls-skeleton[data-radius="xs"] {
+    border-radius: var(--ls-radius-xs);
+  }
+
+  .ls-skeleton[data-radius="sm"] {
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-skeleton[data-radius="md"] {
+    border-radius: var(--ls-radius-md);
+  }
+
+  .ls-skeleton[data-radius="lg"] {
+    border-radius: var(--ls-radius-xl);
+  }
+
+  .ls-skeleton[data-radius="pill"] {
+    border-radius: 999px;
+  }
+
+  .ls-skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      light-dark(rgba(255, 255, 255, 0.56), rgba(242, 240, 234, 0.08)) 50%,
+      transparent 100%
+    );
+    transform: translateX(-100%);
+    animation: ls-skeleton-shimmer 1.5s var(--ls-ease-move, ease-in-out) infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ls-skeleton::after {
+      display: none;
+      animation: none;
     }
   }
 
@@ -2251,6 +2655,7 @@
     line-height: var(--ls-leading-md);
     font-weight: 600;
     color: var(--ls-fg);
+    text-wrap: balance;
   }
 
   .ls-error-boundary__desc {
@@ -2258,6 +2663,7 @@
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     color: var(--ls-fg-2);
+    text-wrap: pretty;
   }
 
   .ls-error-boundary__detail {
@@ -2343,7 +2749,8 @@
   }
 
   .ls-popover[data-state="closed"],
-  .ls-tooltip[data-state="closed"] {
+  .ls-tooltip[data-state="closed"],
+  .ls-toast-host[data-state="closed"] {
     pointer-events: none !important;
   }
 
@@ -2365,10 +2772,22 @@
       .desktop-main,
       .desktop-inspector,
       .inspector-workbench,
+      .desktop-bottom-dock-slot,
       .desktop-bottom-dock,
       .inspector-bottom-dock
     ) {
     transition: none !important;
+  }
+
+  /* Dim the targeted pane while a drag is armed past its collapse threshold.
+     Lives in @layer utilities so it overrides @layer components (.desktop-sidebar / .desktop-inspector opacity: 1). */
+  :not(.ls-split-resizer)[data-collapse-armed="true"] {
+    opacity: 0.52;
+    transition: opacity 120ms ease-out;
+  }
+
+  html[data-resizing] :not(.ls-split-resizer)[data-collapse-armed="true"] {
+    transition: opacity 120ms ease-out !important;
   }
 
   html[data-resizing] :is(iframe, webview) {

@@ -1,6 +1,6 @@
 import { router, Stack } from "expo-router";
 import { useMemo, useState } from "react";
-import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { hasHostFeature } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
@@ -12,6 +12,8 @@ import { useComputerPresentation } from "@/components/computer-controls";
 import { formatConnectionDetail } from "@/components/connection-banner";
 import { Text } from "@/components/fixed-text";
 import { useNavChrome } from "@/lib/use-nav-chrome";
+import { StatusBarFade } from "@/components/page-header";
+import { barsNeedMaterial } from "@/lib/bar-material";
 import { Icon } from "@/components/icon";
 import { isHostLowBattery } from "@/components/computer-metrics";
 import { openPreview } from "@/components/port-row";
@@ -64,7 +66,7 @@ function Workspace({ wide = false }: { wide?: boolean }) {
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
         <Text accessibilityRole="header" style={[type.title, { flex: 1, color: colors.label }]}>
           {active || !session
-            ? pick({ zh: "当前工作", en: "On this computer", ja: "現在の作業" })
+            ? pick({ zh: "当前工作", en: "On this computer", ja: "このコンピュータ" })
             : pick({ zh: "最近工作", en: "Recent work", ja: "最近の作業" })}
         </Text>
         {!wide ? (
@@ -390,9 +392,14 @@ function ComputerWorkspace() {
               }}
             >
               <View style={{ gap: 6 }}>
+                {/* One line: a name without spaces (Nickname4thdeMacBook-Pro) would break mid-word; shrink, then cut in the middle. */}
                 <Text
                   accessibilityRole="header"
                   selectable
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.7}
+                  ellipsizeMode="middle"
                   style={[name.length > 22 ? type.title1 : type.largeTitle, { color: colors.label }]}
                 >
                   {name}
@@ -587,6 +594,8 @@ function ComputerWorkspace() {
           </View>
         )}
       </ScrollView>
+      {/* Before iOS 26 nothing backs the clock on a page without a bar: the projects page's fade. */}
+      {Platform.OS === "ios" && !chrome.padTabs && barsNeedMaterial() ? <StatusBarFade /> : null}
     </>
   );
 }

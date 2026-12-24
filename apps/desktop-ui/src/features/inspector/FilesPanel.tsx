@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type DragEvent,
   type JSX,
 } from "react";
 import {
@@ -29,6 +30,7 @@ import {
   MenuCheckboxItem,
   MenuItem,
   MenuSeparator,
+  showToast,
   useDialogs,
 } from "../../primitives";
 import { FileExtBadge } from "./file-ext-badge";
@@ -36,12 +38,14 @@ import {
   INSPECTOR_FILES_CHANGED_EVENT,
   INSPECTOR_FILE_SAVED_EVENT,
   INSPECTOR_FOCUS_FILE_SEARCH_EVENT,
+  INSPECTOR_NAVIGATE_FOLDER_EVENT,
   closeOpenTabsForDeletedPath,
   findDirtyFileTabsForPath,
   isSameOrDescendantPath,
   rebaseRenamedPath,
   retargetOpenTabsAfterRename,
   takeFileSearchFocus,
+  takePendingFilesFolder,
 } from "./inspector-tabs-store";
 import {
   canOpenOnThisComputer,
@@ -146,6 +150,8 @@ export function FilesPanel({
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const openLocally = canOpenOnThisComputer(connection);
 
   useEffect(() => {
@@ -161,9 +167,13 @@ export function FilesPanel({
     return () => window.removeEventListener(INSPECTOR_FOCUS_FILE_SEARCH_EVENT, focusSearch);
   }, []);
 
-  const copyPath = useCallback((path: string) => {
-    void navigator.clipboard?.writeText(path).catch(() => undefined);
-  }, []);
+  const copyPath = useCallback(
+    (path: string) => {
+      void navigator.clipboard?.writeText(path).catch(() => undefined);
+      showToast({ message: ti("copiedPathToast"), tone: "ok" });
+    },
+    [ti],
+  );
   const dirLoadSeqRef = useRef(0);
   const forwardedInitialSpecRef = useRef<string | undefined>(undefined);
   const prevRootRef = useRef<{ connection?: Connection; cwd?: string }>({
@@ -246,6 +256,37 @@ export function FilesPanel({
       window.removeEventListener(INSPECTOR_FILES_CHANGED_EVENT, reload);
     };
   }, [connection, online, currentDir, cwd, loadDirectory]);
+
+  // Navigate directly to a directory when a file viewer breadcrumb segment is clicked.
+  useEffect(() => {
+    if (!connection || !online) return undefined;
+    const applyPending = () => {
+      const target = takePendingFilesFolder(ownerKey);
+      if (!target) return;
+      setSearchQuery("");
+      setSearchHits(null);
+      void loadDirectory(target);
+    };
+    applyPending();
+    const onNavigateFolder = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ computerKey?: string; path?: string }>
+      ).detail;
+      if (detail?.computerKey && detail.computerKey !== ownerKey) return;
+      const target = takePendingFilesFolder(ownerKey) ?? detail?.path;
+      if (!target) return;
+      setSearchQuery("");
+      setSearchHits(null);
+      void loadDirectory(target);
+    };
+    window.addEventListener(INSPECTOR_NAVIGATE_FOLDER_EVENT, onNavigateFolder);
+    return () => {
+      window.removeEventListener(
+        INSPECTOR_NAVIGATE_FOLDER_EVENT,
+        onNavigateFolder,
+      );
+    };
+  }, [connection, loadDirectory, online, ownerKey]);
 
   useEffect(() => {
     if (
@@ -365,13 +406,12 @@ export function FilesPanel({
     }
   }, [currentDir, cwd, connection, dialogs, ti, loadDirectory]);
 
-  const handleUploadChange = useCallback(
-    async (event: ChangeEvent<HTMLInputElement>) => {
-      const files = Array.from(event.target.files ?? []);
-      event.target.value = "";
+  const uploadFilesToCurrentDir = useCallback(
+    async (files: File[]) => {
       const dir = currentDir || cwd;
-      if (!connection || !dir || files.length === 0) return;
+      if (!connection || !online || !dir || files.length === 0) return;
 
+      let uploadedCount = 0;
       for (const file of files) {
         if (file.size > MAX_UPLOAD_BYTES) {
           await dialogs.alert(ti("uploadTooLarge", { name: file.name }));
@@ -384,13 +424,80 @@ export function FilesPanel({
             name: file.name,
             data: toBase64(bytes),
           });
+          uploadedCount += 1;
         } catch (err) {
           await dialogs.alert(err instanceof Error ? err.message : String(err));
         }
       }
-      await loadDirectory(dir);
+      if (uploadedCount > 0) {
+        await loadDirectory(dir);
+        showToast({
+          message: ti("uploadedFilesToast", { count: uploadedCount }),
+          tone: "ok",
+        });
+      }
     },
-    [currentDir, cwd, connection, dialogs, ti, loadDirectory],
+    [currentDir, cwd, connection, online, dialogs, ti, loadDirectory],
+  );
+
+  const handleUploadChange = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(event.target.files ?? []);
+      event.target.value = "";
+      await uploadFilesToCurrentDir(files);
+    },
+    [uploadFilesToCurrentDir],
+  );
+
+  const isFileDragEvent = (event: DragEvent<HTMLDivElement>): boolean => {
+    const types = event.dataTransfer?.types;
+    if (types && Array.from(types).includes("Files")) return true;
+    return (event.dataTransfer?.files?.length ?? 0) > 0;
+  };
+
+  const handleExplorerDragEnter = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      if (!online || !(currentDir || cwd) || !isFileDragEvent(event)) return;
+      event.preventDefault();
+      dragDepthRef.current += 1;
+      setIsDraggingFiles(true);
+    },
+    [currentDir, cwd, online],
+  );
+
+  const handleExplorerDragOver = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      if (!online || !(currentDir || cwd) || !isFileDragEvent(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "copy";
+      }
+    },
+    [currentDir, cwd, online],
+  );
+
+  const handleExplorerDragLeave = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      if (dragDepthRef.current <= 0) return;
+      event.preventDefault();
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsDraggingFiles(false);
+      }
+    },
+    [],
+  );
+
+  const handleExplorerDrop = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+      const files = Array.from(event.dataTransfer?.files ?? []);
+      if (!online || !(currentDir || cwd) || files.length === 0) return;
+      event.preventDefault();
+      void uploadFilesToCurrentDir(files);
+    },
+    [currentDir, cwd, online, uploadFilesToCurrentDir],
   );
 
   const handleRenameEntry = useCallback(
@@ -510,6 +617,11 @@ export function FilesPanel({
     <div
       className="ls-files-explorer inspector-panel-fill"
       data-testid="files-explorer-panel"
+      data-dragging-files={isDraggingFiles ? "true" : undefined}
+      onDragEnter={handleExplorerDragEnter}
+      onDragOver={handleExplorerDragOver}
+      onDragLeave={handleExplorerDragLeave}
+      onDrop={handleExplorerDrop}
     >
       <div className="ls-files-header inspector-subbar">
         <div className="ls-files-header__left">
@@ -862,6 +974,27 @@ export function FilesPanel({
           </>
         )}
       </div>
+
+      {isDraggingFiles ? (
+        <div
+          className="ls-files-dropzone"
+          role="region"
+          aria-label={ti("dropFilesToUploadTitle")}
+          data-testid="files-dropzone-overlay"
+        >
+          <div className="ls-files-dropzone__card">
+            <DesktopIcon name="upload" size="lg" />
+            <div className="ls-files-dropzone__title">
+              {ti("dropFilesToUploadTitle")}
+            </div>
+            <div className="ls-files-dropzone__desc">
+              {ti("dropFilesToUploadDesc", {
+                dir: folderDisplayName(activeDirPath),
+              })}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -38,15 +38,23 @@ export const DESKTOP_SHORTCUTS = {
   previousSession: { key: "[", shift: true },
   nextSession: { key: "]", shift: true },
   closeTab: { key: "w" },
+  reopenTab: { key: "t", shift: true },
   toggleSidebar: { key: "b" },
   terminal: { key: "j" },
   toggleInspector: { key: "b", alt: true },
   focusComposer: { key: "l" },
+  quoteSelection: { key: "l" },
   findInSession: { key: "f" },
   goToFile: { key: "p" },
+  goToLine: { key: "g" },
 } as const satisfies Record<string, ShortcutBinding>;
 
-export type DesktopShortcutId = keyof typeof DESKTOP_SHORTCUTS;
+export type AllDesktopShortcutId = keyof typeof DESKTOP_SHORTCUTS;
+
+/** Shortcuts wired by Stage 2 features (kept as alias for compatibility). */
+export type FeatureShortcutId = "reopenTab" | "goToLine" | "quoteSelection";
+
+export type DesktopShortcutId = AllDesktopShortcutId;
 
 export type ShortcutSectionId = "navigation" | "panes" | "session" | "screen";
 
@@ -55,7 +63,7 @@ export type ShortcutSectionId = "navigation" | "panes" | "session" | "screen";
  * instead of flipping hidden state that surprises the user later.
  */
 export const DESKTOP_SHORTCUT_META: Record<
-  DesktopShortcutId,
+  AllDesktopShortcutId,
   { label: DesktopI18nKey; section: ShortcutSectionId; scope: "global" | "session" }
 > = {
   palette: { label: "desktop.commandCenter", section: "navigation", scope: "global" },
@@ -66,12 +74,15 @@ export const DESKTOP_SHORTCUT_META: Record<
   previousSession: { label: "desktop.shell.previousSession", section: "navigation", scope: "global" },
   nextSession: { label: "desktop.shell.nextSession", section: "navigation", scope: "global" },
   closeTab: { label: "desktop.shell.closeTab", section: "navigation", scope: "global" },
+  reopenTab: { label: "desktop.shell.reopenTab", section: "navigation", scope: "session" },
   toggleSidebar: { label: "desktop.toggleSidebar", section: "panes", scope: "global" },
   terminal: { label: "desktop.toggleBottomDock", section: "panes", scope: "session" },
   toggleInspector: { label: "desktop.toggleInspector", section: "panes", scope: "session" },
   focusComposer: { label: "desktop.shell.focusComposer", section: "session", scope: "session" },
+  quoteSelection: { label: "desktop.shell.quoteSelection", section: "session", scope: "session" },
   findInSession: { label: "desktop.timeline.searchPlaceholder", section: "session", scope: "session" },
   goToFile: { label: "desktop.shell.goToFile", section: "session", scope: "session" },
+  goToLine: { label: "desktop.shell.goToLine", section: "session", scope: "session" },
 };
 
 interface ShortcutSheetExtra {
@@ -141,6 +152,30 @@ export function requestGoToFile(): void {
 export function requestComposerFocus(): void {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent(FOCUS_COMPOSER_EVENT));
+}
+
+/** ⌘⇧T: reopen the most recently closed inspector file/diff tab. */
+export const REOPEN_TAB_EVENT = "linkshell-reopen-tab";
+
+export function requestReopenTab(): boolean {
+  if (typeof window === "undefined") return false;
+  return !window.dispatchEvent(new CustomEvent(REOPEN_TAB_EVENT, { cancelable: true }));
+}
+
+/** ⌘G: jump to line in the active inspector file viewer/editor. */
+export const GO_TO_LINE_EVENT = "linkshell-go-to-line";
+
+export function requestGoToLine(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(GO_TO_LINE_EVENT));
+}
+
+/** ⌘L with an active selection: quote selected timeline or file text into the composer. */
+export const QUOTE_SELECTION_EVENT = "linkshell-quote-selection";
+
+export function requestQuoteSelection(): boolean {
+  if (typeof window === "undefined") return false;
+  return !window.dispatchEvent(new CustomEvent(QUOTE_SELECTION_EVENT, { cancelable: true }));
 }
 
 function displayKeyName(key: string, nonMac: boolean): string {
@@ -274,10 +309,17 @@ type InspectorPanelId =
 
 type ComposerShortcutTarget = "focus";
 
-type DesktopCommand =
+export type DesktopCommand =
   | { command: "palette" }
+  | { command: "command-center" }
   | { command: "new-session"; cwd?: string }
   | { command: "toggle-sidebar" }
+  | { command: "toggle-inspector" }
+  | { command: "toggle-bottom-terminal" }
+  | { command: "reopen-closed-tab" }
+  | { command: "go-back" }
+  | { command: "go-forward" }
+  | { command: "shortcuts-help" }
   | { command: "inspector"; panel?: InspectorPanelId }
   | { command: "composer"; target: ComposerShortcutTarget }
   | { command: "manage"; page?: string }
@@ -302,7 +344,14 @@ function parseDesktopCommand(value: unknown): DesktopCommand | undefined {
   const { command } = raw;
   if (
     command === "palette" ||
+    command === "command-center" ||
     command === "toggle-sidebar" ||
+    command === "toggle-inspector" ||
+    command === "toggle-bottom-terminal" ||
+    command === "reopen-closed-tab" ||
+    command === "go-back" ||
+    command === "go-forward" ||
+    command === "shortcuts-help" ||
     command === "workspace" ||
     command === "close-tab"
   ) {

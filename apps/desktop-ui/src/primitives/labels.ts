@@ -47,6 +47,8 @@ interface PrimitiveLabels {
   retry: string;
   copyErrorSummary: string;
   copiedErrorSummary: string;
+  dismissToast: string;
+  notifications: string;
 }
 
 type PrimitiveLocale = "zh" | "en" | "ja";
@@ -94,6 +96,8 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     retry: "重试",
     copyErrorSummary: "复制错误摘要",
     copiedErrorSummary: "已复制摘要",
+    dismissToast: "关闭提示",
+    notifications: "通知",
   },
   en: {
     close: "Close",
@@ -137,6 +141,8 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     retry: "Try again",
     copyErrorSummary: "Copy error summary",
     copiedErrorSummary: "Summary copied",
+    dismissToast: "Dismiss notification",
+    notifications: "Notifications",
   },
   ja: {
     close: "閉じる",
@@ -180,6 +186,8 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     retry: "再試行",
     copyErrorSummary: "エラー概要をコピー",
     copiedErrorSummary: "概要をコピーしました",
+    dismissToast: "通知を閉じる",
+    notifications: "通知",
   },
 };
 

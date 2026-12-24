@@ -11,6 +11,7 @@ import { setBackgroundTokenRefreshAllowed } from "@/lib/account";
 import { useClient, useConnection, useConnectionStatus } from "@/lib/client";
 import { useComputers } from "@/lib/computers";
 import { useLocale } from "@/lib/locale";
+import { useSystemLocaleRefresh } from "@/lib/system-locale-refresh";
 import { buildAndroidStatusPayload, mergeLiveViewsIntoSessions, useNativeAppLanguage } from "@/lib/session-attention";
 import { useTerminals } from "@/lib/terminals";
 
@@ -29,6 +30,7 @@ export function AndroidAttentionSync() {
   const status = useConnectionStatus();
   const { pick, locale, preference } = useLocale();
   useNativeAppLanguage(locale, preference === "system");
+  useSystemLocaleRefresh(preference === "system");
   const sessionsById = useClient((s) => s.sessions);
   const sessionsLoaded = useClient((s) => s.sessionsLoaded);
   const views = useClient((s) => s.views);

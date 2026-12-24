@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { requestComposerFocus } from "@/bridge";
-import { composerDrafts, draftKeyFor } from "@/core/composer-draft";
+import { QUOTE_SELECTION_EVENT, requestComposerFocus } from "@/bridge";
+import { draftKeyFor } from "@/core/composer-draft";
 import { DesktopIcon } from "@/icons";
-import { askInSideChat, quoteMarkdown } from "../inspector/side-chat-store";
+import { showToast } from "@/primitives";
+import { askInSideChat } from "../inspector/side-chat-store";
+import { composerQuotes } from "./composer-quotes";
 import { useSessionCopy } from "./session-helpers";
 
 /** Long enough for a passage worth asking about; a whole transcript belongs in a file. */
@@ -146,6 +148,44 @@ export function SelectionActions({
     };
   }, [hide, placement]);
 
+  const finish = useCallback(() => {
+    window.getSelection()?.removeAllRanges();
+    hide();
+  }, [hide]);
+
+  const attachQuoteToComposer = useCallback(
+    (quoteText: string, options?: { notifyToast?: boolean }) => {
+      composerQuotes.getState().add(draftKeyFor(computerKey, sessionId), quoteText);
+      finish();
+      requestComposerFocus();
+      requestAnimationFrame(() => {
+        const area = document.querySelector<HTMLTextAreaElement>(".ls-composer-box textarea");
+        if (!area) return;
+        const end = area.value.length;
+        area.setSelectionRange(end, end);
+        area.scrollTop = area.scrollHeight;
+      });
+      if (options?.notifyToast) {
+        showToast({ message: copy.quotedSelectionToast, tone: "ok" });
+      }
+    },
+    [computerKey, copy.quotedSelectionToast, finish, sessionId],
+  );
+
+  // Wire ⌘L (`QUOTE_SELECTION_EVENT`): claim the event when timeline text is selected.
+  useEffect(() => {
+    const onQuoteSelection = (event: Event) => {
+      const track = trackRef.current;
+      if (!track) return;
+      const hit = selectedTimelineText(window.getSelection(), track);
+      if (!hit) return;
+      event.preventDefault();
+      attachQuoteToComposer(hit.text, { notifyToast: true });
+    };
+    window.addEventListener(QUOTE_SELECTION_EVENT, onQuoteSelection);
+    return () => window.removeEventListener(QUOTE_SELECTION_EVENT, onQuoteSelection);
+  }, [attachQuoteToComposer, trackRef]);
+
   useLayoutEffect(() => {
     if (placement && toolbarRef.current) setWidth(toolbarRef.current.offsetWidth);
   }, [placement, sideSupported, copy]);
@@ -155,11 +195,6 @@ export function SelectionActions({
   const viewport = document.documentElement.clientWidth;
   const half = width / 2;
   const x = Math.min(Math.max(placement.x, half + EDGE_PX), viewport - half - EDGE_PX);
-
-  const finish = () => {
-    window.getSelection()?.removeAllRanges();
-    hide();
-  };
 
   return createPortal(
     <div
@@ -188,22 +223,7 @@ export function SelectionActions({
       <button
         type="button"
         className="ls-selection-actions__btn"
-        onClick={() => {
-          const quoted = quoteMarkdown(placement.text);
-          composerDrafts.getState().update(draftKeyFor(computerKey, sessionId), (current) => {
-            const before = current.trimEnd();
-            return before ? `${before}\n\n${quoted}\n\n` : `${quoted}\n\n`;
-          });
-          finish();
-          requestComposerFocus();
-          requestAnimationFrame(() => {
-            const area = document.querySelector<HTMLTextAreaElement>(".ls-composer-box textarea");
-            if (!area) return;
-            const end = area.value.length;
-            area.setSelectionRange(end, end);
-            area.scrollTop = area.scrollHeight;
-          });
-        }}
+        onClick={() => attachQuoteToComposer(placement.text)}
       >
         <DesktopIcon name="quote" size="xs" />
         <span>{copy.selectionQuote}</span>

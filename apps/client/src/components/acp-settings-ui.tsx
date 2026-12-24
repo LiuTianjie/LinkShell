@@ -8,6 +8,7 @@ import { SheetHeader, type SheetHeaderAction } from "./sheet-header";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 import { useLocale } from "@/lib/locale";
+import { AnimatedChevron, SmoothDisclosure } from "@/lib/motion";
 
 type Symbol = Pick<IconProps, "sf" | "md">;
 
@@ -45,7 +46,7 @@ export function AcpField({ label, value, onChange, helper, code, ...props }: Omi
   const [focused, setFocused] = useState(false);
   return <View style={{ gap: 7 }}>
     <Text style={[type.footnote, { fontWeight: "500", color: colors.secondaryLabel }]}>{label}</Text>
-    <TextInput {...props} value={value} onChangeText={onChange} autoCapitalize="none" autoCorrect={false} placeholderTextColor={colors.placeholder as string} selectionColor={colors.accent} accessibilityLabel={label} onFocus={(event) => { setFocused(true); props.onFocus?.(event); }} onBlur={(event) => { setFocused(false); props.onBlur?.(event); }} style={[type.subhead, { color: colors.label, backgroundColor: colors.fill, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 12, paddingVertical: 12, minHeight: 48, maxHeight: props.multiline ? 200 : undefined, ...(props.multiline ? { minHeight: 88, textAlignVertical: "top" } : {}), ...(code ? { fontFamily: mono, fontSize: 13 } : {}), borderWidth: 1, borderColor: focused ? colors.accent : "transparent", opacity: props.editable === false ? 0.55 : 1 }, props.style]} />
+    <TextInput {...props} value={value} onChangeText={onChange} autoCapitalize="none" autoCorrect={false} placeholderTextColor={colors.placeholder as string} selectionColor={colors.accent} accessibilityLabel={label} onFocus={(event) => { setFocused(true); props.onFocus?.(event); }} onBlur={(event) => { setFocused(false); props.onBlur?.(event); }} style={[type.subhead, { color: colors.label, backgroundColor: focused ? colors.cardRaised : colors.fill, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 12, paddingVertical: 12, minHeight: 48, maxHeight: props.multiline ? 200 : undefined, ...(props.multiline ? { minHeight: 88, textAlignVertical: "top" } : {}), ...(code ? { fontFamily: mono, fontSize: 13 } : {}), borderWidth: StyleSheet.hairlineWidth, borderColor: focused ? colors.separator : "transparent", opacity: props.editable === false ? 0.55 : 1 }, props.style]} />
     {helper ? <Text style={[type.caption, { color: colors.secondaryLabel }]}>{helper}</Text> : null}
   </View>;
 }
@@ -54,9 +55,9 @@ export function AcpDisclosure({ title, detail, children, initiallyOpen = false }
   const [open, setOpen] = useState(initiallyOpen);
   return <View style={{ gap: open ? 16 : 0 }}>
     <PressableFeedback onPress={() => setOpen((value) => !value)} accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ expanded: open }} style={{ marginHorizontal: -8, paddingHorizontal: 8, borderRadius: radius.control, borderCurve: "continuous" }}>
-      <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10 }}><View style={{ flex: 1, gap: 3 }}><Text style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>{title}</Text>{detail ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{detail}</Text> : null}</View><Icon sf={open ? "chevron.up" : "chevron.down"} md={open ? "expand_less" : "expand_more"} size={16} color={colors.tertiaryLabel} /></View>
+      <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10 }}><View style={{ flex: 1, gap: 3 }}><Text style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>{title}</Text>{detail ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{detail}</Text> : null}</View><AnimatedChevron open={open} size={14} color={colors.tertiaryLabel} /></View>
     </PressableFeedback>
-    {open ? children : null}
+    <SmoothDisclosure open={open}>{children}</SmoothDisclosure>
   </View>;
 }
 

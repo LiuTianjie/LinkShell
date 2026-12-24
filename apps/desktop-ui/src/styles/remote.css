@@ -363,7 +363,7 @@
   }
 
   .ls-remote-mode-switch__btn:focus-visible {
-    outline: 2px solid var(--ls-accent);
+    outline: var(--ls-focus-outline);
     outline-offset: 1px;
   }
 
@@ -375,7 +375,7 @@
     flex-shrink: 0;
   }
 
-  /* Calm Inline Subbar Telemetry (no heavy pill border next to RemoteModeSwitch) */
+  /* Calm Inline Subbar Telemetry / Connection Quality Pill */
   .ls-remote-subbar__meta {
     display: inline-flex;
     align-items: center;
@@ -387,6 +387,21 @@
     font-variant-numeric: tabular-nums;
     line-height: 1;
     white-space: nowrap;
+  }
+
+  .ls-remote-quality-pill {
+    block-size: 22px;
+    padding-inline: 7px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background-color: var(--ls-inset);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-remote-quality-pill[data-quality="degraded"] {
+    border-color: color-mix(in oklab, var(--ls-waiting) 34%, var(--ls-border));
+    background-color: var(--ls-waiting-soft);
+    color: var(--ls-waiting);
   }
 
   .ls-remote-subbar__meta-sep {
@@ -423,7 +438,7 @@
   }
 
   .ls-fusion-status-badge:focus-visible {
-    outline: 2px solid var(--ls-accent);
+    outline: var(--ls-focus-outline);
     outline-offset: 1px;
   }
 
@@ -917,7 +932,7 @@
   }
 
   .ls-fusion-app-card__launch:focus-visible {
-    outline: 2px solid var(--ls-accent);
+    outline: var(--ls-focus-outline);
     outline-offset: 4px;
     border-radius: 6px;
   }
@@ -1175,7 +1190,7 @@
     gap: 8px;
     padding: 24px;
     border-radius: var(--ls-radius-xl);
-    border: 2px dashed var(--ls-accent, #0a84ff);
+    border: 2px dashed var(--ls-accent);
     background-color: rgb(14 16 21 / 0.84);
     backdrop-filter: blur(12px) saturate(130%);
     color: #f2f4f8;
@@ -1404,7 +1419,7 @@
   .ls-live-voice-mode-toggle:focus-visible,
   .ls-live-dock__cost:focus-visible,
   .ls-live-dock__stop:focus-visible {
-    outline: 2px solid var(--ls-accent);
+    outline: var(--ls-focus-outline);
     outline-offset: 1px;
   }
 
@@ -1695,9 +1710,11 @@
   }
 
   .ls-live-steer-form__input:focus-visible,
-  .ls-live-key-form__input:focus-visible {
-    outline: 2px solid var(--ls-accent);
-    outline-offset: 0;
+  .ls-live-key-form__input:focus-visible,
+  .ls-live-memory-input:focus-visible {
+    outline: none;
+    border-color: var(--ls-border-strong);
+    box-shadow: var(--ls-input-focus-ring);
   }
 
   .ls-remote-popover-panel.ls-live-settings-panel {

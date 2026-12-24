@@ -25,9 +25,17 @@ import {
   Popover,
   PopoverContent,
   PopoverTrigger,
+  StatusDot,
+  showToast,
   useDialogs,
   usePopoverClose,
 } from "@/primitives";
+import {
+  countActiveSwarmMembers,
+  openInspectorTab,
+  useSwarmDiscovery,
+} from "../inspector";
+import { useInspectorI18n } from "../inspector/i18n-inspector";
 import {
   downloadTextFile,
   formatSessionAsMarkdown,
@@ -61,6 +69,7 @@ export function SessionHeaderActions({
   const { locale } = useI18n();
   const activePlatform = useActiveDesktopPlatform();
   const copy = useSessionCopy();
+  const { ti } = useInspectorI18n();
   const dialogs = useDialogs();
   const connection = useSessionConnection(computerKey);
   const sessionKey = sessionKeyOf(computerKey, sessionId);
@@ -81,6 +90,28 @@ export function SessionHeaderActions({
     (s) => s.views[sessionId]?.driver,
     undefined,
   );
+  const viewTurnMode = useClientSelector(
+    connection,
+    (s) => s.views[sessionId]?.turnMode,
+    undefined,
+  );
+  const hasSwarmSubagent = useClientSelector(
+    connection,
+    (s) => Boolean(s.subagents[sessionId]?.some((sub) => sub.agentType === "swarm")),
+    false,
+  );
+
+  const swarmDiscovery = useSwarmDiscovery({
+    computerKey,
+    sessionId,
+    connection,
+    online,
+    sessionAgent: session?.agent,
+    viewTurnMode,
+    hasSwarmSubagent,
+  });
+  const swarmSnapshot = swarmDiscovery.snapshot;
+  const swarmActiveCount = countActiveSwarmMembers(swarmSnapshot);
 
   const [gitInfo, setGitInfo] = useState<GitInfo | undefined>();
   useEffect(() => {
@@ -127,9 +158,12 @@ export function SessionHeaderActions({
     }
   };
 
-  const copyClipboard = async (val: string) => {
+  const copyClipboard = async (val: string, toastMessage?: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
       await navigator.clipboard.writeText(val);
+    }
+    if (toastMessage) {
+      showToast({ message: toastMessage, tone: "ok" });
     }
   };
 
@@ -164,6 +198,7 @@ export function SessionHeaderActions({
     const md = formatSessionAsMarkdown(title, session.cwd, view.items);
     const base = title.replace(/\.md$/i, "") || session.id;
     downloadTextFile(`${base}.md`, md);
+    showToast({ message: copy.exportedMarkdownToast, tone: "ok" });
   };
 
   const handleDelete = async () => {
@@ -192,6 +227,38 @@ export function SessionHeaderActions({
 
   return (
     <div className="ls-session-header-actions">
+      {/* Compact 1-click Swarm Board entry when this session has an active or completed Swarm */}
+      {swarmSnapshot ? (
+        <button
+          type="button"
+          className="ls-session-swarm-btn"
+          data-live={swarmSnapshot.live ? "true" : undefined}
+          data-testid="session-header-swarm-btn"
+          title={ti("swarmOpenBoardTooltip")}
+          aria-label={ti("swarmOpenBoardTooltip")}
+          onClick={() =>
+            openInspectorTab(
+              computerKey,
+              sessionId,
+              { id: "swarm", kind: "swarm" },
+              { openPanel: true },
+            )
+          }
+        >
+          <StatusDot
+            tone={swarmSnapshot.live ? "ok" : "neutral"}
+            size="sm"
+          />
+          <DesktopIcon name="grid" size="xs" />
+          <span>{ti("tabSwarm")}</span>
+          {swarmActiveCount > 0 ? (
+            <span className="ls-session-swarm-btn__count" data-tabular="">
+              {swarmActiveCount}
+            </span>
+          ) : null}
+        </button>
+      ) : null}
+
       {/* Handoff takeover action when session is driven by local desktop terminal */}
       {driver === "desktop" && session.agent === "claude" && (
         <Button
@@ -318,26 +385,28 @@ export function SessionHeaderActions({
         {branchName && (
           <MenuItem
             icon={session.worktree ? "worktree" : "git-branch"}
-            onSelect={() => reportOnFailure(copyClipboard(branchName))}
+            onSelect={() => reportOnFailure(copyClipboard(branchName, copy.branchCopied))}
           >
             {copy.copyBranch}
           </MenuItem>
         )}
         <MenuItem
           icon="copy"
-          onSelect={() => reportOnFailure(copyClipboard(sessionTitle(session)))}
+          onSelect={() =>
+            reportOnFailure(copyClipboard(sessionTitle(session), copy.titleCopiedToast))
+          }
         >
           {t("desktop.menu.copyTitle")}
         </MenuItem>
         <MenuItem
           icon="copy"
-          onSelect={() => reportOnFailure(copyClipboard(session.cwd))}
+          onSelect={() => reportOnFailure(copyClipboard(session.cwd, copy.pathCopiedToast))}
         >
           {t("desktop.menu.copyCwd")}
         </MenuItem>
         <MenuItem
           icon="copy"
-          onSelect={() => reportOnFailure(copyClipboard(session.id))}
+          onSelect={() => reportOnFailure(copyClipboard(session.id, copy.idCopiedToast))}
         >
           {t("desktop.menu.copyId")}
         </MenuItem>

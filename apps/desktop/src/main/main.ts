@@ -36,6 +36,7 @@ import { SettingsStore } from "./settings-store.js";
 import { TrayMenuController } from "./tray-menu.js";
 import { UpdaterController } from "./updater-controller.js";
 import { restoreWindowBounds } from "./window-bounds.js";
+import { applyTaskbarProgress, applyWindowMeta } from "./window-meta.js";
 import { SidecarUnavailableError, WorkspaceServer } from "./workspace.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -496,6 +497,7 @@ function createWindow() {
     windowsNativeScreen.stop();
     activeNativeScreenId = undefined;
     nativeScreenShown = false;
+    trayMenu.setAttention(undefined);
     void stopAllLanDiscovery();
   });
   const web = window.webContents;
@@ -593,6 +595,9 @@ function createWindow() {
       windowsNativeScreen.stop();
       activeNativeScreenId = undefined;
       setNativeScreenShown(false);
+      applyWindowMeta(created, process.platform, { title: "LinkShell", documentEdited: false, representedPath: null });
+      applyTaskbarProgress(created, process.platform, { state: "none" });
+      trayMenu.setAttention(undefined);
       void stopAllLanDiscovery();
     }
   });
@@ -622,6 +627,9 @@ function createWindow() {
     windowsNativeScreen.stop();
     activeNativeScreenId = undefined;
     nativeScreenShown = false;
+    applyWindowMeta(created, process.platform, { title: "LinkShell", documentEdited: false, representedPath: null });
+    applyTaskbarProgress(created, process.platform, { state: "none" });
+    trayMenu.setAttention(undefined);
     void stopAllLanDiscovery();
     showProblem(t("problem.gone"));
   });
@@ -987,6 +995,15 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
       if (count !== undefined) { try { app.setBadgeCount(count); } catch { /* Unsupported here. */ } }
       return;
     }
+    case "setWindowMeta":
+      applyWindowMeta(window, process.platform, message);
+      return;
+    case "setTaskbarProgress":
+      applyTaskbarProgress(window, process.platform, message);
+      return;
+    case "setMenuBarAttention":
+      trayMenu.setAttention(message);
+      return;
     case "screen": {
       if ((!MAC && !WINDOWS) || typeof message.id !== "string" || !window || window.isDestroyed()) return;
       const screenId = message.id;

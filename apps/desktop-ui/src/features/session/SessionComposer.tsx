@@ -24,6 +24,7 @@ import {
   type SessionConfigOption,
   type SessionSummary,
 } from "@linkshell/wire";
+import { formatShortcut } from "@/bridge";
 import {
   composerDrafts,
   composerPendingSubmissions,
@@ -34,7 +35,9 @@ import {
   reportDesktopError,
   routerStore,
   sessionTitle,
+  useActiveDesktopPlatform,
   useComposerDraft,
+  useComposerSendKey,
   useDiffReviews,
   useI18n,
   type Connection,
@@ -53,7 +56,13 @@ import {
   useDialogs,
 } from "@/primitives";
 import { ComposerBox } from "./ComposerBox";
+import {
+  composeTextWithQuotes,
+  useComposerQuotes,
+  type ComposerQuoteItem,
+} from "./composer-quotes";
 import { openInspectorTab, openSubagentInInspector } from "../inspector";
+import { quoteMarkdown } from "../inspector/side-chat-store";
 import {
   buildPromptContentBlocks,
   buildSessionCommands,
@@ -62,10 +71,12 @@ import {
   configOptionDisplayLabel,
   configValueDisplayName,
   describeActionError,
+  extractUserPromptHistory,
   formatConfigOptionLabel,
   formatConfigValueHint,
   isSubmissionConfirmedByHost,
   lastConfirmedItemId,
+  prepareComposerAttachment,
   reportOnFailure,
   resolveSlashExecution,
   restoreComposerDraftFromBlocks,
@@ -112,6 +123,7 @@ interface SessionComposerProps {
   session: SessionSummary;
   view?: SessionView;
   onSystemFeedback?: (message: string) => void;
+  onRegisterFileDrop?: (handler: ((files: File[]) => void) | null) => void;
 }
 
 export const SessionComposer = memo(function SessionComposer({
@@ -119,8 +131,11 @@ export const SessionComposer = memo(function SessionComposer({
   session,
   view: passedView,
   onSystemFeedback,
+  onRegisterFileDrop,
 }: SessionComposerProps) {
   const { locale, t } = useI18n();
+  const activePlatform = useActiveDesktopPlatform();
+  const sendKeyMode = useComposerSendKey();
   const dialogs = useDialogs();
   const copy = useSessionCopy();
   const computerKey = connection.computer.key;
@@ -264,6 +279,7 @@ export const SessionComposer = memo(function SessionComposer({
     setPendingSubmission,
     clearPendingSubmission,
   } = useComposerDraft(draftKey);
+  const { quotes, removeQuote, setQuotes, clearQuotes } = useComposerQuotes(draftKey);
 
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);
@@ -306,6 +322,7 @@ export const SessionComposer = memo(function SessionComposer({
         clientMessageId: string;
         fingerprint: string;
         rawDraftText: string;
+        quotes: readonly ComposerQuoteItem[];
         pastedBlocks: readonly PastedTextBlock[];
         attachments: readonly ComposerAttachment[];
         baselineLastSeq: number;
@@ -344,6 +361,9 @@ export const SessionComposer = memo(function SessionComposer({
       if (options?.requireUneditedTextForAttachments && !unedited) {
         return;
       }
+      if (snapshot.quotes.length > 0) {
+        setQuotes((prev) => prev.filter((item) => !snapshot.quotes.includes(item)));
+      }
       if (snapshot.pastedBlocks.length > 0) {
         setPastedBlocks((prev) => prev.filter((item) => !snapshot.pastedBlocks.includes(item)));
       }
@@ -354,7 +374,7 @@ export const SessionComposer = memo(function SessionComposer({
         }
       }
     },
-    [clearPendingSubmission, clearSubmitted, draftKey, setPastedBlocks],
+    [clearPendingSubmission, clearSubmitted, draftKey, setPastedBlocks, setQuotes],
   );
 
   // A legacy host can echo the same submission under a different id. Remove only the
@@ -405,11 +425,15 @@ export const SessionComposer = memo(function SessionComposer({
       clearSubmittedDraftSnapshot(snapshot, { requireUneditedTextForAttachments: true });
     } else {
       clearPendingSubmission();
+      const draftWithQuotes = quotes.length > 0 ? composeTextWithQuotes(quotes, text) : text;
       if (
         attachmentsRef.current.length === 0 &&
-        computeDraftTextFingerprint(text, pastedBlocks) === pendingSubmission.fingerprint
+        computeDraftTextFingerprint(draftWithQuotes, pastedBlocks) === pendingSubmission.fingerprint
       ) {
         clearSubmitted(text);
+        if (quotes.length > 0) {
+          clearQuotes();
+        }
         if (pastedBlocks.length > 0) {
           setPastedBlocks([]);
         }
@@ -418,12 +442,14 @@ export const SessionComposer = memo(function SessionComposer({
     clearSendErrorForSubmission(pendingSubmission.clientMessageId);
   }, [
     clearPendingSubmission,
+    clearQuotes,
     clearSendErrorForSubmission,
     clearSubmitted,
     clearSubmittedDraftSnapshot,
     pastedBlocks,
     pendingConfirmed,
     pendingSubmission,
+    quotes,
     removeConfirmedFailure,
     setPastedBlocks,
     text,
@@ -475,11 +501,61 @@ export const SessionComposer = memo(function SessionComposer({
   const multiClientDesktop = (agentInfo?.tier === "multi_client" || (!agentInfo?.tier && session.agent === "codex")) && desktopDriven;
   const externalLocked = multiClientDesktop && (isRunning || hasHostFeature(machine, "externalLockObservation"));
   const [forking, setForking] = useState(false);
+
+  // Register full-canvas drag-and-drop file attachment bridge from SessionWorkspace.
+  const ingestExternalFiles = useCallback(
+    async (files: File[]) => {
+      if (handoffDriven || externalLocked) return;
+      const added: ComposerAttachment[] = [];
+      for (const rawFile of files) {
+        try {
+          const prepared = await prepareComposerAttachment(rawFile, locale);
+          added.push(prepared);
+        } catch (error) {
+          reportDesktopError(error);
+        }
+      }
+      if (added.length > 0 && aliveRef.current) {
+        setAttachments((prev) => [...prev, ...added]);
+        clearSendError();
+      }
+    },
+    [clearSendError, externalLocked, handoffDriven, locale],
+  );
+
+  useEffect(() => {
+    if (!onRegisterFileDrop) return undefined;
+    onRegisterFileDrop((files) => {
+      void ingestExternalFiles(files);
+    });
+    return () => onRegisterFileDrop(null);
+  }, [ingestExternalFiles, onRegisterFileDrop]);
+
+  const getPromptHistory = useCallback(() => {
+    const items = passedView?.items ?? connection.store.getState().views[session.id]?.items;
+    return extractUserPromptHistory(items);
+  }, [connection.store, passedView, session.id]);
+
   // While the computer's own terminal drives a handoff session, a message there can only stop
   // the turn; elsewhere the agent's capabilities say whether it can be taken into the turn.
   const canSteer = Boolean(
     agentCapabilities?.steer && !(agentInfo?.tier === "handoff" && desktopDriven),
   );
+  const sendShortcut = sendKeyMode === "mod-enter" ? "Mod+Enter" : "Enter";
+  const steerShortcut =
+    sendKeyMode === "mod-enter"
+      ? activePlatform === "macos"
+        ? "Shift+Mod+Enter"
+        : "Mod+Shift+Enter"
+      : "Mod+Enter";
+  const busyPlaceholder =
+    sendKeyMode === "mod-enter"
+      ? copy.composerBusyModEnterPlaceholder(
+          formatShortcut({ key: "enter" }, activePlatform),
+        )
+      : canSteer
+        ? copy.composerBusyPlaceholder
+        : copy.composerInterruptPlaceholder;
   const sideCommand = agentCapabilities?.side ? sideCommandName(session.agent) : undefined;
 
   const commands = useMemo(
@@ -522,7 +598,7 @@ export const SessionComposer = memo(function SessionComposer({
   );
 
   const hasSendablePayload =
-    Boolean(text.trim()) || attachments.length > 0 || pastedBlocks.length > 0;
+    Boolean(text.trim()) || attachments.length > 0 || pastedBlocks.length > 0 || quotes.length > 0;
 
   const handleSetConfig = async (option: SessionConfigOption, nextValue: string) => {
     if (!online || nextValue === option.current) return;
@@ -562,6 +638,10 @@ export const SessionComposer = memo(function SessionComposer({
       return { handled: false, text: resolution.text, immediate: resolution.immediate };
     }
 
+    if (quotes.length > 0 && !(resolution.kind === "execute" && resolution.action === "clear_draft")) {
+      return { handled: false, text };
+    }
+
     if (resolution.kind === "error") {
       setSendError(resolution.message);
       return { handled: true, ok: false };
@@ -596,6 +676,7 @@ export const SessionComposer = memo(function SessionComposer({
       case "clear_draft": {
         clearSubmitted(text);
         clearPendingSubmission();
+        clearQuotes();
         setPastedBlocks([]);
         revokeAttachmentPreviews(attachments);
         if (aliveRef.current) setAttachments([]);
@@ -775,10 +856,16 @@ export const SessionComposer = memo(function SessionComposer({
 
     const useOverride = options?.overrideText !== undefined;
     const rawDraftText = text;
+    const currentQuotes = useOverride ? [] : quotes;
     const currentAttachments = useOverride ? [] : attachments;
     const currentPasted = useOverride ? [] : pastedBlocks;
 
-    if (!effectiveText.trim() && currentAttachments.length === 0 && currentPasted.length === 0) {
+    if (
+      !effectiveText.trim() &&
+      currentQuotes.length === 0 &&
+      currentAttachments.length === 0 &&
+      currentPasted.length === 0
+    ) {
       return false;
     }
 
@@ -789,10 +876,13 @@ export const SessionComposer = memo(function SessionComposer({
       return false;
     }
 
+    const composedText =
+      currentQuotes.length > 0 ? composeTextWithQuotes(currentQuotes, effectiveText) : effectiveText;
+
     setSending(true);
     try {
       const blocks = await buildPromptContentBlocks({
-        text: effectiveText,
+        text: composedText,
         pastedBlocks: currentPasted,
         attachments: currentAttachments,
         capabilities: agentCapabilities,
@@ -823,6 +913,7 @@ export const SessionComposer = memo(function SessionComposer({
             clientMessageId: submission.clientMessageId,
             fingerprint: submission.fingerprint,
             rawDraftText,
+            quotes: currentQuotes,
             pastedBlocks: currentPasted,
             attachments: currentAttachments,
             baselineLastSeq,
@@ -1167,17 +1258,12 @@ export const SessionComposer = memo(function SessionComposer({
               setText(next);
               clearSendError();
             }}
-            placeholder={
-              isRunning
-                ? canSteer
-                  ? copy.composerBusyPlaceholder
-                  : copy.composerInterruptPlaceholder
-                : copy.composerPlaceholder
-            }
+            placeholder={isRunning ? busyPlaceholder : copy.composerPlaceholder}
             textareaAriaLabel={t("desktop.composer.placeholder")}
             connection={connection}
             cwd={session.cwd}
             commands={commands}
+            getPromptHistory={getPromptHistory}
             attachments={attachments}
             onAddAttachments={(added) => {
               setAttachments((prev) => [...prev, ...added]);
@@ -1205,6 +1291,21 @@ export const SessionComposer = memo(function SessionComposer({
             }}
             onRemovePastedBlock={(id) => {
               setPastedBlocks((prev) => prev.filter((b) => b.id !== id));
+              clearSendError();
+            }}
+            quotes={quotes}
+            onExpandQuote={(id) => {
+              const target = quotes.find((q) => q.id === id);
+              if (!target) return;
+              removeQuote(id);
+              const md = quoteMarkdown(target.text);
+              if (md) {
+                setText((curr) => (curr.trim() ? `${md}\n\n${curr}` : `${md}\n\n`));
+              }
+              clearSendError();
+            }}
+            onRemoveQuote={(id) => {
+              removeQuote(id);
               clearSendError();
             }}
             onSubmit={(options) => void submitMessage(options)}
@@ -1244,18 +1345,24 @@ export const SessionComposer = memo(function SessionComposer({
                 )}
 
                 {isRunning && hasSendablePayload && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={sending}
-                    onClick={() => void submitMessage({ steerNow: true })}
+                  <Tooltip
+                    content={canSteer ? t("desktop.composer.steer") : copy.interruptSendLabel}
+                    shortcut={steerShortcut}
                   >
-                    {canSteer ? t("desktop.composer.steer") : copy.interruptSendLabel}
-                  </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={sending}
+                      onClick={() => void submitMessage({ steerNow: true })}
+                    >
+                      {canSteer ? t("desktop.composer.steer") : copy.interruptSendLabel}
+                    </Button>
+                  </Tooltip>
                 )}
 
                 <Tooltip
                   content={isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")}
+                  shortcut={sendShortcut}
                 >
                   <button
                     type="button"

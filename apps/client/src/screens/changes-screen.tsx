@@ -6,6 +6,7 @@ import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import type { Locale, TimelineItem } from "@linkshell/client-core";
 import type { GitDiffFileStatus } from "@linkshell/wire";
 import { usePageInsets } from "@/components/adaptive-page";
+import { AppMenu } from "@/components/app-menu";
 import { Button } from "@/components/button";
 import { ConnectionBanner } from "@/components/connection-banner";
 import { Text, TextInput } from "@/components/fixed-text";
@@ -19,6 +20,7 @@ import { fileChanges, type FileChange } from "@/lib/describe";
 import { baseName, shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { useLocale, type I18nKey } from "@/lib/locale";
+import { AnimatedChevron } from "@/lib/motion";
 import { DiffStat } from "@/components/diff-stat";
 import { colors } from "@/theme/colors";
 import { mono, type, radius } from "@/theme/type";
@@ -172,7 +174,7 @@ function FileRow({
         <Text style={[type.footnote, { fontVariant: ["tabular-nums"], fontWeight: "600", flexShrink: 0 }]}>
           <DiffStat added={entry.added} removed={entry.removed} />
         </Text>
-        <Icon sf={open ? "chevron.up" : "chevron.down"} md={open ? "expand_less" : "expand_more"} size={12} color={colors.tertiaryLabel} />
+        <AnimatedChevron open={open} size={12} color={colors.tertiaryLabel} />
       </Pressable>
       {open ? (
         <View style={{ paddingHorizontal: 10, paddingBottom: 12, gap: 8 }}>
@@ -487,41 +489,84 @@ export function ChangesContent({
         }}
       >
         <ConnectionBanner />
-        {/* Mode Switcher: Real Git Diff vs Session Edits */}
+        {/* Mode Switcher: dropdown menu when embedded inside SessionTools (prevents double-layer tabs), single segmented pill standalone. */}
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <View style={{ flexDirection: "row", flexShrink: 1, minWidth: 0, backgroundColor: colors.fill, borderRadius: 999, padding: 3, gap: 2 }}>
-            {([
-              { key: "git" as const, label: t("changes.gitWorkingTree"), disabled: !gitSupported },
-              { key: "session" as const, label: t("changes.sessionEdits"), disabled: false },
-            ]).map((tab) => {
-              const tabActive = mode === tab.key;
-              return (
-                <Pressable
-                  key={tab.key}
-                  disabled={tab.disabled}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: tabActive, disabled: tab.disabled }}
-                  onPress={() => {
-                    haptics.selection();
-                    setMode(tab.key);
-                  }}
-                  style={{
-                    flexShrink: 1,
-                    minWidth: 0,
-                    paddingHorizontal: 12,
-                    paddingVertical: 6,
-                    borderRadius: 999,
-                    backgroundColor: tabActive ? colors.card : "transparent",
-                    opacity: tab.disabled ? 0.45 : 1,
-                  }}
-                >
-                  <Text numberOfLines={1} style={[type.footnote, { color: tabActive ? colors.label : colors.secondaryLabel, fontWeight: tabActive ? "600" : "500" }]}>
-                    {tab.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+          {embedded ? (
+            <AppMenu
+              title={t("changes.title")}
+              shouldOpenOnLongPress={false}
+              onOpenMenu={() => haptics.selection()}
+              actions={[
+                {
+                  id: "git",
+                  title: t("changes.gitWorkingTree"),
+                  state: mode === "git" ? "on" : "off",
+                  attributes: { disabled: !gitSupported },
+                },
+                {
+                  id: "session",
+                  title: t("changes.sessionEdits"),
+                  state: mode === "session" ? "on" : "off",
+                },
+              ]}
+              onPressAction={({ nativeEvent }) => setMode(nativeEvent.event as DiffSourceMode)}
+            >
+              <View
+                accessibilityRole="button"
+                accessibilityLabel={mode === "git" ? t("changes.gitWorkingTree") : t("changes.sessionEdits")}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  minHeight: 34,
+                  paddingHorizontal: 11,
+                  borderRadius: radius.control,
+                  borderCurve: "continuous",
+                  backgroundColor: colors.fill,
+                }}
+              >
+                <Icon sf="line.3.horizontal.decrease" md="filter_list" size={13} color={colors.secondaryLabel} />
+                <Text numberOfLines={1} style={[type.footnote, { color: colors.label, fontWeight: "600" }]}>
+                  {mode === "git" ? t("changes.gitWorkingTree") : t("changes.sessionEdits")}
+                </Text>
+                <Icon sf="chevron.up.chevron.down" md="unfold_more" size={11} color={colors.tertiaryLabel} />
+              </View>
+            </AppMenu>
+          ) : (
+            <View style={{ flexDirection: "row", flexShrink: 1, minWidth: 0, backgroundColor: colors.fill, borderRadius: 999, padding: 3, gap: 2 }}>
+              {([
+                { key: "git" as const, label: t("changes.gitWorkingTree"), disabled: !gitSupported },
+                { key: "session" as const, label: t("changes.sessionEdits"), disabled: false },
+              ]).map((tab) => {
+                const tabActive = mode === tab.key;
+                return (
+                  <Pressable
+                    key={tab.key}
+                    disabled={tab.disabled}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: tabActive, disabled: tab.disabled }}
+                    onPress={() => {
+                      haptics.selection();
+                      setMode(tab.key);
+                    }}
+                    style={{
+                      flexShrink: 1,
+                      minWidth: 0,
+                      paddingHorizontal: 12,
+                      paddingVertical: 6,
+                      borderRadius: 999,
+                      backgroundColor: tabActive ? colors.card : "transparent",
+                      opacity: tab.disabled ? 0.45 : 1,
+                    }}
+                  >
+                    <Text numberOfLines={1} style={[type.footnote, { color: tabActive ? colors.label : colors.secondaryLabel, fontWeight: tabActive ? "600" : "500" }]}>
+                      {tab.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
           {mode === "git" ? (
             <Pressable
               accessibilityRole="button"

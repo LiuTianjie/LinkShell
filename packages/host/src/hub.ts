@@ -1351,6 +1351,56 @@ export class SessionHub {
     return buildSubagentsList(this.store, sessionId);
   }
 
+  /** Reads an Antigravity Swarm Board snapshot for a session, if its driver supports it. */
+  swarm(
+    sessionId: string,
+    opts: { afterSeq?: number; postSeq?: number; screenshotPath?: string } = {},
+  ): MethodResult<"sessions.swarm"> {
+    const summary = this.getSession(sessionId);
+    const driver = this.drivers.get(summary.agent);
+    if (!driver?.readSwarm) return { swarm: null };
+    const subagents = this.subagents(sessionId);
+    const activeToolByNativeId = new Map<string, string>();
+    const live = this.live.get(sessionId);
+    if (live?.activity?.title) {
+      activeToolByNativeId.set(summary.nativeId, live.activity.title);
+    }
+    for (const sub of subagents) {
+      if (!sub.running || !sub.nativeSessionId) continue;
+      const title = this.latestRunningChildToolTitle(sessionId, sub.toolCallId);
+      if (title) activeToolByNativeId.set(sub.nativeSessionId, title);
+    }
+    return driver.readSwarm(summary.nativeId, {
+      ...opts,
+      subagents,
+      activeToolByNativeId,
+    });
+  }
+
+  private latestRunningChildToolTitle(sessionId: string, toolCallId: string): string | undefined {
+    const events = this.store.eventsUnder(sessionId, toolCallId, 20);
+    const closed = new Set<string>();
+    let fallbackFocus: string | undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const update = events[i]!.update;
+      if (update.sessionUpdate === "tool_call_update") {
+        if (update.status === "completed" || update.status === "failed") closed.add(update.toolCallId);
+        continue;
+      }
+      if (update.sessionUpdate !== "tool_call") continue;
+      if (update.name === "swarm_wait") continue;
+      const title = update.title.trim();
+      if (!title) continue;
+      if ((update.status === "in_progress" || update.status === "pending") && !closed.has(update.toolCallId)) {
+        return title;
+      }
+      if (!fallbackFocus && update.name === "update_focus") {
+        fallbackFocus = title;
+      }
+    }
+    return fallbackFocus;
+  }
+
   async cancelSubagent(sessionId: string, nativeSessionId: string): Promise<void> {
     const session = this.getSession(sessionId), driver = this.requireDriver(session.agent);
     if (!driver.cancelSubagent) throw RpcError.app("not_supported", "这个 AI 不支持单独停止子代理");

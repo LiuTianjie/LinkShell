@@ -6,8 +6,11 @@ import type {
   DesktopInvokeParams,
   DesktopInvokeReply,
   DesktopInvokeResult,
+  DesktopMenuBarAttentionSummary,
   DesktopMessage,
   DesktopRelayedMethod,
+  DesktopTaskbarProgressState,
+  DesktopWindowMeta,
   DesktopWsTicket,
   LanHostEntry,
   NativeContextMenuItem,
@@ -20,7 +23,11 @@ export type {
   DesktopAppearance,
   DesktopErrorParams,
   DesktopInvokeMethod,
+  DesktopMenuBarAttentionItem,
+  DesktopMenuBarAttentionSummary,
   DesktopMessage,
+  DesktopTaskbarProgressState,
+  DesktopWindowMeta,
   FusionIconEntry,
   FusionStartReply,
   LanHostEntry,
@@ -1058,6 +1065,38 @@ export function setDesktopScreenFullScreen(
 
 export function setDesktopScreenKeys(captured: boolean): void {
   postDesktopMessage({ action: "screenKeys", captured });
+}
+
+export function setDesktopWindowMeta(meta: DesktopWindowMeta): void {
+  const payload: Extract<DesktopMessage, { action: "setWindowMeta" }> = {
+    action: "setWindowMeta",
+    ...(meta.title !== undefined ? { title: meta.title } : {}),
+    ...(meta.representedPath !== undefined ? { representedPath: meta.representedPath } : {}),
+    ...(meta.documentEdited !== undefined ? { documentEdited: meta.documentEdited } : {}),
+  };
+  postDesktopMessage(payload);
+}
+
+export function setDesktopTaskbarProgress(
+  state: DesktopTaskbarProgressState,
+  value?: number,
+): void {
+  postDesktopMessage({
+    action: "setTaskbarProgress",
+    state,
+    ...(value !== undefined ? { value } : {}),
+  });
+}
+
+export function updateDesktopMenuBarAttention(
+  summary: DesktopMenuBarAttentionSummary,
+): void {
+  postDesktopMessage({
+    action: "setMenuBarAttention",
+    waitingCount: summary.waitingCount,
+    runningCount: summary.runningCount,
+    items: summary.items,
+  });
 }
 
 export function revealOnDesktop(path: string): Promise<unknown> {

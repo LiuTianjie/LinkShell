@@ -13,6 +13,7 @@ import type {
   SessionState,
   SessionUpdate,
   SessionNotice,
+  SubagentInfo,
   AcpAgentSettings,
   AcpFeatures,
   AcpProvider,
@@ -311,6 +312,16 @@ export interface AgentDriver {
   answerQuestion?(nativeId: string, requestId: string, answers: QuestionAnswer[]): Promise<void>;
   setConfig?(nativeId: string, optionId: string, value: string): Promise<void>;
   goal?(nativeId: string, change: GoalChange): Promise<SessionGoal | null>;
+  readSwarm?(
+    nativeId: string,
+    opts: {
+      afterSeq?: number;
+      postSeq?: number;
+      screenshotPath?: string;
+      subagents?: readonly SubagentInfo[];
+      activeToolByNativeId?: ReadonlyMap<string, string>;
+    },
+  ): MethodResult<"sessions.swarm">;
   /** Drops a message the driver holds in its queue; whether it was there. */
   unqueue?(nativeId: string, clientMessageId: string): boolean;
   /**

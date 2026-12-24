@@ -4,12 +4,17 @@ import { app, Menu, nativeImage, Notification, Tray, type BrowserWindow, type Me
 import type { PageCommand } from "./command-queue.js";
 import type { MainKey, MainLocale } from "./locale.js";
 import {
+  ATTENTION_ITEM_ID_PREFIX,
+  buildApplicationMenuTemplate,
   buildTrayMenuEntries,
   MenuBar,
-  serviceQuitLabels,
+  menuBarBadgeForAttention,
+  menuBarTooltipForAttention,
+  parseMenuBarAttention,
   updateFound,
   updateLabel,
   type DesktopHostMode,
+  type MenuBarAttentionState,
   type MenuBarEntry,
   type MenuBarEvent,
 } from "./menubar.js";
@@ -37,6 +42,34 @@ interface TrayMenuDeps {
   command: (detail: PageCommand) => void;
 }
 
+function escapeElectronLabel(label: string): string {
+  return label.replaceAll("&", "&&");
+}
+
+function toElectronTrayTemplate(
+  entries: MenuBarEntry[],
+  onClick: (id: string) => void,
+  depth = 0,
+): MenuItemConstructorOptions[] {
+  return entries.map((entry): MenuItemConstructorOptions => {
+    if ("separator" in entry) return { type: "separator" };
+    if ("header" in entry) return { label: escapeElectronLabel(entry.label), enabled: false };
+    if (Array.isArray(entry.submenu) && depth < 3) {
+      return {
+        label: escapeElectronLabel(entry.label),
+        enabled: entry.enabled !== false,
+        submenu: toElectronTrayTemplate(entry.submenu, onClick, depth + 1),
+      };
+    }
+    const id = entry.id;
+    return {
+      label: escapeElectronLabel(entry.label),
+      enabled: entry.enabled !== false && Boolean(id),
+      ...(id ? { click: () => onClick(id) } : {}),
+    };
+  });
+}
+
 /**
  * Owns the native macOS MenuBar / Windows Tray, localized Application Menu,
  * Context Menus, and OS Notifications.
@@ -46,6 +79,9 @@ export class TrayMenuController {
   private menuBar?: MenuBar;
   private updateAvailable?: string;
   private hostModeOverride?: DesktopHostMode;
+  private attention?: MenuBarAttentionState;
+  private attentionSignature = "";
+  private readonly attentionTargets = new Map<string, { computerKey: string; sessionId: string }>();
   private readonly notifications = new Map<string, Notification>();
 
   constructor(private readonly deps: TrayMenuDeps) {}
@@ -63,6 +99,22 @@ export class TrayMenuController {
 
   getUpdateAvailable(): string | undefined {
     return this.updateAvailable;
+  }
+
+  setAttention(raw: unknown): void {
+    const parsed = parseMenuBarAttention(raw);
+    const sig = JSON.stringify(parsed);
+    if (sig === this.attentionSignature) return;
+    this.attentionSignature = sig;
+    this.attention = parsed.waitingCount > 0 || parsed.runningCount > 0 || parsed.items.length > 0 ? parsed : undefined;
+    this.attentionTargets.clear();
+    for (const item of parsed.items) {
+      this.attentionTargets.set(`${ATTENTION_ITEM_ID_PREFIX}${item.id}`, {
+        computerKey: item.computerKey,
+        sessionId: item.sessionId,
+      });
+    }
+    this.updateTray();
   }
 
   start(): void {
@@ -89,6 +141,9 @@ export class TrayMenuController {
     this.menuBar = undefined;
     if (this.tray && !this.tray.isDestroyed()) this.tray.destroy();
     this.tray = undefined;
+    this.attention = undefined;
+    this.attentionSignature = "";
+    this.attentionTargets.clear();
     for (const notification of this.notifications.values()) notification.close();
     this.notifications.clear();
   }
@@ -113,6 +168,7 @@ export class TrayMenuController {
         found: t("update.found"),
       }),
       defaultQuitLabel: t("menu.quit"),
+      attention: this.attention,
     });
   }
 
@@ -125,6 +181,16 @@ export class TrayMenuController {
   }
 
   private trayClicked(id: string): void {
+    const attentionTarget = this.attentionTargets.get(id);
+    if (attentionTarget) {
+      this.deps.showWindow();
+      this.deps.command({
+        command: "open-session",
+        computerKey: attentionTarget.computerKey,
+        sessionId: attentionTarget.sessionId,
+      });
+      return;
+    }
     if (id === "open") { this.deps.openWorkspace(); this.deps.showWindow(); }
     else if (id === "manage") { this.deps.openManagement("settings"); this.deps.showWindow(); }
     else if (id === "update") { this.deps.openManagement("updates"); this.deps.showWindow(); if (this.updateAvailable === undefined) this.deps.checkUpdates(); }
@@ -133,11 +199,14 @@ export class TrayMenuController {
   }
 
   updateTray(): void {
+    const locale = this.deps.getLocale?.() ?? "zh";
     const items = this.trayItems();
-    this.menuBar?.show("LinkShell", items);
+    const tooltip = menuBarTooltipForAttention(this.attention, locale);
+    const badge = menuBarBadgeForAttention(this.attention);
+    this.menuBar?.show(tooltip, items, badge);
     if (!this.tray) return;
-    this.tray.setContextMenu(Menu.buildFromTemplate(items.map((entry): MenuItemConstructorOptions =>
-      "separator" in entry ? { type: "separator" } : { label: entry.label, click: () => this.trayClicked(entry.id) })));
+    this.tray.setToolTip(tooltip);
+    this.tray.setContextMenu(Menu.buildFromTemplate(toElectronTrayTemplate(items, (id) => this.trayClicked(id))));
   }
 
   private onMenuBarEvent(event: MenuBarEvent): void {
@@ -151,43 +220,20 @@ export class TrayMenuController {
   installMenu(): void {
     const { mac, t } = this.deps;
     if (!mac) { Menu.setApplicationMenu(null); return; }
-    const mode = this.getHostMode();
-    const serviceLabels = serviceQuitLabels(this.deps.getLocale?.() ?? "zh");
-    const quitItems: MenuItemConstructorOptions[] = mode === "service"
-      ? [
-          { label: serviceLabels.quitWindow, accelerator: "CmdOrCtrl+Q", click: () => app.quit() },
-          { label: serviceLabels.quitAll, click: () => this.triggerQuitAll() },
-        ]
-      : [{ label: t("menu.quit"), accelerator: "CmdOrCtrl+Q", click: () => app.quit() }];
-    const template: MenuItemConstructorOptions[] = [
-      { label: "LinkShell", submenu: [
-        { label: t("menu.about"), role: "about" },
-        { type: "separator" },
-        { label: t("menu.settings"), accelerator: "CmdOrCtrl+,", click: () => { this.deps.openManagement("settings"); this.deps.showWindow(); } },
-        { label: t("menu.checkUpdates"), click: () => { this.deps.openManagement("updates"); this.deps.showWindow(); this.deps.checkUpdates(); } },
-        { type: "separator" },
-        { label: t("menu.hide"), role: "hide" },
-        { label: t("menu.hideOthers"), role: "hideOthers" },
-        { label: t("menu.showAll"), role: "unhide" },
-        { type: "separator" },
-        { label: t("menu.closeTab"), accelerator: "CmdOrCtrl+W", click: () => this.deps.closeTab() },
-        ...quitItems,
-      ] },
-      { label: t("menu.edit"), submenu: [
-        { label: t("menu.undo"), role: "undo" }, { label: t("menu.redo"), role: "redo" }, { type: "separator" },
-        { label: t("menu.cut"), role: "cut" }, { label: t("menu.copy"), role: "copy" }, { label: t("menu.paste"), role: "paste" },
-        { label: t("menu.pasteMatch"), role: "pasteAndMatchStyle" }, { label: t("menu.selectAll"), role: "selectAll" },
-      ] },
-      { label: t("menu.view"), submenu: [
-        { label: t("menu.resetZoom"), role: "resetZoom" }, { label: t("menu.zoomIn"), role: "zoomIn" }, { label: t("menu.zoomOut"), role: "zoomOut" },
-        { type: "separator" },
-        { label: t("menu.fullScreen"), accelerator: "Ctrl+Command+F", click: () => this.deps.toggleFullScreen() },
-        ...(app.isPackaged ? [] : [{ type: "separator" as const }, { label: t("menu.devTools"), role: "toggleDevTools" as const }]),
-      ] },
-      { label: t("menu.window"), role: "windowMenu", submenu: [
-        { label: t("menu.minimize"), role: "minimize" }, { label: t("menu.zoom"), role: "zoom" }, { type: "separator" }, { label: t("menu.front"), role: "front" },
-      ] },
-    ];
+    const template = buildApplicationMenuTemplate({
+      hostMode: this.getHostMode(),
+      locale: this.deps.getLocale?.() ?? "zh",
+      packaged: app.isPackaged,
+      t,
+      openManagement: (page) => this.deps.openManagement(page),
+      showWindow: () => this.deps.showWindow(),
+      checkUpdates: () => this.deps.checkUpdates(),
+      closeTab: () => this.deps.closeTab(),
+      toggleFullScreen: () => this.deps.toggleFullScreen(),
+      command: (detail) => this.deps.command(detail),
+      quit: () => app.quit(),
+      quitAll: () => this.triggerQuitAll(),
+    });
     Menu.setApplicationMenu(Menu.buildFromTemplate(template));
   }
 

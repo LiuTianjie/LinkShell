@@ -17,7 +17,8 @@ import { useClient, useConnection } from "@/lib/client";
 import { haptics } from "@/lib/haptics";
 import { deviceIdentity } from "@/lib/identity";
 import { useLocale } from "@/lib/locale";
-import { metricPercent, useMachineMetrics } from "@/lib/machine-metrics";
+import { useMachineMetrics } from "@/lib/machine-metrics";
+import { AnimatedChevron, SmoothDisclosure } from "@/lib/motion";
 import { sheetBottom } from "@/lib/sheet-bottom";
 import { agentCapabilityTags, agentLook, tierCopy } from "@/theme/agents";
 import { colors } from "@/theme/colors";
@@ -300,16 +301,10 @@ function UninstalledAgentsCatalog({ agents }: { agents: AgentInfo[] }) {
             </View>
           ) : null}
         </View>
-        <Icon
-          sf={open ? "chevron.up" : "chevron.down"}
-          md={open ? "expand_less" : "expand_more"}
-          size={12}
-          color={colors.tertiaryLabel}
-          weight="semibold"
-        />
+        <AnimatedChevron open={open} size={12} color={colors.tertiaryLabel} />
       </Pressable>
 
-      {open ? (
+      <SmoothDisclosure open={open}>
         <View style={{ paddingBottom: 8, gap: 10 }}>
           {domestic.length > 0 ? (
             <View style={{ gap: 2 }}>
@@ -342,7 +337,7 @@ function UninstalledAgentsCatalog({ agents }: { agents: AgentInfo[] }) {
             </View>
           ) : null}
         </View>
-      ) : null}
+      </SmoothDisclosure>
     </View>
   );
 }
@@ -691,7 +686,6 @@ function Details() {
   const { computer, name, machine, profile, description, transport } = useComputerPresentation();
   const online = useClient((s) => s.status === "online");
   const [agentsExpanded, setAgentsExpanded] = useState(false);
-  const [resourcesExpanded, setResourcesExpanded] = useState(false);
   const insets = usePageInsets();
   const data = useMachineMetrics();
   const agents = useMemo(
@@ -767,8 +761,6 @@ function Details() {
     </ComputerPanel>
   );
 
-  const { metrics } = data;
-  const pct = (value: number | null | undefined) => (value == null ? "—" : `${Math.round(value)}%`);
   return (
     <ScrollView
       contentInsetAdjustmentBehavior="never"
@@ -791,39 +783,8 @@ function Details() {
       </View>
       {online ? (
         <>
-          <View style={{ gap: 8 }}>
-            <ComputerAction
-              label={pick({ zh: "资源与电源", en: "Resources & power", ja: "リソースと電源" })}
-              expanded={resourcesExpanded}
-              onPress={() => setResourcesExpanded(!resourcesExpanded)}
-            />
-            {resourcesExpanded ? (
-              <ComputerMetrics data={data} />
-            ) : (
-              <View
-                style={{
-                  flexDirection: "row",
-                  gap: 16,
-                  padding: 16,
-                  borderRadius: radius.card,
-                  backgroundColor: colors.sheetCard,
-                }}
-              >
-                {[
-                  ["CPU", pct(metrics?.cpu.usage)],
-                  [
-                    pick({ zh: "内存", en: "Memory", ja: "メモリ" }),
-                    pct(metrics && metricPercent(metrics.memory.usedBytes, metrics.memory.totalBytes)),
-                  ],
-                ].map(([label, value]) => (
-                  <View key={label} style={{ flex: 1, gap: 4 }}>
-                    <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{label}</Text>
-                    <Text style={[type.title, { color: colors.label, fontVariant: ["tabular-nums"] }]}>{value}</Text>
-                  </View>
-                ))}
-              </View>
-            )}
-          </View>
+          {/* Align with docs/design/visual-system.md: mobile resources use compact info rows directly with trend history collapsed by default. */}
+          <ComputerMetrics data={data} />
           {agentPanel}
           <ComputerAction
             label={t("nav.usage")}

@@ -375,7 +375,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.card,
     backgroundColor: hudPalette.surfaceRaised,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: hudPalette.waiting,
+    borderColor: hudPalette.border,
   },
   confirmCopy: {
     flex: 1,
@@ -454,7 +454,7 @@ const styles = StyleSheet.create({
   },
   bookmarkChipActive: {
     backgroundColor: hudPalette.accentSoft,
-    borderColor: hudPalette.accent,
+    borderColor: hudPalette.border,
   },
   bookmarkChipText: {
     ...type.caption,
@@ -515,8 +515,8 @@ const styles = StyleSheet.create({
   },
   userBubble: {
     alignSelf: "flex-end",
-    backgroundColor: "rgba(82,99,232,0.28)",
-    borderColor: "rgba(141,155,255,0.42)",
+    backgroundColor: hudPalette.surfaceRaised,
+    borderColor: hudPalette.border,
   },
   assistantBubble: {
     alignSelf: "flex-start",
@@ -600,8 +600,6 @@ const styles = StyleSheet.create({
   },
   micBtnTalking: {
     backgroundColor: hudPalette.accentSoft,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: hudPalette.accent,
   },
   micLabel: {
     ...type.caption,

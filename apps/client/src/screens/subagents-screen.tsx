@@ -1,6 +1,7 @@
 import { subagentDisplay } from "@linkshell/client-core";
 import type { SubagentInfo } from "@linkshell/wire";
 import { router, useLocalSearchParams } from "expo-router";
+import { useIsFocused } from "expo-router/react-navigation";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
@@ -12,12 +13,14 @@ import { EmptyState, LoadingState } from "@/components/state-views";
 import { StatusDot } from "@/components/status";
 import { SubagentGlyph } from "@/components/subagent-glyph";
 import { TaskList } from "@/components/background-tasks";
+import { SwarmLiveBar } from "@/components/swarm/swarm-banner";
 import { WorkflowCardContent } from "@/components/workflow";
 import { useActions, useClient } from "@/lib/client";
 import { duration, relativeTime } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { useNow } from "@/lib/use-now";
+import { useSwarmProbe } from "@/lib/use-swarm";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 
@@ -46,7 +49,7 @@ const Row = memo(function Row({ sessionId, entry, depth, last, now, onOpen }: { 
       onPress={onPress}
       accessibilityRole="button"
       accessibilityLabel={[primaryTitle, secondaryTask, entry.running ? t("session.running") : outcome].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
-      accessibilityHint={pick({ zh: "查看这个子智能体 的全部过程", en: "Shows everything this subagent did", ja: "このサブエージェントの全過程を表示" })}
+      accessibilityHint={pick({ zh: "查看这个子智能体的全部过程", en: "Shows everything this subagent did", ja: "このサブエージェントの全過程を表示" })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 14 + indent }}>
         <SubagentGlyph sessionId={sessionId} toolCallId={entry.toolCallId} size={depth > 0 ? 26 : 32} />
@@ -153,6 +156,8 @@ export function SubagentsScreen() {
   }, [listed, workflows]);
   const counts = useClient((state) => state.sessions[id]?.subagents);
   const online = useClient((state) => state.status === "online");
+  const focused = useIsFocused();
+  const swarm = useSwarmProbe(id, { enabled: Boolean(online && focused) });
   const [error, setError] = useState<string | null>(null);
   // Finished rows' relative times only; running rows keep their own second clock (RunningFor).
   const now = useNow(30_000);
@@ -171,7 +176,7 @@ export function SubagentsScreen() {
 
   return (
     <View style={{ flex: 1 }}>
-      <SheetHeader title={tasks.length ? pick({ zh: "后台任务与 Agent", en: "Tasks & Agents", ja: "タスクと Agent" }) : runs.length ? pick({ zh: "Agent 与工作流", en: "Agents & Workflows", ja: "Agent とワークフロー" }) : pick({ zh: "子智能体", en: "Subagents", ja: "サブエージェント" })} />
+      <SheetHeader title={tasks.length ? pick({ zh: "后台任务与 Agent", en: "Tasks & Agents", ja: "タスクとサブエージェント" }) : runs.length ? pick({ zh: "Agent 与工作流", en: "Agents & Workflows", ja: "サブエージェントとワークフロー" }) : pick({ zh: "子智能体", en: "Subagents", ja: "サブエージェント" })} />
       {list?.length || runs.length ? (
         <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 20, paddingTop: 12, paddingBottom: 8 }]}>
           {[list?.length ? pick({ zh: `${list.length} 个子智能体`, en: `${list.length} subagent${list.length === 1 ? "" : "s"}`, ja: `サブエージェント ${list.length} 件` }) : undefined, runs.length ? pick({ zh: `${runs.length} 个工作流`, en: `${runs.length} workflow${runs.length === 1 ? "" : "s"}`, ja: `ワークフロー ${runs.length} 件` }) : undefined].filter(Boolean).join(" · ")}
@@ -180,6 +185,11 @@ export function SubagentsScreen() {
       {/* Wrapped: a sheet stretches a scroll view that's a direct child of the screen over the whole sheet. */}
       <View style={{ flex: 1, overflow: "hidden" }}>
         <ScrollView contentInsetAdjustmentBehavior="never" style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 4, paddingBottom: insets.bottom + 24 }}>
+          {swarm ? (
+            <View style={{ marginBottom: 12 }}>
+              <SwarmLiveBar sessionId={id} swarm={swarm} insetHorizontal={0} />
+            </View>
+          ) : null}
           {tasks.length ? <TaskList sessionId={id} tasks={tasks} /> : null}
           {runs.length ? <View style={{ marginBottom: list?.length ? 16 : 0 }}><AdaptiveGrid>{runs.map((record) => <WorkflowCardContent key={record.toolCallId} record={record} sessionId={id} />)}</AdaptiveGrid></View> : null}
           {!list ? (
@@ -189,7 +199,7 @@ export function SubagentsScreen() {
               <LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} />
             )
           ) : list.length === 0 ? (
-            runs.length || tasks.length ? null : <EmptyState icon={{ sf: "square.stack.3d.up", md: "layers" }} title={pick({ zh: "这个会话没有子智能体", en: "No subagents in this session", ja: "このセッションにサブエージェントはいません" })} message={pick({ zh: "Agent 把任务分给子智能体 后，会列在这里。", en: "When the agent hands work to subagents, they appear here.", ja: "Agent がサブエージェントに作業を任せると、ここに表示されます。" })} />
+            runs.length || tasks.length ? null : <EmptyState icon={{ sf: "square.stack.3d.up", md: "layers" }} title={pick({ zh: "这个会话没有子智能体", en: "No subagents in this session", ja: "このセッションにサブエージェントはいません" })} message={pick({ zh: "Agent 把任务分给子智能体后，会列在这里。", en: "When the agent hands work to subagents, they appear here.", ja: "Agent がサブエージェントに作業を任せると、ここに表示されます。" })} />
           ) : (
             <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
               {list.map(({ entry, depth }, index) => (

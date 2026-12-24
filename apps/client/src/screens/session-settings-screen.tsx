@@ -1,3 +1,4 @@
+import { formatConfigOptionDescription } from "@linkshell/client-core";
 import { router, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
 import { usePageInsets } from "@/components/adaptive-page";
@@ -58,15 +59,15 @@ export function SessionSettingsScreen() {
     {/* One grouped list, as Settings draws one: a label and its value per row. */}
     {options.length ? <View style={{ borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.sheetCard, overflow: "hidden" }}>
       {options.map((option, index) => <View key={option.id} style={{ minHeight: 52, paddingLeft: 16, paddingRight: option.type === "boolean" ? 16 : 10, paddingVertical: 4, flexDirection: "row", alignItems: "center", gap: 12, borderTopWidth: index ? StyleSheet.hairlineWidth : 0, borderTopColor: colors.separator }}>
-        <View style={{ flex: 1, gap: 2, paddingVertical: 8 }}><Text style={[type.body, { color: colors.label }]}>{optionLabel(option, locale)}</Text>{option.description ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{option.description}</Text> : null}</View>
+        <View style={{ flex: 1, gap: 2, paddingVertical: 8 }}><Text style={[type.body, { color: colors.label }]}>{optionLabel(option, locale)}</Text>{formatConfigOptionDescription(option, locale) ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{formatConfigOptionDescription(option, locale)}</Text> : null}</View>
         {option.type === "boolean" ? <Switch accessibilityLabel={optionLabel(option, locale)} disabled={!online} value={option.current === "on"} onValueChange={(value) => void actions.setConfig(id, option.id, value ? "on" : "off").catch((error: unknown) => Alert.alert(pick({ zh: "切换失败", en: "Couldn't switch", ja: "切り替えに失敗しました" }), error instanceof Error ? error.message : String(error)))} /> : <ConfigMenu option={option} disabled={!online} onChange={(value) => void actions.setConfig(id, option.id, value).catch((error: unknown) => Alert.alert(pick({ zh: "切换失败", en: "Couldn't switch", ja: "切り替えに失敗しました" }), error instanceof Error ? error.message : String(error)))} />}
       </View>)}
     </View> : <Text style={[type.body, { color: colors.secondaryLabel }]}>{pick({ zh: "Agent 尚未报告会话设置，接管会话后会自动更新。", en: "The agent hasn't reported its settings yet. They update once you take over the session.", ja: "Agent はまだ設定を報告していません。セッションを引き継ぐと自動で更新されます。" })}</Text>}
     <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "改动从下一条消息开始生效。", en: "Changes take effect from the next message.", ja: "変更は次のメッセージから反映されます。" })}</Text>
     {usage?.tokens ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{pick({
-      zh: `输入 ${usage.tokens.inputTokens.toLocaleString()} · 输出 ${usage.tokens.outputTokens.toLocaleString()} · 总计 ${usage.tokens.totalTokens.toLocaleString()} tokens`,
+      zh: `输入 ${usage.tokens.inputTokens.toLocaleString()} · 输出 ${usage.tokens.outputTokens.toLocaleString()} · 总计 ${usage.tokens.totalTokens.toLocaleString()} Token`,
       en: `Input ${usage.tokens.inputTokens.toLocaleString()} · Output ${usage.tokens.outputTokens.toLocaleString()} · Total ${usage.tokens.totalTokens.toLocaleString()} tokens`,
-      ja: `入力 ${usage.tokens.inputTokens.toLocaleString()} · 出力 ${usage.tokens.outputTokens.toLocaleString()} · 合計 ${usage.tokens.totalTokens.toLocaleString()} tokens`,
+      ja: `入力 ${usage.tokens.inputTokens.toLocaleString()} · 出力 ${usage.tokens.outputTokens.toLocaleString()} · 合計 ${usage.tokens.totalTokens.toLocaleString()} トークン`,
     })}</Text> : null}
     {usage?.cost ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{pick({ zh: "累计费用", en: "Total cost", ja: "累計コスト" })} {usage.cost.currency} {usage.cost.amount.toLocaleString(undefined, { maximumFractionDigits: 6 })}</Text> : null}
     {acp && summary ? <Button title={pick({ zh: "会话工具与附加目录", en: "Session Tools & Extra Folders", ja: "セッションのツールと追加フォルダ" })} onPress={() => router.push({ pathname: "/acp", params: { agent: summary.agent, sessionId: id } })} /> : null}

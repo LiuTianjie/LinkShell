@@ -279,7 +279,7 @@ export function extractAllWatchTimelineItems(view: SessionView | undefined): Wat
         const subName = subDetail?.name;
         const subModel = subDetail?.model;
         const taskText =
-          subDetail?.task?.trim() || cleanToolTitle(item.title) || item.name || localText({ zh: "执行子智能体 任务", en: "Subagent task", ja: "サブエージェントのタスク" });
+          subDetail?.task?.trim() || cleanToolTitle(item.title) || item.name || localText({ zh: "执行子智能体任务", en: "Subagent task", ja: "サブエージェントのタスク" });
         let subOutput = stripTerminalAnsi(item.output);
         if (!subOutput && item.sub?.items?.length) {
           for (let i = item.sub.items.length - 1; i >= 0; i -= 1) {

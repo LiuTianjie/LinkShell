@@ -45,6 +45,17 @@ export function useTimelineFork(): ((itemId: string) => void) | undefined {
   return useContext(TimelineFork);
 }
 
+/** Quick actions from timeline messages into the active session composer (quote / refill). */
+export interface TimelineComposerActionsValue {
+  quote: (text: string, source?: string) => void;
+  reuse: (text: string) => void;
+}
+export const TimelineComposerActions = createContext<TimelineComposerActionsValue | undefined>(undefined);
+
+export function useTimelineComposerActions(): TimelineComposerActionsValue | undefined {
+  return useContext(TimelineComposerActions);
+}
+
 /**
  * Async questions in this timeline: which are answered, and how to answer one (set where the session can be
  * sent to). Without it the questions show as text, the way an older host's do.

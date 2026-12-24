@@ -5,7 +5,24 @@ import {
   consolidateProjectRoot,
   crossComputerProjects,
   desktopSessionTree,
+  recentSessionEntries,
+  sessionFamilies,
+  sortComputerSessionsByRecentActivity,
+  sortSessionsByRecentActivity,
 } from "../session-tree";
+import {
+  isSessionPinned,
+  normalizeSidebarSortMode,
+  pinnedSessionKey,
+  pinnedSessionsStore,
+  readPinnedSessions,
+  readSidebarSortMode,
+  setSessionPinned,
+  setSidebarSortMode,
+  sidebarSortStore,
+  togglePinnedSession,
+} from "../session-preferences";
+import { resetDesktopStorageForTests } from "../storage";
 
 function makeProject(
   cwd: string,
@@ -512,5 +529,240 @@ describe("consolidateProjectRoot & desktopSessionTree smart root consolidation",
       "/var/home/alice/app",
     ]);
     expect(tree.groups[1]!.sessionCount).toBe(5);
+  });
+});
+
+describe("sidebar sort modes (by project vs by recent activity) & persistence", () => {
+  it("sorts non-archived sessions by recent activity descending, excludes subagent children, keeps forks visible, and buckets running streams per minute", () => {
+    const sessions: SessionSummary[] = [
+      makeSession("older", "/Users/dev/alpha", 120_000, { updatedAt: 120_000 }),
+      makeSession("archived-newest", "/Users/dev/alpha", 999_000, {
+        updatedAt: 999_000,
+        archived: true,
+      }),
+      makeSession("newer-beta", "/Users/dev/beta", 180_000, { updatedAt: 240_000 }),
+      makeSession("subagent-child", "/Users/dev/beta", 250_000, {
+        updatedAt: 250_000,
+        parentId: "newer-beta",
+      }),
+      makeSession("fork-recent", "/Users/dev/alpha", 200_000, {
+        updatedAt: 300_000,
+        forkedFrom: "older",
+      }),
+      // Running session inside the same 60s bucket [240_000..299_999] stays stable behind an idle session at 245_000
+      makeSession("running-stream", "/Users/dev/gamma", 240_500, {
+        state: "running",
+        updatedAt: 295_000,
+      }),
+      makeSession("idle-at-245k", "/Users/dev/gamma", 245_000, {
+        updatedAt: 245_000,
+      }),
+    ];
+
+    const sorted = sortSessionsByRecentActivity(sessions);
+    // `running-stream` (updatedAt 295k -> 240k bucket) stays behind `idle-at-245k` (245k),
+    // and breaks its 240k tie with `newer-beta` via createdAt (240.5k > 180k).
+    expect(sorted.map((s) => s.id)).toEqual([
+      "fork-recent",
+      "idle-at-245k",
+      "running-stream",
+      "newer-beta",
+      "older",
+    ]);
+  });
+
+  it("pairs flat recent entries with consolidated smart project names without mutating session.cwd", () => {
+    const projects: ProjectSummary[] = [
+      makeProject("/Users/turning4th/teachvideo/runs/20261112-eval/01", {
+        createdAt: 10_000,
+        sessionCount: 1,
+      }),
+      makeProject("/Users/turning4th/claude-remote", {
+        createdAt: 20_000,
+        sessionCount: 2,
+      }),
+    ];
+    const sessions: SessionSummary[] = [
+      makeSession(
+        "shard-s1",
+        "/Users/turning4th/teachvideo/runs/20261112-eval/01",
+        30_000,
+        { updatedAt: 50_000 },
+      ),
+      makeSession("repo-s1", "/Users/turning4th/claude-remote", 20_000, {
+        updatedAt: 40_000,
+      }),
+      makeSession(
+        "codex-s1",
+        "/Users/turning4th/Documents/Codex/2026-11-14/chat-b",
+        25_000,
+        { updatedAt: 45_000 },
+      ),
+    ];
+
+    const entries = recentSessionEntries("desktop:local", projects, sessions);
+    expect(entries.map((e) => [e.session.id, e.projectName, e.session.cwd])).toEqual([
+      [
+        "shard-s1",
+        "teachvideo",
+        "/Users/turning4th/teachvideo/runs/20261112-eval/01",
+      ],
+      [
+        "codex-s1",
+        "Codex Chats",
+        "/Users/turning4th/Documents/Codex/2026-11-14/chat-b",
+      ],
+      ["repo-s1", "claude-remote", "/Users/turning4th/claude-remote"],
+    ]);
+  });
+
+  it("flattens and sorts sessions across multiple computers by recent activity descending", () => {
+    const entries = sortComputerSessionsByRecentActivity([
+      {
+        key: "desktop:local",
+        isLocal: true,
+        online: true,
+        loaded: true,
+        projects: [makeProject("/Users/me/alpha", { createdAt: 10_000 })],
+        sessions: [
+          makeSession("local-old", "/Users/me/alpha", 10_000, { updatedAt: 15_000 }),
+          makeSession("local-new", "/Users/me/alpha", 20_000, { updatedAt: 50_000 }),
+        ],
+      },
+      {
+        key: "wss://gateway.itool.tech#linux-vm",
+        online: true,
+        loaded: true,
+        homeDir: "/data/firowang",
+        projects: [makeProject("/data/firowang/pubgm_all", { createdAt: 12_000 })],
+        sessions: [
+          makeSession("vm-mid", "/data/firowang/pubgm_all/server", 30_000, {
+            updatedAt: 35_000,
+          }),
+          makeSession("vm-archived", "/data/firowang/pubgm_all", 90_000, {
+            updatedAt: 95_000,
+            archived: true,
+          }),
+        ],
+      },
+    ]);
+
+    expect(
+      entries.map((e) => [e.computerKey, e.session.id, e.projectName]),
+    ).toEqual([
+      ["desktop:local", "local-new", "alpha"],
+      ["wss://gateway.itool.tech#linux-vm", "vm-mid", "pubgm_all"],
+      ["desktop:local", "local-old", "alpha"],
+    ]);
+  });
+
+  it("persists sidebarSortStore between project and recent modes and normalizes invalid stored values", () => {
+    resetDesktopStorageForTests({});
+    expect(readSidebarSortMode()).toBe("project");
+    expect(sidebarSortStore.getState().sortMode).toBe("project");
+
+    setSidebarSortMode("recent");
+    expect(readSidebarSortMode()).toBe("recent");
+    expect(sidebarSortStore.getState().sortMode).toBe("recent");
+
+    // Re-hydrating storage preserves saved value and falls back safely for unknown values
+    resetDesktopStorageForTests({ desktopSidebarSort: "recent" });
+    expect(sidebarSortStore.getState().sortMode).toBe("recent");
+
+    resetDesktopStorageForTests({ desktopSidebarSort: "bogus" });
+    expect(sidebarSortStore.getState().sortMode).toBe("project");
+    expect(normalizeSidebarSortMode("recent")).toBe("recent");
+    expect(normalizeSidebarSortMode("other")).toBe("project");
+
+    setSidebarSortMode("project");
+    expect(sidebarSortStore.getState().sortMode).toBe("project");
+  });
+
+  it("persists pinned session keys and sorts pinned sessions to the top in both project and recent modes", () => {
+    resetDesktopStorageForTests({});
+    expect(readPinnedSessions()).toEqual([]);
+    expect(isSessionPinned("desktop:local", "s-old")).toBe(false);
+
+    expect(togglePinnedSession("desktop:local", "s-old")).toBe(true);
+    expect(isSessionPinned("desktop:local", "s-old")).toBe(true);
+    expect(pinnedSessionsStore.getState().keys).toEqual([
+      pinnedSessionKey("desktop:local", "s-old"),
+    ]);
+
+    // Storage rehydration keeps valid pinned keys and deduplicates.
+    resetDesktopStorageForTests({
+      desktopPinnedSessions: [
+        "desktop:local:s-old",
+        "desktop:local:s-old",
+        "relay:win:w-old",
+        "",
+      ],
+    });
+    expect(pinnedSessionsStore.getState().keys).toEqual([
+      "desktop:local:s-old",
+      "relay:win:w-old",
+    ]);
+
+    // 1. Project mode: pinned session rises to top of its group, and its project rises above newer unpinned projects.
+    const projects: ProjectSummary[] = [
+      makeProject("/Users/dev/newer-proj", { createdAt: 90_000, lastActiveAt: 90_000 }),
+      makeProject("/Users/dev/older-proj", { createdAt: 10_000, lastActiveAt: 20_000 }),
+    ];
+    const sessions: SessionSummary[] = [
+      makeSession("s-newer-proj", "/Users/dev/newer-proj", 90_000, { updatedAt: 90_000 }),
+      makeSession("s-new-in-old", "/Users/dev/older-proj", 20_000, { updatedAt: 20_000 }),
+      makeSession("s-old", "/Users/dev/older-proj", 10_000, { updatedAt: 10_000 }),
+    ];
+    const pinnedIds = new Set(["s-old"]);
+    const tree = desktopSessionTree(projects, sessions, { pinnedSessionIds: pinnedIds });
+    expect(tree.groups.map((g) => g.name)).toEqual(["older-proj", "newer-proj"]);
+    expect(tree.groups[0]!.sessions.map((s) => s.id)).toEqual(["s-old", "s-new-in-old"]);
+    expect(
+      sessionFamilies(tree.groups[0]!.sessions, pinnedIds).map((f) => f.root.id),
+    ).toEqual(["s-old", "s-new-in-old"]);
+
+    // 2. Recent mode (single computer): pinned older session sorts before newer unpinned sessions.
+    const recent = recentSessionEntries("desktop:local", projects, sessions, {
+      pinnedSessionIds: pinnedIds,
+    });
+    expect(recent.map((entry) => entry.session.id)).toEqual([
+      "s-old",
+      "s-newer-proj",
+      "s-new-in-old",
+    ]);
+
+    // 3. Recent mode (cross-computer): pinned keys from any computer float gracefully to the top.
+    const crossRecent = sortComputerSessionsByRecentActivity(
+      [
+        {
+          key: "desktop:local",
+          isLocal: true,
+          online: true,
+          loaded: true,
+          projects,
+          sessions,
+        },
+        {
+          key: "relay:win",
+          online: true,
+          loaded: true,
+          projects: [makeProject("C:\\Users\\dev\\win-proj", { createdAt: 5_000 })],
+          sessions: [
+            makeSession("w-old", "C:\\Users\\dev\\win-proj", 5_000, { updatedAt: 5_000 }),
+          ],
+        },
+      ],
+      { pinnedSessionKeys: new Set(["desktop:local:s-old", "relay:win:w-old"]) },
+    );
+    expect(crossRecent.map((entry) => `${entry.computerKey}:${entry.session.id}`)).toEqual([
+      "desktop:local:s-old",
+      "relay:win:w-old",
+      "desktop:local:s-newer-proj",
+      "desktop:local:s-new-in-old",
+    ]);
+
+    setSessionPinned("desktop:local", "s-old", false);
+    expect(isSessionPinned("desktop:local", "s-old")).toBe(false);
+    resetDesktopStorageForTests({});
   });
 });

@@ -21,6 +21,7 @@ import type {
   McpApp,
   SideChat,
   SubagentInfo,
+  SwarmSnapshot,
 } from "@linkshell/wire";
 import {
   DESKTOP_LOCAL,
@@ -51,6 +52,7 @@ import {
   openSubagentInInspector,
   requestOpenPortInInspector,
 } from "./inspector-tabs-store";
+import { countActiveSwarmMembers } from "./SwarmPanel";
 
 const NO_VIEWS_STORE: StoreApi<Pick<ClientState, "views">> = createStore(() => ({
   views: {},
@@ -157,7 +159,9 @@ interface InspectorNewTabViewProps {
   sideSupported?: boolean;
   sideCommand: string;
   mcpApps: readonly McpApp[];
+  swarmSnapshot?: SwarmSnapshot | null;
   onOpenFile: (path: string) => void;
+  onOpenTerminal?: () => void;
 }
 
 export function InspectorNewTabView({
@@ -178,7 +182,9 @@ export function InspectorNewTabView({
   sideSupported,
   sideCommand,
   mcpApps,
+  swarmSnapshot,
   onOpenFile,
+  onOpenTerminal,
 }: InspectorNewTabViewProps): JSX.Element {
   const { locale, ti } = useInspectorI18n();
   const [query, setQuery] = useState("");
@@ -514,6 +520,10 @@ export function InspectorNewTabView({
             type="button"
             className="ls-newtab__tool-card ls-newtab__action"
             onClick={() => {
+              if (onOpenTerminal) {
+                onOpenTerminal();
+                return;
+              }
               if (routerStore.getState().bottomDockOpen) {
                 routerStore.getState().toggleBottomDock(false);
               }
@@ -529,7 +539,6 @@ export function InspectorNewTabView({
               <DesktopIcon name="terminal" size="sm" />
               <span className="ls-newtab__tool-label">{ti("tabTerminal")}</span>
             </span>
-            <Kbd shortcut="Mod+J" />
           </button>
 
           <button
@@ -600,6 +609,35 @@ export function InspectorNewTabView({
               </Badge>
             ) : null}
           </button>
+
+          {swarmSnapshot ? (
+            <button
+              type="button"
+              className="ls-newtab__tool-card ls-newtab__action"
+              data-testid="inspector-newtab-swarm-card"
+              onClick={() =>
+                openInspectorTab(
+                  computerKey,
+                  sessionId,
+                  { id: "swarm", kind: "swarm" },
+                  { replaceTabId: "new-tab" },
+                )
+              }
+            >
+              <span className="ls-newtab__tool-lead">
+                <DesktopIcon name="grid" size="sm" />
+                <span className="ls-newtab__tool-label">{ti("tabSwarm")}</span>
+              </span>
+              <span className="ls-newtab__swarm-meta">
+                {swarmSnapshot.live ? <StatusDot tone="ok" size="sm" /> : null}
+                {countActiveSwarmMembers(swarmSnapshot) > 0 ? (
+                  <Badge variant="count" tone="neutral">
+                    {countActiveSwarmMembers(swarmSnapshot)}
+                  </Badge>
+                ) : null}
+              </span>
+            </button>
+          ) : null}
 
           <Menu
             placement="bottom-end"
@@ -775,13 +813,7 @@ export function InspectorNewTabView({
         >
           <div className="ls-newtab__section-head">
             <span className="ls-newtab__section-title">
-              <span>
-                {locale === "en"
-                  ? "MCP Plugins"
-                  : locale === "ja"
-                    ? "MCP プラグイン"
-                    : "MCP 插件"}
-              </span>
+              <span>{ti("mcpPluginsSection")}</span>
               <Badge variant="count" tone="neutral">
                 {mcpApps.length}
               </Badge>

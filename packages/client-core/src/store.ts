@@ -218,6 +218,11 @@ export interface ClientActions extends LiveActions {
   loadTaskOutput(sessionId: string, taskId: string, before?: number): Promise<MethodResult<"sessions.taskOutput">>;
   stopTask(sessionId: string, taskId: string): Promise<void>;
   loadSubagents(sessionId: string): Promise<SubagentInfo[]>;
+  /** Fetches the session's Antigravity Swarm Board snapshot (plus optional full post or scoped screenshot). */
+  loadSwarm(
+    sessionId: string,
+    opts?: { afterSeq?: number; postSeq?: number; screenshotPath?: string },
+  ): Promise<MethodResult<"sessions.swarm">>;
   /** Loads a sub-agent's conversation into `subagentViews` and keeps it live while the session is open. */
   openSubagent(sessionId: string, toolCallId: string): Promise<boolean>;
   closeSubagent(sessionId: string, toolCallId: string): void;
@@ -1087,6 +1092,10 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
           workflows: { ...state.workflows, [sessionId]: mergeWorkflowList(state.workflows[sessionId] ?? {}, subagents) },
         }));
         return subagents;
+      },
+
+      loadSwarm(sessionId, swarmOptions) {
+        return link.call("sessions.swarm", { sessionId, ...swarmOptions });
       },
 
       async openSubagent(sessionId, toolCallId) {

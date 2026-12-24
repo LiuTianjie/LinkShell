@@ -344,6 +344,7 @@ export function SystemUsagePage() {
                       peak={peak}
                       stride={stride}
                       activeDate={activeDay?.date}
+                      chartLabel={ts("usage.dailyChartLabel")}
                       valueOf={valueOfDay}
                       onHoverDate={setHoveredDate}
                     />
@@ -408,6 +409,7 @@ function DailyBarChartSvg({
   peak,
   stride,
   activeDate,
+  chartLabel,
   valueOf,
   onHoverDate,
 }: {
@@ -415,6 +417,7 @@ function DailyBarChartSvg({
   peak: number;
   stride: number;
   activeDate?: string;
+  chartLabel: string;
   valueOf: (day: UsageReport["daily"][number]) => number;
   onHoverDate: (date: string) => void;
 }) {
@@ -425,12 +428,47 @@ function DailyBarChartSvg({
   const slotWidth = width / count;
   const barWidth = Math.max(6, Math.min(28, slotWidth * 0.66));
 
+  const currentIdx = Math.max(
+    0,
+    daily.findIndex((day) => day.date === activeDate),
+  );
+  const currentDay = daily[currentIdx];
+  const fullAriaLabel = currentDay
+    ? `${chartLabel} — ${currentDay.date}: ${compactNumber(valueOf(currentDay))}`
+    : chartLabel;
+
+  const handleKeyDown = (event: React.KeyboardEvent<SVGSVGElement>) => {
+    if (daily.length === 0) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      const nextIdx = Math.max(0, currentIdx - 1);
+      onHoverDate(daily[nextIdx]!.date);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      const nextIdx = Math.min(daily.length - 1, currentIdx + 1);
+      onHoverDate(daily[nextIdx]!.date);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      onHoverDate(daily[0]!.date);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      onHoverDate(daily[daily.length - 1]!.date);
+    }
+  };
+
   return (
     <svg
       className="ls-usage-svg"
       viewBox={`0 0 ${width} ${height}`}
+      tabIndex={0}
       role="img"
-      aria-label="Daily usage chart"
+      aria-label={fullAriaLabel}
+      onFocus={() => {
+        if (!activeDate && daily.length > 0) {
+          onHoverDate(daily[daily.length - 1]!.date);
+        }
+      }}
+      onKeyDown={handleKeyDown}
     >
       <line
         x1={0}

@@ -1,5 +1,6 @@
 import type { NativeStackNavigationOptions } from "expo-router/native-stack";
 import { PixelRatio, Platform } from "react-native";
+import { BAR_MATERIAL, barsNeedMaterial } from "@/lib/bar-material";
 import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
 
@@ -26,7 +27,8 @@ export function largeTitleHeader(_scheme?: string | null): NativeStackNavigation
         headerLargeTitleShadowVisible: false,
         headerLargeStyle: { backgroundColor: "transparent" },
         headerLargeTitleEnabled: true,
-        headerBlurEffect: "none",
+        // Clear at the top either way; once scrolled, iOS 26's glass or, before it, the system's material.
+        headerBlurEffect: barsNeedMaterial() ? BAR_MATERIAL : "none",
         headerBackButtonDisplayMode: "minimal",
         contentStyle: { backgroundColor: colors.background },
       }

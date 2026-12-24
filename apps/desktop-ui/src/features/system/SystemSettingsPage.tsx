@@ -17,6 +17,7 @@ import {
   refreshKeepAwake,
   openLoginItems,
   openSetup,
+  playGentleAttentionChime,
   readLocal,
   reportDesktopError,
   saveLocal,
@@ -24,6 +25,8 @@ import {
   setCodeFontCustomFamily,
   setCodeFontPreset,
   setCodeFontSize,
+  setComposerSendKey,
+  setSoundCueEnabled,
   stepCodeFontSize,
   setDesktopSetting,
   setElevatedScreenService,
@@ -37,8 +40,11 @@ import {
   standalone as isStandalone,
   useActiveDesktopPlatform,
   useCodeFontPreferences,
+  useComposerSendKey,
   useManagement,
+  useSoundCueEnabled,
   type CodeFontPreset,
+  type ComposerSendKeyMode,
 } from "../../core";
 import { DesktopIcon } from "../../icons";
 import {
@@ -94,7 +100,16 @@ export function SystemSettingsPage({
   const [pendingHostMode, setPendingHostMode] = useState<"app" | "service" | null>(null);
   const [confirmingHostMode, setConfirmingHostMode] = useState(false);
   const codeFont = useCodeFontPreferences();
+  const sendKeyMode = useComposerSendKey();
+  const soundCueEnabled = useSoundCueEnabled();
   const hostRunning = isHealthy(state);
+  const isMac = activePlatform === "macos";
+  const fontDisplayLabel =
+    codeFont.preset === "system"
+      ? ts("settings.codeFontSystem")
+      : codeFont.preset === "custom"
+        ? codeFont.customFamily.trim() || ts("settings.codeFontSystem")
+        : codeFont.preset;
 
   useEffect(() => {
     if (hostRunning) void refreshKeepAwake();
@@ -269,6 +284,64 @@ export function SystemSettingsPage({
             </div>
           </div>
 
+          <div
+            className="ls-font-preview"
+            aria-label={ts("settings.codeFontPreview")}
+          >
+            <div className="ls-font-preview__meta">
+              <span className="ls-font-preview__family ls-truncate">
+                {fontDisplayLabel}
+              </span>
+              <span className="ls-font-preview__size">
+                {`${codeFont.fontSize}px / ${codeFont.lineHeightPx}px`}
+              </span>
+            </div>
+            <pre
+              className="ls-font-preview__code"
+              style={{
+                fontFamily: codeFont.fontFamily,
+                fontSize: `${codeFont.fontSize}px`,
+                lineHeight: `${codeFont.lineHeightPx}px`,
+              }}
+            >{`const ok = await link.call("session.send", { id });\n// 0O 1lI !== === -> =>  中文排版与等宽代码预览\n$ linkshell host --status  # 200 OK · 12ms`}</pre>
+          </div>
+
+          <div className="ls-system-row">
+            <div className="ls-system-row__copy">
+              <span className="ls-system-row__title">
+                <DesktopIcon name="corner-down-left" size="sm" />
+                {ts("settings.sendKey")}
+              </span>
+              <span className="ls-system-row__detail">
+                {sendKeyMode === "mod-enter"
+                  ? isMac
+                    ? ts("settings.sendKeyModEnterDescMac")
+                    : ts("settings.sendKeyModEnterDescOther")
+                  : isMac
+                    ? ts("settings.sendKeyEnterDescMac")
+                    : ts("settings.sendKeyEnterDescOther")}
+              </span>
+            </div>
+            <div className="ls-system-row__controls">
+              <Tabs
+                value={sendKeyMode}
+                variant="segmented"
+                onValueChange={(next) =>
+                  setComposerSendKey(next as ComposerSendKeyMode)
+                }
+              >
+                <TabList label={ts("settings.sendKey")}>
+                  <Tab value="enter">{ts("settings.sendKeyEnter")}</Tab>
+                  <Tab value="mod-enter">
+                    {isMac
+                      ? ts("settings.sendKeyCmdEnter")
+                      : ts("settings.sendKeyCtrlEnter")}
+                  </Tab>
+                </TabList>
+              </Tabs>
+            </div>
+          </div>
+
           {!isWin ? (
             <div className="ls-system-row">
               <div className="ls-system-row__copy">
@@ -352,6 +425,37 @@ export function SystemSettingsPage({
                 onCheckedChange={(checked) =>
                   void setDesktopSetting("notifications", checked)
                 }
+              />
+            </div>
+          </div>
+
+          <div className="ls-system-row">
+            <div className="ls-system-row__copy">
+              <span className="ls-system-row__title">
+                <DesktopIcon
+                  name={soundCueEnabled ? "volume-2" : "volume-x"}
+                  size="sm"
+                />
+                {ts("settings.soundCue")}
+              </span>
+              <span className="ls-system-row__detail">
+                {ts("settings.soundCueDesc")}
+              </span>
+            </div>
+            <div className="ls-system-row__controls">
+              <Button
+                size="xs"
+                variant="ghost"
+                leadingIcon="volume-2"
+                disabled={!soundCueEnabled}
+                onClick={() => playGentleAttentionChime("waiting")}
+              >
+                {ts("settings.soundCueTest")}
+              </Button>
+              <Switch
+                checked={soundCueEnabled}
+                aria-label={ts("settings.soundCue")}
+                onCheckedChange={(checked) => setSoundCueEnabled(checked)}
               />
             </div>
           </div>

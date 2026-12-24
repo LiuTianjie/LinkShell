@@ -1,9 +1,12 @@
-import { type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
 import { isHostOutdated } from "@linkshell/client-core";
 import {
   computerNames,
+  describeActionError,
   engine,
+  revealInFilesLabel,
+  revealPathOnDesktop,
   sessionGroup,
   sessionTitle,
   useActiveDesktopPlatform,
@@ -12,10 +15,23 @@ import {
   waitingLabel,
   type Computer,
 } from "../../core";
-import { hasDesktopSidecar } from "../../bridge/desktop-bridge";
-import { DESKTOP_SHORTCUTS, formatShortcut } from "../../bridge/shortcuts";
+import { DESKTOP_LOCAL, hasDesktopSidecar } from "../../bridge/desktop-bridge";
+import {
+  DESKTOP_SHORTCUTS,
+  formatShortcut,
+  isEditableTarget,
+  isImeComposing,
+} from "../../bridge/shortcuts";
 import { AgentMark, DesktopIcon } from "../../icons";
-import { Badge, IconButton, Tooltip } from "../../primitives";
+import {
+  Badge,
+  IconButton,
+  Menu,
+  MenuItem,
+  MenuSeparator,
+  Tooltip,
+  showToast,
+} from "../../primitives";
 import {
   ConnectionStatusGlyph,
   connectionRouteBadge,
@@ -54,7 +70,11 @@ export function WorkspaceTopBar({
   const sidebarHidden = useRouter((s) => s.sidebarHidden);
   const inspectorOpen = useRouter((s) => s.inspectorOpen);
   const bottomDockOpen = useRouter((s) => s.bottomDockOpen);
+  const canGoBack = useRouter((s) => s.canGoBack);
+  const canGoForward = useRouter((s) => s.canGoForward);
   const navigate = useRouter((s) => s.navigate);
+  const back = useRouter((s) => s.back);
+  const forward = useRouter((s) => s.forward);
   const openSystemModal = useRouter((s) => s.openSystemModal);
   const routerToggleSidebar = useRouter((s) => s.toggleSidebar);
   const toggleInspector = useRouter((s) => s.toggleInspector);
@@ -92,9 +112,123 @@ export function WorkspaceTopBar({
 
   const currentSessionGroup = currentSession ? sessionGroup(currentSession) : undefined;
   const isSessionRoute = activeRoute.kind === "session";
+  const canInlineRename = Boolean(
+    isSessionRoute && currentSession && activeConnection && linkStatus === "online",
+  );
+  const currentTitle = currentSession
+    ? sessionTitle(currentSession)
+    : isSessionRoute
+      ? activeRoute.sessionId.slice(0, 8)
+      : "";
+
+  const [renamingTitle, setRenamingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameSettledRef = useRef(false);
+
+  // Cancel any active rename when switching sessions or routes.
+  useEffect(() => {
+    setRenamingTitle(false);
+  }, [routedSessionId, isSessionRoute]);
+
+  useEffect(() => {
+    if (!renamingTitle) return;
+    renameSettledRef.current = false;
+    const input = renameInputRef.current;
+    if (input) {
+      input.focus({ preventScroll: true });
+      input.select();
+    }
+  }, [renamingTitle]);
+
+  const startInlineRename = useCallback(() => {
+    if (!canInlineRename || !currentSession) return;
+    setDraftTitle(sessionTitle(currentSession));
+    setRenamingTitle(true);
+  }, [canInlineRename, currentSession]);
+
+  const cancelInlineRename = useCallback(() => {
+    renameSettledRef.current = true;
+    setRenamingTitle(false);
+  }, []);
+
+  const commitInlineRename = useCallback(async () => {
+    if (renameSettledRef.current) return;
+    renameSettledRef.current = true;
+    setRenamingTitle(false);
+    if (!currentSession || !activeConnection) return;
+    const trimmed = draftTitle.trim();
+    if (!trimmed || trimmed === sessionTitle(currentSession)) return;
+    try {
+      await activeConnection.store.getState().rename(currentSession.id, trimmed);
+    } catch (error) {
+      showToast({
+        message: t("desktop.toast.renameFailed", {
+          detail: describeActionError(error, locale),
+        }),
+        tone: "danger",
+      });
+    }
+  }, [activeConnection, currentSession, draftTitle, locale, t]);
+
+  // Global F2 renames the active session when focus is not inside an editable field, sidebar row, or modal.
+  useEffect(() => {
+    if (!canInlineRename || renamingTitle || typeof window === "undefined") return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "F2" ||
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.shiftKey ||
+        isImeComposing(event)
+      ) {
+        return;
+      }
+      if (isEditableTarget(event.target)) return;
+      if (document.querySelector("dialog[open]")) return;
+      if (event.target instanceof Element && event.target.closest(".tree-session")) return;
+      event.preventDefault();
+      startInlineRename();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [canInlineRename, renamingTitle, startInlineRename]);
 
   const activePlatform = useActiveDesktopPlatform();
   const inspectorShortcut = formatShortcut(DESKTOP_SHORTCUTS.toggleInspector, activePlatform);
+  const backShortcut = formatShortcut(DESKTOP_SHORTCUTS.back, activePlatform);
+  const forwardShortcut = formatShortcut(DESKTOP_SHORTCUTS.forward, activePlatform);
+
+  const isLocalSession =
+    isSessionRoute && activeRoute.computerKey === DESKTOP_LOCAL;
+
+  const handleCopyProjectPath = (cwd: string) => {
+    void Promise.resolve(navigator.clipboard?.writeText(cwd))
+      .then(() => {
+        showToast({
+          id: "topbar-copy-path",
+          message: t("desktop.toast.pathCopied"),
+          tone: "ok",
+        });
+      })
+      .catch((error: unknown) => {
+        showToast({
+          message: describeActionError(error, locale),
+          tone: "danger",
+        });
+      });
+  };
+
+  const handleRevealProjectPath = (cwd: string) => {
+    void revealPathOnDesktop(cwd).catch((error: unknown) => {
+      showToast({
+        message: describeActionError(error, locale),
+        tone: "danger",
+      });
+    });
+  };
 
   return (
     <header className="chrome-bar desktop-main-header">
@@ -111,20 +245,70 @@ export function WorkspaceTopBar({
           />
         ) : null}
 
+        <div className="workspace-topbar__history">
+          <IconButton
+            icon="arrow-left"
+            size="icon-sm"
+            variant="ghost"
+            disabled={!canGoBack}
+            label={t("desktop.shell.back")}
+            shortcut={backShortcut}
+            onClick={() => back()}
+          />
+          <IconButton
+            icon="arrow-right"
+            size="icon-sm"
+            variant="ghost"
+            disabled={!canGoForward}
+            label={t("desktop.shell.forward")}
+            shortcut={forwardShortcut}
+            onClick={() => forward()}
+          />
+        </div>
+
         <nav className="workspace-breadcrumbs" aria-label={t("desktop.workspace")}>
           {isSessionRoute ? (
             <>
-              <span className="workspace-title-primary workspace-title-primary--session">
+              <span
+                className="workspace-title-primary workspace-title-primary--session"
+                data-editable={canInlineRename ? "true" : undefined}
+                onDoubleClick={
+                  canInlineRename && !renamingTitle
+                    ? (event) => {
+                        event.preventDefault();
+                        startInlineRename();
+                      }
+                    : undefined
+                }
+              >
                 {currentSession ? (
                   <AgentMark agent={currentSession.agent} size={15} />
                 ) : (
                   <DesktopIcon name="terminal" size="sm" />
                 )}
-                <span className="ls-truncate">
-                  {currentSession
-                    ? sessionTitle(currentSession)
-                    : activeRoute.sessionId.slice(0, 8)}
-                </span>
+                {renamingTitle ? (
+                  <input
+                    ref={renameInputRef}
+                    type="text"
+                    className="workspace-title-rename-input"
+                    aria-label={t("desktop.shell.renameSessionTitle")}
+                    value={draftTitle}
+                    onChange={(event) => setDraftTitle(event.target.value)}
+                    onBlur={() => void commitInlineRename()}
+                    onKeyDown={(event) => {
+                      if (isImeComposing(event)) return;
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void commitInlineRename();
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        cancelInlineRename();
+                      }
+                    }}
+                  />
+                ) : (
+                  <span className="ls-truncate">{currentTitle}</span>
+                )}
               </span>
 
               {currentSession?.cwd ? (
@@ -132,18 +316,52 @@ export function WorkspaceTopBar({
                   <span className="workspace-breadcrumb-sep" aria-hidden="true">
                     ·
                   </span>
-                  <button
-                    type="button"
-                    className="workspace-project-slug"
-                    title={currentSession.cwd}
-                    onClick={() =>
-                      onRequestNewSession(activeRoute.computerKey, currentSession.cwd)
+                  <Menu
+                    placement="bottom-start"
+                    label={t("desktop.shell.projectMenu", {
+                      name: folderBasename(currentSession.cwd),
+                    })}
+                    trigger={
+                      <button
+                        type="button"
+                        className="workspace-project-slug"
+                        title={currentSession.cwd}
+                      >
+                        <span className="ls-truncate">
+                          {folderBasename(currentSession.cwd)}
+                        </span>
+                        <DesktopIcon
+                          name="chevron-down"
+                          size="xs"
+                          className="workspace-project-slug__chevron"
+                        />
+                      </button>
                     }
                   >
-                    <span className="ls-truncate">
-                      {folderBasename(currentSession.cwd)}
-                    </span>
-                  </button>
+                    <MenuItem
+                      icon="copy"
+                      onSelect={() => handleCopyProjectPath(currentSession.cwd)}
+                    >
+                      {t("desktop.menu.copyPath")}
+                    </MenuItem>
+                    {isLocalSession ? (
+                      <MenuItem
+                        icon="external-link"
+                        onSelect={() => handleRevealProjectPath(currentSession.cwd)}
+                      >
+                        {revealInFilesLabel(locale, activePlatform)}
+                      </MenuItem>
+                    ) : null}
+                    <MenuSeparator />
+                    <MenuItem
+                      icon="plus"
+                      onSelect={() =>
+                        onRequestNewSession(activeRoute.computerKey, currentSession.cwd)
+                      }
+                    >
+                      {t("desktop.menu.newInProject")}
+                    </MenuItem>
+                  </Menu>
                 </>
               ) : null}
 

@@ -34,7 +34,7 @@ export function GoalCard({ sessionId, goal }: { sessionId: string; goal: Session
       <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.secondaryLabel} />
     </View>
     <Text numberOfLines={2} style={[type.subhead, { color: colors.label }]}>{goal.objective}</Text>
-    {goal.tokensUsed !== undefined ? <Text style={[type.caption, { color: colors.secondaryLabel }]}>{compactNumber(goal.tokensUsed)}{goal.tokenBudget ? ` / ${compactNumber(goal.tokenBudget)}` : ""} tokens{goal.timeUsedSeconds !== undefined ? pick({ zh: ` · ${Math.floor(goal.timeUsedSeconds / 60)} 分钟`, en: ` · ${Math.floor(goal.timeUsedSeconds / 60)} min`, ja: ` · ${Math.floor(goal.timeUsedSeconds / 60)} 分` }) : ""}</Text> : null}
+    {goal.tokensUsed !== undefined ? <Text style={[type.caption, { color: colors.secondaryLabel }]}>{compactNumber(goal.tokensUsed)}{goal.tokenBudget ? ` / ${compactNumber(goal.tokenBudget)}` : ""}{pick({ zh: " Token", en: " tokens", ja: " トークン" })}{goal.timeUsedSeconds !== undefined ? pick({ zh: ` · ${Math.floor(goal.timeUsedSeconds / 60)} 分钟`, en: ` · ${Math.floor(goal.timeUsedSeconds / 60)} min`, ja: ` · ${Math.floor(goal.timeUsedSeconds / 60)} 分` }) : ""}</Text> : null}
     {goal.iterations !== undefined ? <Text style={[type.caption, { color: colors.secondaryLabel }]}>{pick({ zh: `已检查 ${goal.iterations} 轮`, en: `Checked ${goal.iterations} ${goal.iterations === 1 ? "time" : "times"}`, ja: `${goal.iterations} 回チェック済み` })}</Text> : null}
   </Pressable>;
 }

@@ -14,6 +14,7 @@ import { useConnection } from "@/lib/client";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { metricPercent, useMachineMetrics } from "@/lib/machine-metrics";
+import { AnimatedChevron, SmoothDisclosure } from "@/lib/motion";
 import { colors, palette } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { Button } from "./button";
@@ -254,7 +255,11 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                       })
                     : undefined
                 }
-                value={disk ? `${gib(disk.usedBytes)} / ${gib(disk.totalBytes)}` : "—"}
+                value={
+                  disk
+                    ? `${gib(disk.usedBytes)} / ${gib(disk.totalBytes)}`
+                    : pick({ zh: "未提供", en: "Not provided", ja: "未提供" })
+                }
               />
               {powerValue ? (
                 <ResourceRow
@@ -281,16 +286,10 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                       <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, color: colors.label, fontWeight: "500" }]}>
                         {currentKeepAwakeLabel}
                       </Text>
-                      <Icon
-                        sf={keepAwakeExpanded ? "chevron.up" : "chevron.down"}
-                        md={keepAwakeExpanded ? "expand_less" : "expand_more"}
-                        size={12}
-                        color={colors.tertiaryLabel}
-                        weight="semibold"
-                      />
+                      <AnimatedChevron open={keepAwakeExpanded} size={12} color={colors.tertiaryLabel} />
                     </View>
                   </PressableFeedback>
-                  {keepAwakeExpanded ? (
+                  <SmoothDisclosure open={keepAwakeExpanded}>
                     <View style={{ paddingBottom: 8 }}>
                       {keepAwakeOptions.map((opt) => {
                         const selected = keepAwake.mode === opt.mode;
@@ -323,11 +322,14 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                         );
                       })}
                     </View>
-                  ) : null}
+                  </SmoothDisclosure>
                 </View>
               ) : null}
               <PressableFeedback
-                onPress={() => setExpanded((value) => !value)}
+                onPress={() => {
+                  haptics.selection();
+                  setExpanded((value) => !value);
+                }}
                 accessibilityRole="button"
                 accessibilityState={{ expanded }}
                 accessibilityLabel={pick({ zh: "使用趋势与详情", en: "Trends & Details", ja: "推移と詳細" })}
@@ -336,9 +338,9 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                 <Text style={[type.footnote, { flex: 1, color: colors.secondaryLabel }]}>
                   {pick({ zh: "使用趋势与详情", en: "Trends & Details", ja: "推移と詳細" })}
                 </Text>
-                <Icon sf={expanded ? "chevron.up" : "chevron.down"} md={expanded ? "expand_less" : "expand_more"} size={12} color={colors.tertiaryLabel} weight="semibold" />
+                <AnimatedChevron open={expanded} size={12} color={colors.tertiaryLabel} />
               </PressableFeedback>
-              {expanded ? (
+              <SmoothDisclosure open={expanded}>
                 <View style={{ gap: 12, paddingBottom: 14 }}>
                   <View style={{ gap: 4 }}>
                     <View style={{ flexDirection: "row", gap: 12 }}>
@@ -356,6 +358,13 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                         {pick({ zh: "现在", en: "Now", ja: "現在" })}
                       </Text>
                     </View>
+                    <Text style={[type.caption, { color: colors.tertiaryLabel }]}>
+                      {pick({
+                        zh: `每 ${Math.round(MACHINE_METRICS_INTERVAL_MS / 1000)} 秒采样一次，保留最近 ${Math.round((MACHINE_METRICS_HISTORY_LIMIT * MACHINE_METRICS_INTERVAL_MS) / 60_000)} 分钟`,
+                        en: `Sampled every ${Math.round(MACHINE_METRICS_INTERVAL_MS / 1000)}s · last ${Math.round((MACHINE_METRICS_HISTORY_LIMIT * MACHINE_METRICS_INTERVAL_MS) / 60_000)} min`,
+                        ja: `${Math.round(MACHINE_METRICS_INTERVAL_MS / 1000)} 秒ごとにサンプリング · 直近 ${Math.round((MACHINE_METRICS_HISTORY_LIMIT * MACHINE_METRICS_INTERVAL_MS) / 60_000)} 分`,
+                      })}
+                    </Text>
                   </View>
                   <Text selectable style={[type.caption, { color: colors.secondaryLabel }]}>
                     {metrics.cpu.model} · {metrics.cpu.cores} cores
@@ -366,7 +375,7 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                     </Text>
                   ) : null}
                 </View>
-              ) : null}
+              </SmoothDisclosure>
             </>
           ) : (
             <View style={{ gap: 8, paddingVertical: 14 }}>

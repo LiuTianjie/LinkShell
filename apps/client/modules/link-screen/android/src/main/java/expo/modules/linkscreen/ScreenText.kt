@@ -1,6 +1,7 @@
 package expo.modules.linkscreen
 
 import android.content.Context
+import android.content.res.Resources
 import java.util.Locale
 
 /**
@@ -14,10 +15,12 @@ internal object ScreenText {
 
   fun text(context: Context, zh: String, en: String, ja: String): String {
     val stored = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, null)
+    // The system's first language, as `link-layout`'s `AppLanguage` reads it.
+    val system = (Resources.getSystem().configuration.locales.get(0) ?: Locale.getDefault()).language.lowercase(Locale.ROOT)
     val language = when {
       stored == "zh" || stored == "en" || stored == "ja" -> stored
-      Locale.getDefault().language.lowercase(Locale.ROOT).startsWith("zh") -> "zh"
-      Locale.getDefault().language.lowercase(Locale.ROOT).startsWith("ja") -> "ja"
+      system.startsWith("zh") -> "zh"
+      system.startsWith("ja") -> "ja"
       else -> "en"
     }
     return when (language) {

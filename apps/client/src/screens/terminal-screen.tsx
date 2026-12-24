@@ -28,6 +28,7 @@ import { useActions, useClient, useConnection, useOptionalConnection } from "@/l
 import { sessionTitle } from "@/lib/describe";
 import { shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
+import { SmoothDisclosure } from "@/lib/motion";
 import {
   chunkRawTerminalData,
   chunkTerminalPasteText,
@@ -780,7 +781,7 @@ export function TerminalContent({
                     </View>
                   </View>
                 ) : null}
-                {snippetsOpen ? (
+                <SmoothDisclosure open={snippetsOpen}>
                   <SnippetBar
                     onSendInput={send}
                     onPaste={(text) => {
@@ -789,7 +790,7 @@ export function TerminalContent({
                     onKey={handleKey}
                     onCaptureOutput={() => void captureOutputToAgent()}
                   />
-                ) : null}
+                </SmoothDisclosure>
                 <KeyBar
                   ctrl={ctrl}
                   alt={alt}

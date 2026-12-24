@@ -15,32 +15,44 @@ import {
 import {
   CLOSE_TAB_EVENT,
   DESKTOP_SHORTCUTS,
+  FOCUS_COMPOSER_EVENT,
+  GO_TO_LINE_EVENT,
+  QUOTE_SELECTION_EVENT,
+  REOPEN_TAB_EVENT,
   dispatchDesktopCommand,
   formatShortcut,
 } from "../src/bridge/shortcuts";
 import {
   attachRouterListeners,
+  composerDrafts,
   createRouterStore,
+  draftKeyFor,
   engine,
   fusionStore,
+  getBaseWindowTitle,
   I18nProvider,
   managementStore,
   openProjectContextMenu,
   openSessionContextMenu,
+  resetBaseWindowTitleForTests,
   resetDesktopStorageForTests,
   routerStore,
   setDesktopLocalePreference,
   setProjectScope,
+  togglePinnedSession,
   type Computer,
   type Connection,
 } from "../src/core";
 import { App } from "../src/App";
+import { inspectorTabsStore, resetInspectorTabsForTests } from "../src/features/inspector";
 import { NewSessionWorkspace, openFileInInspector } from "../src/features/session";
+import { composerQuotes } from "../src/features/session/composer-quotes";
 import {
   DesktopAppShell,
   shortcutSheetSections,
   switchToComputer,
 } from "../src/features/shell";
+import { recordCommandUsage } from "../src/features/shell/CommandCenter";
 
 const bridgeMock = vi.hoisted(() => ({
   nativeMenuChoice: null as string | null,
@@ -62,7 +74,7 @@ vi.mock("../src/bridge/desktop-bridge", async (importOriginal) => {
     }),
   };
 });
-import { DialogProvider } from "../src/primitives";
+import { clearToasts, DialogProvider, toastStore } from "../src/primitives";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 
@@ -694,17 +706,24 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       ".desktop-sidebar-header button.desktop-sidebar-header__toggle",
     ) as HTMLButtonElement;
     expect(sidebarToggleBtn).not.toBeNull();
-    expect(host.querySelector(".workspace-topbar__history")).toBeNull();
+    const historyBar = host.querySelector(".workspace-topbar__history");
+    expect(historyBar).not.toBeNull();
+    expect(historyBar?.querySelector<HTMLButtonElement>('button[aria-label="后退"]')?.disabled).toBe(
+      true,
+    );
+    expect(historyBar?.querySelector<HTMLButtonElement>('button[aria-label="前进"]')?.disabled).toBe(
+      true,
+    );
     expect(
       host.querySelector(".workspace-topbar__left button.workspace-topbar__sidebar-toggle"),
     ).toBeNull();
 
-    // 2. Clicking right-aligned header toggle collapses sidebar, suppresses immediate hover-peek drawer, and surfaces [◧] in .workspace-topbar__left (with zero Back/Forward history arrows)
+    // 2. Clicking right-aligned header toggle collapses sidebar, suppresses immediate hover-peek drawer, and surfaces [◧] in .workspace-topbar__left alongside Back/Forward history controls
     act(() => {
       sidebarToggleBtn.click();
     });
     expect(routerStore.getState().sidebarHidden).toBe(true);
-    expect(host.querySelector(".workspace-topbar__history")).toBeNull();
+    expect(host.querySelector(".workspace-topbar__history")).not.toBeNull();
     const collapsedTopbarToggle = host.querySelector(
       ".workspace-topbar__left button.workspace-topbar__sidebar-toggle",
     ) as HTMLButtonElement;
@@ -2512,5 +2531,545 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(shellCss).not.toContain("--ls-rim-light");
     expect(shellCss).not.toContain("--ls-shadow-control");
     expect(shellCss).not.toContain("--ls-shadow-card");
+  });
+
+  it("enforces shell/chrome CSS polish (zero weight jump, anchor pill, shell-notice offset, scroll-state, hover:none) and wires new desktop commands & shortcuts", () => {
+    const shellCss = readFileSync(resolve(testDir, "..", "src", "styles", "shell.css"), "utf8");
+    const chromeCss = readFileSync(resolve(testDir, "..", "src", "styles", "chrome.css"), "utf8");
+
+    expect(shellCss).toMatch(/\.sidebar-scope-switch__btn\[aria-pressed="true"\][^}]*font-weight:\s*500;/s);
+    expect(shellCss).toMatch(/\.desktop-surface-tab\[data-active="true"\][^}]*font-weight:\s*500;/s);
+    expect(shellCss).toContain("anchor-scope: --ls-scope-active");
+    expect(shellCss).toContain("inset-block-start: calc(var(--chrome-h) + 10px);");
+    expect(shellCss).toContain("scroll-state(scrollable: block-start)");
+    expect(shellCss).toContain("@media (hover: none)");
+    expect(chromeCss).toContain("@starting-style");
+
+    const s1 = sessionFixture("sess-cmd-1", { title: "Cmd One" });
+    const s2 = sessionFixture("sess-cmd-2", { title: "Cmd Two" });
+    const conn = makeMockConnection(localMac, { sessions: [s1, s2] });
+    engine.state.setState({
+      computers: [localMac],
+      localComputer: localMac,
+      connection: conn,
+      locked: false,
+    });
+    routerStore.setState({
+      activeRoute: { kind: "home" },
+      history: [{ kind: "home" }],
+      historyIndex: 0,
+      canGoBack: false,
+      canGoForward: false,
+    });
+
+    mount(
+      <DesktopAppShell
+        platformOverride="macos"
+        renderSessionWorkspace={({ sessionId }) => <div data-testid="sess-body">{sessionId}</div>}
+        renderInspector={() => <div data-testid="insp-body">Inspector</div>}
+      />,
+    );
+
+    // 1. Desktop commands: open-session, go-back, go-forward, reopen-closed-tab, command-center, toggle-inspector, toggle-bottom-terminal, shortcuts-help
+    act(() => {
+      dispatchDesktopCommand({ command: "open-session", computerKey: DESKTOP_LOCAL, sessionId: "sess-cmd-1" });
+    });
+    expect(routerStore.getState().activeRoute).toEqual({
+      kind: "session",
+      computerKey: DESKTOP_LOCAL,
+      sessionId: "sess-cmd-1",
+    });
+
+    act(() => {
+      dispatchDesktopCommand({ command: "go-back" });
+    });
+    expect(routerStore.getState().activeRoute).toEqual({ kind: "home" });
+
+    act(() => {
+      dispatchDesktopCommand({ command: "go-forward" });
+    });
+    expect(routerStore.getState().activeRoute).toEqual({
+      kind: "session",
+      computerKey: DESKTOP_LOCAL,
+      sessionId: "sess-cmd-1",
+    });
+
+    const reopenSpy = vi.fn((event: Event) => event.preventDefault());
+    const goToLineSpy = vi.fn();
+    const quoteSpy = vi.fn();
+    const focusSpy = vi.fn();
+    window.addEventListener(REOPEN_TAB_EVENT, reopenSpy);
+    window.addEventListener(GO_TO_LINE_EVENT, goToLineSpy);
+    window.addEventListener(QUOTE_SELECTION_EVENT, quoteSpy);
+    window.addEventListener(FOCUS_COMPOSER_EVENT, focusSpy);
+
+    try {
+      act(() => {
+        dispatchDesktopCommand({ command: "reopen-closed-tab" });
+      });
+      expect(reopenSpy).toHaveBeenCalledTimes(1);
+
+      pressKey({ key: "t", code: "KeyT", metaKey: true, shiftKey: true });
+      expect(reopenSpy).toHaveBeenCalledTimes(2);
+
+      pressKey({ key: "g", code: "KeyG", metaKey: true });
+      expect(goToLineSpy).toHaveBeenCalledTimes(1);
+
+      // ⌘L tries quoteSelection first; unclaimed falls through to focusComposer
+      pressKey({ key: "l", code: "KeyL", metaKey: true });
+      expect(quoteSpy).toHaveBeenCalledTimes(1);
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+
+      // When quoteSelection claims the event, focusComposer is not double-fired
+      const claimQuote = (event: Event) => event.preventDefault();
+      window.addEventListener(QUOTE_SELECTION_EVENT, claimQuote);
+      pressKey({ key: "l", code: "KeyL", metaKey: true });
+      window.removeEventListener(QUOTE_SELECTION_EVENT, claimQuote);
+      expect(quoteSpy).toHaveBeenCalledTimes(2);
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(REOPEN_TAB_EVENT, reopenSpy);
+      window.removeEventListener(GO_TO_LINE_EVENT, goToLineSpy);
+      window.removeEventListener(QUOTE_SELECTION_EVENT, quoteSpy);
+      window.removeEventListener(FOCUS_COMPOSER_EVENT, focusSpy);
+    }
+
+    // 2. Smooth exit-delayed collapse on Inspector stays mounted briefly on session route, then unmounts cleanly
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        dispatchDesktopCommand({ command: "toggle-inspector" });
+      });
+      expect(routerStore.getState().inspectorOpen).toBe(true);
+      expect(host.querySelector('[data-testid="insp-body"]')).not.toBeNull();
+
+      act(() => {
+        dispatchDesktopCommand({ command: "toggle-inspector" });
+      });
+      expect(routerStore.getState().inspectorOpen).toBe(false);
+      // Still mounted during the 180ms close glide, with inert on the container
+      expect(host.querySelector(".desktop-inspector")?.hasAttribute("inert")).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(host.querySelector('[data-testid="insp-body"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("upgrades CommandCenter with <mark class='ls-cmd-match'> highlighting, frecency ranking, and > / @ / # mode prefixes", async () => {
+    localStorage.clear();
+    resetInspectorTabsForTests();
+    const alpha = sessionFixture("sess-alpha", {
+      cwd: "/Users/dev/my-app",
+      title: "Fix telemetry stream",
+      updatedAt: 50_000,
+    });
+    const beta = sessionFixture("sess-beta", {
+      cwd: "/Users/dev/my-app",
+      title: "Refactor router history",
+      updatedAt: 40_000,
+    });
+    const conn = makeMockConnection(localMac, { sessions: [alpha, beta] });
+    (conn.link.call as ReturnType<typeof vi.fn>).mockImplementation(
+      (method: string, params?: Record<string, unknown>) => {
+        if (method === "fs.projectFiles") {
+          expect(params?.cwd).toBe("/Users/dev/my-app");
+          return Promise.resolve({
+            files: [
+              { path: "/Users/dev/my-app/src/App.tsx", relativePath: "src/App.tsx", isDir: false },
+              { path: "/Users/dev/my-app/src/utils.ts", relativePath: "src/utils.ts", isDir: false },
+            ],
+            truncated: false,
+          });
+        }
+        return Promise.resolve({});
+      },
+    );
+
+    engine.state.setState({
+      computers: [localMac],
+      localComputer: localMac,
+      connection: conn,
+      locked: false,
+    });
+    routerStore.getState().openSession(DESKTOP_LOCAL, "sess-alpha");
+    // Boost `sess-beta` via frecency so it rises above `sess-alpha` when listing sessions
+    recordCommandUsage(`session-${DESKTOP_LOCAL}-sess-beta`);
+    recordCommandUsage(`session-${DESKTOP_LOCAL}-sess-beta`);
+    routerStore.getState().setCommandCenterOpen(true);
+
+    mount(
+      <DesktopAppShell
+        platformOverride="macos"
+        renderSessionWorkspace={({ sessionId }) => <div>{sessionId}</div>}
+      />,
+    );
+
+    const input = document.querySelector<HTMLInputElement>(".command-center__input")!;
+    expect(input).not.toBeNull();
+
+    // 1. `#` filters sessions only, respects frecency order, and highlights matches with <mark class="ls-cmd-match">
+    act(() => {
+      setNativeInputValue(input, "#");
+    });
+    const sessionTitles = Array.from(
+      document.querySelectorAll(".command-center__item-title"),
+    ).map((el) => el.textContent);
+    expect(sessionTitles).toEqual(["Refactor router history", "Fix telemetry stream"]);
+
+    act(() => {
+      setNativeInputValue(input, "#router");
+    });
+    const marks = Array.from(document.querySelectorAll("mark.ls-cmd-match")).map(
+      (el) => el.textContent,
+    );
+    expect(marks.some((m) => m?.toLowerCase() === "router")).toBe(true);
+
+    // 2. `>` filters commands only (no sessions)
+    act(() => {
+      setNativeInputValue(input, ">");
+    });
+    const cmdTitles = Array.from(
+      document.querySelectorAll(".command-center__item-title"),
+    ).map((el) => el.textContent);
+    expect(cmdTitles).not.toContain("Fix telemetry stream");
+    expect(cmdTitles.some((title) => title?.includes("新建会话"))).toBe(true);
+
+    // 3. `@` queries `fs.projectFiles` and opens selected file in Inspector
+    await act(async () => {
+      setNativeInputValue(input, "@App");
+      await new Promise((r) => setTimeout(r, 90));
+    });
+    const fileButtons = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".command-center__item"),
+    );
+    expect(fileButtons.some((btn) => btn.textContent?.includes("App.tsx"))).toBe(true);
+    act(() => {
+      fileButtons[0]!.click();
+    });
+    expect(routerStore.getState().inspectorOpen).toBe(true);
+    const scopeTabs = inspectorTabsStore.getState().byScope[`${DESKTOP_LOCAL}::sess-alpha`];
+    expect(scopeTabs?.tabs.some((tab) => tab.path === "/Users/dev/my-app/src/App.tsx")).toBe(true);
+
+    localStorage.clear();
+  });
+
+  it("supports topbar history buttons, project menu with toast, inline session rename with IME guard, sidebar pin/draft/undo-archive toast, and Skeleton loaders", async () => {
+    resetDesktopStorageForTests({});
+    setDesktopLocalePreference("zh");
+    clearToasts();
+    composerDrafts.getState().resetCache();
+    composerQuotes.getState().resetCache();
+
+    const s1 = sessionFixture("sess-a", {
+      cwd: "/Users/dev/linkshell",
+      title: "First Session",
+      updatedAt: 20_000,
+    });
+    const s2 = sessionFixture("sess-b", {
+      cwd: "/Users/dev/linkshell",
+      title: "Second Session",
+      updatedAt: 50_000,
+    });
+    const conn = makeMockConnection(localMac, { sessions: [s1, s2] });
+    const renameSpy = conn.store.getState().rename as ReturnType<typeof vi.fn>;
+    const archiveSpy = conn.store.getState().archive as ReturnType<typeof vi.fn>;
+    engine.state.setState({
+      computers: [localMac],
+      localComputer: localMac,
+      connection: conn,
+      locked: false,
+    });
+
+    // Seed an unsent draft on `sess-a` and pin `sess-a` so it sorts above newer `sess-b`
+    composerDrafts.getState().update(draftKeyFor(DESKTOP_LOCAL, "sess-a"), "WIP prompt");
+    togglePinnedSession(DESKTOP_LOCAL, "sess-a");
+
+    routerStore.setState({
+      activeRoute: { kind: "home" },
+      history: [{ kind: "home" }],
+      historyIndex: 0,
+      canGoBack: false,
+      canGoForward: false,
+    });
+    routerStore.getState().openSession(DESKTOP_LOCAL, "sess-a");
+
+    mount(
+      <DesktopAppShell
+        platformOverride="macos"
+        renderSessionWorkspace={({ sessionId }) => <div>{sessionId}</div>}
+      />,
+    );
+
+    // 1. Topbar Back/Forward history navigation works cleanly
+    const getBackBtn = () =>
+      host.querySelector<HTMLButtonElement>(
+        '.workspace-topbar__history button[aria-label="后退"]',
+      )!;
+    const getFwdBtn = () =>
+      host.querySelector<HTMLButtonElement>(
+        '.workspace-topbar__history button[aria-label="前进"]',
+      )!;
+    expect(getBackBtn().disabled).toBe(false);
+    expect(getFwdBtn().disabled).toBe(true);
+
+    act(() => {
+      getBackBtn().click();
+    });
+    expect(routerStore.getState().activeRoute).toEqual({ kind: "home" });
+    expect(getFwdBtn().disabled).toBe(false);
+
+    act(() => {
+      getFwdBtn().click();
+    });
+    expect(routerStore.getState().activeRoute).toEqual({
+      kind: "session",
+      computerKey: DESKTOP_LOCAL,
+      sessionId: "sess-a",
+    });
+
+    // 2. Sidebar pin icon + pinned sort order + unsaved draft indicator
+    const rows = Array.from(host.querySelectorAll<HTMLElement>(".desktop-sidebar .tree-session"));
+    expect(rows.map((row) => row.dataset.sessionId)).toEqual(["sess-a", "sess-b"]);
+    expect(rows[0]!.dataset.pinned).toBe("true");
+    expect(rows[0]!.querySelector(".tree-session__pin")).not.toBeNull();
+    expect(rows[0]!.querySelector('[data-draft-indicator="true"]')).not.toBeNull();
+    expect(rows[1]!.querySelector('[data-draft-indicator="true"]')).toBeNull();
+
+    // 3. Inline session rename via double-click in WorkspaceTopBar with IME guard
+    const topbarTitle = host.querySelector<HTMLElement>(".workspace-title-primary--session")!;
+    act(() => {
+      topbarTitle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    const topbarInput = host.querySelector<HTMLInputElement>(".workspace-title-rename-input")!;
+    expect(topbarInput).not.toBeNull();
+    act(() => {
+      setNativeInputValue(topbarInput, "Renamed Topbar Session");
+      const imeEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      Object.defineProperty(imeEnter, "keyCode", { value: 229 });
+      topbarInput.dispatchEvent(imeEnter);
+    });
+    // IME Enter must NOT commit
+    expect(renameSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      topbarInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+      await Promise.resolve();
+    });
+    expect(renameSpy).toHaveBeenCalledWith("sess-a", "Renamed Topbar Session");
+
+    // 4. Archive session via browser ContextMenu fires 5s Undo Toast and Undo calls archive(id, false)
+    const rowA = host.querySelector<HTMLButtonElement>('.tree-session[data-session-id="sess-a"]')!;
+    act(() => {
+      rowA.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    const archiveMenuItem = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (item) => item.textContent?.trim() === "归档",
+    );
+    expect(archiveMenuItem).toBeDefined();
+    await act(async () => {
+      archiveMenuItem!.click();
+      await Promise.resolve();
+    });
+    expect(archiveSpy).toHaveBeenCalledWith("sess-a", true);
+    const undoToast = toastStore.getState().toasts.find((item) => item.id === `archive:${DESKTOP_LOCAL}:sess-a`);
+    expect(undoToast).toBeDefined();
+    expect(undoToast?.durationMs).toBe(5_000);
+    expect(undoToast?.action?.label).toBe("撤销");
+
+    await act(async () => {
+      undoToast?.action?.onAction();
+      await Promise.resolve();
+    });
+    expect(archiveSpy).toHaveBeenCalledWith("sess-a", false);
+
+    // 5. Skeleton loading in Sidebar when loading
+    act(() => {
+      conn.store.setState({ sessions: {}, sessionsLoaded: false, status: "connecting" });
+    });
+    expect(host.querySelector(".sidebar-skeleton-list .ls-skeleton")).not.toBeNull();
+
+    clearToasts();
+    composerDrafts.getState().resetCache();
+    resetDesktopStorageForTests({});
+  });
+
+  it("renders Fleet home-directory Disk readout (graceful 未提供 on legacy hosts) and expandable 2-line SVG sparkline history", async () => {
+    const legacyHost: Computer = {
+      ...remoteMac,
+      key: "relay:legacy-mac",
+      machine: { ...remoteMac.machine, id: "m-legacy", name: "Legacy Host" },
+    };
+    const now = Date.now();
+    const localConn = makeMockConnection(localMac);
+    (localConn.link.call as ReturnType<typeof vi.fn>).mockImplementation((method: string) => {
+      if (method === "machine.metrics") {
+        return Promise.resolve({
+          sampledAt: now,
+          sampleIntervalMs: 5_000,
+          cpu: { usage: 34, cores: 10, model: "Apple M3 Pro" },
+          memory: { usedBytes: 10 * 1024 ** 3, totalBytes: 16 * 1024 ** 3 },
+          disk: {
+            path: "/Users/dev",
+            sampledAt: now,
+            totalBytes: 500 * 1024 ** 3,
+            usedBytes: 250 * 1024 ** 3,
+            availableBytes: 250 * 1024 ** 3,
+          },
+          history: [
+            {
+              sampledAt: now - 10_000,
+              sampleIntervalMs: 5_000,
+              cpu: { usage: 20, cores: 10, model: "Apple M3 Pro" },
+              memory: { usedBytes: 8 * 1024 ** 3, totalBytes: 16 * 1024 ** 3 },
+            },
+            {
+              sampledAt: now - 5_000,
+              sampleIntervalMs: 5_000,
+              cpu: { usage: 28, cores: 10, model: "Apple M3 Pro" },
+              memory: { usedBytes: 9 * 1024 ** 3, totalBytes: 16 * 1024 ** 3 },
+            },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const legacyConn = makeMockConnection(legacyHost);
+    (legacyConn.link.call as ReturnType<typeof vi.fn>).mockImplementation((method: string) => {
+      if (method === "machine.metrics") {
+        return Promise.resolve({
+          sampledAt: now,
+          sampleIntervalMs: 5_000,
+          cpu: { usage: 12, cores: 4, model: "Intel" },
+          memory: { usedBytes: 4 * 1024 ** 3, totalBytes: 8 * 1024 ** 3 },
+          // Deliberately omit `disk` to simulate an older host
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    vi.spyOn(engine, "retainComputer").mockImplementation((comp) => ({
+      connection: comp.key === DESKTOP_LOCAL ? localConn : legacyConn,
+      release: () => {},
+    }));
+
+    engine.state.setState({
+      computers: [localMac, legacyHost],
+      localComputer: localMac,
+      connection: localConn,
+      locked: false,
+    });
+    routerStore.getState().navigate({ kind: "computers" });
+    mount(<DesktopAppShell platformOverride="macos" />);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const localGroup = host.querySelector<HTMLElement>(
+      `.ls-entity-group[data-computer-key="${DESKTOP_LOCAL}"]`,
+    )!;
+    const legacyGroup = host.querySelector<HTMLElement>(
+      `.ls-entity-group[data-computer-key="${legacyHost.key}"]`,
+    )!;
+
+    // 1. Disk readout shows 50% on local host and localized "未提供" (never "0%") on legacy host
+    expect(localGroup.textContent).toContain("磁盘 50%");
+    expect(legacyGroup.textContent).toContain("磁盘 未提供");
+    expect(legacyGroup.textContent).not.toContain("磁盘 0%");
+
+    // 2. Clicking resource details toggle expands 2-line SVG sparkline chart + memory & disk breakdown
+    const toggleBtn = localGroup.querySelector<HTMLButtonElement>(
+      'button[aria-label="资源详情"]',
+    )!;
+    expect(toggleBtn).not.toBeNull();
+    act(() => {
+      toggleBtn.click();
+    });
+
+    const svg = localGroup.querySelector<SVGSVGElement>(".fleet-resource-chart__svg");
+    expect(svg).not.toBeNull();
+    expect(svg?.getAttribute("viewBox")).toBe("0 0 480 56");
+    expect(svg?.getAttribute("preserveAspectRatio")).toBe("xMinYMid meet");
+    expect(svg?.querySelector('path[data-series="cpu"]')?.getAttribute("stroke")).toBe(
+      "var(--ls-accent)",
+    );
+    expect(svg?.querySelector('path[data-series="memory"]')?.getAttribute("stroke")).toBe(
+      "var(--ls-fg-3)",
+    );
+    expect(localGroup.querySelector(".fleet-resource-breakdown")?.textContent).toContain(
+      "250 GB",
+    );
+
+    // 3. SplitResizer collapse-armed dimming lives in @layer utilities so it beats @layer components
+    const primitivesCss = readFileSync(
+      resolve(__dirname, "../src/styles/primitives.css"),
+      "utf8",
+    );
+    const utilitiesIdx = primitivesCss.indexOf("@layer utilities");
+    const collapseDimIdx = primitivesCss.indexOf(
+      ':not(.ls-split-resizer)[data-collapse-armed="true"] {\n    opacity: 0.52;',
+    );
+    expect(utilitiesIdx).toBeGreaterThan(-1);
+    expect(collapseDimIdx).toBeGreaterThan(utilitiesIdx);
+  });
+
+  it("mounts <ToastHost /> and syncs dynamic window title & representedPath in <App />", async () => {
+    resetBaseWindowTitleForTests();
+    clearToasts();
+    const prevDesktop = window.linkshellDesktop;
+    const desktopPosted: Record<string, unknown>[] = [];
+    window.linkshellDesktop = {
+      shell: "electron",
+      platform: "darwin",
+      postMessage: (msg: Record<string, unknown>) => {
+        desktopPosted.push(msg);
+      },
+    };
+    vi.spyOn(engine, "start").mockResolvedValue(undefined);
+    const s = sessionFixture("sess-title", {
+      cwd: "/Users/dev/linkshell",
+      title: "Polish desktop chrome",
+    });
+    const conn = makeMockConnection(localMac, { sessions: [s] });
+    engine.state.setState({
+      computers: [localMac],
+      localComputer: localMac,
+      connection: conn,
+      locked: false,
+    });
+    routerStore.getState().openSession(DESKTOP_LOCAL, "sess-title");
+
+    try {
+      act(() => {
+        root.render(<App />);
+      });
+
+      expect(host.querySelector(".ls-toast-host")).not.toBeNull();
+      expect(getBaseWindowTitle()).toBe("Polish desktop chrome — linkshell · LinkShell");
+      expect(desktopPosted).toContainEqual({
+        action: "setWindowMeta",
+        title: "Polish desktop chrome — linkshell · LinkShell",
+        representedPath: "/Users/dev/linkshell",
+      });
+
+      act(() => {
+        routerStore.getState().navigate({ kind: "computers" });
+      });
+      expect(getBaseWindowTitle()).toBe("电脑与连接 · LinkShell");
+      expect(desktopPosted).toContainEqual({
+        action: "setWindowMeta",
+        title: "电脑与连接 · LinkShell",
+        representedPath: null,
+      });
+    } finally {
+      window.linkshellDesktop = prevDesktop;
+    }
   });
 });

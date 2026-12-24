@@ -220,7 +220,7 @@ export const ToolCall = memo(function ToolCall({ item }: { item: ToolItem }) {
   const { locale, pick } = useLocale();
   const action = toolAction(item);
   if (action === "compaction") return <Divider text={compactionLabel(item, locale)} busy={item.status === "in_progress"} />;
-  if (action === "chapter") return <Divider text={toolLabel(item).subject ?? pick({ zh: "新章节", en: "New chapter", ja: "新しい章" })} strong />;
+  if (action === "chapter") return <Divider text={toolLabel(item, locale).subject ?? pick({ zh: "新章节", en: "New chapter", ja: "新しい章" })} strong />;
   if (action === "wrap_up") return <WrapUpCard item={item} />;
   if (action === "start_session") return <SessionCard item={item} />;
   if (item.detail?.type === "subagent" && item.detail.workflow) return <WorkflowCard item={item} />;
@@ -249,11 +249,11 @@ function Divider({ text, busy = false, strong = false }: { text: string; busy?: 
  * message, as the app's does; the app's own actions (commit, create a PR…) are done in the app.
  */
 function WrapUpCard({ item }: { item: ToolItem }) {
-  const box = wrapUpOf(item);
+  const { pick, locale } = useLocale();
+  const box = wrapUpOf(item, locale);
   const wrapUp = useTimelineWrapUp();
   const online = useClient((state) => state.status === "online");
   const open = !!wrapUp && wrapUp.open === item.id;
-  const { pick } = useLocale();
   // Scope local state to `item.id` so LegendList view recycling never leaks send status across rows.
   const [cardState, setCardState] = useState<{ itemId: string; sending?: number; sent?: number; error?: string }>(() => ({
     itemId: item.id,
@@ -330,9 +330,9 @@ const SESSION_STATES = {
 
 /** A session the Claude app started from this one: opens it when this computer has it. */
 function SessionCard({ item }: { item: ToolItem }) {
-  const started = startedSession(item);
+  const { pick, locale } = useLocale();
+  const started = startedSession(item, locale);
   const target = useClient((state) => (started.appId ? Object.values(state.sessions).find((session) => session.appId === started.appId) : undefined));
-  const { pick } = useLocale();
   const stateText = pick(SESSION_STATES[started.state]);
   return (
     <Pressable
@@ -360,7 +360,7 @@ function ToolRow({ item }: { item: ToolItem }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const open = openId === item.id;
   const { locale, pick } = useLocale();
-  const described = describeToolSummary(item);
+  const described = describeToolSummary(item, locale);
   const { added, removed, hasDiff } = described.changeSummary;
   const output = toolOutput(item);
   const held = useTimelineWaiting().has(item.id);

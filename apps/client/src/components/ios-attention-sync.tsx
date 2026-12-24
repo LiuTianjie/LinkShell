@@ -5,6 +5,7 @@ import { useActions, useClient, useConnection, useSessionSubscriber } from "@/li
 import { listComputers, reconnectRelays, useComputers } from "@/lib/computers";
 import { useIOSAttentionSync, useNativeAppLanguage } from "@/lib/session-attention";
 import { useLocale } from "@/lib/locale";
+import { useSystemLocaleRefresh } from "@/lib/system-locale-refresh";
 import { useTerminals } from "@/lib/terminals";
 import { useLiveActivityPush } from "@/lib/live-activity-push";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
@@ -14,6 +15,7 @@ import { useIOSWatchSync } from "@/lib/watch-sync";
 export function IOSAttentionSync() {
   const { locale, preference } = useLocale();
   useNativeAppLanguage(locale, preference === "system");
+  useSystemLocaleRefresh(preference === "system");
   useLiveActivityPush(locale);
   // Never key by `computer.key`: unmounting mid-Watch-command aborts replies and tears down schedulers.
   return <ComputerAttentionSync />;

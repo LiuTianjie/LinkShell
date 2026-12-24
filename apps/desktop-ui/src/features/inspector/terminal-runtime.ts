@@ -143,6 +143,36 @@ export function findTerminalUrls(
   return out;
 }
 
+export interface TerminalSearchMatch {
+  row: number;
+  col: number;
+  length: number;
+}
+
+const MAX_TERMINAL_SEARCH_MATCHES = 5_000;
+
+/** Case-insensitive search across terminal buffer lines (zero external addon dependency). */
+export function searchTerminalLines(
+  lines: readonly string[],
+  rawQuery: string,
+): TerminalSearchMatch[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return [];
+  const matches: TerminalSearchMatch[] = [];
+  for (let row = 0; row < lines.length; row += 1) {
+    const lineLower = lines[row]!.toLowerCase();
+    let from = 0;
+    while (from <= lineLower.length - query.length) {
+      const col = lineLower.indexOf(query, from);
+      if (col < 0) break;
+      matches.push({ row, col, length: query.length });
+      if (matches.length >= MAX_TERMINAL_SEARCH_MATCHES) return matches;
+      from = col + Math.max(1, query.length);
+    }
+  }
+  return matches;
+}
+
 interface MountedTerminalSurface {
   replayTarget: ReplayTerminal;
   getDims: () => { cols: number; rows: number };
@@ -152,12 +182,18 @@ interface MountedTerminalSurface {
   setInputEnabled: (enabled: boolean) => void;
   focus: () => void;
   paste: (text: string) => void;
+  getSelection: () => string;
+  clear: () => void;
+  getBufferLines: () => string[];
+  selectMatch: (row: number, col: number, length: number) => void;
+  clearSelection: () => void;
   dispose: () => void;
 }
 
 interface SurfaceHooks {
   onUserInput: (data: string) => void;
   onOpenLink: (url: string) => void;
+  onBell: () => void;
 }
 
 function subscribeTerminalThemeSync(onSync: () => void): () => void {
@@ -221,9 +257,17 @@ function mountXtermOrHeadless(
       term.loadAddon(fitAddon);
       term.open(mountEl);
       const dataSub = term.onData(hooks.onUserInput);
+      const bellSub = term.onBell(hooks.onBell);
       term.attachCustomKeyEventHandler((event) => {
         if (event.type !== "keydown") return true;
         const key = event.key.toLowerCase();
+        // Let Mod+F bubble to TerminalStageHost to open the inline terminal find bar instead of sending ^F.
+        const isModFind = IS_MAC_KEYBOARD
+          ? event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && key === "f"
+          : event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && key === "f";
+        if (isModFind) {
+          return false;
+        }
         // Cmd+K clears like Terminal.app; stopping it here keeps the palette shortcut out.
         if (IS_MAC_KEYBOARD && event.metaKey && !event.shiftKey && !event.altKey && key === "k") {
           event.preventDefault();
@@ -349,9 +393,26 @@ function mountXtermOrHeadless(
           }
         },
         paste: (text) => term.paste(text),
+        getSelection: () => term.getSelection(),
+        clear: () => term.clear(),
+        getBufferLines: () => {
+          const buf = term.buffer.active;
+          const lines: string[] = [];
+          for (let i = 0; i < buf.length; i += 1) {
+            lines.push(buf.getLine(i)?.translateToString(true) ?? "");
+          }
+          return lines;
+        },
+        selectMatch: (row, col, length) => {
+          term.select(col, row, length);
+          const centerOffset = Math.floor((term.rows || 24) / 2);
+          term.scrollToLine(Math.max(0, row - centerOffset));
+        },
+        clearSelection: () => term.clearSelection(),
         dispose: () => {
           unsubTheme();
           dataSub.dispose();
+          bellSub.dispose();
           linkSub.dispose();
           term.dispose();
           mountEl.remove();
@@ -404,6 +465,9 @@ function mountXtermOrHeadless(
         rows = Math.max(4, nextRows);
       },
       write: (data, cb) => {
+        if (data.includes("\x07")) {
+          hooks.onBell();
+        }
         screenEl.textContent = (screenEl.textContent ?? "") + data;
         cb();
       },
@@ -422,6 +486,27 @@ function mountXtermOrHeadless(
     focus: () => screenEl.focus(),
     paste: (text) => {
       if (inputEnabled) hooks.onUserInput(text);
+    },
+    getSelection: () => {
+      const sel = typeof window !== "undefined" ? window.getSelection() : null;
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) return "";
+      const range = sel.getRangeAt(0);
+      const ancestor = range.commonAncestorContainer;
+      const el = ancestor instanceof Element ? ancestor : ancestor.parentElement;
+      if (!el || !screenEl.contains(el)) return "";
+      return sel.toString();
+    },
+    clear: () => {
+      screenEl.textContent = "";
+      delete screenEl.dataset.findMatch;
+    },
+    getBufferLines: () =>
+      (screenEl.textContent ?? "").replace(/\r\n?/g, "\n").split("\n"),
+    selectMatch: (row, col, length) => {
+      screenEl.dataset.findMatch = `${row}:${col}:${length}`;
+    },
+    clearSelection: () => {
+      delete screenEl.dataset.findMatch;
     },
     dispose: () => {
       unsubHeadlessTheme();
@@ -454,6 +539,8 @@ type TerminalRestoreState =
   | { status: "restoring" }
   | { status: "failed"; error: string };
 
+export type TerminalAlertTone = "bell" | "error";
+
 interface TerminalStageSnapshot {
   terminals: TerminalInfo[];
   activeId?: string;
@@ -461,6 +548,7 @@ interface TerminalStageSnapshot {
   fontSize: number;
   loading: boolean;
   restore: Record<string, TerminalRestoreState>;
+  alerts: Record<string, TerminalAlertTone>;
 }
 
 interface TerminalUploadResult {
@@ -488,8 +576,10 @@ class TerminalStageController {
   private fitRafId = 0;
   private autoOpenedCwds = new Set<string>();
   private refreshInFlight?: Promise<void>;
+  private listLoadedForConnection = false;
   private lastSessionId?: string;
   private linkHandler?: (url: string) => void;
+  private activeStageOwners = new Map<object, string | undefined>();
 
   constructor(stageKey: string, computerKey: string) {
     this.stageKey = stageKey;
@@ -510,6 +600,7 @@ class TerminalStageController {
       fontSize: readTerminalFontSize(),
       loading: false,
       restore: {},
+      alerts: {},
     }));
 
     this.codeFontUnsub = codeFontStore.subscribe((next, prev) => {
@@ -568,6 +659,50 @@ class TerminalStageController {
     this.store.setState({ restore: next });
   }
 
+  private setAlert(terminalId: string, tone: TerminalAlertTone | undefined): void {
+    const current = this.store.getState().alerts;
+    if (!tone) {
+      if (!(terminalId in current)) return;
+      const next = { ...current };
+      delete next[terminalId];
+      this.store.setState({ alerts: next });
+      return;
+    }
+    // An error badge takes priority over a bell badge on the same background terminal.
+    if (current[terminalId] === "error" && tone === "bell") return;
+    if (current[terminalId] === tone) return;
+    this.store.setState({ alerts: { ...current, [terminalId]: tone } });
+  }
+
+  private isTerminalVisible(terminalId: string): boolean {
+    for (const visibleId of this.activeStageOwners.values()) {
+      if (visibleId === terminalId) return true;
+    }
+    return false;
+  }
+
+  /** Tracks which terminal is currently visible to the user so background bells/errors badge inactive tabs. */
+  setStageActive(owner: object, active: boolean, terminalId?: string): void {
+    if (!active) {
+      this.activeStageOwners.delete(owner);
+      return;
+    }
+    const target = terminalId ?? this.store.getState().activeId;
+    this.activeStageOwners.set(owner, target);
+    if (target) {
+      this.setAlert(target, undefined);
+    }
+  }
+
+  clearTerminalAlert(terminalId: string): void {
+    this.setAlert(terminalId, undefined);
+  }
+
+  notifyTerminalBell(terminalId: string): void {
+    if (this.isTerminalVisible(terminalId)) return;
+    this.setAlert(terminalId, "bell");
+  }
+
   private applyEnded(info: TerminalInfo | undefined): void {
     if (!info) return;
     const warm = this.warmSessions.get(info.id);
@@ -580,6 +715,7 @@ class TerminalStageController {
     this.connectionUnsub?.();
     this.connectionUnsub = undefined;
     this.connection = connection;
+    this.listLoadedForConnection = false;
 
     if (connection) {
       const offChanged = connection.link.on("terminal.changed", (payload) => {
@@ -587,6 +723,7 @@ class TerminalStageController {
         if (payload.closed) {
           const nextList = prev.filter((t) => t.id !== payload.terminal.id);
           this.evictWarmSession(payload.terminal.id, false);
+          this.setAlert(payload.terminal.id, undefined);
           const curActive = this.store.getState().activeId;
           const nextActive =
             curActive === payload.terminal.id ? nextList[0]?.id : curActive;
@@ -599,7 +736,8 @@ class TerminalStageController {
           }
           return;
         }
-        const exists = prev.some((t) => t.id === payload.terminal.id);
+        const prevTerm = prev.find((t) => t.id === payload.terminal.id);
+        const exists = Boolean(prevTerm);
         const nextList = exists
           ? prev.map((t) =>
               t.id === payload.terminal.id ? payload.terminal : t,
@@ -607,6 +745,14 @@ class TerminalStageController {
           : [...prev, payload.terminal];
         this.store.setState({ terminals: nextList });
         this.applyEnded(payload.terminal);
+        if (
+          payload.terminal.exitCode != null &&
+          payload.terminal.exitCode !== 0 &&
+          prevTerm?.exitCode !== payload.terminal.exitCode &&
+          !this.isTerminalVisible(payload.terminal.id)
+        ) {
+          this.setAlert(payload.terminal.id, "error");
+        }
       });
 
       const offOutput = connection.link.on("terminal.output", (payload) => {
@@ -687,6 +833,14 @@ class TerminalStageController {
     cwd?: string;
     sessionId?: string;
   }): Promise<void> {
+    if (
+      this.listLoadedForConnection &&
+      this.store.getState().terminals.length > 0 &&
+      autoOpenOpts?.sessionId === this.lastSessionId
+    ) {
+      return;
+    }
+
     if (this.refreshInFlight) {
       await this.refreshInFlight;
       if (this.store.getState().terminals.length > 0 || !autoOpenOpts?.cwd) {
@@ -700,6 +854,7 @@ class TerminalStageController {
       this.store.setState({ loading: true });
       try {
         const res = await conn.link.call("terminals.list", {});
+        this.listLoadedForConnection = true;
         const list = Array.isArray(res?.terminals) ? res.terminals : [];
         const curActive = this.store.getState().activeId;
         const sessionChanged =
@@ -806,10 +961,68 @@ class TerminalStageController {
       activeId: terminalId,
       warmIds: next,
     });
+    if (this.activeStageOwners.size > 0) {
+      for (const [owner, existingId] of this.activeStageOwners) {
+        if (!existingId) {
+          this.activeStageOwners.set(owner, terminalId);
+        }
+      }
+      if (this.isTerminalVisible(terminalId)) {
+        this.setAlert(terminalId, undefined);
+      }
+    }
 
     this.ensureWarmMounted(terminalId);
     this.syncHostVisibility();
     this.fitActive();
+  }
+
+  getSelectionText(terminalId?: string): string {
+    const id = terminalId ?? this.store.getState().activeId;
+    if (!id) return "";
+    return this.warmSessions.get(id)?.surface.getSelection() ?? "";
+  }
+
+  clearTerminal(terminalId?: string): void {
+    const id = terminalId ?? this.store.getState().activeId;
+    if (!id) return;
+    this.warmSessions.get(id)?.surface.clear();
+  }
+
+  async pasteToActive(text: string): Promise<void> {
+    if (!text) return;
+    const activeId = this.store.getState().activeId;
+    if (!activeId) return;
+    const warm = this.warmSessions.get(activeId);
+    if (warm && !warm.disposed) {
+      warm.surface.paste(text);
+      return;
+    }
+    if (this.connection) {
+      await this.connection.link
+        .call("terminals.input", { terminalId: activeId, data: text })
+        .catch(() => undefined);
+    }
+  }
+
+  searchTerminal(query: string, terminalId?: string): TerminalSearchMatch[] {
+    const id = terminalId ?? this.store.getState().activeId;
+    if (!id) return [];
+    const warm = this.warmSessions.get(id);
+    if (!warm || warm.disposed) return [];
+    return searchTerminalLines(warm.surface.getBufferLines(), query);
+  }
+
+  selectTerminalMatch(match: TerminalSearchMatch | null, terminalId?: string): void {
+    const id = terminalId ?? this.store.getState().activeId;
+    if (!id) return;
+    const warm = this.warmSessions.get(id);
+    if (!warm || warm.disposed) return;
+    if (!match) {
+      warm.surface.clearSelection();
+      return;
+    }
+    warm.surface.selectMatch(match.row, match.col, match.length);
   }
 
   async closeTerminal(terminalId: string): Promise<void> {
@@ -956,6 +1169,9 @@ class TerminalStageController {
       },
       onOpenLink: (url) => {
         if (this.linkHandler) this.linkHandler(url);
+      },
+      onBell: () => {
+        this.notifyTerminalBell(terminalId);
       },
     });
 
