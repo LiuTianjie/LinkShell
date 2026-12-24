@@ -26,6 +26,7 @@ import {
 } from "../../core";
 import { DesktopIcon } from "../../icons";
 import { Badge, Button, Field, IconButton, Input, StatusDot } from "../../primitives";
+import { connectionStatusPresentation } from "../shell/shell-helpers";
 import { ReferralSummaryCard, SignInForm } from "./SignInForm";
 import { useSystemI18n } from "./system-i18n";
 
@@ -123,15 +124,46 @@ export function SystemOverviewPage({
     }
   };
 
+  const serviceStopped = snapshot?.status === "stopped" && !state.starting;
+  const serviceConnecting =
+    !state.problem &&
+    !healthy &&
+    !serviceStopped &&
+    !unreachable;
+
+  const hostServiceStatus = state.problem
+    ? "offline"
+    : healthy
+      ? "online"
+      : serviceConnecting
+        ? "connecting"
+        : unreachable
+          ? "unreachable"
+          : "offline";
+  const servicePres = connectionStatusPresentation(hostServiceStatus);
+
   const serviceStatusLabel = state.problem
     ? ts("status.unknown")
-    : snapshot?.status === "running"
+    : healthy
       ? ts("status.running")
-      : snapshot?.status === "stopped"
-        ? ts("status.stopped")
-        : snapshot?.status === "unreachable"
-          ? ts("status.unreachable")
-          : ts("status.connecting");
+      : snapshot?.status === "starting"
+        ? ts("status.starting")
+        : serviceStopped
+          ? ts("status.stopped")
+          : unreachable
+            ? ts("status.unreachable")
+            : ts("status.connecting");
+
+  const gatewayStatusKey = !healthy
+    ? "offline"
+    : gateway?.status === "online"
+      ? "online"
+      : gateway?.status === "connecting"
+        ? "connecting"
+        : gateway?.status === "offline" || gateway?.error
+          ? "error"
+          : "offline";
+  const gatewayPres = connectionStatusPresentation(gatewayStatusKey);
 
   const gatewayStatusLabel = !healthy
     ? ts("status.unknown")
@@ -422,31 +454,21 @@ export function SystemOverviewPage({
                   ? ts("overview.hostReadyDetail")
                   : unreachable
                     ? ts("overview.hostUnreachableDetail")
-                    : ts("overview.hostStoppedDetail")}
+                    : serviceConnecting
+                      ? tCore("desktop.fleet.localStartingDesc", { computer })
+                      : ts("overview.hostStoppedDetail")}
               </span>
             </div>
             <div className="ls-system-row__controls">
               <Badge
-                tone={
-                  healthy
-                    ? "ok"
-                    : snapshot?.status === "unreachable"
-                      ? "danger"
-                      : "neutral"
-                }
-                dot={
-                  healthy
-                    ? "ok"
-                    : snapshot?.status === "unreachable"
-                      ? "danger"
-                      : snapshot?.status === "stopped"
-                        ? "offline"
-                        : "running"
-                }
+                tone={servicePres.badgeTone}
+                dot={servicePres.dotTone}
+                icon={servicePres.badgeIcon}
+                data-conn-state={servicePres.kind}
               >
                 {serviceStatusLabel}
               </Badge>
-              {!healthy && !unreachable ? (
+              {serviceConnecting ? null : !healthy && !unreachable ? (
                 <Button
                   size="sm"
                   variant="primary"
@@ -488,28 +510,10 @@ export function SystemOverviewPage({
             </div>
             <div className="ls-system-row__controls">
               <Badge
-                tone={
-                  !healthy
-                    ? "neutral"
-                    : gateway?.status === "online"
-                      ? "ok"
-                      : gateway?.status === "offline" || gateway?.error
-                        ? "danger"
-                        : gateway?.status === "connecting"
-                          ? "running"
-                          : "neutral"
-                }
-                dot={
-                  !healthy
-                    ? "offline"
-                    : gateway?.status === "online"
-                      ? "ok"
-                      : gateway?.status === "offline" || gateway?.error
-                        ? "danger"
-                        : gateway?.status === "connecting"
-                          ? "running"
-                          : "offline"
-                }
+                tone={gatewayPres.badgeTone}
+                dot={gatewayPres.dotTone}
+                icon={gatewayPres.badgeIcon}
+                data-conn-state={gatewayPres.kind}
               >
                 {gatewayStatusLabel}
               </Badge>

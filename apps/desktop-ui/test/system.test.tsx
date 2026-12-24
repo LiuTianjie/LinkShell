@@ -1021,7 +1021,7 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
     expect(onQrOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("enforces system.css obsidian-sculpted invariants (@layer components, zero !important, zero overflow:hidden, #0b0c0f rail, #111216 cards & monochrome keycaps)", () => {
+  it("enforces system.css unified invariants (@layer components, zero !important, zero overflow:hidden & canonical semantic tokens)", () => {
     const css = readFileSync(
       resolve(__dirname, "../src/styles/system.css"),
       "utf8",
@@ -1029,9 +1029,8 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
     expect(css.trim().startsWith("@layer components {")).toBe(true);
     expect(css).not.toContain("!important");
     expect(css).not.toContain("overflow: hidden");
-    expect(css).toContain("#0b0c0f");
-    expect(css).toContain("#111216");
-    expect(css).toContain("--ls-primary-bg");
+    expect(css).not.toContain("--sys-");
+    expect(css).toContain("var(--ls-card)");
     expect(css).toContain("var(--ls-ok)");
     expect(css).toContain("var(--ls-danger)");
     expect(css).not.toMatch(/#(?:1a7f37|3fb950|cf222e|f85149)\b/i);
@@ -1530,5 +1529,113 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
         window.linkshellDesktop = { ...window.linkshellDesktop, invoke: prevInvoke };
       }
     }
+  });
+
+  it("unifies connecting status semantics in SystemOverviewPage (spinner + neutral tone, hides contradictory Start Service CTA while connecting, and unifies 正在连接 copy)", async () => {
+    // 1. Connecting local host (starting: true, snapshot undefined): shows spinner + "正在连接" and hides "启动服务"
+    managementStore.setState({
+      starting: true,
+      snapshot: undefined,
+      problem: undefined,
+    });
+    act(() => {
+      routerStore.getState().openSystemModal("overview");
+      root.render(
+        <I18nProvider>
+          <SystemHostModal />
+        </I18nProvider>,
+      );
+    });
+    await flushAsync();
+
+    const connectingBadge = container.querySelector<HTMLElement>(
+      '.ls-system-pane .ls-badge[data-conn-state="connecting"]',
+    );
+    expect(connectingBadge).not.toBeNull();
+    expect(connectingBadge?.dataset.tone).toBe("neutral");
+    expect(connectingBadge?.textContent).toContain("正在连接");
+    expect(connectingBadge?.querySelector('[data-icon="spinner"]')).not.toBeNull();
+    expect(connectingBadge?.querySelector(".ls-status-dot")).toBeNull();
+
+    // Machine card in the left rail uses the exact same connecting spinner & copy (never grey or orange dot)
+    const machineCard = container.querySelector<HTMLElement>(".ls-system-machine-card");
+    expect(machineCard?.dataset.connState).toBe("connecting");
+    expect(machineCard?.textContent).toContain("正在连接");
+    expect(machineCard?.querySelector('[data-icon="spinner"]')).not.toBeNull();
+    expect(machineCard?.querySelector(".ls-status-dot")).toBeNull();
+
+    // Even if snapshot exists with an empty/unknown status fallback, "正在连接" ALWAYS pairs with spinner
+    act(() => {
+      managementStore.setState({
+        starting: false,
+        snapshot: { status: "" as unknown as DesktopSnapshot["status"] },
+        problem: undefined,
+      });
+    });
+    await flushAsync();
+    expect(machineCard?.dataset.connState).toBe("connecting");
+    expect(machineCard?.textContent).toContain("正在连接");
+    expect(machineCard?.querySelector('[data-icon="spinner"]')).not.toBeNull();
+    expect(machineCard?.querySelector(".ls-status-dot")).toBeNull();
+
+    const overviewButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".ls-system-pane button"),
+    ).map((btn) => btn.textContent?.trim());
+    expect(overviewButtons).not.toContain("启动服务");
+
+    // Opening directly onto "通用" parks focus on the dialog frame instead of leaving a focus ring on inactive "总览"
+    act(() => {
+      routerStore.getState().closeSystemModal();
+    });
+    await flushAsync();
+    act(() => {
+      routerStore.getState().openSystemModal("settings");
+    });
+    await flushAsync();
+    const overviewNav = container.querySelector<HTMLButtonElement>(".management-nav-item");
+    expect(document.activeElement).not.toBe(overviewNav);
+    expect(document.activeElement).toBe(
+      container.querySelector("dialog.ls-system-dialog"),
+    );
+
+    act(() => {
+      routerStore.getState().openSystemModal("overview");
+    });
+    await flushAsync();
+
+    // 2. Running host with connecting gateway: gateway badge uses unified "正在连接" + neutral spinner (never "连接中" or running dot)
+    act(() => {
+      managementStore.setState({
+        starting: false,
+        snapshot: makeBaseSnapshot({
+          status: "running",
+          gateway: { status: "connecting", url: "wss://gateway.itool.tech", devices: [] },
+        }),
+      });
+    });
+    await flushAsync();
+
+    const gwConnectingBadge = container.querySelector<HTMLElement>(
+      '.ls-system-pane .ls-badge[data-conn-state="connecting"]',
+    );
+    expect(gwConnectingBadge).not.toBeNull();
+    expect(gwConnectingBadge?.dataset.tone).toBe("neutral");
+    expect(gwConnectingBadge?.textContent).toContain("正在连接");
+    expect(gwConnectingBadge?.textContent).not.toContain("连接中");
+    expect(gwConnectingBadge?.querySelector('[data-icon="spinner"]')).not.toBeNull();
+
+    // 3. Stopped host: Start Service CTA appears cleanly
+    act(() => {
+      managementStore.setState({
+        starting: false,
+        snapshot: makeBaseSnapshot({ status: "stopped" }),
+      });
+    });
+    await flushAsync();
+
+    const stoppedButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".ls-system-pane button"),
+    ).map((btn) => btn.textContent?.trim());
+    expect(stoppedButtons).toContain("启动服务");
   });
 });

@@ -41,6 +41,7 @@ import {
   resetInspectorTabsForTests,
 } from "../src/features/inspector";
 import { SubagentTabPanel } from "../src/features/inspector/SubagentTabPanel";
+import { DiffBlock } from "../src/features/session/DiffBlock";
 import {
   sessionChangesFromView,
   toRepoRelativePath,
@@ -500,6 +501,15 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     );
     expect(cssText).toContain("inset-inline-start: 0;");
     expect(cssText).not.toContain("inset-inline-start: -3px");
+    // Clean flat inspector styling: zero plastic bevels or hardcoded light-dark fallbacks,
+    // and global intra-line diff highlight classes present.
+    expect(cssText).not.toContain("--ls-rim-light");
+    expect(cssText).not.toContain("--ls-shadow-control");
+    expect(cssText).not.toContain("light-dark(");
+    expect(cssText).toContain(".ls-diff-inline-add");
+    expect(cssText).toContain(".ls-diff-inline-del");
+    expect(cssText).toContain("var(--ls-diff-add-inline)");
+    expect(cssText).toContain("var(--ls-diff-del-inline)");
 
     // Compact folder tree & extension badge helpers
     expect(
@@ -1290,13 +1300,13 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
       await Promise.resolve();
     });
     expect(screenMirror.dataset.terminalTheme).toBe("light");
-    expect(screenMirror.style.backgroundColor).toBe("rgb(251, 252, 253)");
+    expect(screenMirror.style.backgroundColor).toBe("rgb(250, 249, 246)");
     await act(async () => {
       document.documentElement.dataset.theme = "dark";
       await Promise.resolve();
     });
     expect(screenMirror.dataset.terminalTheme).toBe("dark");
-    expect(screenMirror.style.backgroundColor).toBe("rgb(9, 10, 13)");
+    expect(screenMirror.style.backgroundColor).toBe("rgb(22, 22, 20)");
     if (prevRootTheme === undefined) {
       delete document.documentElement.dataset.theme;
     } else {
@@ -2545,6 +2555,163 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
       } as never);
     });
     expect(container.querySelector<HTMLElement>(".ls-newtab__usage-fill")!.style.width).toBe("75%");
+  });
+
+  it("renders intra-line word diff <mark> highlights in both DiffBlock and ChangesPanel across unified and split modes", async () => {
+    // 1. DiffBlock unified & split modes + split path header
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DiffBlock
+            change={{
+              type: "diff",
+              path: "/Users/dev/project/src/utils/counter.ts",
+              oldText: "const count = 1;\nimport React from 'react';\n",
+              newText: "const count = 2;\nexport default function App() {\n",
+            }}
+            computerKey="comp-local"
+            sessionId="sess-inline"
+            cwd="/Users/dev/project"
+          />
+        </I18nProvider>,
+      );
+    });
+
+    expect(container.querySelector(".ls-diff-path__dir")?.textContent).toBe("src/utils/");
+    expect(container.querySelector(".ls-diff-path__base")?.textContent).toBe("counter.ts");
+    expect(container.querySelector(".ls-diff-path__text")?.textContent).toBe(
+      "src/utils/counter.ts",
+    );
+    expect(
+      Array.from(container.querySelectorAll("mark.ls-diff-inline-del")).map(
+        (m) => m.textContent,
+      ),
+    ).toEqual(["1"]);
+    expect(
+      Array.from(container.querySelectorAll("mark.ls-diff-inline-add")).map(
+        (m) => m.textContent,
+      ),
+    ).toEqual(["2"]);
+
+    const diffSplitBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label*="并排"]',
+    )!;
+    await act(async () => {
+      diffSplitBtn.click();
+    });
+    expect(
+      Array.from(container.querySelectorAll("mark.ls-diff-inline-del")).map(
+        (m) => m.textContent,
+      ),
+    ).toEqual(["1"]);
+    expect(
+      Array.from(container.querySelectorAll("mark.ls-diff-inline-add")).map(
+        (m) => m.textContent,
+      ),
+    ).toEqual(["2"]);
+
+    // 2. ChangesPanel unified & split modes + flat data-kind="skip" hunk separator
+    const oldLines = [
+      "const top = 'alpha';",
+      "const line2 = 2;",
+      "const line3 = 3;",
+      "const line4 = 4;",
+      "const line5 = 5;",
+      "const line6 = 6;",
+      "const line7 = 7;",
+      "const line8 = 8;",
+      "const line9 = 9;",
+      "const bottom = 'oldVal';",
+    ].join("\n");
+    const newLines = [
+      "const top = 'beta';",
+      "const line2 = 2;",
+      "const line3 = 3;",
+      "const line4 = 4;",
+      "const line5 = 5;",
+      "const line6 = 6;",
+      "const line7 = 7;",
+      "const line8 = 8;",
+      "const line9 = 9;",
+      "const bottom = 'newVal';",
+    ].join("\n");
+
+    createMockConnectionRig({
+      view: {
+        items: [
+          {
+            kind: "tool",
+            id: "call-inline-edit",
+            title: "Edit src/panel.ts",
+            toolKind: "edit",
+            status: "completed",
+            content: [
+              {
+                type: "diff",
+                path: "/Users/dev/project/src/panel.ts",
+                oldText: `${oldLines}\n`,
+                newText: `${newLines}\n`,
+              },
+            ],
+            output: "",
+            ts: Date.now(),
+          },
+        ],
+        state: "idle",
+        pendingPermissions: [],
+        configOptions: [],
+      } as unknown as SessionView,
+    });
+    openInspectorTab("comp-local", "sess-1", { id: "changes", kind: "changes" });
+
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DialogProvider>
+            <InspectorWorkbench
+              computerKey="comp-local"
+              sessionId="sess-1"
+              cwd="/Users/dev/project"
+            />
+          </DialogProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushAsync();
+
+    expect(
+      container.querySelector('.inspector-diff-row[data-kind="skip"]'),
+    ).not.toBeNull();
+    expect(
+      Array.from(container.querySelectorAll("mark.ls-diff-inline-del")).map(
+        (m) => m.textContent,
+      ),
+    ).toEqual(["alpha", "oldVal"]);
+    expect(
+      Array.from(container.querySelectorAll("mark.ls-diff-inline-add")).map(
+        (m) => m.textContent,
+      ),
+    ).toEqual(["beta", "newVal"]);
+
+    const changesSplitBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="并排视图"]',
+    )!;
+    await act(async () => {
+      changesSplitBtn.click();
+    });
+    expect(
+      container.querySelector('.inspector-diff-row[data-kind="skip"]'),
+    ).not.toBeNull();
+    expect(
+      Array.from(container.querySelectorAll("mark.ls-diff-inline-del")).map(
+        (m) => m.textContent,
+      ),
+    ).toEqual(["alpha", "oldVal"]);
+    expect(
+      Array.from(container.querySelectorAll("mark.ls-diff-inline-add")).map(
+        (m) => m.textContent,
+      ),
+    ).toEqual(["beta", "newVal"]);
   });
 
 });

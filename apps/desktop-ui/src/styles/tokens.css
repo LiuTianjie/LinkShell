@@ -7,151 +7,150 @@
     /* -----------------------------------------------------------------------
      * 1. Canonical Brand & Semantic Status Tokens (brand-colors.json locked)
      *    Kept as unregistered live light-dark() properties so scoped dark
-     *    wells (e.g. terminal chrome) re-resolve descendants automatically.
+     *    wells re-resolve descendants automatically. Zero indigo/violet.
      * ----------------------------------------------------------------------- */
-    --ls-accent: light-dark(#4c5fd5, #8d9bff);
-    --ls-accent-fill: light-dark(#4c5fd5, #5263e8);
-    --ls-accent-hover: light-dark(#4254c7, #4d5fe0);
-    --ls-accent-soft: light-dark(rgba(76, 95, 213, 0.10), rgba(141, 155, 255, 0.16));
+    --ls-accent: light-dark(#ac4a2d, #e38466);
+    --ls-accent-fill: light-dark(#ac4a2d, #b54f32);
+    --ls-accent-hover: light-dark(#963e24, #c65a3b);
+    --ls-accent-soft: light-dark(rgba(172, 74, 45, 0.10), rgba(227, 132, 102, 0.16));
     --ls-on-accent: #ffffff;
 
-    --ls-running: light-dark(#4c5fd5, #8d9bff);
-    --ls-running-soft: light-dark(rgba(76, 95, 213, 0.10), rgba(141, 155, 255, 0.16));
+    --ls-running: light-dark(#ac4a2d, #e38466);
+    --ls-running-soft: light-dark(rgba(172, 74, 45, 0.10), rgba(227, 132, 102, 0.16));
 
-    --ls-waiting: light-dark(#ad5200, #ffad5c);
-    --ls-waiting-fill: light-dark(#ad5200, #b25600);
-    --ls-waiting-soft: light-dark(rgba(173, 82, 0, 0.10), rgba(255, 173, 92, 0.14));
+    --ls-waiting: light-dark(#915900, #eab34d);
+    --ls-waiting-fill: light-dark(#915900, #9c6000);
+    --ls-waiting-soft: light-dark(rgba(145, 89, 0, 0.10), rgba(234, 179, 77, 0.15));
 
-    --ls-ok: light-dark(#187a4a, #4cc38a);
-    --ls-ok-soft: light-dark(rgba(24, 122, 74, 0.10), rgba(76, 195, 138, 0.14));
+    --ls-ok: light-dark(#1d7849, #54c48c);
+    --ls-ok-soft: light-dark(rgba(29, 120, 73, 0.10), rgba(84, 196, 140, 0.14));
 
-    --ls-danger: light-dark(#c8322f, #ff7b72);
-    --ls-danger-fill: light-dark(#c8322f, #d63a36);
-    --ls-danger-soft: light-dark(rgba(200, 50, 47, 0.09), rgba(255, 123, 114, 0.14));
+    --ls-danger: light-dark(#c43038, #f2747b);
+    --ls-danger-fill: light-dark(#c43038, #c93840);
+    --ls-danger-soft: light-dark(rgba(196, 48, 56, 0.09), rgba(242, 116, 123, 0.14));
 
     /* -----------------------------------------------------------------------
-     * 2. 7-Tier Carbon-Obsidian & Alabaster Surface System
+     * 2. 7-Tier Warm Stone & Charcoal Surface System
      * ----------------------------------------------------------------------- */
-    --ls-ground: light-dark(#f2f3f6, #090a0c);
-    --ls-sidebar: light-dark(#f2f3f6, #090a0c);
-    --ls-sidebar-translucent: light-dark(rgba(242, 243, 246, 0.82), rgba(9, 10, 12, 0.84));
-    --ls-sidebar-accent: light-dark(rgba(17, 19, 24, 0.06), rgba(255, 255, 255, 0.075));
+    --ls-ground: light-dark(#f3f2ee, #161615);
+    --ls-sidebar: light-dark(#f3f2ee, #161615);
+    --ls-sidebar-translucent: light-dark(rgba(243, 242, 238, 0.78), rgba(22, 22, 21, 0.78));
+    --ls-sidebar-accent: light-dark(rgba(26, 25, 24, 0.055), rgba(242, 240, 234, 0.07));
 
-    --ls-plain: light-dark(#ffffff, #0e0f12);
-    --ls-bg: light-dark(#f7f8fa, #0b0c0f);
-    --ls-sheet: light-dark(#f7f8fa, #111216);
+    --ls-plain: light-dark(#fcfbf8, #1d1d1b);
+    --ls-bg: light-dark(#f6f5f1, #1a1a18);
+    --ls-sheet: light-dark(#f6f5f1, #1f1f1d);
 
-    --ls-inset: light-dark(#eff1f5, #090a0d);
-    --ls-code: light-dark(#eff1f5, #090a0d);
+    --ls-inset: light-dark(#eeede8, #161614);
+    --ls-code: light-dark(#f1f0eb, #171715);
 
-    --ls-card: light-dark(#ffffff, #141519);
-    --ls-card-raised: light-dark(#f6f7f9, #181a20);
-    --ls-composer-surface: light-dark(#ffffff, #141519);
-    --ls-composer-toolbar: light-dark(#f7f8fa, #111216);
-    --ls-user-bubble: light-dark(#eef0f4, #181a20);
+    --ls-card: light-dark(#ffffff, #232320);
+    --ls-card-raised: light-dark(#faf9f6, #2a2926);
+    --ls-composer-surface: light-dark(#ffffff, #252421);
+    --ls-composer-toolbar: light-dark(#faf9f6, #21201e);
+    --ls-user-bubble: light-dark(#f2f0ea, #272623);
 
-    --ls-popover: light-dark(#ffffff, #1d1f26);
-    --ls-sheet-card: light-dark(#ffffff, #1d1f26);
+    --ls-popover: light-dark(#ffffff, #282724);
+    --ls-sheet-card: light-dark(#ffffff, #282724);
     --ls-elevated: var(--ls-popover);
 
     /* Monochrome High-Contrast Primary Keycaps */
-    --ls-primary-bg: light-dark(#141518, #ededf0);
-    --ls-primary-fg: light-dark(#ffffff, #0b0c0e);
-    --ls-primary-hover: light-dark(#26282e, #ffffff);
+    --ls-primary-bg: light-dark(#1a1918, #f0eee8);
+    --ls-primary-fg: light-dark(#fcfbf8, #161615);
+    --ls-primary-hover: light-dark(#2d2b29, #ffffff);
 
-    /* Sculpted Tactile Control Keycaps (Header pills, Switchers, Segmented pills) */
-    --ls-control-bg: light-dark(#ffffff, #17181c);
-    --ls-control-hover: light-dark(#f6f7f9, #1d1f25);
+    /* Quiet Control Surfaces (Header pills, Switchers, Segmented pills) */
+    --ls-control-bg: light-dark(#ffffff, #252421);
+    --ls-control-hover: light-dark(#f4f3ee, #2c2b28);
 
-    --ls-terminal-bg: light-dark(#fbfcfd, #090a0d);
-    --ls-terminal-fg: light-dark(#181b22, #e6e9f0);
-    --ls-terminal-chrome: light-dark(#f3f5f8, #0d0f13);
+    --ls-terminal-bg: light-dark(#faf9f6, #161614);
+    --ls-terminal-fg: light-dark(#1a1918, #ebe8e1);
+    --ls-terminal-chrome: light-dark(#f3f2ee, #1b1b19);
 
     /* -----------------------------------------------------------------------
-     * 3. AA-Verified Ink Hierarchy (>= 4.89:1 across L0–L6 in Light & Dark)
+     * 3. AA-Verified Warm Ink Hierarchy (>= 4.5:1 across L0–L6 in Light & Dark)
      * ----------------------------------------------------------------------- */
-    --ls-fg: light-dark(#111318, #f0f2f5);
-    --ls-fg-2: light-dark(#434852, #b4bac6);
-    --ls-fg-3: light-dark(#606672, #8b92a0);
-    --ls-fg-4: light-dark(#8a909c, #59606d);
-    --ls-placeholder: light-dark(#606672, #8b92a0);
-    --ls-code-fg: light-dark(#181b22, #e6e9f0);
+    --ls-fg: light-dark(#1a1918, #f2f0ea);
+    --ls-fg-2: light-dark(#4a4844, #bcb9b0);
+    --ls-fg-3: light-dark(#64615b, #98958c);
+    --ls-fg-4: light-dark(#8c8880, #6b6861);
+    --ls-placeholder: light-dark(#64615b, #98958c);
+    --ls-code-fg: light-dark(#1f1e1c, #ebe8e1);
     --ls-idle: var(--ls-fg-3);
 
     /* -----------------------------------------------------------------------
-     * 4. Hairlines, Specular Rim-Lighting, Shadows & Interactive Fills
+     * 4. Hairlines, Restrained Elevated Shadows & Interactive Fills
+     *    Flat hairline geometry on resting controls/cards; soft shadows strictly
+     *    on elevated floating layers (island, composer, popover, modal).
      * ----------------------------------------------------------------------- */
     --ls-hairline: 1px;
-    --ls-border-subtle: light-dark(rgba(17, 19, 24, 0.06), rgba(255, 255, 255, 0.055));
-    --ls-border: light-dark(rgba(17, 19, 24, 0.095), rgba(255, 255, 255, 0.075));
-    --ls-border-strong: light-dark(rgba(17, 19, 24, 0.16), rgba(255, 255, 255, 0.13));
+    --ls-border-subtle: light-dark(rgba(26, 25, 24, 0.06), rgba(242, 240, 234, 0.06));
+    --ls-border: light-dark(rgba(26, 25, 24, 0.095), rgba(242, 240, 234, 0.09));
+    --ls-border-strong: light-dark(rgba(26, 25, 24, 0.16), rgba(242, 240, 234, 0.15));
 
-    --ls-hover: light-dark(rgba(17, 19, 24, 0.045), rgba(255, 255, 255, 0.055));
-    --ls-active: light-dark(rgba(17, 19, 24, 0.08), rgba(255, 255, 255, 0.09));
-    --ls-selection: light-dark(#ffffff, #18191e);
-    --ls-fill: light-dark(rgba(17, 19, 24, 0.05), rgba(255, 255, 255, 0.065));
-    --ls-fill-strong: light-dark(rgba(17, 19, 24, 0.10), rgba(255, 255, 255, 0.12));
+    --ls-hover: light-dark(rgba(26, 25, 24, 0.045), rgba(242, 240, 234, 0.055));
+    --ls-active: light-dark(rgba(26, 25, 24, 0.08), rgba(242, 240, 234, 0.09));
+    --ls-selection: light-dark(rgba(26, 25, 24, 0.075), rgba(242, 240, 234, 0.10));
+    --ls-fill: light-dark(rgba(26, 25, 24, 0.05), rgba(242, 240, 234, 0.065));
+    --ls-fill-strong: light-dark(rgba(26, 25, 24, 0.10), rgba(242, 240, 234, 0.12));
 
-    --ls-rim-light: light-dark(
-      inset 0 1px 0 rgba(255, 255, 255, 0.88),
-      inset 0 1px 0 rgba(255, 255, 255, 0.05)
-    );
-    --ls-rim-island: light-dark(
-      inset 0 1px 0 rgba(255, 255, 255, 0.92),
-      inset 0 1px 0 rgba(255, 255, 255, 0.045)
-    );
+    --ls-rim-light: none;
+    --ls-rim-island: none;
 
     --ls-focus-ring: 0 0 0 2px var(--ls-accent);
     --ls-focus-outline: 2px solid var(--ls-accent);
-    --ls-backdrop: light-dark(rgba(12, 14, 18, 0.36), rgba(0, 0, 0, 0.64));
+    --ls-backdrop: light-dark(rgba(26, 25, 24, 0.30), rgba(0, 0, 0, 0.56));
 
-    --ls-shadow-control: light-dark(
-      0 1px 2px rgba(15, 17, 22, 0.06),
-      inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 2px rgba(0, 0, 0, 0.45)
-    );
-    --ls-shadow-card: light-dark(
-      0 1px 2px rgba(15, 17, 22, 0.05),
-      inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 2px 6px rgba(0, 0, 0, 0.32)
-    );
+    --ls-shadow-control: none;
+    --ls-shadow-card: none;
     --ls-shadow-island: light-dark(
-      0 1px 3px rgba(15, 17, 22, 0.05),
-      inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 8px 24px rgba(0, 0, 0, 0.36)
+      0 1px 3px rgba(26, 25, 24, 0.05),
+      0 6px 20px rgba(0, 0, 0, 0.28)
     );
     --ls-shadow-composer: light-dark(
-      0 10px 28px -6px rgba(15, 17, 22, 0.09),
-      inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 14px 36px -6px rgba(0, 0, 0, 0.52)
+      0 6px 22px -6px rgba(26, 25, 24, 0.08),
+      0 12px 30px -8px rgba(0, 0, 0, 0.44)
     );
     --ls-shadow-popover: light-dark(
-      0 12px 32px -4px rgba(15, 17, 22, 0.14),
-      inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 16px 40px -4px rgba(0, 0, 0, 0.62)
+      0 10px 28px -4px rgba(26, 25, 24, 0.12),
+      0 14px 36px -4px rgba(0, 0, 0, 0.56)
     );
     --ls-shadow-modal: light-dark(
-      0 22px 52px -8px rgba(15, 17, 22, 0.22),
-      inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 28px 64px -8px rgba(0, 0, 0, 0.74)
+      0 20px 48px -8px rgba(26, 25, 24, 0.18),
+      0 26px 60px -8px rgba(0, 0, 0, 0.68)
     );
 
-    --ls-scrollbar-thumb: light-dark(#7d8390, #6b7280);
-    --ls-scrollbar-thumb-hover: light-dark(#606672, #8b92a0);
+    --ls-scrollbar-thumb: light-dark(#7d7a74, #7c7972);
+    --ls-scrollbar-thumb-hover: light-dark(#5e5b55, #9a978f);
+
+    /* Unified Motion Tokens (max duration <= 200ms) */
+    --ls-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --ls-ease-snappy: cubic-bezier(0.2, 0.9, 0.3, 1);
+    --ls-dur-fast: 110ms;
+    --ls-dur-base: 160ms;
+    --ls-dur-slow: 200ms;
 
     /* -----------------------------------------------------------------------
-     * 5. Canonical Diff (brand-colors.json locked) & Shiki Syntax Tokens
+     * 5. Warm Diff (brand-colors.json locked) & Shiki Syntax Tokens
      * ----------------------------------------------------------------------- */
-    --ls-diff-add: light-dark(rgba(15, 149, 96, 0.12), rgba(61, 214, 140, 0.14));
-    --ls-diff-del: light-dark(rgba(220, 61, 61, 0.10), rgba(255, 107, 107, 0.14));
-    --ls-diff-add-fg: light-dark(#0b7a4f, #7fddb4);
-    --ls-diff-del-fg: light-dark(#b42f2f, #ff9a9a);
+    --ls-diff-add: light-dark(rgba(29, 120, 73, 0.11), rgba(84, 196, 140, 0.14));
+    --ls-diff-del: light-dark(rgba(196, 48, 56, 0.10), rgba(242, 116, 123, 0.14));
+    --ls-diff-add-inline: light-dark(rgba(22, 148, 86, 0.24), rgba(84, 196, 140, 0.28));
+    --ls-diff-del-inline: light-dark(rgba(205, 52, 60, 0.22), rgba(242, 116, 123, 0.28));
+    --ls-diff-add-fg: light-dark(#176b3f, #73d6a4);
+    --ls-diff-del-fg: light-dark(#b0272f, #f69499);
 
     --code-foreground: currentColor;
     --code-background: transparent;
-    --code-token-keyword: light-dark(#a63d6f, #f69ec4);
-    --code-token-string: light-dark(#257230, #83d498);
-    --code-token-string-expression: light-dark(#257230, #83d498);
-    --code-token-function: light-dark(#1c4d96, #6eb0ff);
-    --code-token-constant: light-dark(#a3461b, #f4a578);
-    --code-token-parameter: light-dark(#5d36a8, #bfa0f8);
+    --code-token-keyword: light-dark(#9d345c, #ec96b8);
+    --code-token-string: light-dark(#1d6e42, #79cfa0);
+    --code-token-string-expression: light-dark(#1d6e42, #79cfa0);
+    --code-token-function: light-dark(#28558a, #7fb0e0);
+    --code-token-constant: light-dark(#a44522, #eb9d72);
+    --code-token-parameter: light-dark(#6f4296, #c7a4e8);
     --code-token-comment: var(--ls-fg-3);
     --code-token-punctuation: currentColor;
-    --code-token-link: light-dark(#1c4d96, #6eb0ff);
+    --code-token-link: light-dark(#28558a, #7fb0e0);
     --code-token-inserted: var(--ls-diff-add-fg);
     --code-token-deleted: var(--ls-diff-del-fg);
     --code-token-changed: var(--ls-waiting);
@@ -176,11 +175,11 @@
     --ls-radius-xl: 12px;
     --ls-radius-composer: 16px;
 
-    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB",
-      system-ui, sans-serif;
-    --ls-default-font-mono: ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas,
-      "Liberation Mono", "DejaVu Sans Mono", "PingFang SC", "Hiragino Sans GB",
-      "Microsoft YaHei UI", monospace;
+    --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text",
+      "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+    --ls-default-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "SF Mono",
+      Menlo, Monaco, "Cascadia Mono", Consolas, "Liberation Mono", "DejaVu Sans Mono",
+      "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", monospace;
     --font-mono: var(--ls-custom-font-mono, var(--ls-default-font-mono));
     --ls-code-font-size: 13px;
     --ls-code-line-height: 20px;
@@ -197,6 +196,8 @@
     --ls-leading-lg: 22px;
     --ls-text-xl: 20px;
     --ls-leading-xl: 26px;
+    --ls-text-2xl: 24px;
+    --ls-leading-2xl: 32px;
 
     /* Semantic surface/text aliases for cross-module ergonomics */
     --ls-surface-1: var(--ls-plain);
@@ -234,14 +235,14 @@
 
   @media (prefers-contrast: more) {
     :root {
-      --ls-fg-2: light-dark(#2c3038, #d4d9e3);
-      --ls-fg-3: light-dark(#454a54, #b0b6c3);
-      --ls-border-subtle: light-dark(rgba(20, 22, 26, 0.18), rgba(255, 255, 255, 0.18));
-      --ls-border: light-dark(rgba(20, 22, 26, 0.28), rgba(255, 255, 255, 0.28));
-      --ls-border-strong: light-dark(rgba(20, 22, 26, 0.44), rgba(255, 255, 255, 0.44));
-      --ls-scrollbar-thumb: light-dark(#3b404a, #aeb5c4);
-      --ls-scrollbar-thumb-hover: light-dark(#1f232a, #d5dae5);
-      --ls-scrollbar-track: light-dark(#eceef2, #181a20);
+      --ls-fg-2: light-dark(#32302d, #dcd9d0);
+      --ls-fg-3: light-dark(#4b4844, #b8b4aa);
+      --ls-border-subtle: light-dark(rgba(26, 25, 24, 0.18), rgba(242, 240, 234, 0.18));
+      --ls-border: light-dark(rgba(26, 25, 24, 0.28), rgba(242, 240, 234, 0.28));
+      --ls-border-strong: light-dark(rgba(26, 25, 24, 0.44), rgba(242, 240, 234, 0.44));
+      --ls-scrollbar-thumb: light-dark(#44413c, #b4b0a6);
+      --ls-scrollbar-thumb-hover: light-dark(#242220, #dcd8ce);
+      --ls-scrollbar-track: light-dark(#eae8e2, #201f1d);
     }
   }
 }
@@ -264,6 +265,8 @@
     background-color: var(--ls-ground);
     color: var(--ls-fg);
     font-family: var(--font-sans);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11", "calt" 0, "liga" 0;
+    font-variant-ligatures: none;
     font-size: var(--ls-text-base);
     line-height: var(--ls-leading-base);
     font-weight: 400;
@@ -302,6 +305,8 @@
   kbd,
   samp {
     font-family: var(--font-mono);
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
   }
 
   /* Mandatory tabular alignment for metrics, timestamps, ports, diffs, and counters */

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SessionConfigOption } from "@linkshell/wire";
 import {
   formatComposerConfigSummary,
+  formatConfigOptionDescription,
   formatConfigOptionLabel,
   formatConfigValueHint,
   formatConfigValueLabel,
@@ -206,5 +207,18 @@ describe("config labels formatter", () => {
     expect(formatComposerConfigSummary([riskyMode], "zh")).toBe("");
     // Non-risky mode still falls back to mode label when model is unknown
     expect(formatComposerConfigSummary([safeMode, xhighEffort], "zh")).toBe("自动 · 超高");
+  });
+});
+
+describe("formatConfigOptionDescription", () => {
+  it("translates what Claude says its options are for, and keeps anything else as said", () => {
+    expect(formatConfigOptionDescription({ id: "model", description: "AI model to use" }, "zh")).toBe("要使用的 AI 模型");
+    expect(formatConfigOptionDescription({ id: "mode", description: "Session permission mode" }, "ja")).toBe("セッションの権限モード");
+    expect(formatConfigOptionDescription({ id: "ultracode", description: "Dynamic workflows on every task, at any effort level" }, "en")).toBe("Dynamic workflows on every task, at any effort level");
+    // Reworded by a newer agent: still known by its id, except in English, where the agent's words stand.
+    expect(formatConfigOptionDescription({ id: "fast", description: "Quicker replies" }, "zh")).toBe("在支持的模型上回复更快");
+    expect(formatConfigOptionDescription({ id: "fast", description: "Quicker replies" }, "en")).toBe("Quicker replies");
+    expect(formatConfigOptionDescription({ id: "sandbox", description: "Where commands run" }, "ja")).toBe("Where commands run");
+    expect(formatConfigOptionDescription({ id: "model" }, "zh")).toBeUndefined();
   });
 });

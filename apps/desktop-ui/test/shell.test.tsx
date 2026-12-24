@@ -7,7 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
 import type { ClientStore } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
-import { DESKTOP_COMMAND_EVENT, DESKTOP_LOCAL } from "../src/bridge/desktop-bridge";
+import {
+  DESKTOP_COMMAND_EVENT,
+  DESKTOP_FOCUS_EVENT,
+  DESKTOP_LOCAL,
+} from "../src/bridge/desktop-bridge";
 import {
   CLOSE_TAB_EVENT,
   DESKTOP_SHORTCUTS,
@@ -31,7 +35,7 @@ import {
   type Connection,
 } from "../src/core";
 import { App } from "../src/App";
-import { openFileInInspector } from "../src/features/session";
+import { NewSessionWorkspace, openFileInInspector } from "../src/features/session";
 import {
   DesktopAppShell,
   shortcutSheetSections,
@@ -293,6 +297,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(desktopRoot.dataset.inspectorOpen).toBe("true");
     expect(host.querySelector('[data-testid="inspector-slot"]')).not.toBeNull();
 
+    // Browser runtime on macOS must NEVER be translucent (H2), and wires data-window-focused
     mount(
       <DesktopAppShell
         platformOverride="macos"
@@ -300,7 +305,46 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       />,
     );
     expect(desktopRoot.dataset.platform).toBe("macos");
-    expect(desktopRoot.dataset.translucent).toBe("true");
+    expect(desktopRoot.dataset.shell).toBe("browser");
+    expect(desktopRoot.dataset.translucent).toBeUndefined();
+    expect(desktopRoot.dataset.windowFocused).toBe("true");
+
+    // Electron runtime on macOS enables translucency and tracks DESKTOP_FOCUS_EVENT + blur/focus
+    const prevDesktop = window.linkshellDesktop;
+    window.linkshellDesktop = {
+      shell: "electron",
+      platform: "darwin",
+      postMessage: vi.fn(),
+    };
+    try {
+      mount(
+        <DesktopAppShell
+          platformOverride="macos"
+          renderInspector={() => <div data-testid="inspector-slot">Inspector</div>}
+        />,
+      );
+      expect(desktopRoot.dataset.shell).toBe("electron");
+      expect(desktopRoot.dataset.translucent).toBe("true");
+      expect(desktopRoot.dataset.windowFocused).toBe("true");
+
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(DESKTOP_FOCUS_EVENT, { detail: { focused: false } }),
+        );
+      });
+      expect(desktopRoot.dataset.windowFocused).toBe("false");
+      // Keep vibrancy surface active so macOS visualEffectState: followWindow transitions smoothly.
+      expect(desktopRoot.dataset.translucent).toBe("true");
+
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(DESKTOP_FOCUS_EVENT, { detail: { focused: true } }),
+        );
+      });
+      expect(desktopRoot.dataset.windowFocused).toBe("true");
+    } finally {
+      window.linkshellDesktop = prevDesktop;
+    }
   });
 
   it("preserves model-ui-e2e.mjs DOM hooks (.desktop-new-session, .desktop-places .desktop-place, .tree-session[data-session-id]) and recency sort order with zero 0-session ghost projects", () => {
@@ -716,8 +760,11 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
 
     mount(<DesktopAppShell platformOverride="macos" />);
 
-    // 1. Clean drag header holds LinkShell wordmark on left + right-aligned [◧]; ComputerSwitcher lives inside .sidebar-top-stack
+    // 1. Clean drag header holds LinkShell brand mark + wordmark on left + right-aligned [◧]; ComputerSwitcher lives inside .sidebar-top-stack
     const sidebarHeader = host.querySelector(".desktop-sidebar-header");
+    expect(
+      sidebarHeader?.querySelector('[data-icon="linkshell-mark"]'),
+    ).not.toBeNull();
     expect(
       sidebarHeader?.querySelector(".desktop-sidebar-wordmark")?.textContent,
     ).toBe("LinkShell");
@@ -747,7 +794,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     const chromeCss = readFileSync(chromeCssPath, "utf8");
     expect(chromeCss).not.toContain(".desktop-sidebar-toggle-pin");
     expect(chromeCss).toContain("--titlebar-left-inset: 84px;");
-    expect(chromeCss).toContain("grid-template-columns 220ms cubic-bezier(0.22, 1, 0.36, 1)");
+    expect(chromeCss).toContain("grid-template-columns 180ms var(--ls-ease-out)");
   });
 
   it("enforces Phase 5 popover hit-target safety and radical UI de-cluttering across Sidebar, LocalHostCapsule, WorkspaceSurfaceTabs, and WorkspaceTopBar", () => {
@@ -825,6 +872,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     // 3. Sidebar Active + By Project UX overhaul:
     //    - Zero duplicate search IconButton in .sidebar-section__header
     //    - Active section (`section[data-section="active"]`) ONLY pins waiting + running (never idle, even 1s old)
+    //    - Active sessions are EXCLUDED from By Project below (zero duplicate rows!)
     //    - By Project (`按项目`) session rows are single-line (no .tree-session__sub repeating project monogram)
     expect(
       host.querySelector('.sidebar-section__header [aria-label="搜索与命令"]'),
@@ -841,15 +889,25 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(
       host.querySelector('[data-pinned-session-id="sess-idle-1"]'),
     ).toBeNull();
+    // Strictly one row per session across the entire sidebar (no duplicate active rows in project tree)
     expect(
-      host.querySelector('.tree-session[data-session-id="sess-idle-1"]'),
-    ).not.toBeNull();
+      host.querySelectorAll('.desktop-sidebar [data-row-session-id="sess-wait-1"]'),
+    ).toHaveLength(1);
+    expect(
+      host.querySelectorAll('.desktop-sidebar [data-row-session-id="sess-run-1"]'),
+    ).toHaveLength(1);
+    expect(
+      host.querySelectorAll('.desktop-sidebar [data-row-session-id="sess-idle-1"]'),
+    ).toHaveLength(1);
     const projectsSection = host.querySelector('section[aria-label="项目"]');
     expect(projectsSection?.querySelector(".sidebar-section__title")?.textContent).toContain(
       "按项目",
     );
-    const projectRow = host.querySelector(
-      '.tree-session[data-session-id="sess-run-1"]',
+    expect(
+      projectsSection?.querySelector('[data-session-id="sess-run-1"]'),
+    ).toBeNull();
+    const projectRow = projectsSection?.querySelector(
+      '.tree-session[data-session-id="sess-idle-1"]',
     ) as HTMLElement;
     expect(projectRow).not.toBeNull();
     expect(projectRow.dataset.singleLine).toBe("true");
@@ -1101,6 +1159,19 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       createdAt: 50_000,
       updatedAt: 52_000,
     };
+    const localIdleSession: SessionSummary = {
+      id: "local-s2",
+      agent: "claude",
+      nativeId: "native-local-s2",
+      cwd: "/Users/turning4th/claude-remote",
+      title: "Local desktop architecture notes",
+      state: "idle",
+      pendingPermissions: 0,
+      lastSeq: 1,
+      archived: false,
+      createdAt: 48_000,
+      updatedAt: 49_000,
+    };
     const winWaitingSession: SessionSummary = {
       id: "win-s1",
       agent: "codex",
@@ -1128,7 +1199,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       updatedAt: 56_000,
     };
 
-    const localConn = makeMockConnection(localMac, { sessions: [localSession] });
+    const localConn = makeMockConnection(localMac, { sessions: [localSession, localIdleSession] });
     // 成都-mini starts still syncing (`sessionsLoaded: false`, `sessions: []`)
     const chengduConn = makeMockConnection(chengduMini, {
       status: "connecting",
@@ -1244,6 +1315,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     ]);
 
     // Win Workstation consolidates shard paths into 1 "teachvideo" project without redundant "· Win Workstation" suffix
+    // and excludes active win-s1 (promoted to Active) so only idle win-s2 renders in the project tree
     const winBlock = host.querySelector(
       `.tree-computer[data-computer-key="${winWorkstation.key}"]`,
     ) as HTMLElement;
@@ -1253,7 +1325,13 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(winProjectNames).toEqual(["teachvideo"]);
     expect(
       winBlock.querySelectorAll(".tree-session[data-session-id]").length,
-    ).toBe(2);
+    ).toBe(1);
+    expect(
+      winBlock.querySelector('.tree-session[data-session-id="win-s2"]'),
+    ).not.toBeNull();
+    expect(
+      winBlock.querySelector('.tree-session[data-session-id="win-s1"]'),
+    ).toBeNull();
 
     // 成都-mini shows syncing state while sessionsLoaded is false
     const chengduBlock = host.querySelector(
@@ -1289,6 +1367,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(winBlock.dataset.open).toBe("true");
 
     // 3. Live async store update on 成都-mini updates Sidebar & 项目 place count immediately without manual refresh!
+    //    Running chengdu-s1 lands in Active (zero duplicates), while idle chengdu-s2 populates 成都-mini's project tree.
     const chengduSession: SessionSummary = {
       id: "chengdu-s1",
       agent: "claude",
@@ -1302,12 +1381,28 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       createdAt: 70_000,
       updatedAt: 71_000,
     };
+    const chengduIdleSession: SessionSummary = {
+      id: "chengdu-s2",
+      agent: "claude",
+      nativeId: "native-chengdu-s2",
+      cwd: "/Users/mini/mini-agent",
+      title: "Inspect relay latency logs",
+      state: "idle",
+      pendingPermissions: 0,
+      lastSeq: 2,
+      archived: false,
+      createdAt: 40_000,
+      updatedAt: 45_000,
+    };
 
     act(() => {
       chengduConn.store.setState({
         status: "online",
         sessionsLoaded: true,
-        sessions: { [chengduSession.id]: chengduSession },
+        sessions: {
+          [chengduSession.id]: chengduSession,
+          [chengduIdleSession.id]: chengduIdleSession,
+        },
       });
     });
 
@@ -1323,8 +1418,16 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     ).toBe("mini-agent");
     expect(
       updatedChengduBlock.querySelector(
+        '.tree-session[data-session-id="chengdu-s2"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      updatedChengduBlock.querySelector(
         '.tree-session[data-session-id="chengdu-s1"]',
       ),
+    ).toBeNull();
+    expect(
+      host.querySelector('[data-pinned-session-id="chengdu-s1"]'),
     ).not.toBeNull();
 
     // 项目 place count badge in .desktop-places now reflects all 3 consolidated projects across the 3 computers
@@ -2188,10 +2291,13 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
 
     mount(<DesktopAppShell platformOverride="macos" />);
 
-    // 1. Cold-start capsule shows "正在连接", never "无法连接".
+    // 1. Cold-start capsule shows "正在连接" with a neutral spinner (NEVER orange waiting or running dot).
     const capsule = host.querySelector(".local-host-capsule__status") as HTMLElement;
     expect(capsule.textContent).toContain("正在连接");
     expect(capsule.textContent).not.toContain("无法连接");
+    expect(capsule.querySelector('[data-icon="spinner"]')).not.toBeNull();
+    expect(capsule.querySelector('.ls-status-dot[data-tone="waiting"]')).toBeNull();
+    expect(capsule.querySelector('.ls-status-dot[data-tone="running"]')).toBeNull();
 
     // 2. When local Host is stopped with no activeComputer yet, Home hub renders immediate Start Service CTA.
     act(() => {
@@ -2234,5 +2340,177 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     } finally {
       openDialog.remove();
     }
+  });
+
+  it("renders focused Claude-style NewSessionWorkspace without a 21-card wall, unified connecting spinners, cross-computer waiting summary, and single-cursor ⌘K project quick actions", async () => {
+    // 1. NewSessionWorkspace with 3 usable + 14 unavailable agents: shows 3 horizontal pills, hides 14 disabled cards behind disclosure menu
+    const makeAgent = (id: string, label: string, installed: boolean) => ({
+      id,
+      label,
+      tier: "acp" as const,
+      installed,
+      capabilities: { models: true, modes: true },
+    });
+    const mixedAgents = [
+      makeAgent("claude", "Claude Code", true),
+      makeAgent("codex", "Codex", true),
+      makeAgent("antigravity", "Antigravity", true),
+      ...Array.from({ length: 14 }, (_, idx) =>
+        makeAgent(`acp-uninstalled-${idx}`, `Agent ${idx + 1}`, false),
+      ),
+    ];
+    const startConn = makeMockConnection(localMac, {
+      status: "online",
+      sessions: [],
+    });
+    startConn.store.setState({
+      machine: {
+        machineId: "machine-start-1",
+        hostname: "Studio",
+        platform: "darwin",
+        hostVersion: "2.5.0",
+        protocol: 5,
+        home: "/Users/dev",
+        agents: mixedAgents,
+      },
+      projects: [
+        {
+          cwd: "/Users/dev/claude-remote",
+          name: "claude-remote",
+          lastActiveAt: Date.now(),
+          sessionCount: 2,
+        },
+      ],
+    } as never);
+    (startConn.store.getState() as unknown as Record<string, unknown>).agentModels = vi
+      .fn()
+      .mockResolvedValue({ current: "gpt-5.4", models: [{ value: "gpt-5.4", name: "GPT-5.4" }], config: [] });
+
+    engine.state.setState({
+      computers: [localMac],
+      localComputer: localMac,
+      connection: startConn,
+      locked: false,
+    });
+
+    await act(async () => {
+      mount(
+        <NewSessionWorkspace
+          computerKey={DESKTOP_LOCAL}
+          initialCwd="/Users/dev/claude-remote"
+        />,
+      );
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    expect(host.querySelector(".ls-new-session.ls-start")).not.toBeNull();
+    expect(host.querySelector(".ls-agent-grid")).toBeNull();
+    expect(host.querySelectorAll(".ls-start-agent-pill")).toHaveLength(3);
+    expect(host.querySelectorAll('button[role="radio"]:disabled')).toHaveLength(0);
+    const moreBtn = host.querySelector(".ls-start-more-agents") as HTMLButtonElement;
+    expect(moreBtn?.textContent).toContain("14");
+    const startBtn = host.querySelector<HTMLButtonElement>('button[aria-label="开始会话"]')!;
+    expect(startBtn).not.toBeNull();
+    expect(startBtn.disabled).toBe(false);
+
+    // 2. When >5 usable agents exist, collapses cleanly into a single dropdown trigger
+    const manyUsableAgents = [
+      ...Array.from({ length: 7 }, (_, idx) => makeAgent(`agent-${idx}`, `Usable ${idx + 1}`, true)),
+      ...Array.from({ length: 14 }, (_, idx) => makeAgent(`off-${idx}`, `Off ${idx + 1}`, false)),
+    ];
+    act(() => {
+      startConn.store.setState({
+        machine: {
+          ...startConn.store.getState().machine!,
+          agents: manyUsableAgents,
+        },
+      } as never);
+    });
+    expect(host.querySelectorAll(".ls-start-agent-pill")).toHaveLength(0);
+    expect(host.querySelector(".ls-start-agent-trigger")).not.toBeNull();
+
+    // 3. Connecting remote computer shows spinner in WorkspaceTopBar + ComputerSwitcher (never waiting orange dot),
+    //    and CommandCenter exposes "在项目中新建会话" + unified single active row on mousemove.
+    const connectingRemoteConn = makeMockConnection(remoteMac, {
+      status: "connecting",
+      sessions: [
+        sessionFixture("wait-remote-1", {
+          cwd: "/Users/remote/app-one",
+          title: "Approve remote migration",
+          state: "waiting",
+          pendingPermissions: 1,
+        }),
+      ],
+    });
+    const localWaitingConn = makeMockConnection(localMac, {
+      status: "online",
+      sessions: [
+        sessionFixture("wait-local-1", {
+          cwd: "/Users/dev/claude-remote",
+          title: "Approve local deploy",
+          state: "waiting",
+          pendingPermissions: 1,
+        }),
+      ],
+    });
+    vi.spyOn(engine, "retainComputer").mockImplementation((comp) => ({
+      connection: comp.key === DESKTOP_LOCAL ? localWaitingConn : connectingRemoteConn,
+      release: () => {},
+    }));
+    engine.state.setState({
+      computers: [localMac, remoteMac],
+      localComputer: localMac,
+      connection: connectingRemoteConn,
+      locked: false,
+    });
+    setProjectScope("all");
+    routerStore.setState({ activeRoute: { kind: "home" }, commandCenterOpen: true });
+
+    await act(async () => {
+      mount(<DesktopAppShell platformOverride="macos" />);
+      await Promise.resolve();
+    });
+
+    // Connecting indicators use spinner, never waiting orange dot
+    const switcher = host.querySelector(".computer-switcher-trigger") as HTMLElement;
+    expect(switcher.dataset.connState).toBe("connecting");
+    expect(switcher.querySelector('[data-icon="spinner"]')).not.toBeNull();
+    expect(switcher.querySelector('.ls-status-dot[data-tone="waiting"]')).toBeNull();
+
+    const topbarChip = host.querySelector(".workspace-computer-chip") as HTMLElement;
+    expect(topbarChip.dataset.connState).toBe("connecting");
+    expect(topbarChip.querySelector('[data-icon="spinner"]')).not.toBeNull();
+
+    // Cross-computer waiting summary in Sidebar when >= 2 computers have waiting sessions
+    const waitingSummary = host.querySelector(".sidebar-waiting-summary");
+    expect(waitingSummary?.textContent).toContain("2 台电脑有 2 个会话等你处理");
+
+    // CommandCenter: "在项目中新建会话" group + unified mousemove active cursor
+    const groupLabels = Array.from(
+      document.querySelectorAll(".command-center__group-label"),
+    ).map((el) => el.textContent?.trim());
+    expect(groupLabels).toContain("在项目中新建会话");
+
+    const cmdItems = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".command-center__item"),
+    );
+    expect(cmdItems.length).toBeGreaterThan(2);
+    act(() => {
+      cmdItems[2]!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    });
+    expect(
+      document.querySelectorAll('.command-center__item[data-active="true"]'),
+    ).toHaveLength(1);
+    expect(cmdItems[2]!.dataset.active).toBe("true");
+
+    // shell.css stays clean of legacy rim-lights and control/card box-shadows
+    const shellCss = readFileSync(
+      resolve(testDir, "..", "src", "styles", "shell.css"),
+      "utf8",
+    );
+    expect(shellCss).not.toContain("--ls-rim-light");
+    expect(shellCss).not.toContain("--ls-shadow-control");
+    expect(shellCss).not.toContain("--ls-shadow-card");
   });
 });

@@ -836,7 +836,11 @@ export function FilesPanel({
                   {isFile ? (
                     <FileExtBadge path={entryPath} />
                   ) : (
-                    <DesktopIcon name="folder" size="sm" />
+                    <DesktopIcon
+                      name="folder"
+                      size="sm"
+                      className="inspector-file-row__folder-icon"
+                    />
                   )}
                   <span className="inspector-file-row__name ls-truncate">
                     {base}

@@ -1,161 +1,27 @@
 @layer components {
   /* =========================================================================
-   * Deep Carbon-Obsidian Sculpted Instrument Tokens
-   * Scoped to SystemHostModal (960×680), SignInPairModal (420px) & LocalPairingQrDialog (420px)
-   * Automatic light-dark() resolution across Dark & Light themes.
+   * Unified System, Sign-In & Local Pairing Dialogs
+   * Built strictly on canonical `--ls-*` tokens (zero separate theme fork).
    * ========================================================================= */
-  dialog.ls-dialog.ls-system-dialog,
-  dialog.ls-dialog.ls-signin-pair-dialog,
-  dialog.ls-dialog.ls-local-pair-dialog {
-    --sys-rail-bg: light-dark(#f2f3f6, #0b0c0f);
-    --sys-canvas-bg: light-dark(#f7f8fa, #0e0f12);
-    --sys-card-bg: light-dark(#ffffff, #111216);
-    --sys-card-raised: light-dark(#ffffff, #16181d);
-    --sys-control-bg: var(--ls-control-bg, light-dark(#ffffff, #17181c));
-    --sys-control-hover: var(--ls-control-hover, light-dark(#f4f5f8, #1d1f25));
-    --sys-well-bg: light-dark(#eef0f4, #090a0c);
-    --sys-panel-bg: light-dark(#f5f6f9, #0c0d11);
-
-    --sys-border-subtle: light-dark(rgba(15, 17, 22, 0.06), rgba(255, 255, 255, 0.055));
-    --sys-border: light-dark(rgba(15, 17, 22, 0.09), rgba(255, 255, 255, 0.075));
-    --sys-border-strong: light-dark(rgba(15, 17, 22, 0.16), rgba(255, 255, 255, 0.13));
-
-    --sys-rim-top: var(
-      --ls-rim-light,
-      light-dark(
-        inset 0 1px 0 rgba(255, 255, 255, 0.92),
-        inset 0 1px 0 rgba(255, 255, 255, 0.05)
-      )
-    );
-    --sys-card-shadow: var(
-      --ls-shadow-island,
-      light-dark(
-        0 1px 3px rgba(15, 17, 22, 0.05),
-        0 10px 28px -10px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.05)
-      )
-    );
-    --sys-control-shadow: var(
-      --ls-shadow-control,
-      light-dark(
-        0 1px 2px rgba(15, 17, 22, 0.06),
-        inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 1px 2px rgba(0, 0, 0, 0.42)
-      )
-    );
-    --sys-well-shadow: light-dark(
-      inset 0 1px 2px rgba(15, 17, 22, 0.05),
-      inset 0 1px 2px rgba(0, 0, 0, 0.52)
-    );
-
-    --sys-keycap-bg: var(--ls-primary-bg, light-dark(#141518, #ededf0));
-    --sys-keycap-fg: var(--ls-primary-fg, light-dark(#ffffff, #0b0c0e));
-    --sys-keycap-hover: var(--ls-primary-hover, light-dark(#24262c, #ffffff));
-  }
-
   dialog.ls-dialog.ls-system-dialog > .ls-dialog__surface,
   dialog.ls-dialog.ls-signin-pair-dialog > .ls-dialog__surface,
   dialog.ls-dialog.ls-local-pair-dialog > .ls-dialog__surface {
-    background-color: var(--sys-canvas-bg);
+    background-color: var(--ls-plain);
     border-radius: var(--ls-radius-xl);
-    border: 1px solid light-dark(rgba(15, 17, 22, 0.12), rgba(255, 255, 255, 0.09));
-    box-shadow: light-dark(
-      0 24px 60px -12px rgba(15, 17, 22, 0.22),
-      0 32px 72px -12px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.06)
-    );
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    box-shadow: var(--ls-shadow-modal);
+  }
+
+  /* Auth & pairing dialog forms use 36px inputs with standard 6px radius */
+  dialog.ls-dialog.ls-signin-pair-dialog :is(.ls-input, .ls-input-wrap) {
+    block-size: 36px;
+    border-radius: var(--ls-radius-sm);
   }
 
   /* =========================================================================
-   * Tactile Keycaps, Segmented Controls, Inputs & Emerald Status Indicators
-   * ========================================================================= */
-  dialog.ls-dialog.ls-system-dialog .ls-btn[data-variant="primary"],
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-btn[data-variant="primary"],
-  dialog.ls-dialog.ls-local-pair-dialog .ls-btn[data-variant="primary"] {
-    background-color: var(--sys-keycap-bg);
-    color: var(--sys-keycap-fg);
-    border-color: transparent;
-    box-shadow: light-dark(
-      0 1px 2px rgba(15, 17, 22, 0.18),
-      inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 1px 3px rgba(0, 0, 0, 0.48)
-    );
-    font-weight: 600;
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-btn[data-variant="primary"]:hover:not(:disabled),
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-btn[data-variant="primary"]:hover:not(:disabled),
-  dialog.ls-dialog.ls-local-pair-dialog .ls-btn[data-variant="primary"]:hover:not(:disabled) {
-    background-color: var(--sys-keycap-hover);
-    color: var(--sys-keycap-fg);
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-btn[data-variant="secondary"],
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-btn[data-variant="secondary"],
-  dialog.ls-dialog.ls-local-pair-dialog .ls-btn[data-variant="secondary"] {
-    background-color: var(--sys-control-bg);
-    color: var(--ls-fg);
-    border: 1px solid var(--sys-border-strong);
-    box-shadow: var(--sys-control-shadow);
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-btn[data-variant="secondary"]:hover:not(:disabled),
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-btn[data-variant="secondary"]:hover:not(:disabled),
-  dialog.ls-dialog.ls-local-pair-dialog .ls-btn[data-variant="secondary"]:hover:not(:disabled) {
-    background-color: var(--sys-control-hover);
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-tab-list[data-variant="segmented"],
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-tab-list[data-variant="segmented"] {
-    padding: 3px;
-    border-radius: var(--ls-radius-md);
-    background-color: var(--sys-well-bg);
-    border: 1px solid var(--sys-border);
-    box-shadow: var(--sys-well-shadow);
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-tab-list[data-variant="segmented"] .ls-tab[aria-selected="true"],
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-tab-list[data-variant="segmented"] .ls-tab[aria-selected="true"] {
-    border-radius: 6px;
-    background-color: var(--sys-control-bg);
-    color: var(--ls-fg);
-    border: 1px solid var(--sys-border-strong);
-    box-shadow: var(--sys-control-shadow);
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-input,
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-input {
-    background-color: var(--sys-well-bg);
-    border: 1px solid var(--sys-border-strong);
-    box-shadow: var(--sys-well-shadow);
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-input:focus-visible,
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-input:focus-visible {
-    border-color: light-dark(rgba(15, 17, 22, 0.36), rgba(255, 255, 255, 0.28));
-    box-shadow: 0 0 0 2px light-dark(rgba(15, 17, 22, 0.08), rgba(255, 255, 255, 0.09));
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-badge[data-tone="ok"],
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-badge[data-tone="ok"] {
-    background-color: var(--ls-ok-soft);
-    color: var(--ls-ok);
-    border: 1px solid color-mix(in oklab, var(--ls-ok) 28%, transparent);
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-badge[data-tone="neutral"],
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-badge[data-tone="neutral"] {
-    background-color: light-dark(rgba(15, 17, 22, 0.045), rgba(255, 255, 255, 0.05));
-    color: var(--ls-fg-2);
-    border: 1px solid var(--sys-border);
-  }
-
-  dialog.ls-dialog.ls-system-dialog .ls-status-dot[data-tone="ok"],
-  dialog.ls-dialog.ls-signin-pair-dialog .ls-status-dot[data-tone="ok"] {
-    background-color: var(--ls-ok);
-    box-shadow: 0 0 0 3px color-mix(in oklab, var(--ls-ok) 18%, transparent);
-  }
-
-  /* =========================================================================
-   * 1. Unified System & Host Control Modal (`960×680`, `#7` §3.2)
+   * 1. Unified System & Host Control Modal (`960×680`)
    *    - Non-unmounting top-layer `<dialog data-size="system">`
-   *    - 2-column frame: `224px` recessed `#0b0c0f` rail + `1fr` `#0e0f12` canvas
+   *    - 2-column frame: `224px` warm rail + `1fr` plain canvas
    * ========================================================================= */
   .ls-system-modal-shell {
     display: grid;
@@ -177,8 +43,8 @@
     flex-direction: column;
     gap: 14px;
     padding: 14px 10px 12px;
-    background-color: var(--sys-rail-bg);
-    border-inline-end: 1px solid var(--sys-border);
+    background-color: var(--ls-bg);
+    border-inline-end: var(--ls-hairline) solid var(--ls-border);
     min-inline-size: 0;
     min-block-size: 0;
     overflow-y: auto;
@@ -191,9 +57,8 @@
     gap: 10px;
     padding: 9px 11px;
     border-radius: var(--ls-radius-md);
-    background-color: var(--sys-card-bg);
-    border: 1px solid var(--sys-border);
-    box-shadow: var(--sys-card-shadow);
+    background-color: var(--ls-card);
+    border: var(--ls-hairline) solid var(--ls-border);
     min-inline-size: 0;
   }
 
@@ -237,10 +102,10 @@
     align-items: center;
     gap: 9px;
     inline-size: 100%;
-    min-block-size: 34px;
+    min-block-size: 32px;
     padding: 6px 10px;
-    border: 1px solid transparent;
-    border-radius: 8px;
+    border: var(--ls-hairline) solid transparent;
+    border-radius: var(--ls-radius-sm);
     background-color: transparent;
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
@@ -250,10 +115,9 @@
     text-align: start;
     cursor: pointer;
     transition:
-      background-color 80ms ease-out,
-      border-color 80ms ease-out,
-      color 80ms ease-out,
-      box-shadow 80ms ease-out;
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-system-nav-item[data-gap="true"] {
@@ -265,8 +129,8 @@
     position: absolute;
     inset-inline: 8px;
     inset-block-start: -7px;
-    block-size: 1px;
-    background-color: var(--sys-border-subtle);
+    block-size: var(--ls-hairline);
+    background-color: var(--ls-border-subtle);
     pointer-events: none;
   }
 
@@ -276,9 +140,7 @@
   }
 
   .ls-system-nav-item[data-active="true"] {
-    background-color: var(--sys-control-bg);
-    border-color: var(--sys-border);
-    box-shadow: var(--sys-control-shadow);
+    background-color: var(--ls-selection);
     color: var(--ls-fg);
     font-weight: 600;
   }
@@ -302,7 +164,6 @@
     block-size: 7px;
     border-radius: 999px;
     background-color: var(--ls-ok);
-    box-shadow: 0 0 0 3px var(--ls-ok-soft);
     flex-shrink: 0;
   }
 
@@ -312,7 +173,7 @@
     flex-direction: column;
     min-inline-size: 0;
     min-block-size: 0;
-    background-color: var(--sys-canvas-bg);
+    background-color: var(--ls-plain);
   }
 
   .ls-system-header {
@@ -322,8 +183,8 @@
     gap: 12px;
     min-block-size: 52px;
     padding: 10px 22px;
-    border-block-end: 1px solid var(--sys-border);
-    background-color: var(--sys-canvas-bg);
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-plain);
     flex-shrink: 0;
   }
 
@@ -366,7 +227,7 @@
     min-block-size: 0;
     overflow-y: auto;
     scrollbar-gutter: stable;
-    padding: 20px 24px 28px;
+    padding: 16px 24px 36px;
   }
 
   .ls-system-scroll--flush {
@@ -379,7 +240,7 @@
   .ls-system-stack {
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: 16px;
     max-inline-size: 688px;
   }
 
@@ -388,7 +249,7 @@
   }
 
   /* =========================================================================
-   * 2. Sculpted `#111216` Grouped Cards, Rows, Banners & Inline Sub-Panels
+   * 2. Flat Hairline Grouped Cards, Rows, Banners & Inline Sub-Panels
    * ========================================================================= */
   .ls-system-banner {
     display: flex;
@@ -397,9 +258,8 @@
     gap: 12px;
     padding: 10px 14px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-card-bg);
-    box-shadow: var(--sys-card-shadow);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     color: var(--ls-fg);
@@ -410,12 +270,12 @@
   }
 
   .ls-system-banner[data-tone="warning"] {
-    border-color: color-mix(in oklab, var(--ls-waiting) 38%, var(--sys-border));
+    border-color: color-mix(in oklab, var(--ls-waiting) 38%, var(--ls-border));
     background-color: var(--ls-waiting-soft);
   }
 
   .ls-system-banner[data-tone="danger"] {
-    border-color: color-mix(in oklab, var(--ls-danger) 38%, var(--sys-border));
+    border-color: color-mix(in oklab, var(--ls-danger) 38%, var(--ls-border));
     background-color: var(--ls-danger-soft);
   }
 
@@ -462,9 +322,8 @@
     display: flex;
     flex-direction: column;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-card-bg);
-    box-shadow: var(--sys-card-shadow);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
     overflow: clip;
   }
 
@@ -474,8 +333,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px 16px;
-    min-block-size: 52px;
-    padding: 12px 15px;
+    min-block-size: 46px;
+    padding: 10px 14px;
     background-color: transparent;
     border: 0;
     inline-size: 100%;
@@ -487,12 +346,12 @@
   .ls-system-row + .ls-system-row,
   .ls-system-row + .ls-system-inline-panel,
   .ls-system-inline-panel + .ls-system-row {
-    border-block-start: 1px solid var(--sys-border-subtle);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
   }
 
   button.ls-system-row {
     cursor: pointer;
-    transition: background-color 80ms ease-out;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   button.ls-system-row:hover:not(:disabled) {
@@ -501,7 +360,7 @@
 
   button.ls-system-row:focus-visible {
     outline: none;
-    box-shadow: inset 0 0 0 2px var(--ls-accent-soft);
+    box-shadow: inset 0 0 0 2px var(--ls-accent);
   }
 
   .ls-system-row__copy {
@@ -587,8 +446,8 @@
     max-inline-size: min(360px, 100%);
     padding: 2px 7px;
     border-radius: var(--ls-radius-xs);
-    background-color: var(--sys-well-bg);
-    border: 1px solid var(--sys-border-subtle);
+    background-color: var(--ls-inset);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
     color: var(--ls-fg-2);
@@ -613,8 +472,7 @@
     flex-direction: column;
     gap: 12px;
     padding: 15px 16px;
-    background-color: var(--sys-panel-bg);
-    box-shadow: inset 0 1px 3px light-dark(rgba(15, 17, 22, 0.03), rgba(0, 0, 0, 0.35));
+    background-color: var(--ls-bg);
   }
 
   .ls-system-radio-list {
@@ -629,23 +487,21 @@
     gap: 10px;
     padding: 10px 12px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-card-bg);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
     cursor: pointer;
     transition:
-      border-color 80ms ease-out,
-      background-color 80ms ease-out,
-      box-shadow 80ms ease-out;
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-system-radio-card:hover:not([data-disabled="true"]) {
-    border-color: var(--sys-border-strong);
+    border-color: var(--ls-border-strong);
   }
 
   .ls-system-radio-card[data-checked="true"] {
-    border-color: color-mix(in oklab, var(--ls-fg) 28%, transparent);
-    background-color: var(--sys-card-raised);
-    box-shadow: var(--sys-control-shadow);
+    border-color: var(--ls-accent);
+    background-color: var(--ls-card-raised);
   }
 
   .ls-system-radio-card[data-disabled="true"] {
@@ -655,7 +511,7 @@
 
   .ls-system-radio-card input[type="radio"] {
     margin-block-start: 3px;
-    accent-color: var(--sys-keycap-bg);
+    accent-color: var(--ls-accent-fill);
   }
 
   .ls-system-radio-card__copy {
@@ -692,9 +548,8 @@
     gap: 8px;
     padding: 12px 14px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-card-bg);
-    box-shadow: var(--sys-card-shadow);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
   }
 
   .ls-referral-card__top,
@@ -729,7 +584,7 @@
   }
 
   /* =========================================================================
-   * 3. High-Contrast Light-Chip QR Pairing Surface & Countdown (`#7` §3.2)
+   * 3. High-Contrast Light-Chip QR Pairing Surface & Countdown
    *    - `#ffffff` chip + 4-module quiet zone even in Dark mode for phone cameras!
    * ========================================================================= */
   .ls-qr-offer {
@@ -737,16 +592,15 @@
     align-items: center;
     gap: 18px;
     padding: 15px 16px;
-    background-color: var(--sys-panel-bg);
-    border-block-start: 1px solid var(--sys-border-subtle);
+    background-color: var(--ls-bg);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
   }
 
   .ls-qr-offer--dialog {
     border-block-start: 0;
-    border-radius: 12px;
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-card-bg);
-    box-shadow: var(--sys-card-shadow);
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
   }
 
   .ls-qr-chip {
@@ -757,11 +611,8 @@
     padding: 6px;
     border-radius: var(--ls-radius-md);
     background-color: #ffffff;
-    color: #0b0c0e;
-    border: 1px solid rgba(15, 17, 22, 0.14);
-    box-shadow:
-      0 4px 14px rgba(0, 0, 0, 0.22),
-      inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    color: #1a1918;
+    border: var(--ls-hairline) solid var(--ls-border-strong);
     flex-shrink: 0;
   }
 
@@ -769,14 +620,13 @@
     inline-size: 100%;
     block-size: 100%;
     display: block;
-    fill: #0b0c0e;
+    fill: #1a1918;
   }
 
   .ls-qr-chip--expired {
-    background-color: var(--sys-well-bg);
+    background-color: var(--ls-inset);
     color: var(--ls-fg-3);
-    border-color: var(--sys-border);
-    box-shadow: var(--sys-well-shadow);
+    border-color: var(--ls-border);
     font-size: var(--ls-text-sm);
     font-weight: 500;
     text-align: center;
@@ -807,10 +657,9 @@
   .ls-qr-offer__code {
     display: inline-block;
     padding: 5px 11px;
-    border-radius: 8px;
-    background-color: var(--sys-well-bg);
-    border: 1px solid var(--sys-border-strong);
-    box-shadow: var(--sys-well-shadow);
+    border-radius: var(--ls-radius-sm);
+    background-color: var(--ls-inset);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
     font-family: var(--font-mono);
     font-size: var(--ls-text-xl);
     line-height: var(--ls-leading-xl);
@@ -828,7 +677,7 @@
   }
 
   /* =========================================================================
-   * 4. Usage Analytics: 5 Sculpted KPI Cards, Pure SVG Bar Chart & Model Table
+   * 4. Usage Analytics: KPI Cards, Pure SVG Bar Chart & Model Table
    * ========================================================================= */
   .ls-usage-toolbar {
     display: flex;
@@ -866,9 +715,8 @@
     gap: 6px;
     padding: 11px 12px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-card-bg);
-    box-shadow: var(--sys-card-shadow);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
     min-inline-size: 0;
   }
 
@@ -906,9 +754,8 @@
     gap: 2px;
     padding: 10px 14px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-card-bg);
-    box-shadow: var(--sys-card-shadow);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
   }
 
   .ls-usage-roi__title {
@@ -933,9 +780,8 @@
     gap: 10px;
     padding: 13px 15px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-card-bg);
-    box-shadow: var(--sys-card-shadow);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
   }
 
   .ls-usage-chart-head {
@@ -975,13 +821,13 @@
 
   .ls-usage-bar {
     fill: var(--ls-fg-4);
-    transition: fill 80ms ease-out;
+    transition: fill var(--ls-dur-fast) var(--ls-ease-out);
     cursor: pointer;
   }
 
   .ls-usage-bar[data-active="true"],
   .ls-usage-bar:hover {
-    fill: var(--ls-ok);
+    fill: var(--ls-accent);
   }
 
   .ls-usage-axis-label {
@@ -1005,7 +851,7 @@
   }
 
   /* =========================================================================
-   * 5. Deep Carbon Recessed Monospace Host Log Viewer (`#090a0c`)
+   * 5. Recessed Monospace Host Log Viewer
    * ========================================================================= */
   .ls-log-shell {
     position: relative;
@@ -1038,9 +884,8 @@
     scrollbar-gutter: stable;
     padding: 12px 14px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-well-bg);
-    box-shadow: var(--sys-well-shadow);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-code);
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
     line-height: 18px;
@@ -1103,10 +948,10 @@
     block-size: 28px;
     padding-inline: 11px;
     border-radius: var(--ls-radius-sm);
-    border: 1px solid var(--sys-border-strong);
-    background-color: var(--sys-control-bg);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-popover);
     color: var(--ls-fg);
-    box-shadow: var(--sys-control-shadow);
+    box-shadow: var(--ls-shadow-popover);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     font-weight: 500;
@@ -1114,7 +959,7 @@
   }
 
   /* =========================================================================
-   * 6. Zero-Jump Sign-In & Pairing Modal (`420px` top-anchored, `#7` §4.2)
+   * 6. Zero-Jump Sign-In & Pairing Modal (`420px` top-anchored)
    *    - Locked `min-block-size: 386px` across `账号登录` and `扫码与配对` tabs!
    * ========================================================================= */
   dialog.ls-dialog.ls-signin-pair-dialog > .ls-dialog__surface {
@@ -1159,20 +1004,26 @@
     gap: 8px;
     block-size: 36px;
     padding-inline: 10px;
-    border-radius: 8px;
-    border: 1px solid var(--sys-border-strong);
-    background-color: var(--sys-control-bg);
-    box-shadow: var(--sys-control-shadow);
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-control-bg);
     color: var(--ls-fg);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 80ms ease-out, border-color 80ms ease-out;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-signin-provider-btn:hover:not(:disabled) {
-    background-color: var(--sys-control-hover);
+    background-color: var(--ls-control-hover);
+  }
+
+  .ls-signin-provider-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
   }
 
   .ls-signin-provider-btn:disabled {
@@ -1198,8 +1049,8 @@
   .ls-signin-divider::after {
     content: "";
     flex: 1 1 auto;
-    block-size: 1px;
-    background-color: var(--sys-border);
+    block-size: var(--ls-hairline);
+    background-color: var(--ls-border);
   }
 
   .ls-signin-label-row {
@@ -1218,10 +1069,12 @@
     font-size: var(--ls-text-sm);
     font-weight: 500;
     text-decoration: underline;
-    text-decoration-color: var(--sys-border-strong);
+    text-decoration-color: var(--ls-border-strong);
     text-underline-offset: 2px;
     cursor: pointer;
-    transition: color 80ms ease-out, text-decoration-color 80ms ease-out;
+    transition:
+      color var(--ls-dur-fast) var(--ls-ease-out),
+      text-decoration-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-signin-link:hover:not(:disabled) {
@@ -1242,7 +1095,7 @@
   .ls-signin-local-note {
     margin: 8px 0 0;
     padding-block-start: 10px;
-    border-block-start: 1px solid var(--sys-border-subtle);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     color: var(--ls-fg-3);
@@ -1260,9 +1113,8 @@
     min-block-size: 260px;
     padding: 16px 12px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-card-bg);
-    box-shadow: var(--sys-card-shadow);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
   }
 
   .ls-signin-waiting h3 {
@@ -1308,11 +1160,12 @@
     min-block-size: 84px;
     padding: 10px 13px;
     border-radius: var(--ls-radius-md);
-    border: 1px dashed var(--sys-border-strong);
-    background-color: var(--sys-well-bg);
-    box-shadow: var(--sys-well-shadow);
+    border: 1px dashed var(--ls-border-strong);
+    background-color: var(--ls-inset);
     cursor: pointer;
-    transition: border-color 80ms ease-out, background-color 80ms ease-out;
+    transition:
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-qr-dropwell:hover {
@@ -1327,13 +1180,13 @@
 
   .ls-qr-dropwell[data-tone="ok"] {
     border-style: solid;
-    border-color: color-mix(in oklab, var(--ls-ok) 45%, var(--sys-border));
+    border-color: color-mix(in oklab, var(--ls-ok) 45%, var(--ls-border));
     background-color: var(--ls-ok-soft);
   }
 
   .ls-qr-dropwell[data-tone="danger"] {
     border-style: solid;
-    border-color: color-mix(in oklab, var(--ls-danger) 45%, var(--sys-border));
+    border-color: color-mix(in oklab, var(--ls-danger) 45%, var(--ls-border));
     background-color: var(--ls-danger-soft);
   }
 
@@ -1371,15 +1224,15 @@
     gap: 6px;
     padding: 8px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--sys-border);
-    background-color: var(--sys-well-bg);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-inset);
   }
 
   .ls-qr-camera-box video {
     inline-size: 100%;
     aspect-ratio: 4 / 3;
-    border-radius: 6px;
-    background-color: #090a0c;
+    border-radius: var(--ls-radius-sm);
+    background-color: #161614;
     object-fit: cover;
   }
 

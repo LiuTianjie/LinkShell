@@ -263,6 +263,38 @@ const DEFAULT_MODEL_HINT: Copy = {
   ja: "推奨・エージェントの既定に従います",
 };
 
+/** What the agents say an option is for (Claude's ACP adapter), in each language. */
+const OPTION_DESCRIPTIONS: Record<string, Copy> = {
+  "ai model to use": { zh: "要使用的 AI 模型", en: "AI model to use", ja: "使用する AI モデル" },
+  "available effort levels for this model": { zh: "此模型可用的推理强度", en: "Available effort levels for this model", ja: "このモデルで使える推論強度" },
+  "faster responses on supported models": { zh: "在支持的模型上回复更快", en: "Faster responses on supported models", ja: "対応モデルで応答を高速化" },
+  "dynamic workflows on every task, at any effort level": { zh: "每个任务都使用动态工作流，任何推理强度均可", en: "Dynamic workflows on every task, at any effort level", ja: "推論強度を問わず、すべてのタスクで動的ワークフローを使用" },
+  "session permission mode": { zh: "会话的权限模式", en: "Session permission mode", ja: "セッションの権限モード" },
+};
+
+/** The same, by option id, for when an agent rewords them. */
+const OPTION_DESCRIPTIONS_BY_ID: Record<string, string> = {
+  model: "ai model to use",
+  effort: "available effort levels for this model",
+  fast: "faster responses on supported models",
+  ultracode: "dynamic workflows on every task, at any effort level",
+  mode: "session permission mode",
+};
+
+/**
+ * An option's description in `locale`: the known ones translated (by their words, else by the
+ * option's id), anything else as the agent said it. Nothing when the agent said nothing.
+ */
+export function formatConfigOptionDescription(
+  option: Pick<SessionConfigOption, "id" | "description">,
+  locale: Locale = "zh",
+): string | undefined {
+  const said = option.description?.trim();
+  if (!said) return undefined;
+  const known = OPTION_DESCRIPTIONS[said.toLowerCase()] ?? (locale === "en" ? undefined : OPTION_DESCRIPTIONS[OPTION_DESCRIPTIONS_BY_ID[option.id.trim().toLowerCase()] ?? ""]);
+  return known ? known[locale] : said;
+}
+
 /** Localized heading for a `SessionConfigOption` (Model / Reasoning Effort / Permission Mode / …). */
 export function formatConfigOptionLabel(
   option: Pick<SessionConfigOption, "id" | "name" | "category">,

@@ -173,7 +173,7 @@ extension LinkShellAttentionAttributes.ContentState {
     }
   }
 
-  /// Running is the brand indigo and anything waiting on the user amber; done and offline are grey.
+  /// Running is the brand terracotta accent and anything waiting on the user amber; done and offline are grey.
   var phaseColor: Color {
     switch phase {
     case "waiting_for_approval", "waiting_for_input":
@@ -204,10 +204,10 @@ extension LinkShellAttentionAttributes.ContentState {
 /// The app's status colours (src/theme/brand-colors.json), dark half: the activity is drawn on
 /// its own dark tint on the Lock Screen and in the Dynamic Island alike.
 enum ActivityPalette {
-  static let running = Color(red: 0x8d / 255, green: 0x9b / 255, blue: 0xff / 255)
-  static let accentFill = Color(red: 0x52 / 255, green: 0x63 / 255, blue: 0xe8 / 255)
-  static let waiting = Color(red: 1, green: 0xad / 255, blue: 0x5c / 255)
-  static let danger = Color(red: 1, green: 0x7b / 255, blue: 0x72 / 255)
+  static let running = Color(red: 0xe3 / 255, green: 0x84 / 255, blue: 0x66 / 255)
+  static let accentFill = Color(red: 0xb5 / 255, green: 0x4f / 255, blue: 0x32 / 255)
+  static let waiting = Color(red: 0xea / 255, green: 0xb3 / 255, blue: 0x4d / 255)
+  static let danger = Color(red: 0xf2 / 255, green: 0x74 / 255, blue: 0x7b / 255)
 }
 
 @available(iOS 16.2, *)

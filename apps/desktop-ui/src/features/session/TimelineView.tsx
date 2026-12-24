@@ -96,6 +96,7 @@ import {
   reportOnFailure,
   resolveFileHrefTarget,
   sessionKeyOf,
+  sessionUiStore,
   summarizeSubagentActivity,
   timelineItemMatchesQuery,
   useClientSelector,
@@ -439,6 +440,57 @@ export function TimelineView({
   const openWrapUpId = useMemo(() => openWrapUp(view.items), [view.items]);
   const showItemQuestions = session.asyncQuestions === undefined;
   const turnActive = view.turnActive || session.state === "running";
+  const waitingToolIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const perm of view.permissions) {
+      if (perm.toolCallId) ids.add(perm.toolCallId);
+    }
+    return ids;
+  }, [view.permissions]);
+  const canSwitchModel = useMemo(
+    () => view.config.some((opt) => opt.category === "model" && opt.values.length > 1),
+    [view.config],
+  );
+  const tailErrorRecovery = useMemo(() => {
+    let lastErrorId: string | undefined;
+    let retryBlocks: ContentBlock[] | undefined;
+    for (let i = orderedItems.length - 1; i >= 0; i -= 1) {
+      const candidate = orderedItems[i]!;
+      if (candidate.kind === "user") break;
+      if (candidate.kind === "agent" && candidate.text.trim()) break;
+      if (candidate.kind === "error") {
+        lastErrorId = candidate.id;
+        for (let j = i - 1; j >= 0; j -= 1) {
+          const prev = orderedItems[j]!;
+          if (prev.kind === "user" && !prev.failed && prev.blocks.length > 0) {
+            retryBlocks = prev.blocks;
+            break;
+          }
+        }
+        break;
+      }
+    }
+    return { lastErrorId, retryBlocks };
+  }, [orderedItems]);
+
+  const handleRetryTailError = useCallback(async () => {
+    const blocks = tailErrorRecovery.retryBlocks;
+    if (!blocks || !online || turnActive) return;
+    sessionUiStore.getState().requestFollow(sessionKey);
+    try {
+      await connection.store.getState().send(session.id, blocks);
+    } catch (error) {
+      reportDesktopError(error);
+    }
+  }, [connection.store, online, session.id, sessionKey, tailErrorRecovery.retryBlocks, turnActive]);
+
+  const handleOpenModelSwitcher = useCallback(() => {
+    const workspace = scrollerRef.current?.closest(".ls-session-workspace");
+    const chip = workspace?.querySelector<HTMLButtonElement>(
+      'button.composer-chip[data-category="model"]:not(:disabled)',
+    );
+    chip?.click();
+  }, []);
 
   const foldOptions = useMemo(
     () => ({
@@ -451,7 +503,8 @@ export function TimelineView({
     [seams, session.agent, turnActive, view.turnBreaks, view.turnDurations],
   );
 
-  // A search opens any folded turn-work block or step run that holds a match.
+  // A search opens any folded turn-work block or top-level step run that holds a match.
+  // Expanded turn-work blocks render their individual items directly (single-layer), so one pass suffices.
   const effectiveOpenSteps = useMemo(() => {
     if (!lowerSearchQuery) return openStepKeys;
     const matches = (item: TimelineItem) => timelineItemMatchesQuery(item, lowerSearchQuery);
@@ -460,17 +513,9 @@ export function TimelineView({
       if (row.type === "work" && !openStepKeys.has(row.key) && row.items.some(matches)) {
         expanded ??= new Set(openStepKeys);
         expanded.add(row.key);
-      } else if (row.type === "steps" && !openStepKeys.has(row.key) && row.steps.some(matches)) {
+      } else if (row.type === "steps" && !row.nested && !openStepKeys.has(row.key) && row.steps.some(matches)) {
         expanded ??= new Set(openStepKeys);
         expanded.add(row.key);
-      }
-    }
-    if (expanded) {
-      // Second pass opens any inner step runs revealed after opening a collapsed turn-work block.
-      for (const row of foldTurnTimeline(orderedItems, expanded, foldOptions)) {
-        if (row.type === "steps" && !expanded.has(row.key) && row.steps.some(matches)) {
-          expanded.add(row.key);
-        }
       }
     }
     return expanded ?? openStepKeys;
@@ -515,6 +560,18 @@ export function TimelineView({
     };
 
     rows.forEach((row, index) => {
+      // Single-layer tool stream (M3): when a TurnWorkRow is expanded, unpack any inner folded
+      // `steps` directly into individual rows inside `.ls-timeline-nested-group` instead of
+      // re-folding them behind a second StepSummaryRow click.
+      if (row.type === "steps" && row.nested) {
+        flushSubagents();
+        if (!effectiveOpenSteps.has(row.key)) {
+          for (const step of row.steps) {
+            nestedGroup.push({ row: { type: "item", item: step, nested: true }, index });
+          }
+        }
+        return;
+      }
       if ("nested" in row && row.nested) {
         flushSubagents();
         nestedGroup.push({ row, index });
@@ -559,7 +616,7 @@ export function TimelineView({
     flushNested();
     flushSubagents();
     return entries;
-  }, [copy.yesterdayLabel, locale, rows]);
+  }, [copy.yesterdayLabel, effectiveOpenSteps, locale, rows]);
 
   const entryIndexByKey = useMemo(() => {
     const map = new Map<string, number>();
@@ -1049,7 +1106,7 @@ export function TimelineView({
       return;
     }
     const folded = rows.find(
-      (row) => row.type === "steps" && row.steps.some((step) => step.id === itemId),
+      (row) => row.type === "steps" && !row.nested && row.steps.some((step) => step.id === itemId),
     );
     if (folded?.type === "steps" && !effectiveOpenSteps.has(folded.key)) {
       setOpenStepKeys((prev) => new Set(prev).add(folded.key));
@@ -1206,6 +1263,8 @@ export function TimelineView({
       lowerSearchQuery && timelineItemMatchesQuery(row.item, lowerSearchQuery)
         ? searchQuery
         : "";
+    const isActionableTailError =
+      row.item.kind === "error" && row.item.id === tailErrorRecovery.lastErrorId;
     return (
       <TimelineItemRow
         key={row.item.id}
@@ -1214,6 +1273,7 @@ export function TimelineView({
         historical={isHistorical && !itemSearchQuery}
         compact={nested}
         online={online}
+        waitingForApproval={row.item.kind === "tool" && waitingToolIds.has(row.item.id)}
         isSubagentTabOpen={activeSubagentId === row.item.id}
         connection={connection}
         sessionId={session.id}
@@ -1223,6 +1283,14 @@ export function TimelineView({
         isTurnActive={row.item.kind === "notice" && turnActive}
         showItemQuestions={showItemQuestions}
         wrapUpOpen={row.item.id === openWrapUpId}
+        onRetryError={
+          isActionableTailError && tailErrorRecovery.retryBlocks && !turnActive
+            ? handleRetryTailError
+            : undefined
+        }
+        onSwitchModel={
+          isActionableTailError && canSwitchModel ? handleOpenModelSwitcher : undefined
+        }
         onOpenImage={openImage}
       />
     );
@@ -1642,6 +1710,7 @@ interface TimelineItemRowProps {
   historical: boolean;
   compact?: boolean;
   online: boolean;
+  waitingForApproval: boolean;
   isSubagentTabOpen: boolean;
   connection: Connection;
   sessionId: string;
@@ -1653,6 +1722,8 @@ interface TimelineItemRowProps {
   showItemQuestions: boolean;
   /** Only the newest wrap-up, with nothing said since, still takes a reply. */
   wrapUpOpen: boolean;
+  onRetryError?: () => Promise<void>;
+  onSwitchModel?: () => void;
   onOpenImage: (src: string, alt: string) => void;
 }
 
@@ -1662,6 +1733,7 @@ const TimelineItemRow = memo(function TimelineItemRow({
   historical,
   compact = false,
   online,
+  waitingForApproval,
   isSubagentTabOpen,
   connection,
   sessionId,
@@ -1671,6 +1743,8 @@ const TimelineItemRow = memo(function TimelineItemRow({
   isTurnActive,
   showItemQuestions,
   wrapUpOpen,
+  onRetryError,
+  onSwitchModel,
   onOpenImage,
 }: TimelineItemRowProps) {
   if (item.kind === "turn-end" && item.stopReason === "end_turn") return null;
@@ -1719,6 +1793,7 @@ const TimelineItemRow = memo(function TimelineItemRow({
             item={item}
             compact={compact}
             online={online}
+            waitingForApproval={waitingForApproval}
             isSubagentTabOpen={isSubagentTabOpen}
             connection={connection}
             sessionId={sessionId}
@@ -1742,7 +1817,14 @@ const TimelineItemRow = memo(function TimelineItemRow({
         {item.kind === "notice" && (
           <NoticeTurnRow item={item} isTurnActive={isTurnActive} />
         )}
-        {item.kind === "error" && <ErrorTurnCard item={item} />}
+        {item.kind === "error" && (
+          <ErrorTurnCard
+            item={item}
+            online={online}
+            onRetry={onRetryError}
+            onSwitchModel={onSwitchModel}
+          />
+        )}
         {item.kind === "permission-result" && <PermissionResultRow item={item} />}
         {item.kind === "driver" && <DriverChangeRow item={item} />}
         {item.kind === "turn-end" && <TurnEndRow item={item} />}
@@ -2222,6 +2304,7 @@ function ToolCallRow({
   item,
   compact = false,
   online,
+  waitingForApproval = false,
   isSubagentTabOpen,
   connection,
   sessionId,
@@ -2234,6 +2317,7 @@ function ToolCallRow({
   item: ToolItem;
   compact?: boolean;
   online: boolean;
+  waitingForApproval?: boolean;
   isSubagentTabOpen: boolean;
   connection: Connection;
   sessionId: string;
@@ -2301,7 +2385,7 @@ function ToolCallRow({
   if (action === "chapter") {
     return (
       <TimelineDivider
-        label={toolLabel(item).subject ?? copy.newChapter}
+        label={toolLabel(item, locale).subject ?? copy.newChapter}
         strong
       />
     );
@@ -2329,7 +2413,7 @@ function ToolCallRow({
   }
 
   // Subagent spawn card
-  if (isSubagentSpawnItem(item)) {
+  if (item.detail?.type === "subagent" && item.detail.action === "spawn") {
     return (
       <SubagentSpawnCard
         item={item}
@@ -2341,9 +2425,14 @@ function ToolCallRow({
     );
   }
 
-  const label = toolLabel(item);
+  const rawOutcome = toolOutcome(item);
+  const labelItem =
+    waitingForApproval && rawOutcome === "running"
+      ? { ...item, status: "pending" as const }
+      : item;
+  const label = toolLabel(labelItem, locale);
   const parts = toolLabelParts(label);
-  const outcome = toolOutcome(item);
+  const outcome = label.outcome;
   const cmd = toolCommand(item);
   const output = toolOutput(item);
   const path = toolPath(item);
@@ -2358,8 +2447,10 @@ function ToolCallRow({
       imageOutputs.length > 0);
 
   const summaryContent: ReactNode = (
-    <span className="ls-tool-row-summary">
-      {outcome === "running" ? (
+    <span className="ls-tool-row-summary" data-outcome={outcome}>
+      {outcome === "pending" ? (
+        <StatusDot tone="waiting" />
+      ) : outcome === "running" ? (
         <DesktopIcon name="spinner" size="xs" />
       ) : (
         <DesktopIcon
@@ -2683,8 +2774,8 @@ const SubagentSpawnCard = memo(
     ).title;
 
     const { activity, stepCount } = useMemo(
-      () => summarizeSubagentActivity(item, copy),
-      [copy, item],
+      () => summarizeSubagentActivity(item, copy, locale),
+      [copy, item, locale],
     );
 
     const workflowSummary = workflow
@@ -2936,7 +3027,7 @@ function WrapUpTurnCard({
 }) {
   const { locale } = useI18n();
   const copy = useSessionCopy();
-  const wrap = useMemo(() => wrapUpOf(item), [item]);
+  const wrap = useMemo(() => wrapUpOf(item, locale), [item, locale]);
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState<number>();
   const { error, setError, clearError } = useTransientActionError({
@@ -3026,7 +3117,8 @@ function WrapUpTurnCard({
 /** A session the Claude app started from this one: opens it when this computer has it (ported from the web client). */
 function StartedSessionCard({ item, connection }: { item: ToolItem; connection: Connection }) {
   const copy = useSessionCopy();
-  const started = useMemo(() => startedSession(item), [item]);
+  const { locale } = useI18n();
+  const started = useMemo(() => startedSession(item, locale), [item, locale]);
   const target = useClientSelector(
     connection,
     (s) => {
@@ -3109,13 +3201,43 @@ function NoticeTurnRow({
 /** True Agent / Session Error Card (`--ls-danger` reserved strictly here and failed subagents). */
 function ErrorTurnCard({
   item,
+  online = true,
+  onRetry,
+  onSwitchModel,
 }: {
   item: Extract<TimelineItem, { kind: "error" }>;
+  online?: boolean;
+  onRetry?: () => Promise<void>;
+  onSwitchModel?: () => void;
 }) {
   const copy = useSessionCopy();
   const { locale } = useI18n();
   const [detailOpen, setDetailOpen] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const presented = useMemo(() => presentError(item, locale), [item, locale]);
+  const suggestRetry =
+    presented.kind === "server" ||
+    presented.kind === "overloaded" ||
+    presented.kind === "rate_limit" ||
+    presented.kind === "auth";
+  const suggestSwitchModel =
+    presented.kind === "server" ||
+    presented.kind === "overloaded" ||
+    presented.kind === "rate_limit";
+  const showRetry = Boolean(suggestRetry && onRetry);
+  const showSwitchModel = Boolean(suggestSwitchModel && onSwitchModel);
+  const showDetailToggle = Boolean(presented.detail && presented.detail !== presented.title);
+
+  const handleRetry = async () => {
+    if (!onRetry || !online || retrying) return;
+    setRetrying(true);
+    try {
+      await onRetry();
+    } finally {
+      setRetrying(false);
+    }
+  };
+
   return (
     <div className="ls-error-card" role="alert">
       <div className="ls-error-title">
@@ -3123,23 +3245,51 @@ function ErrorTurnCard({
         <span>{presented.title}</span>
       </div>
       {presented.hint && <div className="ls-error-hint">{presented.hint}</div>}
-      {presented.detail && presented.detail !== presented.title && (
-        <>
-          <button
-            type="button"
-            className="ls-error-card__toggle"
-            aria-expanded={detailOpen}
-            onClick={() => setDetailOpen((v) => !v)}
-          >
-            {detailOpen ? copy.hideErrorDetails : copy.viewErrorDetails}
-          </button>
-          {detailOpen ? (
-            <pre className="ls-tool-pre" tabIndex={0}>
-              {presented.detail}
-            </pre>
-          ) : null}
-        </>
+      {(showRetry || showSwitchModel || showDetailToggle) && (
+        <div className="ls-error-card__footer">
+          {(showRetry || showSwitchModel) && (
+            <div className="ls-error-card__actions">
+              {showRetry && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  leadingIcon="refresh"
+                  loading={retrying}
+                  disabled={!online}
+                  onClick={() => void handleRetry()}
+                >
+                  {copy.retryTurnAction}
+                </Button>
+              )}
+              {showSwitchModel && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={!online}
+                  onClick={onSwitchModel}
+                >
+                  {copy.switchModelAction}
+                </Button>
+              )}
+            </div>
+          )}
+          {showDetailToggle && (
+            <button
+              type="button"
+              className="ls-error-card__toggle"
+              aria-expanded={detailOpen}
+              onClick={() => setDetailOpen((v) => !v)}
+            >
+              {detailOpen ? copy.hideErrorDetails : copy.viewErrorDetails}
+            </button>
+          )}
+        </div>
       )}
+      {showDetailToggle && detailOpen ? (
+        <pre className="ls-tool-pre" tabIndex={0}>
+          {presented.detail}
+        </pre>
+      ) : null}
     </div>
   );
 }

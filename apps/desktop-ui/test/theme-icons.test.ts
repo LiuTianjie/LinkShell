@@ -66,7 +66,8 @@ const DESKTOP_SURFACES = [
 ] as const;
 
 const REQUIRED_CONTRACT_ICONS: readonly DesktopIconName[] = [
-  // 17 Bespoke Domain Icons
+  // 18 Bespoke Domain Icons
+  "linkshell-mark",
   "fusion-mode",
   "remote-screen",
   "host-daemon",
@@ -285,16 +286,18 @@ describe("WCAG AA >= 4.5:1 multi-elevation contrast across Light and Dark modes"
     expect(document.documentElement.dataset.theme).toBeUndefined();
   });
 
-  it("provides Light and Dark xterm ANSI palettes with WCAG AA >= 4.5:1 contrast on #fbfcfd and #090a0d", () => {
-    expect(desktopPalette.terminal).toEqual(["#fbfcfd", "#090a0d"]);
-    expect(desktopPalette.terminalBg).toEqual(["#fbfcfd", "#090a0d"]);
-    expect(desktopPalette.terminalFg).toEqual(["#181b22", "#e6e9f0"]);
-    expect(desktopPalette.terminalChrome).toEqual(["#f3f5f8", "#0d0f13"]);
+  it("provides Light and Dark xterm ANSI palettes with WCAG AA >= 5.2:1 contrast on #faf9f6 and #161614", () => {
+    expect(desktopPalette.terminal).toEqual(["#faf9f6", "#161614"]);
+    expect(desktopPalette.terminalBg).toEqual(["#faf9f6", "#161614"]);
+    expect(desktopPalette.terminalFg).toEqual(["#1a1918", "#ebe8e1"]);
+    expect(desktopPalette.terminalChrome).toEqual(["#f3f2ee", "#1b1b19"]);
 
     expect(getTerminalAnsiPalette("light")).toEqual(terminalLightAnsiPalette);
     expect(getTerminalAnsiPalette("dark")).toEqual(terminalDarkAnsiPalette);
-    expect(terminalLightAnsiPalette.background).toBe("#fbfcfd");
-    expect(terminalDarkAnsiPalette.background).toBe("#090a0d");
+    expect(terminalLightAnsiPalette.background).toBe("#faf9f6");
+    expect(terminalDarkAnsiPalette.background).toBe("#161614");
+    expect(terminalLightAnsiPalette.cursor).toBe("#ac4a2d");
+    expect(terminalDarkAnsiPalette.cursor).toBe("#e38466");
 
     for (const key of [
       "foreground",
@@ -306,21 +309,21 @@ describe("WCAG AA >= 4.5:1 multi-elevation contrast across Light and Dark modes"
       "cyan",
     ] as const) {
       expect(
-        wcagContrast(terminalLightAnsiPalette[key], "#fbfcfd"),
-        `light terminal ${key} (${terminalLightAnsiPalette[key]}) on #fbfcfd`,
-      ).toBeGreaterThanOrEqual(4.5);
+        wcagContrast(terminalLightAnsiPalette[key], "#faf9f6"),
+        `light terminal ${key} (${terminalLightAnsiPalette[key]}) on #faf9f6`,
+      ).toBeGreaterThanOrEqual(5.2);
       expect(
-        wcagContrast(terminalDarkAnsiPalette[key], "#090a0d"),
-        `dark terminal ${key} (${terminalDarkAnsiPalette[key]}) on #090a0d`,
-      ).toBeGreaterThanOrEqual(4.5);
+        wcagContrast(terminalDarkAnsiPalette[key], "#161614"),
+        `dark terminal ${key} (${terminalDarkAnsiPalette[key]}) on #161614`,
+      ).toBeGreaterThanOrEqual(5.2);
     }
 
     const tokensCss = readStyle("tokens.css");
     const chromeCss = readStyle("chrome.css");
     const inspectorCss = readStyle("inspector.css");
-    expect(tokensCss).toContain("--ls-terminal-bg: light-dark(#fbfcfd, #090a0d);");
-    expect(tokensCss).toContain("--ls-terminal-fg: light-dark(#181b22, #e6e9f0);");
-    expect(tokensCss).toContain("--ls-terminal-chrome: light-dark(#f3f5f8, #0d0f13);");
+    expect(tokensCss).toContain("--ls-terminal-bg: light-dark(#faf9f6, #161614);");
+    expect(tokensCss).toContain("--ls-terminal-fg: light-dark(#1a1918, #ebe8e1);");
+    expect(tokensCss).toContain("--ls-terminal-chrome: light-dark(#f3f2ee, #1b1b19);");
     expect(tokensCss).not.toContain(".ls-terminal-well");
     expect(chromeCss).not.toContain(".ls-terminal-well");
     expect(inspectorCss).not.toContain("color-scheme: dark;");

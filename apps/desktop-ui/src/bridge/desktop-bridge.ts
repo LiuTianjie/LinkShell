@@ -167,6 +167,7 @@ export const DESKTOP_APPEARANCE_EVENT = "linkshell-desktop-appearance";
 export const DESKTOP_VISIBILITY_EVENT = "linkshell-desktop-visibility";
 export const DESKTOP_SURFACE_EVENT = "linkshell-desktop-surface";
 export const DESKTOP_WINDOW_EVENT = "linkshell-desktop-window";
+export const DESKTOP_FOCUS_EVENT = "linkshell-desktop-focus";
 export const DESKTOP_FULLSCREEN_EVENT = "linkshell-desktop-fullscreen";
 export const DESKTOP_COMMAND_EVENT = "linkshell-desktop-command";
 export const DESKTOP_REPLY_EVENT = "linkshell-desktop-reply";

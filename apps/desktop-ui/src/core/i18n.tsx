@@ -59,6 +59,7 @@ const desktopZh = {
   // Sidebar & Navigation
   "desktop.nav.sessions": "会话",
   "desktop.nav.activeSessions": "活跃会话",
+  "desktop.nav.waitingAcrossComputers": "{computers} 台电脑有 {count} 个会话等你处理",
   "desktop.nav.projects": "项目",
   "desktop.nav.scopeComputer": "当前电脑",
   "desktop.nav.scopeAll": "所有电脑",
@@ -113,6 +114,8 @@ const desktopZh = {
   // New Session & Composer
   "desktop.composer.agent": "智能体",
   "desktop.composer.model": "模型",
+  "desktop.composer.moreAgents": "更多 / 未安装 ({count})",
+  "desktop.composer.unavailableAgentsLabel": "未安装或未就绪",
   "desktop.composer.startInWorktree": "在新 Worktree 中启动",
   "desktop.composer.placeholder": "输入任务、@引用文件，或输入 / 执行命令",
   "desktop.composer.send": "发送",
@@ -155,7 +158,7 @@ const desktopZh = {
   "desktop.timeline.cancelSubagent": "停止子智能体",
 
   // Workbench / Inspector
-  "desktop.inspector.changes": "改动",
+  "desktop.inspector.changes": "变更",
   "desktop.inspector.sessionChanges": "会话改动",
   "desktop.inspector.gitWorkspace": "Git 工作区",
   "desktop.inspector.commit": "提交改动",
@@ -266,6 +269,7 @@ const desktopZh = {
   "desktop.shell.routeDirect": "直连",
   "desktop.shell.routeRelay": "网关",
   "desktop.shell.paletteWorkspace": "工作台",
+  "desktop.shell.paletteNewInProject": "在项目中新建会话",
   "desktop.shell.palettePlaceholder": "跳转会话、开启融合模式、切换电脑或执行命令",
   "desktop.shell.paletteEmpty": "没有匹配的命令、会话或电脑",
   "desktop.shell.paletteNavigate": "选择",
@@ -424,6 +428,7 @@ const desktopEn: Record<DesktopI18nKey, string> = {
 
   "desktop.nav.sessions": "Sessions",
   "desktop.nav.activeSessions": "Active",
+  "desktop.nav.waitingAcrossComputers": "{count} waiting across {computers} computers",
   "desktop.nav.projects": "Projects",
   "desktop.nav.scopeComputer": "Current Computer",
   "desktop.nav.scopeAll": "All Computers",
@@ -475,6 +480,8 @@ const desktopEn: Record<DesktopI18nKey, string> = {
 
   "desktop.composer.agent": "Agent",
   "desktop.composer.model": "Model",
+  "desktop.composer.moreAgents": "More / Unavailable ({count})",
+  "desktop.composer.unavailableAgentsLabel": "Not installed or unavailable",
   "desktop.composer.startInWorktree": "Start in New Worktree",
   "desktop.composer.placeholder": "Ask anything, @mention files, or type / for commands",
   "desktop.composer.send": "Send",
@@ -623,6 +630,7 @@ const desktopEn: Record<DesktopI18nKey, string> = {
   "desktop.shell.routeDirect": "Direct",
   "desktop.shell.routeRelay": "Relay",
   "desktop.shell.paletteWorkspace": "Workspace",
+  "desktop.shell.paletteNewInProject": "New session in project",
   "desktop.shell.palettePlaceholder": "Search sessions, computers and commands",
   "desktop.shell.paletteEmpty": "No matching commands, sessions or computers",
   "desktop.shell.paletteNavigate": "Navigate",
@@ -776,6 +784,7 @@ const desktopJa: Record<DesktopI18nKey, string> = {
 
   "desktop.nav.sessions": "セッション",
   "desktop.nav.activeSessions": "実行中・待機中",
+  "desktop.nav.waitingAcrossComputers": "{computers} 台のコンピュータで {count} 件が対応待ち",
   "desktop.nav.projects": "プロジェクト",
   "desktop.nav.scopeComputer": "現在のコンピュータ",
   "desktop.nav.scopeAll": "すべてのコンピュータ",
@@ -827,6 +836,8 @@ const desktopJa: Record<DesktopI18nKey, string> = {
 
   "desktop.composer.agent": "エージェント",
   "desktop.composer.model": "モデル",
+  "desktop.composer.moreAgents": "その他 / 未インストール ({count})",
+  "desktop.composer.unavailableAgentsLabel": "未インストール・利用不可",
   "desktop.composer.startInWorktree": "新しい Worktree で開始",
   "desktop.composer.placeholder": "指示を入力、@でファイル参照、/でコマンド",
   "desktop.composer.send": "送信",
@@ -975,6 +986,7 @@ const desktopJa: Record<DesktopI18nKey, string> = {
   "desktop.shell.routeDirect": "直接接続",
   "desktop.shell.routeRelay": "中継",
   "desktop.shell.paletteWorkspace": "ワークスペース",
+  "desktop.shell.paletteNewInProject": "プロジェクトで新規セッション",
   "desktop.shell.palettePlaceholder": "セッションへ移動、融合モード、コンピュータ切替、コマンド実行",
   "desktop.shell.paletteEmpty": "一致するコマンド・セッション・コンピュータはありません",
   "desktop.shell.paletteNavigate": "移動",

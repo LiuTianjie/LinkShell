@@ -4,10 +4,10 @@ import SwiftUI
 /// One neutral system for LinkShell.app's own pages, matching the workspace page
 /// (apps/desktop-ui/src/theme.ts) and docs/design/visual-system.md.
 ///
-/// The window is a grey ground; panels sit on it one lightness step away with a hairline;
+/// The window is a warm neutral ground; panels sit on it one lightness step away with a hairline;
 /// inside a panel a well holds rows and settings. No gradients, glows or resting shadows.
-/// Colour says what can be done (indigo) and state (indigo running, amber waiting on the user,
-/// red failed, green online or a success). The one filled control on a page is the indigo fill.
+/// Colour says what can be done (terracotta clay) and state (terracotta running, amber waiting on
+/// the user, red failed, green online or a success). The one filled control on a page uses accentFill.
 ///
 /// The hues are copies of apps/client/src/theme/brand-colors.json (Swift can't read it at build
 /// time); apps/desktop-ui/test/brand-colors.test.ts fails when they drift.
@@ -53,17 +53,17 @@ enum DesktopStyle {
   static let tertiaryText = gray(0.38, 0.59)
 
   /// Text, icons and the chart's bars for what can be done or is running (`accent`, `running`).
-  static let accentColor = hue(rgb(0x4c5fd5), rgb(0x8d9bff))
+  static let accentColor = hue(rgb(0xac4a2d), rgb(0xe38466))
   /// The fill of the one primary control and of a switch that is on; white goes on it, which the
   /// paler dark `accent` would not carry.
-  static let accentFillColor = hue(rgb(0x4c5fd5), rgb(0x5263e8))
-  static let accentHoverColor = hue(rgb(0x4254c7), rgb(0x4d5fe0))
+  static let accentFillColor = hue(rgb(0xac4a2d), rgb(0xb54f32))
+  static let accentHoverColor = hue(rgb(0x963e24), rgb(0xc65a3b))
   static let onAccentColor = NSColor.white
   /// Connection health (online, the host service up) and a success (granted, paired); a session
   /// that runs is `running`, not this.
-  static let okColor = hue(rgb(0x187a4a), rgb(0x4cc38a))
-  static let waitingColor = hue(rgb(0xad5200), rgb(0xffad5c))
-  static let dangerColor = hue(rgb(0xc8322f), rgb(0xff7b72))
+  static let okColor = hue(rgb(0x1d7849), rgb(0x54c48c))
+  static let waitingColor = hue(rgb(0x915900), rgb(0xeab34d))
+  static let dangerColor = hue(rgb(0xc43038), rgb(0xf2747b))
 
   static let primary = Color(nsColor: gray(0.07, 0.95))
   /// About 8:1 on its panel in both appearances.
@@ -80,10 +80,10 @@ enum DesktopStyle {
   static let waiting = Color(nsColor: waitingColor)
   static let danger = Color(nsColor: dangerColor)
   // The light grounds under a state's own words. Drawn over a panel, never the window ground:
-  // there the amber and indigo words fall under 4.5:1.
-  static let accentSoft = Color(nsColor: hue(rgb(0x4c5fd5, 0.10), rgb(0x8d9bff, 0.16)))
-  static let waitingSoft = Color(nsColor: hue(rgb(0xad5200, 0.10), rgb(0xffad5c, 0.14)))
-  static let dangerSoft = Color(nsColor: hue(rgb(0xc8322f, 0.09), rgb(0xff7b72, 0.14)))
+  // there the amber and terracotta words fall under 4.5:1.
+  static let accentSoft = Color(nsColor: hue(rgb(0xac4a2d, 0.10), rgb(0xe38466, 0.16)))
+  static let waitingSoft = Color(nsColor: hue(rgb(0x915900, 0.10), rgb(0xeab34d, 0.15)))
+  static let dangerSoft = Color(nsColor: hue(rgb(0xc43038, 0.09), rgb(0xf2747b, 0.14)))
 
   /// Dialogs, sheets and the panels on the window ground.
   static let panelRadius: CGFloat = 12
@@ -125,8 +125,8 @@ extension View {
   }
 }
 
-/// Buttons: `.primary` is the indigo fill and appears once per page; `.secondary` has a hairline;
-/// `.quiet` is text until hovered. Not capsules: the desktop's buttons are rounded rectangles.
+/// Buttons: `.primary` is the terracotta accent fill and appears once per page; `.secondary` has a
+/// hairline; `.quiet` is text until hovered. Not capsules: the desktop's buttons are rounded rectangles.
 struct DesktopButtonStyle: ButtonStyle {
   enum Kind { case primary, secondary, quiet }
   var kind: Kind = .secondary
@@ -299,7 +299,7 @@ struct DesktopSegmented<Value: Hashable>: View {
   }
 }
 
-/// The switch used on every settings row: the indigo fill when on, with the white knob the
+/// The switch used on every settings row: the accent fill when on, with the white knob the
 /// fill is made to carry.
 struct DesktopSwitchStyle: ToggleStyle {
   func makeBody(configuration: Configuration) -> some View {

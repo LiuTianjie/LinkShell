@@ -5,7 +5,7 @@ import { t, type Locale } from "./i18n.js";
 /**
  * How a tool call reads in the conversation, worded as the Claude desktop app words it (our model
  * for every agent): "已读取 foo.ts" when done, "正在读取 foo.ts" while it runs, "…（失败）" when
- * it failed. Built from the shared tool fields (`toolKind`, `detail`, `rawInput`, `title`,
+ * it failed, and the same in English and Japanese for a `locale` other than "zh". Built from the shared tool fields (`toolKind`, `detail`, `rawInput`, `title`,
  * `content`), so Claude, Codex and the ACP agents read alike; an agent's own tool name only
  * decides where the shared fields can't tell (Grep from Glob, Write from Edit).
  */
@@ -154,7 +154,9 @@ const SUBAGENT_ACTIONS: Record<string, ToolAction> = {
 
 // Items are immutable (an update makes a new object), so what is read from one is read once.
 const actions = new WeakMap<ToolItem, ToolAction>();
-const labels = new WeakMap<ToolItem, ToolLabel>();
+const labels: Record<Locale, WeakMap<ToolItem, ToolLabel>> = { zh: new WeakMap(), en: new WeakMap(), ja: new WeakMap() };
+
+type Triplet = { zh: string; en: string; ja: string };
 
 /** What a call did. */
 export function toolAction(item: ToolItem): ToolAction {
@@ -264,8 +266,9 @@ export function mcpName(server: string, tool: string): { server: string; tool: s
   return { server: server.replace(/[_-]+/g, " ").replace(/^./, (first) => first.toUpperCase()), tool: humanizeName(tool) };
 }
 
-/** Durations as the conversation says them: "28 秒", "3 分 5 秒", "1 小时 2 分". */
-export function formatElapsed(ms: number): string {
+/** Durations as the conversation says them: "28 秒", "3 分 5 秒", "1 小时 2 分" (`formatElapsedIn` for another `locale`). */
+export function formatElapsed(ms: number, locale: Locale = "zh"): string {
+  if (locale !== "zh") return formatElapsedIn(ms, locale);
   const seconds = Math.max(0, Math.floor(ms / 1000));
   if (seconds < 60) return `${seconds} 秒`;
   const minutes = Math.floor(seconds / 60);
@@ -276,7 +279,7 @@ export function formatElapsed(ms: number): string {
 
 /** `formatElapsed` in a language: "28s", "3m 5s", "1h 2m" / "28秒", "3分5秒", "1時間2分". */
 export function formatElapsedIn(ms: number, locale: Locale): string {
-  if (locale === "zh") return formatElapsed(ms);
+  if (locale === "zh") return formatElapsed(ms, "zh");
   const seconds = Math.max(0, Math.floor(ms / 1000));
   const [s, m, h] = locale === "ja" ? ["秒", "分", "時間"] : ["s", "m", "h"];
   if (seconds < 60) return `${seconds}${s}`;
@@ -303,11 +306,12 @@ export function exitCodeOf(item: ToolItem): number | undefined {
   return said ? Number(said[1]) : undefined;
 }
 
-/** How a call ended: the person declined it, it was interrupted, or the tool reported a failure. */
-export type ToolOutcome = "running" | "done" | "failed" | "declined" | "stopped";
+/** How a call is going or ended: waiting for approval, running, done, declined, interrupted, or failed. */
+export type ToolOutcome = "pending" | "running" | "done" | "failed" | "declined" | "stopped";
 
 export function toolOutcome(item: ToolItem): ToolOutcome {
-  if (item.status === "in_progress" || item.status === "pending") return "running";
+  if (item.status === "pending") return "pending";
+  if (item.status === "in_progress") return "running";
   if (record(item.rawOutput).declined === true) return "declined";
   if (item.status !== "failed") return "done";
   // Only a call that failed is told so in words: one that worked may print them (a log, a test's text).
@@ -318,13 +322,23 @@ export function toolOutcome(item: ToolItem): ToolOutcome {
 }
 
 /** Matches a search reported, when its output says how many. */
-export function matchCount(item: ToolItem): string | undefined {
+export function matchCount(item: ToolItem, locale: Locale = "zh"): string | undefined {
   const output = toolOutput(item).trim();
   if (!output) return undefined;
-  if (/^(No (files|matches|results) found|No results)\b/i.test(output)) return "无匹配";
+  if (/^(No (files|matches|results) found|No results)\b/i.test(output)) return { zh: "无匹配", en: "No matches", ja: "一致なし" }[locale];
   const found = /^Found (\d+) (?:total )?(files?|matches|occurrences|results?)/i.exec(output);
   if (!found) return undefined;
-  return /^files?$/i.test(found[2]!) ? `${found[1]} 个文件` : `${found[1]} 处匹配`;
+  const n = Number(found[1]);
+  return /^files?$/i.test(found[2]!) ? countOf(n, "files", locale) : countOf(n, "matches", locale);
+}
+
+/** "3 个文件" / "3 files" / "3 件のファイル", and the like. */
+function countOf(n: number, what: "files" | "matches" | "questions", locale: Locale): string {
+  if (locale === "zh") return { files: `${n} 个文件`, matches: `${n} 处匹配`, questions: `${n} 个问题` }[what];
+  if (locale === "ja") return { files: `${n} 件のファイル`, matches: `${n} 件一致`, questions: `${n} 件の質問` }[what];
+  const one = { files: "file", matches: "match", questions: "question" }[what];
+  const many = { files: "files", matches: "matches", questions: "questions" }[what];
+  return `${n} ${n === 1 ? one : many}`;
 }
 
 function firstLine(value: string, max = 120): string {
@@ -386,61 +400,87 @@ export interface ToolLabel {
   path?: string;
   /** Said after the label: "12 处匹配", "用时 3 秒". */
   note?: string;
+  /** The language the label is worded in; `toolLabelParts` words its suffixes in it too. */
+  locale?: Locale;
 }
 
-const VERBS: Record<ToolAction, [done: string, running: string]> = {
-  read: ["已读取", "正在读取"],
-  list: ["已列出", "正在列出"],
-  create: ["已创建", "正在创建"],
-  edit: ["已编辑", "编辑中"],
-  delete: ["已删除", "正在删除"],
-  move: ["已移动", "正在移动"],
-  memory: ["已保存记忆", "正在保存记忆"],
-  command: ["已运行", "正在运行"],
-  search: ["已搜索", "正在搜索"],
-  find: ["已搜索文件", "正在搜索文件"],
-  web_search: ["已搜索网页：", "正在搜索网页："],
-  fetch: ["已获取", "正在获取"],
-  agent: ["已运行智能体：", "正在运行智能体："],
-  workflow: ["已运行工作流：", "正在运行工作流："],
-  agent_message: ["已发送消息给智能体", "正在发送消息给智能体"],
-  agent_wait: ["已等待智能体", "正在等待智能体"],
-  agent_stop: ["已停止智能体", "正在停止智能体"],
-  agent_resume: ["已恢复智能体", "正在恢复智能体"],
-  agent_list: ["已查看智能体", "正在查看智能体"],
-  skill: ["已运行 Skill", "正在运行 Skill"],
-  mcp: ["已使用", "正在使用"],
-  todo: ["已更新待办事项", "正在更新待办事项"],
-  plan: ["提出了计划：", "正在制定计划"],
-  question: ["询问了：", "正在提问："],
-  send_file: ["发送了文件", "正在发送文件"],
-  image: ["已生成图片", "正在生成图片"],
-  review: ["已完成代码审查", "正在审查代码"],
-  mode: ["已切换模式", "正在切换模式"],
-  start_session: ["已启动会话", "正在启动会话"],
-  session_message: ["已发送消息给会话", "正在发送消息给会话"],
-  wrap_up: ["已收尾", "正在收尾"],
-  chapter: ["新章节", "新章节"],
-  update_plan: ["已更新待办事项", "正在更新待办事项"],
-  compaction: ["上下文已压缩", "正在压缩上下文"],
-  other: ["已使用", "正在使用"],
+// [done, running] per language. A verb ending in a colon is followed by its subject directly.
+const VERBS: Record<ToolAction, Record<Locale, [done: string, running: string]>> = {
+  read: { zh: ["已读取", "正在读取"], en: ["Read", "Reading"], ja: ["読み取り済み", "読み取り中"] },
+  list: { zh: ["已列出", "正在列出"], en: ["Listed", "Listing"], ja: ["一覧表示済み", "一覧表示中"] },
+  create: { zh: ["已创建", "正在创建"], en: ["Created", "Creating"], ja: ["作成済み", "作成中"] },
+  edit: { zh: ["已编辑", "编辑中"], en: ["Edited", "Editing"], ja: ["編集済み", "編集中"] },
+  delete: { zh: ["已删除", "正在删除"], en: ["Deleted", "Deleting"], ja: ["削除済み", "削除中"] },
+  move: { zh: ["已移动", "正在移动"], en: ["Moved", "Moving"], ja: ["移動済み", "移動中"] },
+  memory: { zh: ["已保存记忆", "正在保存记忆"], en: ["Saved memory", "Saving memory"], ja: ["メモリを保存済み", "メモリを保存中"] },
+  command: { zh: ["已运行", "正在运行"], en: ["Ran", "Running"], ja: ["実行済み", "実行中"] },
+  search: { zh: ["已搜索", "正在搜索"], en: ["Searched", "Searching"], ja: ["検索済み", "検索中"] },
+  find: { zh: ["已搜索文件", "正在搜索文件"], en: ["Searched files", "Searching files"], ja: ["ファイル検索済み", "ファイル検索中"] },
+  web_search: { zh: ["已搜索网页：", "正在搜索网页："], en: ["Searched the web:", "Searching the web:"], ja: ["ウェブ検索済み：", "ウェブ検索中："] },
+  fetch: { zh: ["已获取", "正在获取"], en: ["Fetched", "Fetching"], ja: ["取得済み", "取得中"] },
+  agent: { zh: ["已运行智能体：", "正在运行智能体："], en: ["Ran agent:", "Running agent:"], ja: ["サブエージェント実行済み：", "サブエージェント実行中："] },
+  workflow: { zh: ["已运行工作流：", "正在运行工作流："], en: ["Ran workflow:", "Running workflow:"], ja: ["ワークフロー実行済み：", "ワークフロー実行中："] },
+  agent_message: { zh: ["已发送消息给智能体", "正在发送消息给智能体"], en: ["Messaged agent", "Messaging agent"], ja: ["サブエージェントにメッセージ送信済み", "サブエージェントにメッセージ送信中"] },
+  agent_wait: { zh: ["已等待智能体", "正在等待智能体"], en: ["Waited for agent", "Waiting for agent"], ja: ["サブエージェント待機済み", "サブエージェント待機中"] },
+  agent_stop: { zh: ["已停止智能体", "正在停止智能体"], en: ["Stopped agent", "Stopping agent"], ja: ["サブエージェント停止済み", "サブエージェント停止中"] },
+  agent_resume: { zh: ["已恢复智能体", "正在恢复智能体"], en: ["Resumed agent", "Resuming agent"], ja: ["サブエージェント再開済み", "サブエージェント再開中"] },
+  agent_list: { zh: ["已查看智能体", "正在查看智能体"], en: ["Checked agents", "Checking agents"], ja: ["サブエージェント確認済み", "サブエージェント確認中"] },
+  skill: { zh: ["已运行 Skill", "正在运行 Skill"], en: ["Ran skill", "Running skill"], ja: ["Skill 実行済み", "Skill 実行中"] },
+  mcp: { zh: ["已使用", "正在使用"], en: ["Used", "Using"], ja: ["使用済み", "使用中"] },
+  todo: { zh: ["已更新待办事项", "正在更新待办事项"], en: ["Updated to-dos", "Updating to-dos"], ja: ["ToDo 更新済み", "ToDo 更新中"] },
+  plan: { zh: ["提出了计划：", "正在制定计划"], en: ["Proposed a plan:", "Making a plan"], ja: ["計画を提案：", "計画を作成中"] },
+  question: { zh: ["询问了：", "正在提问："], en: ["Asked:", "Asking:"], ja: ["質問：", "質問中："] },
+  send_file: { zh: ["发送了文件", "正在发送文件"], en: ["Sent file", "Sending file"], ja: ["ファイル送信済み", "ファイル送信中"] },
+  image: { zh: ["已生成图片", "正在生成图片"], en: ["Generated image", "Generating image"], ja: ["画像生成済み", "画像生成中"] },
+  review: { zh: ["已完成代码审查", "正在审查代码"], en: ["Finished code review", "Reviewing code"], ja: ["コードレビュー完了", "コードレビュー中"] },
+  mode: { zh: ["已切换模式", "正在切换模式"], en: ["Switched mode", "Switching mode"], ja: ["モード切替済み", "モード切替中"] },
+  start_session: { zh: ["已启动会话", "正在启动会话"], en: ["Started session", "Starting session"], ja: ["セッション開始済み", "セッション開始中"] },
+  session_message: { zh: ["已发送消息给会话", "正在发送消息给会话"], en: ["Messaged session", "Messaging session"], ja: ["セッションにメッセージ送信済み", "セッションにメッセージ送信中"] },
+  wrap_up: { zh: ["已收尾", "正在收尾"], en: ["Wrapped up", "Wrapping up"], ja: ["まとめ済み", "まとめ中"] },
+  chapter: { zh: ["新章节", "新章节"], en: ["New chapter", "New chapter"], ja: ["新しい章", "新しい章"] },
+  update_plan: { zh: ["已更新待办事项", "正在更新待办事项"], en: ["Updated to-dos", "Updating to-dos"], ja: ["ToDo 更新済み", "ToDo 更新中"] },
+  compaction: { zh: ["上下文已压缩", "正在压缩上下文"], en: ["Context compacted", "Compacting context"], ja: ["コンテキスト圧縮済み", "コンテキスト圧縮中"] },
+  other: { zh: ["已使用", "正在使用"], en: ["Used", "Using"], ja: ["使用済み", "使用中"] },
+};
+
+// Codex's scheduled tasks: what was done to which, [done, running].
+const AUTOMATION_VERBS: Record<"create" | "delete" | "view" | "pause" | "enable" | "update", Record<Locale, [string, string]>> = {
+  create: { zh: ["已创建定时任务", "正在创建定时任务"], en: ["Created scheduled task", "Creating scheduled task"], ja: ["定期タスク作成済み", "定期タスク作成中"] },
+  delete: { zh: ["已删除定时任务", "正在删除定时任务"], en: ["Deleted scheduled task", "Deleting scheduled task"], ja: ["定期タスク削除済み", "定期タスク削除中"] },
+  view: { zh: ["已查看定时任务", "正在查看定时任务"], en: ["Viewed scheduled task", "Viewing scheduled task"], ja: ["定期タスク確認済み", "定期タスク確認中"] },
+  pause: { zh: ["已暂停定时任务", "正在暂停定时任务"], en: ["Paused scheduled task", "Pausing scheduled task"], ja: ["定期タスク一時停止済み", "定期タスク一時停止中"] },
+  enable: { zh: ["已启用定时任务", "正在启用定时任务"], en: ["Enabled scheduled task", "Enabling scheduled task"], ja: ["定期タスク有効化済み", "定期タスク有効化中"] },
+  update: { zh: ["已更新定时任务", "正在更新定时任务"], en: ["Updated scheduled task", "Updating scheduled task"], ja: ["定期タスク更新済み", "定期タスク更新中"] },
 };
 
 /** A call's row: what it did, to what, and anything worth saying after. */
-export function toolLabel(item: ToolItem): ToolLabel {
-  let label = labels.get(item);
+export function toolLabel(item: ToolItem, locale: Locale = "zh"): ToolLabel {
+  const cache = labels[locale] ?? labels.zh;
+  let label = cache.get(item);
   if (!label) {
-    label = readLabel(item);
-    labels.set(item, label);
+    label = readLabel(item, labels[locale] ? locale : "zh");
+    cache.set(item, label);
   }
   return label;
 }
 
-function readLabel(item: ToolItem): ToolLabel {
+const PENDING_VERBS: Record<Locale, string> = {
+  zh: "等待确认",
+  en: "Awaiting approval",
+  ja: "承認待ち",
+};
+
+function readLabel(item: ToolItem, locale: Locale): ToolLabel {
   const action = toolAction(item);
   const outcome = toolOutcome(item);
-  const [done, running] = VERBS[action];
-  const label: ToolLabel = { action, outcome, verb: outcome === "running" ? running : done };
+  const [done, running] = VERBS[action][locale];
+  const say = (copy: Triplet) => copy[locale];
+  const label: ToolLabel = {
+    action,
+    outcome,
+    verb: outcome === "pending" ? PENDING_VERBS[locale] : outcome === "running" ? running : done,
+    locale,
+  };
   const detail = item.detail;
   const input = record(item.rawInput);
   const file = (path: string | undefined) => {
@@ -460,15 +500,17 @@ function readLabel(item: ToolItem): ToolLabel {
     case "delete":
     case "move": {
       const paths = changedPaths(item);
-      if (paths.length > 1) label.subject = `${fileName(paths[0]!)} 等 ${paths.length} 个文件`;
+      if (paths.length > 1) {
+        const first = fileName(paths[0]!);
+        label.subject = say({ zh: `${first} 等 ${paths.length} 个文件`, en: `${first} and ${paths.length - 1} more`, ja: `${first} ほか計 ${paths.length} 件` });
+      }
       else file(toolPath(item));
       if (!label.subject) label.subject = cleanToolTitle(item.title) || undefined;
       break;
     }
     case "list": {
       const dir = text(input.path) ?? text(input.DirectoryPath) ?? text(input.dir_path) ?? /^List\s+(\S+)/.exec(item.title)?.[1];
-      label.verb = outcome === "running" ? "正在列出" : "已列出";
-      label.subject = dir && dir !== "files" ? `${dir} 中的文件` : "文件";
+      label.subject = dir && dir !== "files" ? say({ zh: `${dir} 中的文件`, en: `files in ${dir}`, ja: `${dir} のファイル` }) : say({ zh: "文件", en: "files", ja: "ファイル" });
       break;
     }
     case "command": {
@@ -477,14 +519,14 @@ function readLabel(item: ToolItem): ToolLabel {
       label.subject = described ?? (command ? firstLine(command) : undefined);
       label.style = described ? "text" : "code";
       const took = outcome === "done" || outcome === "failed" ? toolDuration(item) : undefined;
-      if (took !== undefined && took >= 1000) label.note = `用时 ${formatElapsed(took)}`;
+      if (took !== undefined && took >= 1000) label.note = say({ zh: `用时 ${formatElapsed(took)}`, en: `took ${formatElapsedIn(took, "en")}`, ja: `所要 ${formatElapsedIn(took, "ja")}` });
       break;
     }
     case "search":
     case "find":
       label.subject = searchSubject(item);
       label.style = "code";
-      if (outcome === "done") label.note = matchCount(item);
+      if (outcome === "done") label.note = matchCount(item, locale);
       break;
     case "web_search":
       label.subject = (detail?.type === "web_search" ? detail.query : undefined) ?? text(input.query) ?? (cleanToolTitle(item.title).replace(/^web:\s*/i, "") || undefined);
@@ -514,12 +556,12 @@ function readLabel(item: ToolItem): ToolLabel {
         // Codex's scheduled tasks: what was done to which.
         const mode = text(input.mode);
         const status = text(input.status);
-        const verb = mode === "create" ? "创建" : mode === "delete" ? "删除" : mode === "view" ? "查看" : status === "PAUSED" ? "暂停" : status === "ACTIVE" ? "启用" : "更新";
-        label.verb = `${outcome === "running" ? "正在" : "已"}${verb}定时任务`;
+        const verb = mode === "create" ? "create" : mode === "delete" ? "delete" : mode === "view" ? "view" : status === "PAUSED" ? "pause" : status === "ACTIVE" ? "enable" : "update";
+        if (outcome !== "pending") label.verb = AUTOMATION_VERBS[verb][locale][outcome === "running" ? 1 : 0];
         label.subject = text(input.name) ?? text(input.id);
       } else if (detail?.type === "mcp") {
         const named = mcpName(detail.server, detail.tool);
-        label.subject = `${named.server}：${named.tool}`;
+        label.subject = locale === "en" ? `${named.server}: ${named.tool}` : `${named.server}：${named.tool}`;
       }
       break;
     case "start_session":
@@ -528,30 +570,32 @@ function readLabel(item: ToolItem): ToolLabel {
     case "plan": {
       const plan = proposedPlan(item);
       label.subject = plan ? headingOf(plan) ?? firstLine(plan, 80) : undefined;
-      if (!label.subject && outcome !== "running") label.verb = "提出了一个计划";
+      if (!label.subject && outcome !== "running" && outcome !== "pending") label.verb = say({ zh: "提出了一个计划", en: "Proposed a plan", ja: "計画を提案しました" });
       break;
     }
     case "question": {
       const asked = questionsOf(item);
       const first = asked[0];
-      label.subject = asked.length > 1 && !first?.header ? `${asked.length} 个问题` : first?.header ?? first?.question ?? (detail?.type === "question" ? detail.text : undefined);
-      if (asked.length > 1 && first?.header) label.note = `共 ${asked.length} 个问题`;
+      label.subject = asked.length > 1 && !first?.header ? countOf(asked.length, "questions", locale) : first?.header ?? first?.question ?? (detail?.type === "question" ? detail.text : undefined);
+      if (asked.length > 1 && first?.header) label.note = say({ zh: `共 ${asked.length} 个问题`, en: countOf(asked.length, "questions", "en"), ja: `全 ${asked.length} 件の質問` });
       break;
     }
     case "send_file": {
       const files = (Array.isArray(input.files) ? input.files : []).flatMap((entry) => text(entry) ?? text(record(entry).path) ?? []);
       if (files.length === 1) file(files[0]);
-      else if (files.length > 1) label.subject = `${files.length} 个文件`;
+      else if (files.length > 1) label.subject = countOf(files.length, "files", locale);
       break;
     }
     case "review":
-      label.verb = detail?.type === "review" && detail.phase === "started" ? "已开始代码审查" : "已完成代码审查";
+      if (outcome !== "pending") {
+        label.verb = detail?.type === "review" && detail.phase === "started" ? say({ zh: "已开始代码审查", en: "Started code review", ja: "コードレビュー開始" }) : done;
+      }
       break;
     case "chapter":
       label.subject = text(input.title);
       break;
     case "compaction":
-      label.verb = compactionLabel(item);
+      label.verb = compactionLabel(item, locale);
       break;
     case "other": {
       const name = toolName(item);
@@ -573,14 +617,21 @@ export function compactionLabel(item: ToolItem, locale: Locale = "zh"): string {
   return t(locale, trigger === "auto" ? "tool.compactedAuto" : "tool.compacted");
 }
 
-/** The row in its three pieces: the verb (with the space or colon that follows it), the subject, and what is said after. */
+const OUTCOME_WORDS: Record<Locale, { failed: string; toolFailed: string; declined: string; declinedSuffix: string; stopped: string; stoppedSuffix: string }> = {
+  zh: { failed: "（失败）", toolFailed: "（工具未成功）", declined: "已拒绝 ", declinedSuffix: "（已拒绝）", stopped: "已停止 ", stoppedSuffix: "（已停止）" },
+  en: { failed: " (failed)", toolFailed: " (tool failed)", declined: "Declined ", declinedSuffix: " (declined)", stopped: "Stopped ", stoppedSuffix: " (stopped)" },
+  ja: { failed: "（失敗）", toolFailed: "（ツール失敗）", declined: "拒否済み ", declinedSuffix: "（拒否）", stopped: "停止済み ", stoppedSuffix: "（停止）" },
+};
+
+/** The row in its three pieces: the verb (with the space or colon that follows it), the subject, and what is said after; in the label's language. */
 export function toolLabelParts(label: ToolLabel): { verb: string; subject?: string; suffix?: string } {
   const subject = label.subject;
-  // "已搜索网页：" with nothing to say after it reads "已搜索网页".
-  const verb = !subject ? label.verb.replace(/[：:]$/, "") : /[：:]$/.test(label.verb) ? label.verb : `${label.verb} `;
-  if (label.outcome === "failed") return { verb, subject, suffix: label.action === "agent" || label.action === "workflow" ? "（失败）" : "（工具未成功）" };
-  if (label.outcome === "declined") return subject ? { verb: "已拒绝 ", subject } : { verb, suffix: "（已拒绝）" };
-  if (label.outcome === "stopped") return subject ? { verb: "已停止 ", subject } : { verb, suffix: "（已停止）" };
+  const words = OUTCOME_WORDS[label.locale ?? "zh"] ?? OUTCOME_WORDS.zh;
+  // "已搜索网页：" with nothing to say after it reads "已搜索网页"; an ASCII colon takes a space after it.
+  const verb = !subject ? label.verb.replace(/[：:]$/, "") : /：$/.test(label.verb) ? label.verb : `${label.verb} `;
+  if (label.outcome === "failed") return { verb, subject, suffix: label.action === "agent" || label.action === "workflow" ? words.failed : words.toolFailed };
+  if (label.outcome === "declined") return subject ? { verb: words.declined, subject } : { verb, suffix: words.declinedSuffix };
+  if (label.outcome === "stopped") return subject ? { verb: words.stopped, subject } : { verb, suffix: words.stoppedSuffix };
   return { verb, subject };
 }
 
@@ -592,9 +643,9 @@ export function toolLabelText(label: ToolLabel, options: { note?: boolean } = {}
 }
 
 /** What the conversation's live row says while this call runs: "正在运行 npm test". */
-export function runningText(item: ToolItem): string {
-  const label = toolLabel(item);
-  return toolLabelText(label.outcome === "running" ? label : { ...label, outcome: "running", verb: VERBS[label.action][1] });
+export function runningText(item: ToolItem, locale: Locale = "zh"): string {
+  const label = toolLabel(item, locale);
+  return toolLabelText(label.outcome === "running" ? label : { ...label, outcome: "running", verb: VERBS[label.action][label.locale ?? "zh"][1] });
 }
 
 /** Rows whose output isn't worth opening: reading a file (the file is the result) and listing a directory. */
@@ -629,10 +680,10 @@ export function exitNote(item: ToolItem, locale: Locale = "zh"): string | undefi
 }
 
 /** A session the Claude app's start_session started (or only proposed), as its card shows it. */
-export function startedSession(item: ToolItem): { title: string; state: "starting" | "started" | "proposed" | "failed"; appId?: string } {
+export function startedSession(item: ToolItem, locale: Locale = "zh"): { title: string; state: "starting" | "started" | "proposed" | "failed"; appId?: string } {
   const input = record(item.rawInput);
   const output = toolOutput(item);
-  const title = text(input.title) ?? /(?:Started session|Proposed) "([^"]+)"/.exec(output)?.[1] ?? "正在启动会话";
+  const title = text(input.title) ?? /(?:Started session|Proposed) "([^"]+)"/.exec(output)?.[1] ?? VERBS.start_session[locale][1];
   const appId = /session_id:\s*(local_[\w-]+)/.exec(output)?.[1];
   const state =
     item.status === "in_progress" || item.status === "pending"
@@ -646,9 +697,16 @@ export function startedSession(item: ToolItem): { title: string; state: "startin
 }
 
 /** What the Claude app calls its own actions on an end-of-turn box's buttons. */
-const APP_ACTIONS: Record<string, string> = {
-  commit: "提交", create_pr: "创建 PR", merge: "合并", fix_ci: "修复 CI", address_comments: "处理评论",
-  resolve_conflicts: "解决冲突", verify: "验证", archive: "归档", new_session: "新会话",
+const APP_ACTIONS: Record<string, Triplet> = {
+  commit: { zh: "提交", en: "Commit", ja: "コミット" },
+  create_pr: { zh: "创建 PR", en: "Create PR", ja: "PR を作成" },
+  merge: { zh: "合并", en: "Merge", ja: "マージ" },
+  fix_ci: { zh: "修复 CI", en: "Fix CI", ja: "CI を修正" },
+  address_comments: { zh: "处理评论", en: "Address comments", ja: "コメントに対応" },
+  resolve_conflicts: { zh: "解决冲突", en: "Resolve conflicts", ja: "競合を解決" },
+  verify: { zh: "验证", en: "Verify", ja: "検証" },
+  archive: { zh: "归档", en: "Archive", ja: "アーカイブ" },
+  new_session: { zh: "新会话", en: "New session", ja: "新しいセッション" },
 };
 
 /**
@@ -658,12 +716,12 @@ const APP_ACTIONS: Record<string, string> = {
 export type WrapUpAction = { label: string; message: string; app?: undefined } | { label: string; app: string; message?: undefined };
 
 /** The Claude app's end-of-turn box (wrap_up): the recap, the question it leaves, the answers it offers. */
-export function wrapUpOf(item: ToolItem): { recap?: string; ask?: string; actions: WrapUpAction[] } {
+export function wrapUpOf(item: ToolItem, locale: Locale = "zh"): { recap?: string; ask?: string; actions: WrapUpAction[] } {
   const input = record(item.rawInput);
   const actions = (Array.isArray(input.actions) ? input.actions : []).flatMap((entry): WrapUpAction[] => {
     const button = record(entry);
     const app = text(button.action);
-    if (app) return [{ label: APP_ACTIONS[app] ?? text(button.label) ?? app, app }];
+    if (app) return [{ label: APP_ACTIONS[app]?.[locale] ?? text(button.label) ?? app, app }];
     const label = text(button.label);
     return label ? [{ label, message: text(button.message) ?? label }] : [];
   });

@@ -55,9 +55,9 @@ const TRAFFIC_LIGHTS = { x: 15, y: 13 };
 const MAC = process.platform === "darwin";
 const WINDOWS = process.platform === "win32";
 /** The page's own ground where the window is not translucent (`--ls-ground` L0). */
-const ground = () => (nativeTheme.shouldUseDarkColors ? "#090a0c" : "#f2f3f6");
+const ground = () => (nativeTheme.shouldUseDarkColors ? "#161615" : "#f3f2ee");
 /** Windows draws its caption buttons over the page's 42 px title row (--chrome-h), in the page's ink (`--ls-fg`). */
-const overlay = () => ({ color: "#00000000", symbolColor: nativeTheme.shouldUseDarkColors ? "#eceef2" : "#141518", height: TOOLBAR });
+const overlay = () => ({ color: "#00000000", symbolColor: nativeTheme.shouldUseDarkColors ? "#f2f0ea" : "#1a1918", height: TOOLBAR });
 
 let surfaceDark: boolean | undefined;
 let surfaceTranslucent: boolean | undefined;
@@ -294,7 +294,8 @@ function setNativeScreenShown(value: boolean) {
   }, 60);
 }
 
-/** Vibrancy only while it is worth it: focused, and below 4K, where the blur costs frames. */
+/** Vibrancy only while it is worth it: below 4K, non-opaque, not fullscreen, and no native screen view.
+ * AppKit's `visualEffectState: "followWindow"` handles inactive dimming smoothly without tearing down vibrancy on blur. */
 function updateWindowSurface(force: unknown = false) {
   if (!window || window.isDestroyed()) return;
   const forceSync = force === true;
@@ -314,13 +315,13 @@ function updateWindowSurface(force: unknown = false) {
   const bounds = window.getBounds();
   const display = screen.getDisplayMatching(bounds);
   const physical = bounds.width * display.scaleFactor * bounds.height * display.scaleFactor;
-  const translucent = window.isFocused() && physical < 3840 * 2160 && !settings.opaqueWindow() && !nativeScreenShown && !isWindowFullScreen();
+  const translucent = physical < 3840 * 2160 && !settings.opaqueWindow() && !nativeScreenShown && !isWindowFullScreen();
   const surfaceChanged = translucent !== surfaceTranslucent;
   const groundChanged = !translucent && dark !== surfaceDark;
   if (forceSync || surfaceChanged || groundChanged) {
     surfaceTranslucent = translucent;
     surfaceDark = dark;
-    window.setVibrancy(translucent ? "menu" : null);
+    window.setVibrancy(translucent ? "sidebar" : null);
     window.setBackgroundColor(translucent ? "#00000000" : ground());
     send("linkshell-desktop-surface", { translucent });
   }
@@ -460,7 +461,7 @@ function createWindow() {
           trafficLightPosition: TRAFFIC_LIGHTS,
           ...(initialOpaque
             ? { backgroundColor: ground() }
-            : { vibrancy: "menu" as const, visualEffectState: "followWindow" as const, backgroundColor: "#00000000" }),
+            : { vibrancy: "sidebar" as const, visualEffectState: "followWindow" as const, backgroundColor: "#00000000" }),
         }
       : { titleBarStyle: "hidden" as const, titleBarOverlay: overlay(), backgroundColor: ground(), icon: join(app.getAppPath(), "assets/icon.png") }),
     acceptFirstMouse: true,
@@ -505,11 +506,13 @@ function createWindow() {
     if (WINDOWS && !created.isDestroyed()) created.flashFrame(false);
     syncImmersivePresentation();
     updateWindowSurface();
+    send("linkshell-desktop-focus", { focused: true });
     updater.maybeAutoCheck();
   });
   window.on("blur", () => {
     syncImmersivePresentation();
     updateWindowSurface();
+    send("linkshell-desktop-focus", { focused: false });
     menuShortcutsIgnored = false;
     if (!created.isDestroyed()) created.webContents.setIgnoreMenuShortcuts(false);
     resetSystemShortcutCapture();
@@ -743,11 +746,11 @@ function showLoading() {
   if (!window || window.isDestroyed()) return;
   const html = `<!doctype html><html lang="${locale}"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>LinkShell</title><style>
     :root{color-scheme:light dark;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
-    body{margin:0;height:100vh;display:grid;place-items:center;background:light-dark(#f2f3f6,#090a0c);color:light-dark(rgb(20 21 24/.62),rgb(236 238 242/.62));-webkit-app-region:drag;user-select:none}
+    body{margin:0;height:100vh;display:grid;place-items:center;background:light-dark(#f3f2ee,#161615);color:light-dark(rgb(26 25 24/.62),rgb(242 240 234/.62));-webkit-app-region:drag;user-select:none}
     main{display:flex;align-items:center;gap:10px;letter-spacing:-.01em}
-    .spinner{width:14px;height:14px;border-radius:999px;border:1.5px solid light-dark(rgb(20 21 24/.16),rgb(236 238 242/.2));border-top-color:light-dark(#4c5fd5,#5263e8);animation:spin 1s linear infinite}
+    .spinner{width:14px;height:14px;border-radius:999px;border:1.5px solid light-dark(rgb(26 25 24/.16),rgb(242 240 234/.2));border-top-color:light-dark(#ac4a2d,#e38466);animation:spin 1s linear infinite}
     @keyframes spin{to{transform:rotate(360deg)}}
-    @media (prefers-reduced-motion:reduce){.spinner{animation:none;border-color:light-dark(#4c5fd5,#5263e8)}}
+    @media (prefers-reduced-motion:reduce){.spinner{animation:none;border-color:light-dark(#ac4a2d,#e38466)}}
   </style><main><span class="spinner" aria-hidden="true"></span><span>${escapeHtml(t("loading"))}</span></main>`;
   void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => undefined);
 }
@@ -756,11 +759,11 @@ function showProblem(message: string) {
   if (!window || window.isDestroyed()) return;
   const html = `<!doctype html><html lang="${locale}"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>LinkShell</title><style>
     :root{color-scheme:light dark;font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;-webkit-font-smoothing:antialiased}
-    body{margin:0;height:100vh;display:grid;place-items:center;background:transparent;color:light-dark(#1a1c1f,#dfdfdf);-webkit-app-region:drag}
+    body{margin:0;height:100vh;display:grid;place-items:center;background:transparent;color:light-dark(#1a1918,#f2f0ea);-webkit-app-region:drag}
     main{max-width:420px;text-align:center;padding:24px}h1{font-size:16px;font-weight:600;margin:0 0 8px}
-    p{margin:0 0 20px;color:light-dark(rgb(26 28 31/.7),rgb(255 255 255/.7));overflow-wrap:anywhere}
-    button{-webkit-app-region:no-drag;height:32px;padding:0 12px;border-radius:6px;border:0;font:inherit;font-size:13px;font-weight:500;background:light-dark(#4c5fd5,#5263e8);color:#fff}
-    button:hover{background:light-dark(#4254c7,#4d5fe0)}
+    p{margin:0 0 20px;color:light-dark(rgb(26 25 24/.7),rgb(242 240 234/.7));overflow-wrap:anywhere}
+    button{-webkit-app-region:no-drag;height:32px;padding:0 12px;border-radius:6px;border:0;font:inherit;font-size:13px;font-weight:500;background:light-dark(#ac4a2d,#b54f32);color:#fff}
+    button:hover{background:light-dark(#963e24,#c65a3b)}
   </style><main><h1>${escapeHtml(t("problem.title"))}</h1><p></p><button>${escapeHtml(t("problem.retry"))}</button></main>
   <script>document.querySelector("p").textContent=${JSON.stringify(message).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029")};document.querySelector("button").onclick=()=>location.href="linkshell-retry:";</script>`;
   void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
@@ -823,6 +826,7 @@ function markPageReady() {
     pageReady = true;
     updateWindowSurface(true);
     send("linkshell-desktop-window", { fullscreen: isWindowFullScreen() });
+    send("linkshell-desktop-focus", { focused: window.isFocused() });
   }
   for (const queued of pendingCommands.drain()) send("linkshell-desktop-command", queued);
 }

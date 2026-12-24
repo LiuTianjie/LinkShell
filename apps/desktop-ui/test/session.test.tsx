@@ -382,6 +382,9 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     expect(css).not.toContain("overflow: hidden");
     expect(css).not.toContain("border-inline-start: 3px solid var(--ls-waiting)");
     expect(css).not.toContain(".ls-approval-subtitle");
+    expect(css).not.toContain("light-dark(");
+    expect(css).not.toContain("--ls-rim-light");
+    expect(css).not.toContain("--ls-rim-island");
     expect(css).toContain('.ls-jump-bottom-btn[data-visible="false"]');
     expect(css).toContain("field-sizing: content");
     expect(css).toContain("content-visibility: auto");
@@ -1882,14 +1885,16 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     // Bottom fade lives inside .ls-timeline-stage (outside scroller padding), never floating mid-text.
     expect(container.querySelector(".ls-timeline-stage > .ls-timeline-bottom-fade")).not.toBeNull();
 
-    // Clicking expands the turn work inside a single connected nested rail.
+    // Clicking expands the turn work directly into a single-layer nested rail (no double-nested StepSummaryRow).
     await act(async () => {
       workBtn!.click();
     });
     expect(workBtn?.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelector(".ls-timeline-nested-group")).not.toBeNull();
     expect(container.textContent).toContain("我会分两步看");
-    expect(container.querySelector(".ls-timeline-nested-group .ls-step-summary-btn")).not.toBeNull();
+    expect(container.querySelector(".ls-timeline-nested-group .ls-step-summary-btn")).toBeNull();
+    expect(container.textContent).toContain("query_eu.py");
+    expect(container.textContent).toContain("query_me.py");
 
     // Clicking again collapses it cleanly back to the single line.
     await act(async () => {
@@ -3496,5 +3501,156 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
 
     expect(container.querySelectorAll("tr.ls-diff-row")).toHaveLength(300);
     expect(container.querySelector(".ls-diff-expand-btn")).toBeNull();
+  });
+
+  it("distinguishes pending approval tools from running tools (H4), supports Cmd/Ctrl+Enter on ApprovalCard, and provides actionable ErrorTurnCard recovery", async () => {
+    const sessionId = "claude:s-craft-h4";
+    const now = Date.now();
+    const pendingPerm: PendingPermissionSummary = {
+      requestId: "perm-pending-1",
+      toolCallId: "tool-held-1",
+      title: "Run deploy.sh",
+      detail: "./scripts/deploy.sh",
+      options: [
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+      ],
+    };
+
+    const view: SessionView = {
+      ...emptyView(sessionId),
+      state: "waiting",
+      config: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          current: "claude-sonnet-4-6",
+          values: [
+            { value: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+            { value: "claude-opus-4-6", name: "Claude Opus 4.6" },
+          ],
+        },
+      ],
+      items: [
+        {
+          kind: "user",
+          id: "u-err-retry",
+          blocks: [{ type: "text", text: "Deploy to staging" }],
+          ts: now - 5000,
+        },
+        {
+          kind: "tool",
+          id: "tool-pending-1",
+          title: "rm -rf dist",
+          toolKind: "execute",
+          status: "pending",
+          rawInput: { command: "rm -rf dist" },
+          content: [],
+          output: "",
+          ts: now - 4000,
+        },
+        {
+          kind: "tool",
+          id: "tool-held-1",
+          title: "./scripts/deploy.sh",
+          toolKind: "execute",
+          status: "in_progress",
+          rawInput: { command: "./scripts/deploy.sh" },
+          content: [],
+          output: "",
+          ts: now - 3000,
+        },
+        {
+          kind: "tool",
+          id: "tool-running-1",
+          title: "pnpm test",
+          toolKind: "execute",
+          status: "in_progress",
+          rawInput: { command: "pnpm test" },
+          content: [],
+          output: "",
+          ts: now - 2000,
+        },
+        {
+          kind: "error",
+          id: "err-tail-1",
+          code: "overloaded",
+          message: "API Error: Repeated 529 Overloaded errors.",
+          ts: now - 1000,
+        },
+      ],
+      permissions: [pendingPerm],
+    };
+
+    const { spies } = createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: runningSession(sessionId, {
+            agent: "claude",
+            state: "idle",
+            pendingPermissions: 1,
+          }),
+        },
+        views: { [sessionId]: view },
+        ready: { [sessionId]: true },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    // 1. Both explicit `status: "pending"` and permission-held `in_progress` tools show waiting tone dot,
+    //    NEVER a spinner, and use waiting phrasing instead of "Running".
+    for (const id of ["tool-pending-1", "tool-held-1"]) {
+      const row = container.querySelector<HTMLElement>(`[data-turn-item-id="${id}"]`)!;
+      expect(row).not.toBeNull();
+      const summary = row.querySelector<HTMLElement>(".ls-tool-row-summary")!;
+      expect(summary.getAttribute("data-outcome")).toBe("pending");
+      expect(summary.querySelector('.ls-status-dot[data-tone="waiting"]')).not.toBeNull();
+      expect(summary.querySelector(".ls-icon--spin")).toBeNull();
+      expect(summary.textContent).toMatch(/Awaiting approval|等待确认/);
+      expect(summary.textContent).not.toMatch(/Running|正在运行/);
+    }
+
+    // 2. Truly running tool (`tool-running-1`) keeps running outcome and spinner.
+    const runningRow = container.querySelector<HTMLElement>('[data-turn-item-id="tool-running-1"]')!;
+    expect(runningRow.querySelector(".ls-tool-row-summary")?.getAttribute("data-outcome")).toBe("running");
+
+    // 3. ApprovalCard supports Cmd+Enter / Ctrl+Enter to trigger Allow when focused.
+    const approvalCard = container.querySelector<HTMLElement>(".ls-approval-card")!;
+    expect(approvalCard).not.toBeNull();
+    expect(approvalCard.querySelector('.ls-approval-status .ls-status-dot[data-tone="waiting"]')).not.toBeNull();
+    await act(async () => {
+      approvalCard.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await flushAsync();
+    expect(spies.respondSpy).toHaveBeenCalledWith(sessionId, "perm-pending-1", "allow");
+
+    // 4. Actionable tail ErrorTurnCard provides working Retry & Switch model buttons.
+    const errorCard = container.querySelector<HTMLElement>(".ls-error-card")!;
+    const actionBtns = [...errorCard.querySelectorAll<HTMLButtonElement>(".ls-error-card__actions button")];
+    expect(actionBtns.map((b) => b.textContent?.trim())).toEqual(["Retry", "Switch model"]);
+
+    await act(async () => {
+      actionBtns[0]!.click();
+    });
+    await flushAsync();
+    expect(spies.sendSpy).toHaveBeenCalledWith(sessionId, [
+      { type: "text", text: "Deploy to staging" },
+    ]);
   });
 });

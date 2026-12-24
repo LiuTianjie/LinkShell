@@ -44,10 +44,10 @@ describe("mobile live HUD helpers", () => {
     expect(liveStateLabel("zh", "idle")).toBe("未启动");
     expect(liveStateLabel("en", "active", undefined, "thinking")).toBe("Thinking");
     expect(liveStateLabel("ja", "connecting")).toBe("接続中");
-    expect(liveStateDotColor("active")).toBe("#8d9bff");
-    expect(liveStateDotColor("active", "speaking")).toBe("#4cc38a");
-    expect(liveStateDotColor("active", "acting")).toBe("#4cc38a");
-    expect(liveStateDotColor("emergency_stop")).toBe("#ff7b72");
+    expect(liveStateDotColor("active")).toBe("#e38466");
+    expect(liveStateDotColor("active", "speaking")).toBe("#54c48c");
+    expect(liveStateDotColor("active", "acting")).toBe("#54c48c");
+    expect(liveStateDotColor("emergency_stop")).toBe("#f2747b");
 
     expect(isDivePulsing("connecting")).toBe(true);
     expect(isDivePulsing("active", "listening", { voiceMode: "handsfree", talking: false })).toBe(true);

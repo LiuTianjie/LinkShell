@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useStore } from "zustand";
 import {
+  DESKTOP_FOCUS_EVENT,
   DESKTOP_FULLSCREEN_EVENT,
   DESKTOP_LOCAL,
   DESKTOP_NATIVE_SCREEN_EVENT,
@@ -523,6 +524,11 @@ export function DesktopAppShell({
       if (typeof detail.fullscreen === "boolean") setIsFullscreen(detail.fullscreen);
     };
 
+    const onWindowFocus = (event: Event) => {
+      const detail = ((event as CustomEvent<{ focused?: boolean }>).detail ?? {});
+      if (typeof detail.focused === "boolean") setWindowFocused(detail.focused);
+    };
+
     const onFullscreen = (event: Event) => {
       const detail = ((event as CustomEvent<{ fullscreen?: boolean; value?: boolean }>).detail ??
         {});
@@ -548,6 +554,7 @@ export function DesktopAppShell({
 
     window.addEventListener(DESKTOP_SURFACE_EVENT, onSurface);
     window.addEventListener(DESKTOP_WINDOW_EVENT, onWindowState);
+    window.addEventListener(DESKTOP_FOCUS_EVENT, onWindowFocus);
     window.addEventListener(DESKTOP_FULLSCREEN_EVENT, onFullscreen);
     window.addEventListener(DESKTOP_NATIVE_SCREEN_EVENT, onNativeScreen);
     window.addEventListener("focus", onFocus);
@@ -557,6 +564,7 @@ export function DesktopAppShell({
     return () => {
       window.removeEventListener(DESKTOP_SURFACE_EVENT, onSurface);
       window.removeEventListener(DESKTOP_WINDOW_EVENT, onWindowState);
+      window.removeEventListener(DESKTOP_FOCUS_EVENT, onWindowFocus);
       window.removeEventListener(DESKTOP_FULLSCREEN_EVENT, onFullscreen);
       window.removeEventListener(DESKTOP_NATIVE_SCREEN_EVENT, onNativeScreen);
       window.removeEventListener("focus", onFocus);
@@ -859,11 +867,12 @@ export function DesktopAppShell({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [peekOpen]);
 
+  const isElectronShell = isElectronDesktop || isElectronRuntime();
   const isTranslucent =
+    isElectronShell &&
     effectivePlatform === "macos" &&
     !opaqueWindow &&
     !surfaceOpaque &&
-    windowFocused &&
     !nativeScreenActive;
 
   const isBrowserTabLocked = Boolean(locked && !activeConnection);
@@ -1048,9 +1057,10 @@ export function DesktopAppShell({
     <div
       ref={rootElRef}
       className="desktop-root"
-      data-shell={isElectronDesktop || isElectronRuntime() ? "electron" : "browser"}
+      data-shell={isElectronShell ? "electron" : "browser"}
       data-platform={effectivePlatform}
       data-translucent={isTranslucent ? "true" : undefined}
+      data-window-focused={windowFocused ? "true" : "false"}
       data-fullscreen={isFullscreen ? "true" : undefined}
       data-screen-fullscreen={isScreenFullscreen ? "true" : undefined}
       data-sidebar-collapsed={sidebarHidden ? "true" : undefined}

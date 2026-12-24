@@ -26,6 +26,7 @@ import {
 import {
   computerPlatformIcon,
   connectionRouteBadge,
+  connectionStatusPresentation,
   currentFusionCapabilityEnv,
   displayComputerName,
   reportShellError,
@@ -76,19 +77,15 @@ export function ComputerSwitcher({
     ? null
     : connectionRouteBadge(activeComputer, undefined, locale);
 
-  const dotTone = locked || linkStatus === "locked"
-    ? "waiting"
-    : activeComputer?.key === DESKTOP_LOCAL
-      ? linkStatus === "online" || activeComputer.machine.online
-        ? "online"
-        : linkStatus === "connecting" || linkStatus === "reconnecting"
-          ? "waiting"
-          : "offline"
+  const connectionStatus =
+    locked || linkStatus === "locked"
+      ? "locked"
       : linkStatus === "connecting" || linkStatus === "reconnecting"
-        ? "waiting"
+        ? "connecting"
         : linkStatus === "online" || activeComputer?.machine.online
           ? "online"
           : "offline";
+  const connPres = connectionStatusPresentation(connectionStatus);
 
   const handleSelectComputer = (computer: Computer) => {
     switchToComputer(computer);
@@ -117,17 +114,28 @@ export function ComputerSwitcher({
             type="button"
             aria-label={`${t("desktop.nav.computers")}: ${activeName}`}
             className="computer-switcher-trigger"
+            data-conn-state={connPres.kind}
           >
             <span className="computer-switcher-trigger__icon" aria-hidden="true">
-              <DesktopIcon
-                name={
-                  emptyBrowser
-                    ? "gateway-relay"
-                    : computerPlatformIcon(activeComputer?.machine.platform)
-                }
-                size="sm"
-              />
-              <StatusDot tone={dotTone} size="sm" className="computer-switcher-trigger__dot" />
+              {connPres.spinning ? (
+                <DesktopIcon name="spinner" size="sm" className="ls-conn-spinner" />
+              ) : (
+                <>
+                  <DesktopIcon
+                    name={
+                      emptyBrowser
+                        ? "gateway-relay"
+                        : computerPlatformIcon(activeComputer?.machine.platform)
+                    }
+                    size="sm"
+                  />
+                  <StatusDot
+                    tone={connPres.dotTone ?? "offline"}
+                    size="sm"
+                    className="computer-switcher-trigger__dot"
+                  />
+                </>
+              )}
             </span>
             <span className="computer-switcher-trigger__name">{activeName}</span>
             {activeRouteTag ? (

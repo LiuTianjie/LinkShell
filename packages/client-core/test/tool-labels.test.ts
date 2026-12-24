@@ -7,12 +7,16 @@ import {
   exitResult,
   formatElapsed,
   liveActivity,
+  runningText,
+  toolLabelParts,
+  wrapUpOf,
   presentError,
   reconnectLabel,
   reconnectOf,
   startedSession,
   toolLabel,
   toolLabelText,
+  toolOutcome,
   type SessionEvent,
   type SessionUpdate,
   type TimelineItem,
@@ -28,6 +32,9 @@ describe("tool rows", () => {
     // Codex: the title is the command.
     expect(line(tool({ toolKind: "execute", title: "rg -n foo src", rawInput: { command: "rg -n foo src" }, rawOutput: { exitCode: 1, durationMs: 400 }, status: "failed" }))).toBe("已运行 rg -n foo src（工具未成功）");
     expect(line(tool({ toolKind: "execute", title: "npm test", rawInput: { command: "npm test" }, status: "in_progress" }))).toBe("正在运行 npm test");
+    const pendingCmd = tool({ toolKind: "execute", title: "rm -rf dist", rawInput: { command: "rm -rf dist" }, status: "pending" });
+    expect(toolOutcome(pendingCmd)).toBe("pending");
+    expect(line(pendingCmd)).toBe("等待确认 rm -rf dist");
     expect(line(tool({ toolKind: "execute", title: "rm -rf x", rawInput: { command: "rm -rf x" }, rawOutput: { declined: true }, status: "failed" }))).toBe("已拒绝 rm -rf x");
     expect(exitNote(tool({ toolKind: "execute", rawOutput: { exitCode: 0 } }))).toBe("成功");
     expect(exitNote(tool({ toolKind: "execute", status: "failed", output: "Exit code 2\nboom" }))).toBe("退出码 2");
@@ -79,11 +86,58 @@ describe("tool rows", () => {
   });
 });
 
+describe("tool rows in English and Japanese", () => {
+  const lineIn = (item: Tool, locale: "en" | "ja") => toolLabelText(toolLabel(item, locale), { note: true });
+  const ran = tool({ toolKind: "execute", title: "Check CI status", rawInput: { command: "gh pr checks", description: "Check CI status" }, endedTs: 261_000 });
+  const running = tool({ toolKind: "execute", title: "npm test", rawInput: { command: "npm test" }, status: "in_progress" });
+
+  it("words verbs, notes and outcomes in the caller's language, with no Chinese left", () => {
+    expect(lineIn(ran, "en")).toBe("Ran Check CI status · took 4m 21s");
+    expect(lineIn(ran, "ja")).toBe("実行済み Check CI status · 所要 4分21秒");
+    expect(lineIn(running, "en")).toBe("Running npm test");
+    expect(lineIn(running, "ja")).toBe("実行中 npm test");
+    const pending = tool({ toolKind: "execute", title: "rm -rf dist", rawInput: { command: "rm -rf dist" }, status: "pending" });
+    expect(toolOutcome(pending)).toBe("pending");
+    expect(lineIn(pending, "en")).toBe("Awaiting approval rm -rf dist");
+    expect(lineIn(pending, "ja")).toBe("承認待ち rm -rf dist");
+    expect(toolLabelText(toolLabel(tool({ toolKind: "execute", title: "", status: "pending" }), "en"))).toBe("Awaiting approval");
+    expect(toolLabelText(toolLabel(tool({ toolKind: "execute", title: "", status: "pending" }), "zh"))).toBe("等待确认");
+    expect(toolLabelText(toolLabel(tool({ toolKind: "execute", title: "", status: "pending" }), "ja"))).toBe("承認待ち");
+    expect(lineIn(tool({ toolKind: "read", status: "in_progress", rawInput: { file_path: "/w/cl4-en.png" } }), "ja")).toBe("読み取り中 cl4-en.png");
+    expect(lineIn(tool({ toolKind: "execute", title: "rm -rf x", rawInput: { command: "rm -rf x" }, rawOutput: { declined: true }, status: "failed" }), "en")).toBe("Declined rm -rf x");
+    expect(lineIn(tool({ toolKind: "execute", title: "rg foo", rawInput: { command: "rg foo" }, status: "failed" }), "en")).toBe("Ran rg foo (tool failed)");
+    expect(lineIn(tool({ toolKind: "search", title: "Grep", rawInput: { pattern: "foo" }, output: "Found 3 files" }), "en")).toBe("Searched foo · 3 files");
+    expect(lineIn(tool({ toolKind: "search", title: "Grep", rawInput: { pattern: "foo" }, output: "Found 2 matches" }), "ja")).toBe("検索済み foo · 2 件一致");
+    // An ASCII colon takes a space before the subject.
+    expect(toolLabelParts(toolLabel(tool({ toolKind: "fetch", title: "Web search", detail: { type: "web_search", query: "expo" } as Tool["detail"] }), "en"))).toEqual({ verb: "Searched the web: ", subject: "expo" });
+    for (const locale of ["en"] as const) {
+      for (const item of [ran, running]) expect(lineIn(item, locale)).not.toMatch(/[\u4e00-\u9fff]/);
+    }
+  });
+
+  it("keeps one label per language for the same item, and the live row follows", () => {
+    expect(toolLabel(running).verb).toBe("正在运行");
+    expect(toolLabel(running, "en").verb).toBe("Running");
+    expect(runningText(running, "ja")).toBe("実行中 npm test");
+    const view = applyEvents(emptyView("s"), events({ sessionUpdate: "ls_turn", state: "started" }, { sessionUpdate: "tool_call", toolCallId: "c", title: "npm test", kind: "execute", status: "in_progress", rawInput: { command: "npm test" } }));
+    expect(liveActivity(view, "en").label).toBe("Running npm test");
+  });
+
+  it("names the Claude app's own end-of-turn actions in the caller's language", () => {
+    const box = tool({ toolKind: "other", title: "wrap_up", rawInput: { actions: [{ action: "create_pr" }] } });
+    expect(wrapUpOf(box).actions[0]?.label).toBe("创建 PR");
+    expect(wrapUpOf(box, "en").actions[0]?.label).toBe("Create PR");
+    expect(wrapUpOf(box, "ja").actions[0]?.label).toBe("PR を作成");
+  });
+});
+
 describe("durations", () => {
   it("read in seconds, minutes and hours", () => {
     expect(formatElapsed(28_400)).toBe("28 秒");
     expect(formatElapsed(185_000)).toBe("3 分 5 秒");
     expect(formatElapsed(3_720_000)).toBe("1 小时 2 分");
+    expect(formatElapsed(261_000, "en")).toBe("4m 21s");
+    expect(formatElapsed(261_000, "ja")).toBe("4分21秒");
   });
 });
 

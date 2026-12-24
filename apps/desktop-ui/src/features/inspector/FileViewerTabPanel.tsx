@@ -64,6 +64,7 @@ import {
   useDialogs,
 } from "../../primitives";
 import { toRepoRelativePath } from "./ChangesPanel";
+import { splitDiffDisplayPath } from "../../core/line-diff";
 import { FileExtBadge } from "./file-ext-badge";
 import {
   useConnectionTargetPlatform,
@@ -1147,6 +1148,10 @@ export function FileViewerTabPanel({
     () => toRepoRelativePath(activePath, cwd),
     [activePath, cwd],
   );
+  const { basename: displayBasename, parentDir: displayParentDir } = useMemo(
+    () => splitDiffDisplayPath(displayRelPath),
+    [displayRelPath],
+  );
 
   const sourceLanguage = useMemo(
     () => (loadedFile ? grammarForPath(loadedFile.path) : undefined),
@@ -1606,7 +1611,10 @@ export function FileViewerTabPanel({
             className="ls-file-tab-header__path ls-truncate"
             title={activePath}
           >
-            {displayRelPath}
+            {displayParentDir ? (
+              <span className="ls-file-tab-header__dir">{displayParentDir}/</span>
+            ) : null}
+            <span className="ls-file-tab-header__base">{displayBasename}</span>
           </span>
           {highlightRange ? (
             <button

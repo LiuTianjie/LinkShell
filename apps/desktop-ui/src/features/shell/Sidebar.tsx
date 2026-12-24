@@ -284,7 +284,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
   const buttonNode = (
     <button
       type="button"
-      data-session-id={isPinnedSection ? undefined : session.id}
+      data-session-id={session.id}
       data-pinned-session-id={isPinnedSection ? session.id : undefined}
       data-row-session-id={session.id}
       data-computer-key={computerKey}
@@ -836,19 +836,68 @@ export function Sidebar({
     return tree.active.map((session) => ({ computerKey: activeComputerKey, session }));
   }, [isAllScope, allTrees, tree.active, activeComputerKey]);
 
-  const visibleGroups = useMemo(
-    () => tree.groups.filter((g) => g.sessions.length > 0),
-    [tree.groups],
-  );
-  const visibleAllComputers = useMemo(
-    () =>
-      allTrees
-        ? allTrees.computers.filter(
-            (c) => c.syncing || c.groups.some((g) => g.sessions.length > 0),
-          )
-        : [],
-    [allTrees],
-  );
+  const activeSessionKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const entry of activeEntries) {
+      keys.add(`${entry.computerKey}\n${entry.session.id}`);
+    }
+    return keys;
+  }, [activeEntries]);
+
+  const crossComputerWaiting = useMemo(() => {
+    if (!isAllScope) return null;
+    let count = 0;
+    const compKeys = new Set<string>();
+    for (const entry of activeEntries) {
+      if (sessionGroup(entry.session) === "waiting") {
+        count += 1;
+        compKeys.add(entry.computerKey);
+      }
+    }
+    return compKeys.size > 1 ? { computers: compKeys.size, count } : null;
+  }, [isAllScope, activeEntries]);
+
+  // Exclude sessions already promoted to Active so no session renders twice in two styles.
+  const visibleGroups = useMemo(() => {
+    const groups: DesktopProjectGroup[] = [];
+    for (const group of tree.groups) {
+      const remaining = group.sessions.filter(
+        (session) => !activeSessionKeys.has(`${activeComputerKey}\n${session.id}`),
+      );
+      if (remaining.length > 0) {
+        groups.push(
+          remaining.length === group.sessions.length
+            ? group
+            : { ...group, sessions: remaining, sessionCount: remaining.length },
+        );
+      }
+    }
+    return groups;
+  }, [tree.groups, activeSessionKeys, activeComputerKey]);
+
+  const visibleAllComputers = useMemo(() => {
+    if (!allTrees) return [];
+    const result: ComputerSessionTree[] = [];
+    for (const compTree of allTrees.computers) {
+      const filteredGroups: DesktopProjectGroup[] = [];
+      for (const group of compTree.groups) {
+        const remaining = group.sessions.filter(
+          (session) => !activeSessionKeys.has(`${compTree.key}\n${session.id}`),
+        );
+        if (remaining.length > 0) {
+          filteredGroups.push(
+            remaining.length === group.sessions.length
+              ? group
+              : { ...group, sessions: remaining, sessionCount: remaining.length },
+          );
+        }
+      }
+      if (compTree.syncing || filteredGroups.length > 0) {
+        result.push({ ...compTree, groups: filteredGroups });
+      }
+    }
+    return result;
+  }, [allTrees, activeSessionKeys]);
 
   const placesProjectCount =
     isAllScope && allTrees ? allTrees.totalProjects : tree.groups.length;
@@ -995,7 +1044,14 @@ export function Sidebar({
     >
       {isPeekDrawer ? (
         <div className="desktop-sidebar-peek-header">
-          <span className="desktop-sidebar-wordmark">LinkShell</span>
+          <span className="desktop-sidebar-brand">
+            <DesktopIcon
+              name="linkshell-mark"
+              size="sm"
+              className="desktop-sidebar-brand__mark"
+            />
+            <span className="desktop-sidebar-wordmark">LinkShell</span>
+          </span>
           <IconButton
             icon="sidebar-toggle"
             variant="ghost"
@@ -1008,7 +1064,14 @@ export function Sidebar({
         </div>
       ) : (
         <div className="chrome-bar desktop-sidebar-header">
-          <span className="desktop-sidebar-wordmark">LinkShell</span>
+          <span className="desktop-sidebar-brand">
+            <DesktopIcon
+              name="linkshell-mark"
+              size="sm"
+              className="desktop-sidebar-brand__mark"
+            />
+            <span className="desktop-sidebar-wordmark">LinkShell</span>
+          </span>
           <IconButton
             icon="sidebar-toggle"
             variant="ghost"
@@ -1233,6 +1296,17 @@ export function Sidebar({
                 </span>
               </span>
             </div>
+            {crossComputerWaiting ? (
+              <div className="sidebar-waiting-summary" role="status">
+                <StatusDot tone="waiting" size="sm" />
+                <span className="ls-truncate">
+                  {t("desktop.nav.waitingAcrossComputers", {
+                    computers: crossComputerWaiting.computers,
+                    count: crossComputerWaiting.count,
+                  })}
+                </span>
+              </div>
+            ) : null}
             <div className="sidebar-section__cards">
               {activeEntries.map(({ computerKey: entryCompKey, session }) => {
                 const entryConn =
@@ -1264,61 +1338,64 @@ export function Sidebar({
           </section>
         ) : null}
 
-        {/* Workspaces & Session Tree (recency-ordered By Project) */}
-        <section className="sidebar-section" aria-label={t("desktop.nav.projects")}>
-          <div className="sidebar-section__header">
-            <span className="sidebar-section__title">
-              <span>{t("desktop.shell.byProject")}</span>
-            </span>
-          </div>
+        {/* Workspaces & Session Tree (recency-ordered By Project; omits rows already shown in Active) */}
+        {(isAllScope ? visibleAllComputers.length > 0 : visibleGroups.length > 0) ||
+        activeEntries.length === 0 ? (
+          <section className="sidebar-section" aria-label={t("desktop.nav.projects")}>
+            <div className="sidebar-section__header">
+              <span className="sidebar-section__title">
+                <span>{t("desktop.shell.byProject")}</span>
+              </span>
+            </div>
 
-          {isAllScope && allTrees ? (
-            visibleAllComputers.length > 0 ? (
-              visibleAllComputers.map((compTree) => {
-                const comp = computers.find((c) => c.key === compTree.key);
-                const conn =
-                  compTree.key === activeConnection?.computer.key
-                    ? activeConnection
-                    : retainedMap[compTree.key];
-                const compTitle = displayComputerName(comp, names, locale);
-                return (
-                  <ComputerTreeBlock
-                    key={compTree.key}
-                    compTree={compTree}
-                    computer={comp}
-                    computerTitle={compTitle}
-                    connection={conn}
-                    activeSessionId={activeSessionId}
-                    activeComputerKey={activeSessionComputer}
-                    onOpenSession={handleOpenSession}
-                    onNewInProject={handleNewInProject}
-                    onNewOnComputer={handleNewOnComputer}
-                    minuteTick={minuteTick}
-                  />
-                );
-              })
+            {isAllScope && allTrees ? (
+              visibleAllComputers.length > 0 ? (
+                visibleAllComputers.map((compTree) => {
+                  const comp = computers.find((c) => c.key === compTree.key);
+                  const conn =
+                    compTree.key === activeConnection?.computer.key
+                      ? activeConnection
+                      : retainedMap[compTree.key];
+                  const compTitle = displayComputerName(comp, names, locale);
+                  return (
+                    <ComputerTreeBlock
+                      key={compTree.key}
+                      compTree={compTree}
+                      computer={comp}
+                      computerTitle={compTitle}
+                      connection={conn}
+                      activeSessionId={activeSessionId}
+                      activeComputerKey={activeSessionComputer}
+                      onOpenSession={handleOpenSession}
+                      onNewInProject={handleNewInProject}
+                      onNewOnComputer={handleNewOnComputer}
+                      minuteTick={minuteTick}
+                    />
+                  );
+                })
+              ) : (
+                <div className="sidebar-empty-hint">{t("desktop.shell.noSessions")}</div>
+              )
+            ) : visibleGroups.length > 0 ? (
+              visibleGroups.map((group, idx) => (
+                <ProjectTreeBlock
+                  key={`${activeComputerKey}:${projectFoldKey(group)}`}
+                  group={group}
+                  groupIndex={idx}
+                  computerKey={activeComputerKey}
+                  connection={activeConnection}
+                  activeSessionId={activeSessionId}
+                  activeComputerKey={activeSessionComputer}
+                  onOpenSession={handleOpenSession}
+                  onNewInProject={handleNewInProject}
+                  minuteTick={minuteTick}
+                />
+              ))
             ) : (
-              <div className="sidebar-empty-hint">{t("desktop.shell.noSessions")}</div>
-            )
-          ) : visibleGroups.length > 0 ? (
-            visibleGroups.map((group, idx) => (
-              <ProjectTreeBlock
-                key={`${activeComputerKey}:${projectFoldKey(group)}`}
-                group={group}
-                groupIndex={idx}
-                computerKey={activeComputerKey}
-                connection={activeConnection}
-                activeSessionId={activeSessionId}
-                activeComputerKey={activeSessionComputer}
-                onOpenSession={handleOpenSession}
-                onNewInProject={handleNewInProject}
-                minuteTick={minuteTick}
-              />
-            ))
-          ) : (
-            emptyHint
-          )}
-        </section>
+              emptyHint
+            )}
+          </section>
+        ) : null}
       </div>
 
       <LocalHostCapsule onActionDone={onNavigateDone} />

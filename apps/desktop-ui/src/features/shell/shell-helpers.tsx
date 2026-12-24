@@ -32,6 +32,7 @@ import {
   StatusDot,
   type BadgeTone,
   type DialogsController,
+  type StatusDotTone,
 } from "../../primitives";
 
 export function asSessionActionDialogs(dialogs: DialogsController): SessionActionDialogs {
@@ -507,6 +508,117 @@ export function displayComputerName(
   return computerName(computer, names);
 }
 
+export type ConnectionStatusKind =
+  | "online"
+  | "connecting"
+  | "locked"
+  | "offline"
+  | "error";
+
+export interface ConnectionStatusPresentation {
+  kind: ConnectionStatusKind;
+  /** True while connecting, reconnecting, or starting (render spinner + secondary ink, never waiting/running dot). */
+  spinning: boolean;
+  /** StatusDot tone when not spinning; omitted while spinning so only the spinner renders. */
+  dotTone?: StatusDotTone;
+  /** Canonical Badge tone (`neutral` while connecting so it uses calm secondary ink). */
+  badgeTone: BadgeTone;
+  /** Canonical Badge icon (`spinner` while connecting). */
+  badgeIcon?: DesktopIconName;
+  ink: "ok" | "secondary" | "waiting" | "danger" | "muted";
+}
+
+/**
+ * Unified connection & local host status semantics shared across LocalHostCapsule,
+ * WorkspaceTopBar, ComputerSwitcher, and SystemOverviewPage:
+ * - online / running / connected -> ok green dot
+ * - connecting / reconnecting / starting -> spinner icon + secondary neutral ink (`--ls-fg-2`)
+ * - locked -> waiting amber dot
+ * - unreachable / error -> danger dot
+ * - offline / stopped / idle -> neutral grey dot
+ */
+export function connectionStatusPresentation(
+  status: string | undefined,
+): ConnectionStatusPresentation {
+  switch (status) {
+    case "online":
+    case "running":
+    case "connected":
+      return {
+        kind: "online",
+        spinning: false,
+        dotTone: "ok",
+        badgeTone: "ok",
+        ink: "ok",
+      };
+    case "connecting":
+    case "reconnecting":
+    case "starting":
+      return {
+        kind: "connecting",
+        spinning: true,
+        dotTone: undefined,
+        badgeTone: "neutral",
+        badgeIcon: "spinner",
+        ink: "secondary",
+      };
+    case "locked":
+      return {
+        kind: "locked",
+        spinning: false,
+        dotTone: "waiting",
+        badgeTone: "waiting",
+        ink: "waiting",
+      };
+    case "unreachable":
+    case "error":
+    case "danger":
+      return {
+        kind: "error",
+        spinning: false,
+        dotTone: "danger",
+        badgeTone: "danger",
+        ink: "danger",
+      };
+    default:
+      return {
+        kind: "offline",
+        spinning: false,
+        dotTone: "offline",
+        badgeTone: "neutral",
+        ink: "muted",
+      };
+  }
+}
+
+export function ConnectionStatusGlyph({
+  status,
+  size = "sm",
+  className,
+}: {
+  status: string | undefined;
+  size?: "sm" | "md";
+  className?: string;
+}) {
+  const pres = connectionStatusPresentation(status);
+  if (pres.spinning) {
+    return (
+      <DesktopIcon
+        name="spinner"
+        size="xs"
+        className={className ? `ls-conn-spinner ${className}` : "ls-conn-spinner"}
+      />
+    );
+  }
+  return (
+    <StatusDot
+      tone={pres.dotTone ?? "offline"}
+      size={size}
+      className={className}
+    />
+  );
+}
+
 interface RouteBadgeDescriptor {
   label: string;
   icon: DesktopIconName;
@@ -604,16 +716,20 @@ export function DefaultFusionStatusBadge({
       className="shell-fusion-badge"
       onClick={handleClick}
     >
-      <StatusDot
-        tone={
-          state.phase === "connected"
-            ? "ok"
-            : state.phase === "error"
-              ? "danger"
-              : "running"
-        }
-        size="sm"
-      />
+      {state.phase === "starting" ? (
+        <DesktopIcon name="spinner" size="xs" className="ls-conn-spinner" />
+      ) : (
+        <StatusDot
+          tone={
+            state.phase === "connected"
+              ? "ok"
+              : state.phase === "error"
+                ? "danger"
+                : "neutral"
+          }
+          size="sm"
+        />
+      )}
       <DesktopIcon name="fusion-mode" size="xs" />
       <span>
         {state.phase === "starting"

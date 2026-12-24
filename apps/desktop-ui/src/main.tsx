@@ -6,6 +6,8 @@ import { initObservability } from "./core/observability";
 import { App, resolveStoredAppearance } from "./App";
 import { ErrorBoundary } from "./primitives/ErrorBoundary";
 import { applyDesktopAppearance } from "./theme";
+import "@fontsource-variable/inter";
+import "@fontsource-variable/jetbrains-mono";
 import "./styles/index.css";
 
 // Capture `#desktop=<capability>` and apply initial theme synchronously before first paint.

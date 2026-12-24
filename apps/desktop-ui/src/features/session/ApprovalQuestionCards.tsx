@@ -17,7 +17,7 @@ import {
 import { openExternalUrl } from "@/bridge/desktop-bridge";
 import { reportDesktopError, useI18n, type Connection } from "@/core";
 import { DesktopIcon } from "@/icons";
-import { Badge, Button, Input, isImeComposing, useDialogs } from "@/primitives";
+import { Badge, Button, Input, Kbd, StatusDot, isImeComposing, useDialogs } from "@/primitives";
 import { DiffBlock } from "./DiffBlock";
 import { MarkdownView } from "./MarkdownView";
 import {
@@ -150,6 +150,10 @@ export function ApprovalCard({
 
   const hasPrimarySummary = Boolean(body.detail || body.markdown || body.content.length > 0);
   const disabled = !online || busy || submitted;
+  const allowChoice = useMemo(
+    () => (!asks ? choices.find((choice) => choice.role === "allow") : undefined),
+    [asks, choices],
+  );
 
   const invokeOption = async (optionId: string) => {
     if (disabled) return;
@@ -226,15 +230,30 @@ export function ApprovalCard({
   };
 
   const handleCardKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (disabled || event.defaultPrevented || isImeComposing(event)) {
+      return;
+    }
+
+    // ⌘↵ / Ctrl+Enter confirms the focused ApprovalCard (Allow) or submits QuestionCard answers.
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.altKey) {
+      if (asks) {
+        if (!validationError) {
+          event.preventDefault();
+          void submitQuestionAnswers();
+        }
+      } else if (allowChoice) {
+        event.preventDefault();
+        void invokeOption(allowChoice.option.optionId);
+      }
+      return;
+    }
+
     if (
       !asks ||
-      disabled ||
       !permission.questions ||
-      event.defaultPrevented ||
       event.metaKey ||
       event.ctrlKey ||
-      event.altKey ||
-      isImeComposing(event)
+      event.altKey
     ) {
       return;
     }
@@ -304,12 +323,12 @@ export function ApprovalCard({
       className="ls-approval-card"
       data-kind={asks ? "questions" : "permission"}
       aria-busy={busy}
-      tabIndex={asks && !disabled ? -1 : undefined}
+      tabIndex={!disabled ? -1 : undefined}
       onKeyDown={handleCardKeyDown}
     >
       <div className="ls-approval-header">
-        <span className="ls-approval-icon" aria-hidden="true">
-          <DesktopIcon name={asks ? "help-circle" : "approval-shield"} size="xs" />
+        <span className="ls-approval-status" aria-hidden="true">
+          <StatusDot tone="waiting" />
         </span>
         <div className="ls-approval-title">
           {asks ? questionTitle(permission.title) : permission.title}
@@ -447,6 +466,17 @@ export function ApprovalCard({
       </div>
 
       <div className="ls-approval-actions">
+        {asks && !disabled && !validationError ? (
+          <span className="ls-approval-shortcut-hint" aria-hidden="true">
+            <Kbd shortcut="Mod+Enter" />
+            <span>{copy.submitAnswers}</span>
+          </span>
+        ) : !asks && !disabled && allowChoice ? (
+          <span className="ls-approval-shortcut-hint" aria-hidden="true">
+            <Kbd shortcut="Mod+Enter" />
+            <span>{allowChoice.label}</span>
+          </span>
+        ) : null}
         {asks ? (
           <>
             {choices.map((choice) => (
@@ -600,7 +630,7 @@ function QuestionFieldset({
                 >
                   {otherOpen ? (
                     <DesktopIcon name="check" size="xs" />
-                  ) : choiceKind === "radio" ? (
+                  ) : otherIndex <= 9 ? (
                     otherIndex
                   ) : null}
                 </span>
@@ -667,7 +697,7 @@ function QuestionChoiceRow({
       >
         {checked ? (
           <DesktopIcon name="check" size="xs" />
-        ) : kind === "radio" ? (
+        ) : index <= 9 ? (
           index
         ) : null}
       </span>
@@ -734,8 +764,8 @@ export function AsyncQuestionsBar({
         return (
           <div key={question.id} className="ls-async-question-card" aria-busy={isBusy}>
             <div className="ls-async-question-header">
-              <span className="ls-approval-icon" aria-hidden="true">
-                <DesktopIcon name="help-circle" size="xs" />
+              <span className="ls-approval-status" aria-hidden="true">
+                <StatusDot tone="waiting" />
               </span>
               <span className="ls-approval-title">{question.title}</span>
               <span className="ls-question-recommended-pill ls-async-question-badge">

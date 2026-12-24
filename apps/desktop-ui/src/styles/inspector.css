@@ -1,6 +1,25 @@
 @layer components {
   /* =========================================================================
-   * 1. Right Inspector Shell, Resizer & Segmented Header
+   * 0. Shared Intra-Line Diff Marks
+   *    Imported after session.css, so these apply globally to both timeline
+   *    DiffBlock and inspector ChangesPanel.
+   * ========================================================================= */
+  .ls-diff-inline-add,
+  .ls-diff-inline-del {
+    color: inherit;
+    border-radius: 2px;
+  }
+
+  .ls-diff-inline-add {
+    background: var(--ls-diff-add-inline);
+  }
+
+  .ls-diff-inline-del {
+    background: var(--ls-diff-del-inline);
+  }
+
+  /* =========================================================================
+   * 1. Right Inspector Shell, Resizer & Aligned 42px Tab Header
    * ========================================================================= */
   .inspector-workbench {
     position: relative;
@@ -38,14 +57,6 @@
     inset-inline-start: 0;
   }
 
-  .desktop-inspector-header {
-    justify-content: space-between;
-    gap: 6px;
-    padding-inline: 8px 10px;
-    background-color: var(--ls-bg);
-    border-block-end: var(--ls-hairline) solid var(--ls-border);
-  }
-
   .inspector-tabs-root {
     flex: 1 1 auto;
     min-inline-size: 0;
@@ -55,104 +66,262 @@
     overflow: clip;
   }
 
-  /* Segmented pill bar in header */
-  .inspector-header-tablist,
-  .inspector-header-tablist.ls-tab-list[data-variant="segmented"] {
-    flex: 1 1 auto;
+  /* Aligned 42px inspector header matching .desktop-main-header hairline horizon */
+  .desktop-inspector-header,
+  .ls-inspector-header,
+  .ls-inspector-header.desktop-inspector-header {
+    box-sizing: border-box;
+    position: relative;
+    inline-size: 100%;
     min-inline-size: 0;
+    block-size: var(--chrome-h, 42px);
+    min-block-size: var(--chrome-h, 42px);
+    max-block-size: var(--chrome-h, 42px);
     display: flex;
     align-items: center;
-    gap: 2px;
-    padding: 2px;
+    justify-content: flex-start;
+    gap: 4px;
+    padding-inline: 8px 10px;
+    overflow: clip;
+    background-color: var(--ls-bg);
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    -webkit-app-region: drag;
+    user-select: none;
+    flex-shrink: 0;
+  }
+
+  .ls-inspector-header
+    :is(
+      button,
+      a,
+      input,
+      select,
+      textarea,
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      .no-drag
+    ) {
+    -webkit-app-region: no-drag;
+  }
+
+  /* Windows titleBarOverlay safe zone when Right Side Panel sits at top-right */
+  :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])[data-inspector-open="true"]
+    :is(.ls-inspector-header, .desktop-inspector-header) {
+    padding-inline-end: max(
+      calc(12px + var(--ls-win-caption-w, 138px)),
+      var(--caption-inset, calc(12px + var(--ls-win-caption-w, 138px)))
+    );
+  }
+
+  .ls-inspector-tabstrip,
+  .ls-inspector-tabstrip.inspector-header-tablist {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0;
     background: transparent;
     border: 0;
     box-shadow: none;
     overflow-x: auto;
     overflow-y: clip;
     scrollbar-width: none;
+    interpolate-size: allow-keywords;
   }
 
-  .inspector-header-tablist::-webkit-scrollbar {
+  .ls-inspector-tabstrip::-webkit-scrollbar {
     display: none;
   }
 
-  .inspector-header-tablist .ls-tab,
-  .inspector-header-tablist.ls-tab-list[data-variant="segmented"] .ls-tab {
-    flex-shrink: 0;
-    block-size: 26px;
-    padding-inline: 7px;
-    gap: 4px;
-    border-radius: 6px;
-    border: 1px solid transparent;
+  /* Calm, flat inspector tabs: fixed weight & padding across states so selection never shifts widths */
+  .ls-inspector-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    block-size: 28px;
+    min-block-size: 28px;
+    max-inline-size: 188px;
+    padding-inline: 8px 5px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid transparent;
+    background-color: transparent;
     color: var(--ls-fg-2);
+    font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    user-select: none;
     transition:
       background-color 120ms ease-out,
       color 120ms ease-out,
-      border-color 120ms ease-out,
-      box-shadow 120ms ease-out;
+      border-color 120ms ease-out;
   }
 
-  .inspector-header-tablist .ls-tab__label {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .inspector-header-tablist .ls-tab:hover {
+  .ls-inspector-tab:not([aria-selected="true"]):not([data-active="true"]):hover {
     color: var(--ls-fg);
     background-color: var(--ls-hover);
   }
 
-  .inspector-header-tablist .ls-tab[aria-selected="true"],
-  .inspector-header-tablist.ls-tab-list[data-variant="segmented"]
-    .ls-tab[aria-selected="true"] {
-    color: var(--ls-fg);
-    background-color: var(
-      --ls-control-bg,
-      light-dark(#ffffff, #1b1d23)
-    );
-    border-color: var(--ls-border-strong);
-    box-shadow:
-      var(
-        --ls-rim-light,
-        inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.85), rgba(255, 255, 255, 0.06))
-      ),
-      var(
-        --ls-shadow-control,
-        0 1px 2px light-dark(rgba(15, 17, 22, 0.06), rgba(0, 0, 0, 0.42))
-      );
+  .ls-inspector-tab:focus-visible,
+  .ls-inspector-tab:has(.ls-inspector-tab__main:focus-visible) {
+    outline: 2px solid var(--ls-accent);
+    outline-offset: 1px;
   }
 
-  .inspector-header-actions {
+  .ls-inspector-tab[aria-selected="true"],
+  .ls-inspector-tab[data-active="true"] {
+    color: var(--ls-fg);
+    background-color: var(--ls-card);
+    border-color: var(--ls-border);
+    box-shadow: none;
+    padding-inline: 8px 5px;
+    font-weight: 500;
+  }
+
+  /* Never draw a floating underline bar beneath pill/surface inspector tabs */
+  .ls-inspector-tab::after,
+  .ls-inspector-tab[aria-selected="true"]::after,
+  .ls-inspector-tab[data-active="true"]::after,
+  .ls-inspector-tabstrip .ls-inspector-tab.ls-tab[aria-selected="true"]::after {
+    content: none;
+    display: none;
+  }
+
+  .ls-inspector-tab__main {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
+    min-inline-size: 0;
+    flex: 1 1 auto;
+    block-size: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .ls-inspector-tab__main:focus-visible {
+    outline: none;
+  }
+
+  .ls-inspector-tab__label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-inline-size: 0;
+    max-inline-size: 124px;
+    overflow: clip;
+  }
+
+  .ls-inspector-tab__label .inspector-tab-title {
+    display: block;
+    min-inline-size: 0;
+    max-inline-size: 108px;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-inspector-tab__dirty {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    background-color: var(--ls-accent);
     flex-shrink: 0;
   }
 
-  /* Monochrome High-Contrast Primary Keycap */
+  .ls-inspector-tab__close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 16px;
+    block-size: 16px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    flex-shrink: 0;
+    cursor: pointer;
+    opacity: 0;
+    transition:
+      opacity 120ms ease-out,
+      background-color 120ms ease-out,
+      color 120ms ease-out;
+  }
+
+  .ls-inspector-tab[aria-selected="true"] .ls-inspector-tab__close,
+  .ls-inspector-tab[data-active="true"] .ls-inspector-tab__close {
+    opacity: 0.65;
+  }
+
+  .ls-inspector-tab:hover .ls-inspector-tab__close,
+  .ls-inspector-tab[data-dirty="true"] .ls-inspector-tab__close,
+  .ls-inspector-tab__close:focus-visible {
+    opacity: 1;
+  }
+
+  .ls-inspector-tab__close:hover {
+    opacity: 1;
+    color: var(--ls-fg);
+    background-color: var(--ls-fill-strong);
+  }
+
+  .ls-inspector-newtab-btn {
+    flex-shrink: 0;
+  }
+
+  .inspector-header-actions,
+  .ls-inspector-header__actions {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  /* Compact width guard for legacy segmented tablists; .ls-inspector-tabstrip keeps labels visible */
+  @container inspector-pane (max-width: 480px) {
+    .inspector-tabs .ls-tab:not([aria-selected="true"]) .inspector-tab-title,
+    .inspector-header-tablist:not(.ls-inspector-tabstrip)
+      .ls-tab:not([aria-selected="true"])
+      .inspector-tab-title {
+      display: none;
+    }
+  }
+
+  @container inspector-pane (max-width: 340px) {
+    .ls-inspector-tab {
+      max-inline-size: 144px;
+      padding-inline: 7px 4px;
+    }
+
+    .ls-inspector-tab__label .inspector-tab-title {
+      max-inline-size: 74px;
+    }
+  }
+
+  /* Flat high-contrast monochrome primary action button */
   .inspector-keycap-btn {
-    background-color: var(
-      --ls-primary-bg,
-      light-dark(#141518, #ededf0)
-    );
-    color: var(--ls-primary-fg, light-dark(#ffffff, #0b0c0e));
-    border: 1px solid
-      light-dark(rgba(20, 21, 24, 0.9), rgba(255, 255, 255, 0.92));
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.16),
-      0 1px 2px rgba(0, 0, 0, 0.32);
+    background-color: var(--ls-primary-bg);
+    color: var(--ls-primary-fg);
+    border: var(--ls-hairline) solid transparent;
+    box-shadow: none;
     font-weight: 500;
   }
 
   .inspector-keycap-btn:hover:not(:disabled) {
-    background-color: var(
-      --ls-primary-hover,
-      light-dark(#23252b, #ffffff)
-    );
-    color: var(--ls-primary-fg, light-dark(#ffffff, #090a0c));
+    background-color: var(--ls-primary-hover);
+    color: var(--ls-primary-fg);
   }
 
   .inspector-diff-stat-pill {
@@ -178,121 +347,9 @@
     font-weight: 500;
   }
 
-  /* Compact inspector width adaptation for legacy segmented tablists only (excluded on .ls-inspector-tabstrip per #80 1A) */
-  @container inspector-pane (max-width: 480px) {
-    .desktop-inspector-header:not(.ls-inspector-header) {
-      gap: 4px;
-      padding-inline-start: 6px;
-    }
-
-    .inspector-header-tablist:not(.ls-inspector-tabstrip),
-    .inspector-header-tablist.ls-tab-list[data-variant="segmented"]:not(.ls-inspector-tabstrip) {
-      gap: 1px;
-      padding: 1px;
-    }
-
-    .inspector-tabs .ls-tab:not([aria-selected="true"]) .inspector-tab-title,
-    .inspector-header-tablist:not(.ls-inspector-tabstrip)
-      .ls-tab:not([aria-selected="true"])
-      .inspector-tab-title {
-      display: none;
-    }
-
-    .inspector-tabs:not(:has(.ls-inspector-tabstrip))
-      .ls-tab:not([aria-selected="true"])
-      .ls-tab__label:not(:has(.inspector-diff-stat-pill)),
-    .inspector-header-tablist:not(.ls-inspector-tabstrip)
-      .ls-tab:not([aria-selected="true"])
-      .ls-tab__label:not(:has(.inspector-diff-stat-pill)) {
-      display: none;
-    }
-
-    .inspector-header-tablist.ls-tab-list[data-variant="segmented"]:not(.ls-inspector-tabstrip)
-      .ls-tab:not([aria-selected="true"]) {
-      padding-inline: 5px;
-      gap: 2px;
-    }
-
-    .inspector-header-tablist.ls-tab-list[data-variant="segmented"]:not(.ls-inspector-tabstrip)
-      .ls-tab[aria-selected="true"] {
-      padding-inline: 6px;
-      gap: 4px;
-    }
-
-    .inspector-header-tablist:not(.ls-inspector-tabstrip) .ls-tab__count {
-      min-inline-size: 14px;
-      block-size: 14px;
-      padding-inline: 3px;
-      font-size: 11px;
-    }
-
-    /* The compact header shows the stat as a count badge beside the tab icon. */
-    .inspector-header-tablist:not(.ls-inspector-tabstrip) .inspector-diff-stat-pill {
-      gap: 2px;
-      padding: 0 3px;
-      font-size: var(--ls-text-xs);
-    }
-
-    .inspector-header-actions:not(.ls-inspector-header__actions) {
-      gap: 2px;
-    }
-
-    /* Windows titleBarOverlay safe-zone (~148px --caption-inset leaves ~251px at 399px inspector width) */
-    :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])
-      .desktop-inspector-header:not(.ls-inspector-header) {
-      gap: 2px;
-      padding-inline-start: 4px;
-    }
-
-    :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])
-      .inspector-header-tablist.ls-tab-list[data-variant="segmented"]:not(.ls-inspector-tabstrip)
-      .ls-tab:not([aria-selected="true"]) {
-      padding-inline: 3.5px;
-      gap: 1.5px;
-    }
-
-    :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])
-      .inspector-header-tablist.ls-tab-list[data-variant="segmented"]:not(.ls-inspector-tabstrip)
-      .ls-tab[aria-selected="true"] {
-      padding-inline: 5px;
-      gap: 3px;
-      font-size: var(--ls-text-sm);
-    }
-
-    :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])
-      .inspector-header-tablist:not(.ls-inspector-tabstrip)
-      .ls-tab:not([aria-selected="true"])
-      .ls-tab__label {
-      display: none;
-    }
-
-    :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])
-      .inspector-header-tablist:not(.ls-inspector-tabstrip):has([data-tab-value="mcp"])
-      .inspector-diff-stat-pill {
-      display: none;
-    }
-
-    :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])
-      .inspector-header-actions {
-      gap: 1px;
-    }
-
-    :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])
-      .inspector-header-actions
-      .ls-btn:is([data-size="icon-sm"], [data-size="icon"]) {
-      inline-size: 24px;
-      min-inline-size: 24px;
-      block-size: 24px;
-    }
-  }
-
-  /* Ultra-narrow fallback (< 310px) for legacy segmented tablists only */
-  @container inspector-pane (max-width: 310px) {
-    .inspector-header-tablist:not(.ls-inspector-tabstrip) .ls-tab__label > .inspector-tab-title {
-      display: none;
-    }
-  }
-
+  /* =========================================================================
+   * 2. Shared Panel Layout, Subbars, Segmented Controls & Banners
+   * ========================================================================= */
   .inspector-body {
     flex: 1 1 auto;
     min-inline-size: 0;
@@ -311,7 +368,7 @@
     flex-direction: column;
   }
 
-  /* MWG faster-spa-view-transitions: keepMounted panels stay cached via content-visibility: hidden */
+  /* keepMounted inactive panels stay cached via content-visibility: hidden */
   .inspector-body > .ls-tab-panel[data-inactive="true"] {
     content-visibility: hidden;
     contain-intrinsic-size: auto 360px;
@@ -329,6 +386,10 @@
     overflow: clip;
     display: flex;
     flex-direction: column;
+  }
+
+  .inspector-panel-fill[hidden] {
+    display: none;
   }
 
   .inspector-panel-scroll {
@@ -350,7 +411,7 @@
     flex-wrap: wrap;
     gap: 6px;
     padding: 7px 10px;
-    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background-color: var(--ls-bg);
     flex-shrink: 0;
   }
@@ -372,9 +433,9 @@
     align-items: center;
     padding: 2px;
     gap: 2px;
-    border-radius: 6px;
+    border-radius: var(--ls-radius-sm);
     background-color: var(--ls-inset);
-    border: var(--ls-hairline) solid var(--ls-border);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
   }
 
   .inspector-segmented-btn {
@@ -383,17 +444,21 @@
     gap: 5px;
     block-size: 22px;
     padding-inline: 8px;
-    border: 1px solid transparent;
-    border-radius: 4px;
+    border: var(--ls-hairline) solid transparent;
+    border-radius: var(--ls-radius-xs);
     background: transparent;
     color: var(--ls-fg-2);
     font-size: var(--ls-text-sm);
     line-height: 1;
     cursor: pointer;
     white-space: nowrap;
+    transition:
+      background-color 110ms ease-out,
+      color 110ms ease-out,
+      border-color 110ms ease-out;
   }
 
-  .inspector-segmented-btn:hover {
+  .inspector-segmented-btn:not([aria-pressed="true"]):not([aria-selected="true"]):not([data-active="true"]):hover {
     color: var(--ls-fg);
     background-color: var(--ls-hover);
   }
@@ -401,21 +466,10 @@
   .inspector-segmented-btn[aria-pressed="true"],
   .inspector-segmented-btn[aria-selected="true"],
   .inspector-segmented-btn[data-active="true"] {
-    background-color: var(
-      --ls-control-bg,
-      light-dark(#ffffff, #1b1d23)
-    );
+    background-color: var(--ls-card);
     border-color: var(--ls-border);
     color: var(--ls-fg);
-    box-shadow:
-      var(
-        --ls-rim-light,
-        inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.05))
-      ),
-      var(
-        --ls-shadow-control,
-        0 1px 2px light-dark(rgba(15, 17, 22, 0.05), rgba(0, 0, 0, 0.35))
-      );
+    box-shadow: none;
     font-weight: 500;
   }
 
@@ -428,15 +482,16 @@
     border-radius: var(--ls-radius-md);
     background-color: var(--ls-card);
     border: var(--ls-hairline) solid var(--ls-border);
-    box-shadow: var(
-      --ls-rim-light,
-      inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.7), rgba(255, 255, 255, 0.04))
-    );
   }
 
   .inspector-banner[data-tone="danger"] {
     background-color: var(--ls-danger-soft);
     border-color: var(--ls-danger);
+  }
+
+  .inspector-banner[data-tone="accent"] {
+    background-color: var(--ls-card);
+    border-color: var(--ls-border-strong);
   }
 
   .ls-preview-errors-banner {
@@ -482,16 +537,8 @@
     padding: 24px;
   }
 
-  .inspector-banner[data-tone="accent"] {
-    background-color: var(--ls-card);
-    border-color: var(--ls-border-strong);
-  }
-
   /* =========================================================================
-   * 2. File-Extension Badges (.inspector-ext-badge)
-   * Colour says only "can act" and status (visual-system.md); a file type is neither. The
-   * extension text is what tells files apart, so every badge is the same neutral one.
-   * `data-ext-tone` is still set on the element; nothing styles it.
+   * 3. Neutral File-Extension Badges (.inspector-ext-badge)
    * ========================================================================= */
   .inspector-ext-badge {
     display: inline-flex;
@@ -502,17 +549,17 @@
     padding-inline: 4px;
     border-radius: var(--ls-radius-xs);
     font-family: var(--font-mono);
-    font-size: var(--ls-text-sm);
+    font-size: var(--ls-text-xs);
     font-weight: 600;
     line-height: 1;
     flex-shrink: 0;
     user-select: none;
-    background-color: var(--ls-fill-strong);
+    background-color: var(--ls-fill);
     color: var(--ls-fg-2);
   }
 
   /* =========================================================================
-   * 3. ChangesPanel: Single Header Row, Hierarchical Tree & Sculpted Diffs
+   * 4. ChangesPanel: Single Header Row, Flat Tree & Flush Code Diff Cards
    * ========================================================================= */
   .inspector-change-branchbar {
     box-sizing: border-box;
@@ -538,8 +585,6 @@
     display: none;
   }
 
-  /* At the panel's default width the totals (already on the tab and on every file) give their
-     room to the branch name, which is shown nowhere else. */
   @container (max-width: 460px) {
     .inspector-change-branchbar .inspector-change-tree-stat {
       display: none;
@@ -550,16 +595,15 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    max-inline-size: 108px;
+    max-inline-size: 118px;
     padding: 2px 6px;
     border-radius: var(--ls-radius-xs);
     background-color: var(--ls-inset);
-    border: var(--ls-hairline) solid var(--ls-border);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
     color: var(--ls-fg-2);
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
     flex-shrink: 1;
-    /* Never squeezed down to a letter: the icon and a few characters stay readable. */
     min-inline-size: 56px;
   }
 
@@ -567,11 +611,7 @@
     border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-card);
-    box-shadow: var(
-      --ls-rim-light,
-      inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.04))
-    );
-    padding: 5px 4px;
+    padding: 4px;
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -599,6 +639,7 @@
     text-align: left;
     font-size: var(--ls-text-sm);
     cursor: pointer;
+    transition: background-color 100ms ease-out, color 100ms ease-out;
   }
 
   .inspector-change-tree-folder:hover {
@@ -614,21 +655,26 @@
   .inspector-change-tree-file-row {
     inline-size: 100%;
     min-inline-size: 0;
-    block-size: 27px;
+    block-size: 28px;
     padding-inline-end: 6px;
     border-radius: var(--ls-radius-sm);
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
+    transition: background-color 100ms ease-out;
   }
 
-  .inspector-change-tree-file-row:hover {
+  .inspector-change-tree-file-row:not([data-selected="true"]):hover {
     background-color: var(--ls-hover);
   }
 
   .inspector-change-tree-file-row[data-selected="true"] {
-    background-color: var(--ls-active);
+    background-color: var(--ls-accent-soft);
+  }
+
+  .inspector-change-tree-file-row[data-selected="true"] .inspector-change-tree-file {
+    font-weight: 500;
   }
 
   .inspector-change-tree-file {
@@ -685,7 +731,7 @@
   .inspector-commit-tray {
     display: flex;
     flex-direction: column;
-    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background-color: var(--ls-sheet);
     flex-shrink: 0;
   }
@@ -711,49 +757,76 @@
     min-inline-size: 0;
   }
 
-  /* Offscreen layout virtualization for large multi-file diffs (#7 §5.2, #9 §4) */
+  /* Offscreen layout virtualization for large multi-file diffs */
   .inspector-diff-card {
     content-visibility: auto;
     contain-intrinsic-size: auto 96px;
     border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-card);
-    box-shadow: var(
-      --ls-rim-light,
-      inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.045))
-    );
     overflow: clip;
   }
 
+  .inspector-diff-card > .ls-disclosure__summary {
+    min-block-size: 34px;
+    padding: 6px 10px;
+    background-color: var(--ls-bg);
+  }
+
+  .inspector-diff-card > .ls-disclosure__summary > .ls-disclosure__title {
+    display: flex;
+    align-items: center;
+    min-inline-size: 0;
+  }
+
+  .inspector-diff-card > .ls-disclosure__summary:hover {
+    background-color: var(--ls-hover);
+  }
+
+  .inspector-diff-card > .ls-disclosure__content {
+    padding: 0;
+    border-block-start: 0;
+  }
+
   .inspector-diff-card__title {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 6px;
+    flex: 1 1 auto;
     min-inline-size: 0;
+    max-inline-size: 100%;
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
   }
 
   .inspector-diff-card__path {
-    display: inline-flex;
+    display: flex;
     align-items: baseline;
     gap: 6px;
+    flex: 1 1 auto;
     min-inline-size: 0;
+    overflow: clip;
     white-space: nowrap;
   }
 
-  /* The name is cut last and with an ellipsis; the folder beside it goes first. */
+  /* Basename stays intact until it alone exceeds the row; parent dir shrinks cleanly with ellipsis */
   .inspector-diff-card__basename {
-    flex: 0 1 auto;
-    min-inline-size: 3ch;
+    flex: 0 0 auto;
+    max-inline-size: 100%;
     overflow: clip;
     text-overflow: ellipsis;
+    white-space: nowrap;
     font-weight: 600;
     color: var(--ls-fg);
   }
 
   .inspector-diff-card__dir {
-    flex: 0 100 auto;
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 400;
     color: var(--ls-fg-3);
     font-size: var(--ls-text-sm);
   }
@@ -766,24 +839,24 @@
   }
 
   .inspector-diff-card__actions {
-    display: inline-flex;
+    display: none;
     align-items: center;
     gap: 2px;
-    opacity: 0;
-    transition: opacity 120ms ease-out;
   }
 
   .inspector-diff-card:hover .inspector-diff-card__actions,
   .inspector-diff-card:focus-within .inspector-diff-card__actions {
-    opacity: 1;
+    display: inline-flex;
   }
 
   .inspector-diff-scroll {
     overflow-x: auto;
     overflow-y: clip;
+    padding-block: 4px;
     background-color: var(--ls-code);
     border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
     font-family: var(--font-mono);
+    font-variant-ligatures: none;
     font-size: var(--ls-code-font-size, 13px);
     line-height: var(--ls-code-line-height, 20px);
   }
@@ -811,6 +884,19 @@
     background-color: var(--ls-diff-del);
   }
 
+  .inspector-diff-row[data-kind="skip"] {
+    background-color: var(--ls-inset);
+    color: var(--ls-fg-3);
+    border-block: var(--ls-hairline) solid var(--ls-border-subtle);
+    padding-block: 2px;
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+  }
+
+  .inspector-diff-row[data-kind="skip"]:first-child {
+    border-block-start: 0;
+  }
+
   .inspector-diff-split-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -827,7 +913,7 @@
   }
 
   .inspector-diff-split-cell + .inspector-diff-split-cell {
-    border-inline-start: var(--ls-hairline) solid var(--ls-border);
+    border-inline-start: var(--ls-hairline) solid var(--ls-border-subtle);
   }
 
   .inspector-diff-split-cell[data-kind="add"] {
@@ -896,7 +982,7 @@
   }
 
   .inspector-diff-code {
-    padding-inline-end: 12px;
+    padding-inline: 4px 14px;
     white-space: pre;
     min-inline-size: 0;
   }
@@ -927,79 +1013,9 @@
     gap: 8px;
   }
 
-  .inspector-files-list {
-    flex: 1 1 auto;
-    min-inline-size: 0;
-    min-block-size: 0;
-    overflow-y: auto;
-    overflow-x: clip;
-    padding: 4px;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .inspector-file-row {
-    inline-size: 100%;
-    min-inline-size: 0;
-    block-size: 28px;
-    padding-inline: 8px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--ls-fg);
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    text-align: left;
-    font-size: var(--ls-text-sm);
-    cursor: pointer;
-  }
-
-  .inspector-file-row:hover {
-    background-color: var(--ls-hover);
-  }
-
-  .inspector-file-row[data-selected="true"] {
-    background-color: var(
-      --ls-control-bg,
-      light-dark(#ffffff, #191b20)
-    );
-    border-color: var(--ls-border);
-    color: var(--ls-fg);
-    font-weight: 500;
-  }
-
-  .inspector-file-row__name {
-    flex: 1 1 auto;
-    min-inline-size: 0;
-    overflow: clip;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .inspector-file-row__rel {
-    flex: 0 2 auto;
-    min-inline-size: 0;
-    max-inline-size: 46%;
-    overflow: clip;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-family: var(--font-mono);
-    font-size: var(--ls-text-sm);
-    color: var(--ls-fg-3);
-  }
-
-  .inspector-file-row__size {
-    margin-inline-start: auto;
-    flex-shrink: 0;
-    color: var(--ls-fg-3);
-    font-family: var(--font-mono);
-    font-size: var(--ls-text-sm);
-    font-variant-numeric: tabular-nums;
-  }
-
-  /* Phase 8 (#86 §1.2.1): Full-Width Directory Explorer (.ls-files-explorer) */
+  /* =========================================================================
+   * 5. FilesPanel & FileViewerTabPanel
+   * ========================================================================= */
   .ls-files-explorer {
     flex: 1 1 auto;
     min-inline-size: 0;
@@ -1007,7 +1023,7 @@
     overflow: clip;
     display: flex;
     flex-direction: column;
-    background-color: var(--ls-surface-1);
+    background-color: var(--ls-bg);
     color: var(--ls-fg);
   }
 
@@ -1064,12 +1080,13 @@
   }
 
   .ls-files-search {
-    padding: 8px 10px;
+    padding: 8px 10px 6px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background-color: var(--ls-bg);
     flex-shrink: 0;
   }
 
+  .inspector-files-list,
   .ls-files-list,
   .ls-files-list.inspector-panel-scroll {
     flex: 1 1 auto;
@@ -1083,15 +1100,70 @@
     gap: 1px;
   }
 
-  .ls-files-list .inspector-file-row {
+  .inspector-file-row {
+    inline-size: 100%;
+    min-inline-size: 0;
     min-block-size: 30px;
-    block-size: auto;
     padding: 4px 8px;
+    border: var(--ls-hairline) solid transparent;
     border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg);
+    display: flex;
+    align-items: center;
     gap: 8px;
+    text-align: left;
+    font-size: var(--ls-text-sm);
+    cursor: pointer;
+    transition: background-color 100ms ease-out;
   }
 
-  /* Phase 8 (#86 §1.2.2): Dedicated Per-File Viewer & Editor Tab (.ls-file-tab-panel) */
+  .inspector-file-row:not([data-selected="true"]):hover {
+    background-color: var(--ls-hover);
+  }
+
+  .inspector-file-row[data-selected="true"] {
+    background-color: var(--ls-accent-soft);
+    border-color: transparent;
+    color: var(--ls-fg);
+    font-weight: 500;
+  }
+
+  .inspector-file-row__folder-icon {
+    color: var(--ls-fg-3);
+    flex-shrink: 0;
+  }
+
+  .inspector-file-row__name {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .inspector-file-row__rel {
+    flex: 0 2 auto;
+    min-inline-size: 0;
+    max-inline-size: 46%;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .inspector-file-row__size {
+    margin-inline-start: auto;
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Dedicated Per-File Viewer & Editor Tab (.ls-file-tab-panel) */
   .ls-file-tab-panel {
     flex: 1 1 auto;
     min-inline-size: 0;
@@ -1113,7 +1185,7 @@
     gap: 6px;
     block-size: 38px;
     min-block-size: 38px;
-    max-block-size: 40px;
+    max-block-size: 38px;
     padding: 0 10px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background-color: var(--ls-bg);
@@ -1121,6 +1193,7 @@
     overflow-x: auto;
     overflow-y: clip;
     scrollbar-width: none;
+    container: ls-file-header / inline-size;
   }
 
   .ls-file-tab-header::-webkit-scrollbar {
@@ -1132,7 +1205,6 @@
     align-items: center;
     gap: 7px;
     flex: 1 1 auto;
-    /* Keep a sliver of the file name visible when en/ja action labels fill a narrow inspector. */
     min-inline-size: 72px;
     overflow: clip;
   }
@@ -1145,8 +1217,17 @@
     white-space: nowrap;
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
-    font-weight: 500;
     color: var(--ls-fg);
+  }
+
+  .ls-file-tab-header__dir {
+    color: var(--ls-fg-3);
+    font-weight: 400;
+  }
+
+  .ls-file-tab-header__base {
+    color: var(--ls-fg);
+    font-weight: 600;
   }
 
   .ls-file-tab-header__size {
@@ -1161,7 +1242,7 @@
     flex-shrink: 0;
     padding: 1px 5px;
     border: 0;
-    border-radius: var(--ls-radius-sm);
+    border-radius: var(--ls-radius-xs);
     background-color: var(--ls-accent-soft);
     color: var(--ls-accent);
     font-family: var(--font-mono);
@@ -1172,7 +1253,7 @@
   }
 
   .ls-file-tab-header__line:hover {
-    filter: brightness(1.08);
+    background-color: color-mix(in oklab, var(--ls-accent-soft) 140%, transparent);
   }
 
   .ls-file-find-bar {
@@ -1180,7 +1261,7 @@
     align-items: center;
     gap: 6px;
     padding: 5px 10px;
-    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background-color: var(--ls-bg);
     flex-shrink: 0;
   }
@@ -1195,7 +1276,7 @@
     background-color: var(--ls-card);
     color: var(--ls-fg);
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: var(--ls-text-sm);
     outline: none;
   }
 
@@ -1220,17 +1301,10 @@
     flex-shrink: 0;
   }
 
-  .ls-file-tab-header {
-    container: ls-file-header / inline-size;
-  }
-
   .ls-file-tab-header .inspector-segmented-btn__icon {
     display: none;
   }
 
-  /* With en/ja labels the actions need about 240px (plus 130px for Preview / Source), which in a
-     310–340px inspector left the path a 37px sliver. Below the width where both fit, labelled
-     buttons keep their icon only; the label stays for screen readers and each has a tooltip. */
   @container ls-file-header (max-width: 440px) {
     .ls-file-tab-header__actions .ls-btn:has(.ls-btn__icon) .ls-btn__label,
     .ls-file-tab-header__actions .inspector-segmented-btn__label {
@@ -1273,7 +1347,9 @@
       white-space: nowrap;
     }
 
-    .ls-file-tab-header:has(.inspector-segmented) .ls-file-tab-header__actions .ls-btn:has(.ls-btn__icon),
+    .ls-file-tab-header:has(.inspector-segmented)
+      .ls-file-tab-header__actions
+      .ls-btn:has(.ls-btn__icon),
     .ls-file-tab-header .inspector-segmented-btn {
       padding-inline: 6px;
     }
@@ -1307,16 +1383,20 @@
     background-color: var(--ls-code);
     color: var(--ls-code-fg);
     font-family: var(--font-mono);
+    font-variant-ligatures: none;
     font-size: var(--ls-code-font-size, 13px);
     line-height: var(--ls-code-line-height, 20px);
   }
 
   .inspector-source-line {
     display: grid;
-    grid-template-columns: 48px minmax(0, 1fr);
+    grid-template-columns: 52px minmax(0, 1fr);
     min-inline-size: max-content;
     min-block-size: var(--ls-code-line-height, 20px);
-    padding-inline-end: 16px;
+  }
+
+  .inspector-source-line:not([data-highlighted="true"]):hover {
+    background-color: var(--ls-hover);
   }
 
   .inspector-source-line[data-highlighted="true"] {
@@ -1326,7 +1406,7 @@
 
   @keyframes ls-source-jump-pulse {
     0% {
-      background-color: color-mix(in srgb, var(--ls-accent) 30%, transparent);
+      background-color: color-mix(in srgb, var(--ls-accent) 26%, transparent);
     }
     100% {
       background-color: var(--ls-accent-soft);
@@ -1358,8 +1438,9 @@
   }
 
   .inspector-source-ln {
-    padding-inline: 8px;
+    padding-inline: 8px 10px;
     border: 0;
+    border-inline-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background: transparent;
     text-align: right;
     color: var(--ls-fg-3);
@@ -1376,6 +1457,7 @@
   }
 
   .inspector-source-code {
+    padding-inline: 12px 16px;
     white-space: pre;
     min-inline-size: 0;
   }
@@ -1391,6 +1473,7 @@
     background-color: var(--ls-code);
     color: var(--ls-code-fg);
     font-family: var(--font-mono);
+    font-variant-ligatures: none;
     font-size: var(--ls-code-font-size, 13px);
     line-height: var(--ls-code-line-height, 20px);
     tab-size: 2;
@@ -1427,9 +1510,32 @@
     max-inline-size: 100%;
   }
 
+  .inspector-file-image-wrap {
+    position: relative;
+    display: inline-block;
+    max-inline-size: 100%;
+  }
+
+  .inspector-file-image {
+    display: block;
+    max-inline-size: 100%;
+    border-radius: var(--ls-radius-md);
+  }
+
+  .ls-file-html-preview {
+    flex: 1 1 auto;
+    inline-size: 100%;
+    min-block-size: 240px;
+    border: 0;
+  }
+
   /* =========================================================================
    * 6. TerminalPanel, Atomic Stage & BottomTerminalDock
    * ========================================================================= */
+  .inspector-terminal-panel {
+    position: relative;
+  }
+
   .inspector-terminal-shell {
     position: relative;
     flex: 1 1 auto;
@@ -1478,22 +1584,28 @@
     gap: 4px;
     block-size: 26px;
     padding-inline: 8px 4px;
-    border-radius: 6px;
+    border-radius: var(--ls-radius-sm);
     background: transparent;
-    border: 1px solid transparent;
+    border: var(--ls-hairline) solid transparent;
     color: var(--ls-fg-2);
     font-size: var(--ls-text-sm);
     flex-shrink: 0;
-    /* Shell titles from OSC ("user@host: ~/deep/path") must not stretch one tab without end. */
     max-inline-size: 200px;
     min-inline-size: 0;
+    transition: background-color 110ms ease-out, color 110ms ease-out;
+  }
+
+  .inspector-terminal-tab:not([data-active="true"]):hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
   }
 
   .inspector-terminal-tab[data-active="true"] {
-    background-color: var(--ls-selection);
+    background-color: var(--ls-card);
     border-color: var(--ls-border);
-    box-shadow: var(--ls-shadow-control);
+    box-shadow: none;
     color: var(--ls-fg);
+    font-weight: 500;
   }
 
   .inspector-terminal-tab__select {
@@ -1544,6 +1656,60 @@
     visibility: hidden;
   }
 
+  /* The xterm mount carries no padding so FitAddon measures the box the rows really get. */
+  .inspector-xterm-mount {
+    position: relative;
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+  }
+
+  .inspector-terminal-empty {
+    position: absolute;
+    inset: 38px 0 0 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: auto;
+  }
+
+  .inspector-terminal-restore {
+    position: absolute;
+    inset-block-end: 10px;
+    inset-inline: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border: var(--ls-hairline) solid var(--ls-border);
+    border-radius: var(--ls-radius-md);
+    background-color: var(--ls-card);
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    z-index: 1;
+  }
+
+  .inspector-terminal-restore[data-state="restoring"] {
+    animation: inspector-restore-appear 1ms 600ms both;
+  }
+
+  .inspector-terminal-restore[data-state="failed"] {
+    color: var(--ls-fg);
+    border-color: var(--ls-border-strong);
+  }
+
+  @keyframes inspector-restore-appear {
+    from {
+      visibility: hidden;
+    }
+    to {
+      visibility: visible;
+    }
+  }
+
   .inspector-bottom-dock {
     position: relative;
     block-size: var(--bottom-dock-h, 260px);
@@ -1571,7 +1737,7 @@
   }
 
   /* =========================================================================
-   * 7. PreviewPanel, McpAppPanel & StandaloneToolWorkspace
+   * 7. PreviewPanel, TasksPanel, McpAppPanel & StandaloneToolWorkspace
    * ========================================================================= */
   .ls-preview-panel {
     flex: 1 1 auto;
@@ -1583,7 +1749,6 @@
     background-color: var(--ls-plain);
   }
 
-  /* Phase 8 (#86 §1.2.3): Single 40px Ultra-Compact Browser Bar */
   .ls-preview-bar,
   .ls-preview-bar.inspector-subbar {
     box-sizing: border-box;
@@ -1594,13 +1759,12 @@
     gap: 6px;
     block-size: 40px;
     min-block-size: 40px;
-    max-block-size: 42px;
+    max-block-size: 40px;
     padding: 0 8px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background-color: var(--ls-bg);
     flex-shrink: 0;
-    overflow-x: clip;
-    overflow-y: clip;
+    overflow: clip;
   }
 
   .ls-preview-port-trigger {
@@ -1611,10 +1775,10 @@
     block-size: 28px;
     min-block-size: 28px;
     padding-inline: 9px 8px;
-    border-radius: 8px;
-    border: var(--ls-hairline) solid var(--ls-border-strong);
-    background-color: var(--ls-control-bg);
-    box-shadow: var(--ls-rim-light), var(--ls-shadow-control);
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
+    box-shadow: none;
     color: var(--ls-fg);
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
@@ -1624,13 +1788,13 @@
     flex-shrink: 0;
     cursor: pointer;
     transition:
-      background-color 90ms ease-out,
-      border-color 90ms ease-out;
+      background-color 110ms ease-out,
+      border-color 110ms ease-out;
   }
 
   .ls-preview-port-trigger:hover:not(:disabled) {
-    background-color: var(--ls-control-hover, var(--ls-hover));
-    border-color: color-mix(in oklab, var(--ls-border-strong) 84%, var(--ls-fg) 16%);
+    background-color: var(--ls-card-raised);
+    border-color: var(--ls-border-strong);
   }
 
   .ls-preview-port-trigger:focus-visible {
@@ -1645,22 +1809,20 @@
     min-inline-size: 0;
     block-size: 28px;
     padding-inline: 8px 3px;
-    border-radius: 8px;
+    border-radius: var(--ls-radius-sm);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-inset);
     display: flex;
     align-items: center;
     gap: 4px;
     transition:
-      border-color 90ms ease-out,
-      box-shadow 90ms ease-out,
-      background-color 90ms ease-out;
+      border-color 110ms ease-out,
+      background-color 110ms ease-out;
   }
 
   .ls-preview-url-pill:focus-within {
-    background-color: var(--ls-surface-1);
+    background-color: var(--ls-card);
     border-color: var(--ls-accent);
-    box-shadow: var(--ls-focus-ring);
   }
 
   .ls-preview-url-input,
@@ -1706,7 +1868,13 @@
     gap: 8px;
   }
 
-  /* Port Directory Launcher (when no port is selected yet) */
+  .ls-preview-popover__footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
   .ls-preview-launcher,
   .ls-preview-launcher.inspector-panel-scroll {
     flex: 1 1 auto;
@@ -1718,7 +1886,7 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    background-color: var(--ls-surface-1);
+    background-color: var(--ls-bg);
   }
 
   .ls-preview-custom-bar {
@@ -1756,19 +1924,17 @@
     gap: 8px;
     min-block-size: 36px;
     padding: 4px 8px;
-    /* A list, not a stack of cards: one row per port, the row itself opens the preview. */
     border-radius: var(--ls-radius-sm);
     border: var(--ls-hairline) solid transparent;
     background-color: transparent;
     transition: background-color 110ms ease-out, border-color 110ms ease-out;
   }
 
-  .ls-preview-port-row:hover,
-  .ls-preview-port-row:focus-within {
+  .ls-preview-port-row:not([data-active="true"]):hover,
+  .ls-preview-port-row:not([data-active="true"]):focus-within {
     background-color: var(--ls-hover);
   }
 
-  /* The row click already previews; its two buttons only show for the row in hand. */
   .ls-preview-port-row .ls-preview-port-row__actions {
     display: none;
   }
@@ -1779,9 +1945,8 @@
   }
 
   .ls-preview-port-row[data-active="true"] {
-    background-color: var(--ls-surface-1);
-    border-color: var(--ls-border-strong);
-    box-shadow: var(--ls-rim-light);
+    background-color: var(--ls-card);
+    border-color: var(--ls-border);
   }
 
   .ls-preview-port-row__main {
@@ -1799,7 +1964,6 @@
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     text-align: left;
-    cursor: pointer;
   }
 
   .ls-preview-port-row__actions {
@@ -1809,7 +1973,6 @@
     flex-shrink: 0;
   }
 
-  /* Harmonized 38px Single-Row Subbar for TasksPanel (#86 §1.2.5) */
   .ls-tasks-bar,
   .ls-tasks-bar.inspector-subbar {
     box-sizing: border-box;
@@ -1844,7 +2007,6 @@
     color: var(--ls-fg-2);
   }
 
-  /* One background task: its log takes the row, the stop button keeps its size. */
   .ls-task-item {
     display: flex;
     align-items: flex-start;
@@ -1893,36 +2055,10 @@
     background-color: var(--ls-plain);
   }
 
-  /* A file's HTML rendered in a sandboxed frame (FileViewerTabPanel). */
-  .ls-file-html-preview {
-    flex: 1 1 auto;
-    inline-size: 100%;
-    min-block-size: 240px;
-    border: 0;
-  }
-
-  .inspector-terminal-panel {
-    position: relative;
-  }
-
-  /* Below the 36px terminal tab strip, centred in what is left of the panel. */
-  .inspector-terminal-empty {
-    position: absolute;
-    inset: 36px 0 0 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    pointer-events: auto;
-  }
-
   .inspector-section-card {
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border);
+    border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-card);
-    box-shadow: var(
-      --ls-rim-light,
-      inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.85), rgba(255, 255, 255, 0.04))
-    );
     padding: 10px 12px;
     display: flex;
     flex-direction: column;
@@ -1957,7 +2093,7 @@
     min-inline-size: 0;
   }
 
-  /* Standalone tool workspace: zero duplicate .chrome-bar header (#30 §2) */
+  /* Standalone tool workspace */
   .inspector-standalone {
     flex: 1 1 auto;
     inline-size: 100%;
@@ -1980,268 +2116,8 @@
   }
 
   /* =========================================================================
-   * 8. Tabbed Right Side Panel (#73 C.5, #75)
-   *    - Browser-style elevated pill tab bar (.ls-inspector-header, 42px)
-   *    - Stable tab dimensions on selection (zero font-weight / padding shift)
-   *    - Clean borderless New Tab overview (.ls-newtab: pill search, 2x3 tools
-   *      grid, borderless subagent rows, hairline environment & context bar)
-   *    - Dedicated Subagent (.ls-subagent-panel) & Side Chat (.ls-sidechat-panel)
+   * 8. Inspector New Tab Overview (.ls-newtab)
    * ========================================================================= */
-  .ls-inspector-header,
-  .ls-inspector-header.desktop-inspector-header {
-    box-sizing: border-box;
-    position: relative;
-    inline-size: 100%;
-    min-inline-size: 0;
-    block-size: var(--chrome-h, 42px);
-    min-block-size: var(--chrome-h, 42px);
-    max-block-size: var(--chrome-h, 42px);
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    gap: 4px;
-    padding-inline: 8px 10px;
-    overflow: clip;
-    background-color: var(--ls-bg);
-    border-block-end: var(--ls-hairline) solid var(--ls-border);
-    -webkit-app-region: drag;
-    user-select: none;
-    flex-shrink: 0;
-  }
-
-  .ls-inspector-header
-    :is(
-      button,
-      a,
-      input,
-      select,
-      textarea,
-      [role="button"],
-      [role="tab"],
-      [role="menuitem"],
-      .no-drag
-    ) {
-    -webkit-app-region: no-drag;
-  }
-
-  /* Windows titleBarOverlay safe zone when Right Side Panel sits at top-right (#75 §3, #110 §2) */
-  :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])[data-inspector-open="true"]
-    :is(.ls-inspector-header, .desktop-inspector-header) {
-    padding-inline-end: max(
-      calc(12px + var(--ls-win-caption-w, 138px)),
-      var(--caption-inset, calc(12px + var(--ls-win-caption-w, 138px)))
-    );
-  }
-
-  .ls-inspector-tabstrip,
-  .ls-inspector-tabstrip.inspector-header-tablist {
-    flex: 0 1 auto;
-    min-inline-size: 0;
-    max-inline-size: 100%;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 0;
-    overflow-x: auto;
-    overflow-y: clip;
-    scrollbar-width: none;
-    interpolate-size: allow-keywords;
-  }
-
-  .ls-inspector-tabstrip::-webkit-scrollbar {
-    display: none;
-  }
-
-  /* Keep browser-style pill tab labels visible on inactive open tabs across all widths & platforms (#80 1A) */
-  :is(.inspector-tabs, .inspector-workbench)
-    .ls-inspector-tabstrip.inspector-header-tablist
-    .ls-inspector-tab.ls-tab:not([aria-selected="true"])
-    .ls-inspector-tab__label.ls-tab__label,
-  .ls-inspector-tabstrip .ls-inspector-tab:not([aria-selected="true"]) .ls-tab__label {
-    display: inline-flex;
-  }
-
-  :is(.inspector-tabs, .inspector-workbench)
-    .ls-inspector-tabstrip.inspector-header-tablist
-    .ls-inspector-tab.ls-tab:not([aria-selected="true"])
-    .ls-inspector-tab__label
-    .inspector-tab-title,
-  .ls-inspector-tabstrip .ls-inspector-tab:not([aria-selected="true"]) .inspector-tab-title {
-    display: block;
-  }
-
-  @container inspector-pane (max-width: 480px) {
-    :is(.inspector-tabs, .inspector-workbench)
-      .ls-inspector-tabstrip.inspector-header-tablist
-      .ls-inspector-tab.ls-tab:not([aria-selected="true"])
-      .ls-inspector-tab__label.ls-tab__label,
-    .ls-inspector-tabstrip .ls-inspector-tab:not([aria-selected="true"]) .ls-tab__label {
-      display: inline-flex;
-    }
-
-    :is(.inspector-tabs, .inspector-workbench)
-      .ls-inspector-tabstrip.inspector-header-tablist
-      .ls-inspector-tab.ls-tab:not([aria-selected="true"])
-      .ls-inspector-tab__label
-      .inspector-tab-title,
-    .ls-inspector-tabstrip .ls-inspector-tab:not([aria-selected="true"]) .inspector-tab-title {
-      display: block;
-    }
-  }
-
-  /* Tab pill: fixed font-weight (500) & fixed padding across inactive/active states
-     so selecting a tab NEVER shifts width or neighboring tabs (MWG tabs rule). */
-  .ls-inspector-tab,
-  .ls-inspector-tabstrip .ls-inspector-tab.ls-tab {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    block-size: 28px;
-    min-block-size: 28px;
-    max-inline-size: 188px;
-    padding-inline: 9px 6px;
-    border-radius: 8px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--ls-fg-2);
-    font-family: var(--font-sans);
-    font-size: var(--ls-text-sm);
-    font-weight: 500;
-    line-height: 1;
-    white-space: nowrap;
-    flex-shrink: 0;
-    cursor: pointer;
-    user-select: none;
-    transition:
-      background-color 120ms ease-out,
-      color 120ms ease-out,
-      border-color 120ms ease-out,
-      box-shadow 120ms ease-out;
-  }
-
-  .ls-inspector-tab:hover:not([aria-selected="true"]):not([data-active="true"]) {
-    color: var(--ls-fg);
-    background-color: var(--ls-hover);
-  }
-
-  .ls-inspector-tab:focus-visible {
-    outline: 2px solid var(--ls-accent);
-    outline-offset: 1px;
-  }
-
-  .ls-inspector-tab[aria-selected="true"],
-  .ls-inspector-tab[data-active="true"],
-  .ls-inspector-tabstrip .ls-inspector-tab.ls-tab[aria-selected="true"] {
-    color: var(--ls-fg);
-    background-color: var(--ls-surface-1);
-    border-color: var(--ls-border-strong);
-    box-shadow: var(--ls-rim-light);
-    padding-inline: 9px 6px;
-    font-weight: 500;
-  }
-
-  /* Elevated rounded pill card (#75, #80 1B) has NO floating underline bar beneath it */
-  .ls-inspector-tab::after,
-  .ls-inspector-tab[aria-selected="true"]::after,
-  .ls-inspector-tab[data-active="true"]::after,
-  .ls-inspector-tabstrip .ls-inspector-tab.ls-tab[aria-selected="true"]::after,
-  .ls-inspector-tabstrip .ls-tab[aria-selected="true"]::after {
-    content: none;
-    display: none;
-  }
-
-  .ls-inspector-tab__main {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-inline-size: 0;
-    flex: 1 1 auto;
-    block-size: 100%;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    cursor: pointer;
-  }
-
-  .ls-inspector-tab__label {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    min-inline-size: 0;
-    max-inline-size: 124px;
-    overflow: clip;
-  }
-
-  .ls-inspector-tab__label .inspector-tab-title {
-    display: block;
-    min-inline-size: 0;
-    max-inline-size: 108px;
-    overflow: clip;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .ls-inspector-tab__close {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    inline-size: 16px;
-    block-size: 16px;
-    padding: 0;
-    border: 0;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--ls-fg-3);
-    flex-shrink: 0;
-    cursor: pointer;
-    opacity: 0.62;
-    transition:
-      opacity 120ms ease-out,
-      background-color 120ms ease-out,
-      color 120ms ease-out;
-  }
-
-  .ls-inspector-tab:hover .ls-inspector-tab__close,
-  .ls-inspector-tab[aria-selected="true"] .ls-inspector-tab__close,
-  .ls-inspector-tab[data-active="true"] .ls-inspector-tab__close,
-  .ls-inspector-tab__close:focus-visible {
-    opacity: 1;
-  }
-
-  .ls-inspector-tab__close:hover {
-    opacity: 1;
-    color: var(--ls-fg);
-    background-color: var(--ls-fill-strong);
-  }
-
-  .ls-inspector-newtab-btn {
-    flex-shrink: 0;
-  }
-
-  .ls-inspector-header__actions {
-    margin-inline-start: auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    flex-shrink: 0;
-  }
-
-  @container inspector-pane (max-width: 340px) {
-    .ls-inspector-tab,
-    .ls-inspector-tabstrip .ls-inspector-tab.ls-tab {
-      max-inline-size: 144px;
-      padding-inline: 7px 5px;
-    }
-
-    .ls-inspector-tab__label .inspector-tab-title {
-      max-inline-size: 74px;
-    }
-  }
-
-  /* ---- New Tab Overview (.ls-newtab) ---- */
   .ls-newtab,
   .ls-newtab.inspector-panel-scroll {
     flex: 1 1 auto;
@@ -2249,15 +2125,13 @@
     min-block-size: 0;
     overflow-y: auto;
     overflow-x: clip;
-    padding: 16px 18px 24px;
+    padding: 14px 16px 24px;
     display: flex;
     flex-direction: column;
     gap: 18px;
-    background-color: var(--ls-surface-1);
+    background-color: var(--ls-bg);
     color: var(--ls-fg);
   }
-
-  /* Row 1: Rounded pill search / URL bar */
 
   .ls-newtab__search-form {
     position: relative;
@@ -2277,10 +2151,10 @@
     inline-size: 100%;
     block-size: 36px;
     min-block-size: 36px;
-    padding-inline: 12px;
+    padding-inline: 11px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border);
-    background-color: var(--ls-surface-2);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
     color: var(--ls-fg);
     transition:
       border-color 120ms ease-out,
@@ -2293,9 +2167,8 @@
   }
 
   .ls-newtab__search-pill:focus-within {
-    background-color: var(--ls-surface-1);
     border-color: var(--ls-accent);
-    box-shadow: 0 0 0 3px var(--ls-accent-soft);
+    box-shadow: 0 0 0 2px var(--ls-accent-soft);
   }
 
   .ls-newtab__search-icon {
@@ -2320,40 +2193,14 @@
     font-size: var(--ls-text-base);
   }
 
-  input.ls-newtab__search:not(.ls-newtab__search-pill *) {
-    box-sizing: border-box;
-    inline-size: 100%;
-    block-size: 36px;
-    min-block-size: 36px;
-    padding-inline: 14px;
-    border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border);
-    background-color: var(--ls-surface-2);
-    color: var(--ls-fg);
-    font-family: var(--font-sans);
-    font-size: var(--ls-text-base);
-    outline: none;
-    transition:
-      border-color 120ms ease-out,
-      background-color 120ms ease-out,
-      box-shadow 120ms ease-out;
-  }
-
-  input.ls-newtab__search:not(.ls-newtab__search-pill *):focus {
-    background-color: var(--ls-surface-1);
-    border-color: var(--ls-accent);
-    box-shadow: 0 0 0 3px var(--ls-accent-soft);
-  }
-
-  .ls-newtab__search-input::placeholder,
-  input.ls-newtab__search::placeholder {
+  .ls-newtab__search-input::placeholder {
     color: var(--ls-fg-3);
   }
 
   .ls-newtab__search-results {
     border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-surface-2);
+    background-color: var(--ls-card);
     padding: 4px;
     display: flex;
     flex-direction: column;
@@ -2372,20 +2219,20 @@
     min-block-size: 30px;
     padding-inline: 8px;
     border: 0;
-    border-radius: 6px;
+    border-radius: var(--ls-radius-sm);
     background: transparent;
     color: var(--ls-fg);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     text-align: left;
     cursor: pointer;
+    transition: background-color 100ms ease-out;
   }
 
   .ls-newtab__search-hit:hover {
     background-color: var(--ls-hover);
   }
 
-  /* Shared section rhythm inside .ls-newtab */
   .ls-newtab__section {
     display: flex;
     flex-direction: column;
@@ -2403,7 +2250,7 @@
 
   .ls-newtab__section-title {
     margin: 0;
-    font-size: 12px;
+    font-size: var(--ls-text-sm);
     line-height: 16px;
     font-weight: 500;
     color: var(--ls-fg-3);
@@ -2413,45 +2260,6 @@
     gap: 6px;
   }
 
-  /* Clean borderless action rows (.ls-newtab__action when standalone) */
-  .ls-newtab__actions:not(.ls-newtab__tools-grid) {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .ls-newtab__action:not(.ls-newtab__tool-card) {
-    box-sizing: border-box;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    inline-size: calc(100% + 12px);
-    min-inline-size: 0;
-    min-block-size: 34px;
-    margin-inline: -6px;
-    padding-inline: 8px;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--ls-fg);
-    font-family: var(--font-sans);
-    font-size: var(--ls-text-base);
-    text-align: left;
-    cursor: pointer;
-    transition: background-color 110ms ease-out;
-  }
-
-  .ls-newtab__action:not(.ls-newtab__tool-card):hover:not(:disabled) {
-    background-color: var(--ls-hover);
-  }
-
-  .ls-newtab__action:not(.ls-newtab__tool-card):focus-visible {
-    outline: 2px solid var(--ls-accent);
-    outline-offset: 1px;
-  }
-
-  /* Row 2: 2x3 Tactile Tools Grid (.ls-newtab__tools-grid) */
   .ls-newtab__tools-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2478,7 +2286,7 @@
     padding-inline: 11px 10px;
     border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-surface-2);
+    background-color: var(--ls-card);
     color: var(--ls-fg);
     font-family: var(--font-sans);
     font-size: var(--ls-text-base);
@@ -2491,7 +2299,7 @@
   }
 
   .ls-newtab__tool-card:hover:not(:disabled) {
-    background-color: var(--ls-hover);
+    background-color: var(--ls-card-raised);
     border-color: var(--ls-border-strong);
   }
 
@@ -2499,7 +2307,6 @@
     background-color: var(--ls-active);
   }
 
-  /* Tertiary ink falls to about 4.5:1 on the pressed fill; a pressed card is not disabled. */
   .ls-newtab__tool-card:active:not(:disabled) .ls-newtab__tool-meta {
     color: var(--ls-fg-2);
   }
@@ -2540,7 +2347,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Row 3: Borderless Subagents list (.ls-newtab__subagent-row) */
   .ls-newtab__subagent-list {
     display: flex;
     flex-direction: column;
@@ -2560,7 +2366,7 @@
     margin-inline: -6px;
     padding: 5px 8px;
     border: 0;
-    border-radius: 8px;
+    border-radius: var(--ls-radius-sm);
     background: transparent;
     color: var(--ls-fg);
     font-family: var(--font-sans);
@@ -2612,7 +2418,7 @@
     padding: 4px 8px;
     margin-inline-start: -6px;
     border: 0;
-    border-radius: 6px;
+    border-radius: var(--ls-radius-sm);
     background: transparent;
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
@@ -2626,10 +2432,9 @@
     background-color: var(--ls-hover);
   }
 
-  /* Row 4: Borderless Environment & Context Usage */
   .ls-newtab__context {
     padding-block-start: 14px;
-    border-block-start: var(--ls-hairline) solid var(--ls-border);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -2649,7 +2454,7 @@
     min-block-size: 28px;
     padding-inline: 6px;
     margin-inline: -6px;
-    border-radius: 6px;
+    border-radius: var(--ls-radius-sm);
     color: var(--ls-fg-2);
     font-size: var(--ls-text-sm);
   }
@@ -2699,7 +2504,9 @@
     transition: inline-size 180ms ease-out;
   }
 
-  /* ---- Subagent Tab Panel (.ls-subagent-panel) ---- */
+  /* =========================================================================
+   * 9. Subagent Tab Panel (.ls-subagent-panel) & Side Chat (.ls-sidechat-panel)
+   * ========================================================================= */
   .ls-subagent-panel {
     flex: 1 1 auto;
     min-inline-size: 0;
@@ -2707,7 +2514,7 @@
     overflow: clip;
     display: flex;
     flex-direction: column;
-    background-color: var(--ls-surface-1);
+    background-color: var(--ls-plain);
     color: var(--ls-fg);
   }
 
@@ -2733,7 +2540,6 @@
     gap: 8px;
     min-inline-size: 0;
     flex: 1 1 auto;
-    /* At 320px with a parent, a badge, a clock and Stop the row is full: nothing paints over Stop. */
     overflow: clip;
     overflow-clip-margin: 3px;
   }
@@ -2749,7 +2555,6 @@
     color: var(--ls-fg);
   }
 
-  /* Model and elapsed time: short labels that must not squeeze into a column beside the title. */
   .ls-subagent-panel__meta {
     flex-shrink: 0;
     white-space: nowrap;
@@ -2758,8 +2563,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Role and model can be any length ("Swarm 成员 · gemini-3-pro-preview"): they give way before
-     the title does, cut with an ellipsis rather than squeezed into a column. */
   .ls-subagent-panel__meta--role {
     flex: 0 1000 auto;
     min-inline-size: 0;
@@ -2767,7 +2570,6 @@
     text-overflow: ellipsis;
   }
 
-  /* "← parent": a long parent name is cut so the header keeps room for this agent's own title. */
   .ls-subagent-panel__back {
     flex: 0 1 auto;
     min-inline-size: 0;
@@ -2795,9 +2597,9 @@
 
   .ls-subagent-panel__task {
     padding: 8px 10px;
-    border-radius: 8px;
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-surface-2);
+    background-color: var(--ls-bg);
     color: var(--ls-fg-2);
     font-size: var(--ls-text-sm);
     line-height: 1.5;
@@ -2842,7 +2644,6 @@
     font-size: var(--ls-text-sm);
   }
 
-  /* The prompt is plain text: keep its paragraphs, and break paths that have nowhere to break. */
   .ls-subagent-turn__text {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -2853,7 +2654,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* Turns hold agent Markdown (code fences, tables): let them shrink inside the thread column. */
   .ls-subagent-turn,
   .ls-sidechat-msg__assistant {
     min-inline-size: 0;
@@ -2862,12 +2662,11 @@
   }
 
   .ls-subagent-turn--user {
-    align-self: flex-end;
-    max-inline-size: 88%;
-    padding: 7px 11px;
+    align-self: stretch;
+    padding: 8px 12px;
     border-radius: var(--ls-radius-md);
-    background-color: var(--ls-surface-2);
-    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-user-bubble);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
     color: var(--ls-fg);
     font-size: var(--ls-text-sm);
     line-height: 1.5;
@@ -2888,7 +2687,7 @@
   .ls-subagent-tool {
     border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-surface-2);
+    background-color: var(--ls-bg);
     overflow: clip;
   }
 
@@ -2899,7 +2698,6 @@
     min-inline-size: 0;
   }
 
-  /* A nested sub-agent row: a button that opens the child's own tab. */
   .ls-subagent-tool--nested {
     display: flex;
     align-items: center;
@@ -2912,6 +2710,7 @@
     font: inherit;
     text-align: start;
     cursor: pointer;
+    transition: background-color 100ms ease-out;
   }
 
   .ls-subagent-tool--nested:hover:not(:disabled) {
@@ -2966,20 +2765,19 @@
     color: var(--ls-fg);
   }
 
-  /* Zero 3px colored left stripe (#73 permanent ban): uniform 1px hairline border */
   .ls-subagent-error {
     display: flex;
     align-items: flex-start;
     gap: 7px;
     padding: 8px 10px;
-    border-radius: 8px;
+    border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-surface-2);
+    background-color: var(--ls-bg);
     color: var(--ls-fg);
     font-size: var(--ls-text-sm);
   }
 
-  /* ---- Side Chat Tab Panel (.ls-sidechat-panel, #86 §1.2.4) ---- */
+  /* Side Chat Tab Panel (.ls-sidechat-panel) */
   .ls-sidechat-panel {
     flex: 1 1 auto;
     min-inline-size: 0;
@@ -2987,7 +2785,7 @@
     overflow: clip;
     display: flex;
     flex-direction: column;
-    background-color: var(--ls-surface-1);
+    background-color: var(--ls-plain);
     color: var(--ls-fg);
   }
 
@@ -3010,15 +2808,14 @@
   }
 
   .ls-sidechat-msg--user {
-    align-self: flex-end;
-    max-inline-size: 88%;
+    align-self: stretch;
   }
 
   .ls-sidechat-msg__user {
-    padding: 7px 11px;
+    padding: 8px 12px;
     border-radius: var(--ls-radius-md);
-    background-color: var(--ls-surface-2);
-    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-user-bubble);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
     color: var(--ls-fg);
     font-size: var(--ls-text-sm);
     line-height: 1.5;
@@ -3061,11 +2858,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    inline-size: 36px;
-    block-size: 36px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-surface-2);
+    inline-size: 32px;
+    block-size: 32px;
     color: var(--ls-fg-2);
   }
 
@@ -3100,7 +2894,7 @@
     padding: 4px 11px;
     border-radius: var(--ls-radius-sm);
     border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-surface-2);
+    background-color: var(--ls-card);
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
@@ -3129,17 +2923,14 @@
     cursor: not-allowed;
   }
 
-  /* Sculpted Card Composer matching main SessionComposer (#86 §1.2.4) */
   .ls-sidechat-composer-card {
     box-sizing: border-box;
     margin: 0 12px 12px;
     padding: 10px 12px 8px;
     border-radius: var(--ls-radius-xl);
-    background-color: var(--ls-composer-surface, var(--ls-card));
+    background-color: var(--ls-composer-surface);
     border: var(--ls-hairline) solid var(--ls-border);
-    box-shadow:
-      var(--ls-rim-light),
-      var(--ls-shadow-composer);
+    box-shadow: var(--ls-shadow-composer);
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -3150,11 +2941,7 @@
   }
 
   .ls-sidechat-composer-card:focus-within {
-    border-color: var(--ls-accent);
-    box-shadow:
-      var(--ls-rim-light),
-      var(--ls-shadow-composer),
-      0 0 0 3px color-mix(in oklab, var(--ls-accent-soft) 72%, transparent);
+    border-color: var(--ls-border-strong);
   }
 
   .ls-sidechat-textarea {
@@ -3172,7 +2959,7 @@
     background: transparent;
     color: var(--ls-fg);
     font-family: var(--font-sans);
-    font-size: 13px;
+    font-size: var(--ls-text-base);
     line-height: 1.5;
   }
 
@@ -3215,8 +3002,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background-color: var(--ls-primary-bg, light-dark(#141518, #ededf0));
-    color: var(--ls-primary-fg, light-dark(#ffffff, #0b0c0e));
+    background-color: var(--ls-primary-bg);
+    color: var(--ls-primary-fg);
     flex-shrink: 0;
     cursor: pointer;
     transition:
@@ -3225,7 +3012,7 @@
   }
 
   .ls-sidechat-send-btn:hover:not(:disabled) {
-    background-color: var(--ls-primary-hover, light-dark(#24262c, #ffffff));
+    background-color: var(--ls-primary-hover);
   }
 
   .ls-sidechat-send-btn:focus-visible {
@@ -3236,95 +3023,5 @@
   .ls-sidechat-send-btn:disabled {
     opacity: 0.36;
     cursor: not-allowed;
-  }
-
-  .inspector-panel-fill[hidden] {
-    display: none;
-  }
-
-  /* The xterm mount carries no padding so FitAddon measures the box the rows really get. */
-  .inspector-xterm-mount {
-    position: relative;
-    inline-size: 100%;
-    block-size: 100%;
-    min-inline-size: 0;
-    min-block-size: 0;
-    overflow: clip;
-  }
-
-  .inspector-terminal-restore {
-    position: absolute;
-    inset-block-end: 10px;
-    inset-inline: 12px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px;
-    border: var(--ls-hairline) solid var(--ls-border);
-    border-radius: var(--ls-radius-md);
-    background-color: var(--ls-surface-1);
-    color: var(--ls-fg-2);
-    font-size: var(--ls-text-sm);
-    z-index: 1;
-  }
-
-  /* A quick re-attach shouldn't flash a banner; only a slow one shows. */
-  .inspector-terminal-restore[data-state="restoring"] {
-    animation: inspector-restore-appear 1ms 600ms both;
-  }
-
-  .inspector-terminal-restore[data-state="failed"] {
-    color: var(--ls-fg);
-    border-color: var(--ls-border-strong);
-  }
-
-  @keyframes inspector-restore-appear {
-    from {
-      visibility: hidden;
-    }
-    to {
-      visibility: visible;
-    }
-  }
-
-  .ls-inspector-tab:has(.ls-inspector-tab__main:focus-visible) {
-    outline: 2px solid var(--ls-accent);
-    outline-offset: 1px;
-  }
-
-  .ls-inspector-tab__main:focus-visible {
-    outline: none;
-  }
-
-  .ls-inspector-tab__dirty {
-    inline-size: 6px;
-    block-size: 6px;
-    border-radius: 999px;
-    background-color: var(--ls-fg-2);
-    flex-shrink: 0;
-  }
-
-  .ls-inspector-tab[data-dirty="true"] .ls-inspector-tab__close {
-    opacity: 1;
-  }
-
-  .inspector-file-image-wrap {
-    position: relative;
-    display: inline-block;
-    max-inline-size: 100%;
-  }
-
-  .inspector-file-image {
-    display: block;
-    max-inline-size: 100%;
-    border-radius: var(--ls-radius-md);
-  }
-
-  .ls-preview-popover__footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
   }
 }

@@ -347,6 +347,9 @@ export function ComposerBox({
                   aria-selected={idx === safeSelectedIndex}
                   className="ls-composer-popup-item"
                   data-selected={idx === safeSelectedIndex}
+                  onMouseMove={() => {
+                    if (selectedIndex !== idx) setSelectedIndex(idx);
+                  }}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     applySlashCommand(cmd);
@@ -371,6 +374,9 @@ export function ComposerBox({
                   aria-selected={idx === safeSelectedIndex}
                   className="ls-composer-popup-item"
                   data-selected={idx === safeSelectedIndex}
+                  onMouseMove={() => {
+                    if (selectedIndex !== idx) setSelectedIndex(idx);
+                  }}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     applyFileMention(entry);

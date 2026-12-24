@@ -69,7 +69,7 @@ const systemZh = {
   "status.online": "在线",
   "status.offline": "离线",
   "gateway.connected": "已连接",
-  "gateway.connecting": "连接中",
+  "gateway.connecting": "正在连接",
   "gateway.disconnected": "已断开",
   "gateway.off": "未启用",
 

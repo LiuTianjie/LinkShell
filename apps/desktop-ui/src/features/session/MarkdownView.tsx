@@ -647,11 +647,25 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
       h4({ children }) {
         return <h4>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</h4>;
       },
-      td({ children }) {
-        return <td>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</td>;
+      td({ children, style }) {
+        const plain = extractPlainText(children).trim();
+        const isNumeric =
+          plain.length > 0 &&
+          /^[+\-−~≈$¥€£]?\d[\d,]*(?:\.\d+)?(?:\s*(?:%|ms|s|m|h|px|KB|MB|GB|TB|B|x|×))?$/i.test(
+            plain,
+          );
+        return (
+          <td style={style} data-numeric={isNumeric ? "true" : undefined}>
+            {searchQuery ? highlightTextNodes(children, searchQuery) : children}
+          </td>
+        );
       },
-      th({ children }) {
-        return <th>{searchQuery ? highlightTextNodes(children, searchQuery) : children}</th>;
+      th({ children, style }) {
+        return (
+          <th style={style}>
+            {searchQuery ? highlightTextNodes(children, searchQuery) : children}
+          </th>
+        );
       },
     }),
     [computerKey, connection, cwd, onOpenImage, searchQuery, sessionId, streaming],

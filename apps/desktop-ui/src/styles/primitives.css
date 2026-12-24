@@ -87,47 +87,27 @@
   }
 
   .ls-btn[data-variant="primary"] {
-    background-color: var(--ls-primary-bg, light-dark(#141518, #ededf0));
-    color: var(--ls-primary-fg, light-dark(#ffffff, #0b0c0e));
+    background-color: var(--ls-primary-bg);
+    color: var(--ls-primary-fg);
     border-color: transparent;
-    box-shadow: var(
-      --ls-shadow-control,
-      light-dark(0 1px 2px rgba(15, 17, 22, 0.14), 0 1px 3px rgba(0, 0, 0, 0.48))
-    );
   }
 
   .ls-btn[data-variant="primary"]:hover:not(:disabled) {
-    background-color: var(--ls-primary-hover, light-dark(#24262c, #ffffff));
+    background-color: var(--ls-primary-hover);
   }
 
   .ls-btn[data-variant="primary"]:active:not(:disabled) {
-    background-color: color-mix(
-      in oklab,
-      var(--ls-primary-bg, light-dark(#141518, #ededf0)) 88%,
-      #808088
-    );
+    background-color: color-mix(in oklab, var(--ls-primary-bg) 88%, var(--ls-fg-3));
   }
 
   .ls-btn[data-variant="secondary"] {
-    background-color: var(--ls-control-bg, var(--ls-card));
+    background-color: var(--ls-control-bg);
     color: var(--ls-fg);
     border-color: var(--ls-border-strong);
-    box-shadow:
-      var(
-        --ls-rim-light,
-        light-dark(
-          inset 0 1px 0 rgba(255, 255, 255, 0.8),
-          inset 0 1px 0 rgba(255, 255, 255, 0.055)
-        )
-      ),
-      var(
-        --ls-shadow-control,
-        light-dark(0 1px 2px rgba(15, 17, 22, 0.06), 0 1px 2px rgba(0, 0, 0, 0.38))
-      );
   }
 
   .ls-btn[data-variant="secondary"]:hover:not(:disabled) {
-    background-color: var(--ls-control-hover, var(--ls-hover));
+    background-color: var(--ls-control-hover);
     border-color: color-mix(in oklab, var(--ls-border-strong) 84%, var(--ls-fg) 16%);
   }
 
@@ -155,13 +135,6 @@
     background-color: var(--ls-inset);
     color: var(--ls-fg);
     border-color: var(--ls-border);
-    box-shadow: var(
-      --ls-rim-light,
-      light-dark(
-        inset 0 1px 0 rgba(255, 255, 255, 0.65),
-        inset 0 1px 0 rgba(255, 255, 255, 0.035)
-      )
-    );
   }
 
   .ls-btn[data-variant="subtle"]:hover:not(:disabled) {
@@ -354,17 +327,10 @@
     justify-content: center;
     min-inline-size: 18px;
     block-size: 18px;
-    padding-inline: 4.5px;
+    padding-inline: 5px;
     border-radius: var(--ls-radius-xs);
     border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-inset);
-    box-shadow: var(
-      --ls-rim-light,
-      light-dark(
-        inset 0 1px 0 rgba(255, 255, 255, 0.7),
-        inset 0 1px 0 rgba(255, 255, 255, 0.04)
-      )
-    );
+    background-color: transparent;
     color: var(--ls-fg-3);
     font-family: var(--font-sans);
     font-size: var(--ls-text-xs);
@@ -392,14 +358,10 @@
   }
 
   .ls-empty-state__icon {
-    inline-size: 44px;
-    block-size: 44px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-inset);
     color: var(--ls-fg-2);
-    display: grid;
-    place-items: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     margin-block-end: 4px;
   }
 
@@ -485,15 +447,7 @@
     border: var(--ls-hairline) solid var(--ls-border-strong);
     background-color: var(--ls-popover);
     color: var(--ls-fg);
-    box-shadow:
-      var(
-        --ls-rim-island,
-        light-dark(
-          inset 0 1px 0 rgba(255, 255, 255, 0.9),
-          inset 0 1px 0 rgba(255, 255, 255, 0.06)
-        )
-      ),
-      var(--ls-shadow-popover);
+    box-shadow: var(--ls-shadow-popover);
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     pointer-events: none;
@@ -649,8 +603,7 @@
   dialog.ls-dialog::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
-    background-color: light-dark(rgba(12, 14, 18, 0.28), rgba(0, 0, 0, 0.58));
-    backdrop-filter: blur(4px);
+    background-color: var(--ls-backdrop);
   }
 
   .ls-dialog__surface {
@@ -665,15 +618,7 @@
     border-radius: var(--ls-radius-xl);
     border: var(--ls-hairline) solid var(--ls-border-strong);
     background-color: var(--ls-popover);
-    box-shadow:
-      var(
-        --ls-rim-island,
-        light-dark(
-          inset 0 1px 0 rgba(255, 255, 255, 0.9),
-          inset 0 1px 0 rgba(255, 255, 255, 0.065)
-        )
-      ),
-      var(--ls-shadow-modal);
+    box-shadow: var(--ls-shadow-modal);
     -webkit-app-region: no-drag;
   }
 
@@ -753,15 +698,7 @@
     border: var(--ls-hairline) solid var(--ls-border-strong);
     background-color: var(--ls-popover);
     color: var(--ls-fg);
-    box-shadow:
-      var(
-        --ls-rim-island,
-        light-dark(
-          inset 0 1px 0 rgba(255, 255, 255, 0.9),
-          inset 0 1px 0 rgba(255, 255, 255, 0.06)
-        )
-      ),
-      var(--ls-shadow-popover);
+    box-shadow: var(--ls-shadow-popover);
     position-area: block-end span-inline-end;
     position-try-fallbacks: flip-block, flip-inline;
     -webkit-app-region: no-drag;
@@ -1020,19 +957,7 @@
     padding-inline: 10px 26px;
     border-radius: var(--ls-radius-sm);
     border: var(--ls-hairline) solid var(--ls-border-strong);
-    background-color: var(--ls-control-bg, var(--ls-card));
-    box-shadow:
-      var(
-        --ls-rim-light,
-        light-dark(
-          inset 0 1px 0 rgba(255, 255, 255, 0.8),
-          inset 0 1px 0 rgba(255, 255, 255, 0.05)
-        )
-      ),
-      var(
-        --ls-shadow-control,
-        light-dark(0 1px 2px rgba(15, 17, 22, 0.05), 0 1px 2px rgba(0, 0, 0, 0.34))
-      );
+    background-color: var(--ls-control-bg);
     color: var(--ls-fg);
     font-family: var(--font-sans);
     font-size: var(--ls-text-base);
@@ -1137,19 +1062,7 @@
     padding-inline: 10px;
     border-radius: var(--ls-radius-sm);
     border: var(--ls-hairline) solid var(--ls-border-strong);
-    background-color: var(--ls-control-bg, var(--ls-card));
-    box-shadow:
-      var(
-        --ls-rim-light,
-        light-dark(
-          inset 0 1px 0 rgba(255, 255, 255, 0.8),
-          inset 0 1px 0 rgba(255, 255, 255, 0.05)
-        )
-      ),
-      var(
-        --ls-shadow-control,
-        light-dark(0 1px 2px rgba(15, 17, 22, 0.05), 0 1px 2px rgba(0, 0, 0, 0.34))
-      );
+    background-color: var(--ls-control-bg);
     color: var(--ls-fg);
     font-family: var(--font-sans);
     font-size: var(--ls-text-base);
@@ -1363,10 +1276,6 @@
     border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-inset);
-    box-shadow: light-dark(
-      inset 0 1px 2px rgba(15, 17, 22, 0.04),
-      inset 0 1px 2px rgba(0, 0, 0, 0.35)
-    );
   }
 
   .ls-tab {
@@ -1416,23 +1325,13 @@
   .ls-tab-list[data-variant="segmented"] .ls-tab {
     block-size: 26px;
     padding-inline: 10px;
+    border: var(--ls-hairline) solid transparent;
     border-radius: var(--ls-radius-sm);
   }
 
   .ls-tab-list[data-variant="segmented"] .ls-tab[aria-selected="true"] {
-    background-color: var(--ls-control-bg, var(--ls-card-raised));
-    box-shadow:
-      var(
-        --ls-rim-light,
-        light-dark(
-          inset 0 1px 0 rgba(255, 255, 255, 0.85),
-          inset 0 1px 0 rgba(255, 255, 255, 0.06)
-        )
-      ),
-      var(
-        --ls-shadow-control,
-        light-dark(0 1px 2px rgba(15, 17, 22, 0.08), 0 1px 3px rgba(0, 0, 0, 0.42))
-      );
+    background-color: var(--ls-control-bg);
+    border-color: var(--ls-border);
   }
 
   .ls-tab:disabled {
@@ -1847,11 +1746,7 @@
     padding-inline: 10px;
     border-radius: var(--ls-radius-sm);
     border: var(--ls-hairline) solid var(--ls-border-strong);
-    background-color: var(--ls-inset);
-    box-shadow: light-dark(
-      inset 0 1px 2px rgba(15, 17, 22, 0.04),
-      inset 0 1px 2px rgba(0, 0, 0, 0.32)
-    );
+    background-color: var(--ls-control-bg);
     color: var(--ls-fg);
     font-family: var(--font-sans);
     font-size: var(--ls-text-base);
@@ -1867,7 +1762,7 @@
   .ls-input[data-size="lg"] {
     block-size: 36px;
     padding-inline: 12px;
-    border-radius: var(--ls-radius-md);
+    border-radius: var(--ls-radius-sm);
   }
 
   /* Strip Chromium UA searchfield cancel/decoration chrome so custom trailing clear buttons never duplicate */
@@ -1919,15 +1814,8 @@
     block-size: 32px;
     padding-inline: 10px;
     border-radius: var(--ls-radius-sm);
-    border: var(--ls-hairline) solid var(--sys-border-strong, var(--ls-border-strong));
-    background-color: var(--sys-well-bg, var(--ls-inset));
-    box-shadow: var(
-      --sys-well-shadow,
-      light-dark(
-        inset 0 1px 2px rgba(15, 17, 22, 0.04),
-        inset 0 1px 2px rgba(0, 0, 0, 0.32)
-      )
-    );
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-control-bg);
     cursor: text;
     -webkit-app-region: no-drag;
     transition: border-color 80ms ease-out, box-shadow 80ms ease-out, background-color 80ms ease-out;
@@ -1943,7 +1831,7 @@
     block-size: 36px;
     padding-inline: 12px;
     gap: 8px;
-    border-radius: var(--ls-radius-md);
+    border-radius: var(--ls-radius-sm);
   }
 
   .ls-input-wrap:focus-within {
@@ -2210,8 +2098,8 @@
     dialog.ls-dialog {
       opacity: 0;
       transition-property: opacity, overlay, display;
-      transition-duration: 180ms;
-      transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+      transition-duration: 140ms;
+      transition-timing-function: var(--ls-ease-out);
       transition-behavior: allow-discrete;
     }
 
@@ -2220,10 +2108,10 @@
     }
 
     dialog.ls-dialog > .ls-dialog__surface {
-      transform: scale(0.97) translateY(4px);
-      transition-property: transform;
-      transition-duration: 180ms;
-      transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+      transform: scale(0.985);
+      transition-property: transform, opacity;
+      transition-duration: 140ms;
+      transition-timing-function: var(--ls-ease-out);
     }
 
     dialog.ls-dialog[open] > .ls-dialog__surface {
@@ -2234,10 +2122,10 @@
     .ls-tooltip,
     select.ls-select::picker(select) {
       opacity: 0;
-      transform: scale(0.98) translateY(3px);
+      transform: scale(0.985);
       transition-property: opacity, transform, overlay, display;
       transition-duration: 140ms;
-      transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+      transition-timing-function: var(--ls-ease-out);
       transition-behavior: allow-discrete;
     }
 
@@ -2256,22 +2144,22 @@
       }
 
       dialog.ls-dialog[open] > .ls-dialog__surface {
-        transform: scale(0.97) translateY(4px);
+        transform: scale(0.985);
       }
 
       .ls-popover:popover-open,
       .ls-tooltip:popover-open,
       select.ls-select:open::picker(select) {
         opacity: 0;
-        transform: scale(0.98) translateY(3px);
+        transform: scale(0.985);
       }
     }
 
     dialog.ls-dialog::backdrop {
       opacity: 0;
       transition-property: opacity, overlay, display;
-      transition-duration: 180ms;
-      transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+      transition-duration: 140ms;
+      transition-timing-function: var(--ls-ease-out);
       transition-behavior: allow-discrete;
     }
 
@@ -2283,6 +2171,17 @@
       dialog.ls-dialog[open]::backdrop {
         opacity: 0;
       }
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    dialog.ls-dialog,
+    dialog.ls-dialog > .ls-dialog__surface,
+    dialog.ls-dialog::backdrop,
+    .ls-popover,
+    .ls-tooltip,
+    select.ls-select::picker(select) {
+      transition-duration: 0.01ms;
     }
   }
 
@@ -2327,15 +2226,6 @@
     border-radius: var(--ls-radius-xl);
     border: var(--ls-hairline) solid var(--ls-border-strong);
     background-color: var(--ls-card);
-    box-shadow:
-      var(
-        --ls-rim-island,
-        light-dark(
-          inset 0 1px 0 rgba(255, 255, 255, 0.85),
-          inset 0 1px 0 rgba(255, 255, 255, 0.055)
-        )
-      ),
-      var(--ls-shadow-card);
   }
 
   .ls-error-boundary__icon {

@@ -15,9 +15,11 @@ import {
 import { hasDesktopSidecar } from "../../bridge/desktop-bridge";
 import { DESKTOP_SHORTCUTS, formatShortcut } from "../../bridge/shortcuts";
 import { AgentMark, DesktopIcon } from "../../icons";
-import { Badge, IconButton, StatusDot, Tooltip } from "../../primitives";
+import { Badge, IconButton, Tooltip } from "../../primitives";
 import {
+  ConnectionStatusGlyph,
   connectionRouteBadge,
+  connectionStatusPresentation,
   displayComputerName,
   folderBasename,
   isLocalComputer,
@@ -78,12 +80,15 @@ export function WorkspaceTopBar({
   const activeComputerTitle = displayComputerName(activeComputer, names, locale);
   const routeBadge = connectionRouteBadge(activeComputer, undefined, locale);
   const isRemote = Boolean(activeComputer && !isLocalComputer(activeComputer));
-  const computerDotTone =
-    linkStatus === "connecting" || linkStatus === "reconnecting" || linkStatus === "locked"
-      ? "waiting"
-      : linkStatus === "online" || activeComputer?.machine.online
-        ? "online"
-        : "offline";
+  const computerConnectionStatus =
+    linkStatus === "locked"
+      ? "locked"
+      : linkStatus === "connecting" || linkStatus === "reconnecting"
+        ? "connecting"
+        : linkStatus === "online" || activeComputer?.machine.online
+          ? "online"
+          : "offline";
+  const computerConnPres = connectionStatusPresentation(computerConnectionStatus);
 
   const currentSessionGroup = currentSession ? sessionGroup(currentSession) : undefined;
   const isSessionRoute = activeRoute.kind === "session";
@@ -152,9 +157,10 @@ export function WorkspaceTopBar({
                 <button
                   type="button"
                   className="workspace-computer-chip"
+                  data-conn-state={computerConnPres.kind}
                   onClick={() => navigate({ kind: "computers" })}
                 >
-                  <StatusDot tone={computerDotTone} size="sm" />
+                  <ConnectionStatusGlyph status={computerConnectionStatus} size="sm" />
                   <span className="ls-truncate">{activeComputerTitle}</span>
                   <span className="workspace-computer-chip__tag">{routeBadge.label}</span>
                 </button>
@@ -180,9 +186,10 @@ export function WorkspaceTopBar({
                 <button
                   type="button"
                   className="workspace-computer-chip"
+                  data-conn-state={computerConnPres.kind}
                   onClick={() => navigate({ kind: "computers" })}
                 >
-                  <StatusDot tone={computerDotTone} size="sm" />
+                  <ConnectionStatusGlyph status={computerConnectionStatus} size="sm" />
                   <span className="ls-truncate">{activeComputerTitle}</span>
                   <span className="workspace-computer-chip__tag">{routeBadge.label}</span>
                 </button>
@@ -243,9 +250,10 @@ export function WorkspaceTopBar({
                 <button
                   type="button"
                   className="workspace-computer-chip"
+                  data-conn-state={computerConnPres.kind}
                   onClick={() => navigate({ kind: "computers" })}
                 >
-                  <StatusDot tone={computerDotTone} size="sm" />
+                  <ConnectionStatusGlyph status={computerConnectionStatus} size="sm" />
                   <span className="ls-truncate">{activeComputerTitle}</span>
                   <span className="workspace-computer-chip__tag">{routeBadge.label}</span>
                 </button>

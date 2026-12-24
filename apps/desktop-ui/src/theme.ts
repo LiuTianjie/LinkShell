@@ -25,90 +25,94 @@ const brandAliases: Palette = {
 };
 
 /**
- * 7-tier Carbon-Obsidian & Alabaster multi-elevation surface and typography ramp
- * (sculpted instrument aesthetic) for LinkShell Desktop (macOS & Windows).
+ * 7-tier Warm Neutral & Terracotta Clay multi-elevation surface and typography ramp
+ * for LinkShell Desktop (macOS & Windows).
  * Every light and dark surface satisfies WCAG AA >= 4.5:1 for both `secondaryLabel` and
  * `tertiaryLabel`, with `contrast(secondaryLabel) > contrast(tertiaryLabel) + 1.0`.
  */
 const desktopNeutrals: Palette = {
-  // L0 Deep Carbon Window Ground & L1 Sidebar Rail (macOS vibrancy uses translucent L1 in CSS)
-  ground: ["#f2f3f6", "#090a0c"],
-  sidebar: ["#f2f3f6", "#090a0c"],
-  sidebarTranslucent: ["rgba(242,243,246,0.82)", "rgba(9,10,12,0.84)"],
-  sidebarAccent: ["rgba(17,19,24,0.06)", "rgba(255,255,255,0.075)"],
+  // L0 Warm Stone / Charcoal Window Ground & L1 Sidebar Rail (macOS vibrancy uses translucent L1 in CSS)
+  ground: ["#f3f2ee", "#161615"],
+  sidebar: ["#f3f2ee", "#161615"],
+  sidebarTranslucent: ["rgba(243,242,238,0.78)", "rgba(22,22,21,0.78)"],
+  sidebarAccent: ["rgba(26,25,24,0.055)", "rgba(242,240,234,0.07)"],
 
-  // L2 Sculpted Workspace Island Canvas (100% opaque to protect text contrast & GPU compositing)
-  plain: ["#ffffff", "#0e0f12"],
+  // L2 Main Editorial Workspace Canvas (100% opaque to protect text contrast & GPU compositing)
+  plain: ["#fcfbf8", "#1d1d1b"],
 
   // L3 Inspector / Split Workbench / Grouped Management Canvas
-  background: ["#f7f8fa", "#0b0c0f"],
-  sheet: ["#f7f8fa", "#111216"],
+  background: ["#f6f5f1", "#1a1a18"],
+  sheet: ["#f6f5f1", "#1f1f1d"],
 
   // L4 Recessed Instrument Well (Code blocks, Diffs, Logs, Segmented control tracks)
-  inset: ["#eff1f5", "#090a0d"],
-  code: ["#eff1f5", "#090a0d"],
+  inset: ["#eeede8", "#161614"],
+  code: ["#f1f0eb", "#171715"],
 
-  // L5 Sculpted Cards (Composer shell, Selected Session Card, Approval card, Management cards)
-  card: ["#ffffff", "#141519"],
-  cardRaised: ["#f6f7f9", "#181a20"],
-  composerSurface: ["#ffffff", "#141519"],
-  composerToolbar: ["#f7f8fa", "#111216"],
-  userBubble: ["#eef0f4", "#181a20"],
+  // L5 Calm Surface Cards (Composer shell, Approval card, Management cards)
+  card: ["#ffffff", "#232320"],
+  cardRaised: ["#faf9f6", "#2a2926"],
+  composerSurface: ["#ffffff", "#252421"],
+  composerToolbar: ["#faf9f6", "#21201e"],
+  userBubble: ["#f2f0ea", "#272623"],
 
   // L6 Floating Top-Layer Surfaces (Menus, Popovers, Command Center, Modals, Tooltips)
-  sheetCard: ["#ffffff", "#1d1f26"],
-  popover: ["#ffffff", "#1d1f26"],
+  sheetCard: ["#ffffff", "#282724"],
+  popover: ["#ffffff", "#282724"],
 
   // Monochrome High-Contrast Primary Keycaps
-  primaryKeycapBg: ["#141518", "#ededf0"],
-  primaryKeycapFg: ["#ffffff", "#0b0c0e"],
-  primaryKeycapHover: ["#26282e", "#ffffff"],
+  primaryKeycapBg: ["#1a1918", "#f0eee8"],
+  primaryKeycapFg: ["#fcfbf8", "#161615"],
+  primaryKeycapHover: ["#2d2b29", "#ffffff"],
 
-  // Dedicated Terminal Well (Light & Dark calibrated)
-  terminal: ["#fbfcfd", "#090a0d"],
-  terminalBg: ["#fbfcfd", "#090a0d"],
-  terminalFg: ["#181b22", "#e6e9f0"],
-  terminalChrome: ["#f3f5f8", "#0d0f13"],
+  // Quiet Control Surfaces (Header pills, Switchers, Segmented pills)
+  controlBg: ["#ffffff", "#252421"],
+  controlHover: ["#f4f3ee", "#2c2b28"],
 
-  // Ink Hierarchy (AA verified >= 4.89:1 across L0–L6 in both Light and Dark)
-  label: ["#111318", "#f0f2f5"],
-  secondaryLabel: ["#434852", "#b4bac6"],
-  tertiaryLabel: ["#606672", "#8b92a0"],
+  // Dedicated Warm Terminal Well (Light & Dark calibrated)
+  terminal: ["#faf9f6", "#161614"],
+  terminalBg: ["#faf9f6", "#161614"],
+  terminalFg: ["#1a1918", "#ebe8e1"],
+  terminalChrome: ["#f3f2ee", "#1b1b19"],
+
+  // Ink Hierarchy (AA verified >= 4.5:1 across L0–L6 in both Light and Dark)
+  label: ["#1a1918", "#f2f0ea"],
+  secondaryLabel: ["#4a4844", "#bcb9b0"],
+  tertiaryLabel: ["#64615b", "#98958c"],
   // Decorative / disabled-only slot hint; never used for required UI copy
-  quaternaryLabel: ["#8a909c", "#59606d"],
-  placeholder: ["#606672", "#8b92a0"],
-  codeText: ["#181b22", "#e6e9f0"],
+  quaternaryLabel: ["#8c8880", "#6b6861"],
+  placeholder: ["#64615b", "#98958c"],
+  codeText: ["#1f1e1c", "#ebe8e1"],
 
   // Hairlines & Interactive Fills (real borders so Forced Colors preserves structure)
-  borderSubtle: ["rgba(17,19,24,0.06)", "rgba(255,255,255,0.055)"],
-  separator: ["rgba(17,19,24,0.095)", "rgba(255,255,255,0.075)"],
-  separatorStrong: ["rgba(17,19,24,0.16)", "rgba(255,255,255,0.13)"],
-  hover: ["rgba(17,19,24,0.045)", "rgba(255,255,255,0.055)"],
-  active: ["rgba(17,19,24,0.08)", "rgba(255,255,255,0.09)"],
-  fill: ["rgba(17,19,24,0.05)", "rgba(255,255,255,0.065)"],
-  fillStrong: ["rgba(17,19,24,0.10)", "rgba(255,255,255,0.12)"],
+  borderSubtle: ["rgba(26,25,24,0.06)", "rgba(242,240,234,0.06)"],
+  separator: ["rgba(26,25,24,0.095)", "rgba(242,240,234,0.09)"],
+  separatorStrong: ["rgba(26,25,24,0.16)", "rgba(242,240,234,0.15)"],
+  hover: ["rgba(26,25,24,0.045)", "rgba(242,240,234,0.055)"],
+  active: ["rgba(26,25,24,0.08)", "rgba(242,240,234,0.09)"],
+  fill: ["rgba(26,25,24,0.05)", "rgba(242,240,234,0.065)"],
+  fillStrong: ["rgba(26,25,24,0.10)", "rgba(242,240,234,0.12)"],
 
   // Scrollbar Thumbs (>= 3:1 resting contrast against all surfaces)
-  scrollbarThumb: ["#7d8390", "#6b7280"],
-  scrollbarThumbHover: ["#606672", "#8b92a0"],
+  scrollbarThumb: ["#7d7a74", "#7c7972"],
+  scrollbarThumbHover: ["#5e5b55", "#9a978f"],
 };
 
-/** Shiki CSS-variable syntax theme tokens. */
+/** Warm Shiki CSS-variable syntax theme tokens tuned for `#f1f0eb` / `#171715` code wells. */
 const codeSyntaxColors: Palette = {
   "code-foreground": ["currentColor", "currentColor"],
   "code-background": ["transparent", "transparent"],
-  "code-token-keyword": ["#a63d6f", "#f69ec4"],
-  "code-token-string": ["#257230", "#83d498"],
-  "code-token-string-expression": ["#257230", "#83d498"],
-  "code-token-function": ["#1c4d96", "#6eb0ff"],
-  "code-token-constant": ["#a3461b", "#f4a578"],
-  "code-token-parameter": ["#5d36a8", "#bfa0f8"],
-  "code-token-comment": ["#636873", "#8b919e"],
+  "code-token-keyword": ["#9d345c", "#ec96b8"],
+  "code-token-string": ["#1d6e42", "#79cfa0"],
+  "code-token-string-expression": ["#1d6e42", "#79cfa0"],
+  "code-token-function": ["#28558a", "#7fb0e0"],
+  "code-token-constant": ["#a44522", "#eb9d72"],
+  "code-token-parameter": ["#6f4296", "#c7a4e8"],
+  "code-token-comment": ["#64615b", "#98958c"],
   "code-token-punctuation": ["currentColor", "currentColor"],
-  "code-token-link": ["#1c4d96", "#6eb0ff"],
-  "code-token-inserted": ["#187a4a", "#6adba3"],
-  "code-token-deleted": ["#c8322f", "#ff948d"],
-  "code-token-changed": ["#ad5200", "#ffad5c"],
+  "code-token-link": ["#28558a", "#7fb0e0"],
+  "code-token-inserted": ["#176b3f", "#73d6a4"],
+  "code-token-deleted": ["#b0272f", "#f69499"],
+  "code-token-changed": ["#915900", "#eab34d"],
 };
 
 const neutralAliases = (neutrals: Palette): Palette => ({
@@ -126,54 +130,54 @@ export const desktopPalette: Palette = {
   ...codeSyntaxColors,
 };
 
-/** Calibrated Dark ANSI 16 palette for integrated xterm instances. */
+/** Calibrated Warm Dark ANSI 16 palette for integrated xterm instances (WCAG AA >= 5.2:1 on `#161614`). */
 export const terminalDarkAnsiPalette = {
-  background: "#090a0d",
-  foreground: "#e6e9f0",
-  cursor: "#8d9bff",
-  cursorAccent: "#090a0d",
-  selectionBackground: "rgba(141, 155, 255, 0.26)",
-  black: "#1b1e24",
-  red: "#ff7b72",
-  green: "#4cc38a",
-  yellow: "#ffad5c",
-  blue: "#8d9bff",
-  magenta: "#c89bff",
-  cyan: "#5fd3df",
-  white: "#cfd5e2",
-  brightBlack: "#636873",
-  brightRed: "#ffa198",
-  brightGreen: "#7ee2b3",
-  brightYellow: "#ffc685",
-  brightBlue: "#9ec0ff",
-  brightMagenta: "#dcbdff",
-  brightCyan: "#8ae5ef",
-  brightWhite: "#f5f7fb",
+  background: "#161614",
+  foreground: "#ebe8e1",
+  cursor: "#e38466",
+  cursorAccent: "#161614",
+  selectionBackground: "rgba(227, 132, 102, 0.24)",
+  black: "#232320",
+  red: "#f2747b",
+  green: "#54c48c",
+  yellow: "#eab34d",
+  blue: "#78a9d6",
+  magenta: "#cfa0d6",
+  cyan: "#66c2cc",
+  white: "#d8d4ca",
+  brightBlack: "#7c7972",
+  brightRed: "#f89aa0",
+  brightGreen: "#7fe0af",
+  brightYellow: "#f4cb7a",
+  brightBlue: "#9ec4e8",
+  brightMagenta: "#e0bde6",
+  brightCyan: "#90d8e0",
+  brightWhite: "#f6f4ef",
 } as const;
 
-/** Calibrated Alabaster Light ANSI 16 palette (WCAG AA >= 4.5:1 on `#fbfcfd`). */
+/** Calibrated Warm Light ANSI 16 palette (WCAG AA >= 5.2:1 on `#faf9f6`). */
 export const terminalLightAnsiPalette = {
-  background: "#fbfcfd",
-  foreground: "#181b22",
-  cursor: "#4c5fd5",
-  cursorAccent: "#fbfcfd",
-  selectionBackground: "rgba(76, 95, 213, 0.18)",
-  black: "#181b22",
-  red: "#c8322f",
-  green: "#187a4a",
-  yellow: "#ad5200",
-  blue: "#4c5fd5",
-  magenta: "#8250df",
-  cyan: "#0e7490",
-  white: "#57606a",
-  brightBlack: "#606672",
-  brightRed: "#a40e26",
-  brightGreen: "#116329",
-  brightYellow: "#7d4e00",
-  brightBlue: "#4254c7",
-  brightMagenta: "#6639ba",
-  brightCyan: "#155e75",
-  brightWhite: "#111318",
+  background: "#faf9f6",
+  foreground: "#1a1918",
+  cursor: "#ac4a2d",
+  cursorAccent: "#faf9f6",
+  selectionBackground: "rgba(172, 74, 45, 0.18)",
+  black: "#1a1918",
+  red: "#c43038",
+  green: "#1d7849",
+  yellow: "#915900",
+  blue: "#2b5f8f",
+  magenta: "#84437a",
+  cyan: "#146c78",
+  white: "#5b5852",
+  brightBlack: "#64615b",
+  brightRed: "#a3232a",
+  brightGreen: "#155e38",
+  brightYellow: "#754700",
+  brightBlue: "#204b73",
+  brightMagenta: "#6b3362",
+  brightCyan: "#0f555f",
+  brightWhite: "#11100f",
 } as const;
 
 /** Returns the active Light or Dark ANSI 16 palette for xterm instances. */

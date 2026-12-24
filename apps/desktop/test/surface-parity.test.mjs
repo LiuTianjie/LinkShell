@@ -10,18 +10,21 @@ test("Windows and macOS cold-start ground, loading shell, and titleBarOverlay ma
   const mainSource = readFileSync(resolve(here, "../src/main/main.ts"), "utf8");
   const tokensCss = readFileSync(resolve(here, "../../desktop-ui/src/styles/tokens.css"), "utf8");
 
-  assert.match(tokensCss, /--ls-ground:\s*light-dark\(#f2f3f6,\s*#090a0c\)/);
+  assert.match(tokensCss, /--ls-ground:\s*light-dark\(#f3f2ee,\s*#161615\)/);
   assert.match(
     mainSource,
-    /const ground = \(\) => \(nativeTheme\.shouldUseDarkColors \? "#090a0c" : "#f2f3f6"\);/,
+    /const ground = \(\) => \(nativeTheme\.shouldUseDarkColors \? "#161615" : "#f3f2ee"\);/,
   );
   assert.match(
     mainSource,
-    /const overlay = \(\) => \(\{ color: "#00000000", symbolColor: nativeTheme\.shouldUseDarkColors \? "#eceef2" : "#141518", height: TOOLBAR \}\);/,
+    /const overlay = \(\) => \(\{ color: "#00000000", symbolColor: nativeTheme\.shouldUseDarkColors \? "#f2f0ea" : "#1a1918", height: TOOLBAR \}\);/,
   );
   assert.match(mainSource, /const TOOLBAR = 42;/);
   assert.match(mainSource, /<meta name="color-scheme" content="light dark">/);
-  assert.match(mainSource, /background:light-dark\(#f2f3f6,#090a0c\)/);
-  assert.doesNotMatch(mainSource, /background:light-dark\(#f3f3f3,#1d1d1d\)/);
+  assert.match(mainSource, /background:light-dark\(#f3f2ee,#161615\)/);
+  assert.doesNotMatch(mainSource, /background:light-dark\(#f2f3f6,#090a0c\)/);
+  assert.match(mainSource, /vibrancy: "sidebar"/);
+  assert.match(mainSource, /send\("linkshell-desktop-focus", \{ focused: true \}\)/);
+  assert.match(mainSource, /send\("linkshell-desktop-focus", \{ focused: false \}\)/);
   assert.match(mainSource, /nativeTheme\.on\("updated",\s*updateWindowSurface\)/);
 });

@@ -64,12 +64,12 @@ export function liveActivity(view: Pick<SessionView, "items" | "permissions" | "
       break;
     }
     const call = running(item);
-    if (call) return { label: runningText(call), waiting: false, startedAt, echo: "tool" };
+    if (call) return { label: runningText(call, locale), waiting: false, startedAt, echo: "tool" };
     // Calls the agent made together finish one by one: one still running is what it waits for.
     if (item.kind === "tool") {
       for (let back = at - 1; back >= 0 && inTurn(items[back]!); back--) {
         const earlier = running(items[back]!);
-        if (earlier) return { label: runningText(earlier), waiting: false, startedAt, echo: "tool" };
+        if (earlier) return { label: runningText(earlier, locale), waiting: false, startedAt, echo: "tool" };
       }
       break;
     }

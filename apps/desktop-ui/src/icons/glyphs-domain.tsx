@@ -1,11 +1,22 @@
 import type { ReactNode } from "react";
 
 /**
- * LinkShell's 17 bespoke domain icons (`24x24` coordinate grid, `[2..22]` optical live area).
- * Crafted specifically for LinkShell's multi-computer agent, transport, worktree, screen,
- * and macOS Seamless App-Window Fusion (`融合模式`) workflows.
+ * LinkShell's 18 bespoke domain icons (`24x24` coordinate grid, `[2..22]` optical live area).
+ * Crafted specifically for LinkShell's brand mark, multi-computer agent, transport, worktree,
+ * screen, and macOS Seamless App-Window Fusion (`融合模式`) workflows.
  */
 export const DOMAIN_ICON_GLYPHS = {
+  /**
+   * LinkShell 品牌标识 (Brand Mark):
+   * Two interlocked precision chamfered frames representing the local + remote bridge.
+   */
+  "linkshell-mark": (
+    <>
+      <path d="M6.5 14.5H5L3 12.5V5L5 3H12.5L14.5 5V12.5L12.5 14.5" />
+      <path d="M17.5 9.5H19L21 11.5V19L19 21H11.5L9.5 19V11.5L11.5 9.5" />
+    </>
+  ),
+
   /**
    * 融合模式 (Fusion Mode — Signature Icon):
    * Recessed dashed remote desktop frame seamlessly projecting a solid foreground native

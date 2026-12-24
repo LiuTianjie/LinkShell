@@ -39,6 +39,7 @@ import {
   displayComputerName,
   folderBasename,
   sessionRecency,
+  shortenHomePath,
   switchToComputer,
   useConnectionStore,
   useRetainedMetadataConnections,
@@ -207,7 +208,7 @@ export function CommandCenter({
     const groupFusion = t("desktop.fusion.title");
     const groupQuick = t("desktop.shell.paletteWorkspace");
     const groupSessions = t("desktop.nav.sessions");
-    const groupProjects = t("desktop.nav.projects");
+    const groupNewInProject = t("desktop.shell.paletteNewInProject");
     const groupComputers = t("desktop.nav.computers");
     const groupSystem = t("desktop.localManagement");
 
@@ -436,7 +437,7 @@ export function CommandCenter({
         id: "toggle-inspector",
         group: groupQuick,
         title: t("desktop.toggleInspector"),
-        keywords: "inspector panel diff changes files 右侧面板 检查器 改动",
+        keywords: "inspector panel diff changes files 右侧面板 检查器 变更 改动",
         icon: "inspector-toggle",
         shortcut: formatShortcut(DESKTOP_SHORTCUTS.toggleInspector, activePlatform),
         run: () => toggleInspector(),
@@ -445,7 +446,7 @@ export function CommandCenter({
         id: "inspector-changes",
         group: groupQuick,
         title: t("desktop.inspector.changes"),
-        keywords: "diff git changes 改动 检查器",
+        keywords: "diff git changes 变更 改动 检查器",
         icon: "diff-changes",
         run: () => {
           const r = routerStore.getState();
@@ -527,15 +528,16 @@ export function CommandCenter({
       });
     }
 
-    // 3b. All Projects across all computers
+    // 3b. Quick actions: "在项目中新建会话" across all computers
     for (const proj of projectEntries) {
-      const sub = multiComputer ? `${proj.path} · ${proj.computerLabel}` : proj.path;
+      const shortPath = shortenHomePath(proj.path);
+      const sub = multiComputer ? `${shortPath} · ${proj.computerLabel}` : shortPath;
       items.push({
         id: `project-${proj.computerKey}-${proj.path}`,
-        group: groupProjects,
+        group: groupNewInProject,
         title: proj.name,
         subtitle: sub,
-        keywords: `project folder dir 项目 目录 新建 ${proj.name} ${proj.path} ${proj.computerLabel}`,
+        keywords: `project folder dir new session 在项目中新建会话 新建 会话 项目 目录 ${proj.name} ${proj.path} ${shortPath} ${proj.computerLabel}`,
         icon: "folder-open",
         run: () => {
           if (proj.computer) engine.select(proj.computer);
@@ -815,6 +817,9 @@ export function CommandCenter({
                       aria-selected={isActive}
                       data-active={isActive ? "true" : undefined}
                       className="command-center__item"
+                      onMouseMove={() => {
+                        if (safeActiveIndex !== flatIndex) setActiveIndex(flatIndex);
+                      }}
                       onPointerMove={() => {
                         if (safeActiveIndex !== flatIndex) setActiveIndex(flatIndex);
                       }}

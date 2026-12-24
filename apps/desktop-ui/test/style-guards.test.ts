@@ -162,6 +162,7 @@ describe("stylesheet guards", () => {
       "var(--ls-text-md)",
       "var(--ls-text-lg)",
       "var(--ls-text-xl)",
+      "var(--ls-text-2xl)",
       "11px",
       "12px",
       "13px",
@@ -198,5 +199,12 @@ describe("stylesheet guards", () => {
     }
 
     expect(offScale).toEqual([]);
+  });
+
+  it("forbids legacy --sys-* custom properties in system.css and primitives.css", () => {
+    const systemCss = readFileSync(resolve(STYLES_DIR, "system.css"), "utf8");
+    const primitivesCss = readFileSync(resolve(STYLES_DIR, "primitives.css"), "utf8");
+    expect(systemCss).not.toMatch(/--sys-/);
+    expect(primitivesCss).not.toMatch(/--sys-/);
   });
 });

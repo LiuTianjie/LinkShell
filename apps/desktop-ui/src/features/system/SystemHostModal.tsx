@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactElement } from "react";
+import { useEffect, useId, useRef, useState, type ReactElement } from "react";
 import { useStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { LOCALE_LABELS, type LocalePreference } from "@linkshell/client-core";
@@ -46,12 +46,15 @@ import {
   MenuItem,
   MenuSeparator,
   Select,
-  StatusDot,
   Tab,
   TabList,
   Tabs,
 } from "../../primitives";
 import { applyDesktopAppearance, type ThemeMode } from "../../theme";
+import {
+  ConnectionStatusGlyph,
+  connectionStatusPresentation,
+} from "../shell/shell-helpers";
 import { SystemDevicesPage } from "./SystemDevicesPage";
 import { SystemLogPage } from "./SystemLogPage";
 import {
@@ -315,6 +318,7 @@ export function SystemHostModal(): ReactElement {
   const isServiceMode = state.snapshot?.hostMode === "service";
   const titleId = useId();
   const descId = useId();
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
 
   const [confirmAction, setConfirmAction] = useState<SystemConfirmAction | null>(
     null,
@@ -329,6 +333,22 @@ export function SystemHostModal(): ReactElement {
       return undefined;
     }
     return pollManagement();
+  }, [browserOnly, open]);
+
+  // Keep initial dialog focus off inactive nav items (e.g. "总览" when opening directly onto "通用").
+  useEffect(() => {
+    if (!open || browserOnly) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const activeEl = dialog.ownerDocument.activeElement;
+    if (
+      !activeEl ||
+      activeEl === dialog.ownerDocument.body ||
+      (activeEl instanceof HTMLElement &&
+        activeEl.classList.contains("ls-system-nav-item"))
+    ) {
+      dialog.focus({ preventScroll: true });
+    }
   }, [browserOnly, open]);
 
   const navigatePage = (nextPage: ManagePage) => {
@@ -346,15 +366,34 @@ export function SystemHostModal(): ReactElement {
   const hostVer = state.snapshot?.machine?.hostVersion;
   const homePath = state.about?.home ?? state.snapshot?.home ?? "~/.linkshell";
 
+  const serviceStopped = stopped && !state.starting;
+  const serviceUnreachable = state.snapshot?.status === "unreachable";
+  const serviceConnecting =
+    !state.problem &&
+    !healthy &&
+    !serviceStopped &&
+    !serviceUnreachable;
+
+  const machineStatusKey = state.problem
+    ? "offline"
+    : healthy
+      ? "online"
+      : serviceConnecting
+        ? "connecting"
+        : serviceUnreachable
+          ? "unreachable"
+          : "offline";
+  const machineConnPres = connectionStatusPresentation(machineStatusKey);
+
   const serviceStatusText = state.problem
     ? ts("status.unknown")
-    : state.snapshot?.status === "running"
+    : healthy
       ? ts("status.running")
-      : state.snapshot?.status === "starting"
+      : hostStarting
         ? ts("status.starting")
-        : state.snapshot?.status === "stopped"
+        : serviceStopped
           ? ts("status.stopped")
-          : state.snapshot?.status === "unreachable"
+          : serviceUnreachable
             ? ts("status.unreachable")
             : ts("status.connecting");
 
@@ -480,6 +519,8 @@ export function SystemHostModal(): ReactElement {
   return (
     <>
       <Dialog
+        ref={dialogRef}
+        tabIndex={-1}
         open={open}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) closeModal();
@@ -502,19 +543,11 @@ export function SystemHostModal(): ReactElement {
         <div className="ls-system-modal-shell">
           {/* Left Navigation Rail (`.management-nav-item` preserved for E2E!) */}
           <aside className="ls-system-rail" aria-label={ts("nav.settings")}>
-            <div className="ls-system-machine-card">
-              <StatusDot
-                size="md"
-                tone={
-                  healthy
-                    ? "ok"
-                    : hostStarting
-                      ? "waiting"
-                      : state.snapshot?.status === "unreachable"
-                        ? "danger"
-                        : "offline"
-                }
-              />
+            <div
+              className="ls-system-machine-card"
+              data-conn-state={machineConnPres.kind}
+            >
+              <ConnectionStatusGlyph status={machineStatusKey} size="md" />
               <div className="ls-system-machine-copy">
                 <strong title={machineName}>{machineName}</strong>
                 <span title={machineStatusLine}>{machineStatusLine}</span>

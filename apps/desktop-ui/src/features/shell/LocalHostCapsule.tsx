@@ -10,8 +10,11 @@ import {
   useRouter,
 } from "../../core";
 import { DesktopIcon } from "../../icons";
-import { StatusDot } from "../../primitives";
-import { useConnectionStore } from "./shell-helpers";
+import {
+  ConnectionStatusGlyph,
+  connectionStatusPresentation,
+  useConnectionStore,
+} from "./shell-helpers";
 
 interface LocalHostCapsuleProps {
   onActionDone?: () => void;
@@ -51,19 +54,21 @@ export function LocalHostCapsule({ onActionDone }: LocalHostCapsuleProps) {
       linkStatus === "reconnecting" ||
       relayValues.some((value) => value === "connecting" || value === "reconnecting"));
 
-  const statusTone = pureBrowserMode
+  const statusKey = pureBrowserMode
     ? browserOnline
       ? "online"
       : browserConnecting
-        ? "waiting"
+        ? "connecting"
         : "offline"
     : phase === "starting" || busy
-      ? "waiting"
+      ? "connecting"
       : phase === "running"
         ? "online"
         : phase === "stopped"
           ? "offline"
-          : "danger";
+          : "unreachable";
+
+  const statusPres = connectionStatusPresentation(statusKey);
 
   const statusWord = pureBrowserMode
     ? browserOnline
@@ -73,7 +78,7 @@ export function LocalHostCapsule({ onActionDone }: LocalHostCapsuleProps) {
         : t("desktop.shell.offline")
     : phase === "running"
       ? t("desktop.manage.serviceRunning")
-      : phase === "starting"
+      : phase === "starting" || busy
         ? t("desktop.manage.serviceConnecting")
         : phase === "stopped"
           ? t("desktop.manage.serviceStopped")
@@ -101,8 +106,11 @@ export function LocalHostCapsule({ onActionDone }: LocalHostCapsuleProps) {
           </span>
         </span>
 
-        <span className="sidebar-footer-settings-btn__meta">
-          <StatusDot tone={statusTone} size="sm" />
+        <span
+          className="sidebar-footer-settings-btn__meta"
+          data-conn-state={statusPres.kind}
+        >
+          <ConnectionStatusGlyph status={statusKey} size="sm" />
           <span className="sidebar-footer-settings-btn__status ls-truncate">
             {statusWord}
           </span>

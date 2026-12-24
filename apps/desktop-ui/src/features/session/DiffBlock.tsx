@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   changeLines,
   changeStat,
@@ -8,15 +8,19 @@ import {
 } from "@linkshell/client-core";
 import type { ToolCallContent } from "@linkshell/wire";
 import {
+  computeHunksInlineDiffs,
   diffReviewSessionKey,
   diffReviewStore,
   grammarForPath,
   normalizeReviewPath,
+  overlayInlineDiffOnTokens,
+  splitDiffDisplayPath,
   useDiffReviews,
   useHighlight,
   useT,
   type DiffReviewComment,
   type HighlightToken,
+  type InlineDiffRange,
 } from "@/core";
 import { DesktopIcon } from "@/icons";
 import { Button, IconButton, Tooltip } from "@/primitives";
@@ -112,17 +116,47 @@ function buildHunksForChange(change: DiffOrPatchContent): DiffHunk[] {
 function renderTokenLine(
   tokens: HighlightToken[] | undefined,
   fallbackText: string,
+  inlineRanges?: readonly InlineDiffRange[],
+  kind?: DiffLine["kind"],
 ): ReactNode {
-  if (!tokens || tokens.length === 0) return fallbackText || " ";
-  return tokens.map((tok, i) =>
-    tok.color ? (
-      <span key={i} data-syntax-token="" style={{ color: tok.color }}>
-        {tok.content}
-      </span>
+  if (!fallbackText) return " ";
+  const markClass =
+    kind === "add"
+      ? "ls-diff-inline-add"
+      : kind === "del"
+        ? "ls-diff-inline-del"
+        : undefined;
+  if (!markClass || !inlineRanges || inlineRanges.length === 0) {
+    if (!tokens || tokens.length === 0) return fallbackText;
+    return tokens.map((tok, i) =>
+      tok.color ? (
+        <span key={i} data-syntax-token="" style={{ color: tok.color }}>
+          {tok.content}
+        </span>
+      ) : (
+        tok.content
+      ),
+    );
+  }
+  const segments = overlayInlineDiffOnTokens(fallbackText, tokens, inlineRanges);
+  return segments.map((seg, segIdx) => {
+    const content = seg.tokens.map((tok, tokIdx) =>
+      tok.color ? (
+        <span key={tokIdx} data-syntax-token="" style={{ color: tok.color }}>
+          {tok.content}
+        </span>
+      ) : (
+        tok.content
+      ),
+    );
+    return seg.changed ? (
+      <mark key={segIdx} className={markClass}>
+        {content}
+      </mark>
     ) : (
-      tok.content
-    ),
-  );
+      <Fragment key={segIdx}>{content}</Fragment>
+    );
+  });
 }
 
 interface DiffBlockProps {
@@ -154,6 +188,10 @@ export const DiffBlock = memo(function DiffBlock({
 
   const filePath = change.type === "patch" ? change.movePath ?? change.path : change.path;
   const reviewPath = useMemo(() => normalizeReviewPath(filePath, cwd), [filePath, cwd]);
+  const { basename: displayBasename, parentDir: displayParentDir } = useMemo(
+    () => splitDiffDisplayPath(reviewPath),
+    [reviewPath],
+  );
   const reviewKey = diffReviewSessionKey(computerKey, sessionId) ?? sessionKey;
   const stat = useMemo(() => changeStat(change), [change]);
   const parsedHunks = useMemo(() => buildHunksForChange(change), [change]);
@@ -163,6 +201,10 @@ export const DiffBlock = memo(function DiffBlock({
         ? { visible: parsedHunks, totalLines: 0, remainingLines: 0 }
         : sliceHunksToLineBudget(parsedHunks, MAX_INITIAL_DIFF_LINES),
     [parsedHunks, showAllLines],
+  );
+  const inlineDiffMap = useMemo(
+    () => computeHunksInlineDiffs(displayHunks),
+    [displayHunks],
   );
   const splitHunks = useMemo(
     () =>
@@ -285,7 +327,12 @@ export const DiffBlock = memo(function DiffBlock({
           title={filePath}
         >
           <DesktopIcon name="diff-changes" size="xs" />
-          <span>{reviewPath}</span>
+          <span className="ls-diff-path__text">
+            {displayParentDir ? (
+              <span className="ls-diff-path__dir">{displayParentDir}/</span>
+            ) : null}
+            <span className="ls-diff-path__base">{displayBasename}</span>
+          </span>
         </button>
 
         <div className="ls-diff-controls">
@@ -335,6 +382,7 @@ export const DiffBlock = memo(function DiffBlock({
                   onCancelComment={cancelComment}
                   onDeleteReview={removeReview}
                   tokensForLine={tokensForLine}
+                  inlineDiffMap={inlineDiffMap}
                   copy={copy}
                 />
               ))}
@@ -386,6 +434,8 @@ export const DiffBlock = memo(function DiffBlock({
                           editingRight={editingRight}
                           leftTokens={pair.oldLine ? tokensForLine(pair.oldLine, "old") : undefined}
                           rightTokens={pair.newLine ? tokensForLine(pair.newLine, "new") : undefined}
+                          leftInlineRanges={pair.oldLine ? inlineDiffMap.get(pair.oldLine) : undefined}
+                          rightInlineRanges={pair.newLine ? inlineDiffMap.get(pair.newLine) : undefined}
                           onOpenComment={openEditorForLine}
                           onSubmitComment={submitLineComment}
                           onCancelComment={cancelComment}
@@ -426,6 +476,7 @@ interface UnifiedHunkRowsProps {
   onCancelComment: () => void;
   onDeleteReview: (id: string) => void;
   tokensForLine: (line: DiffLine, side: "old" | "new") => HighlightToken[] | undefined;
+  inlineDiffMap: ReadonlyMap<DiffLine, readonly InlineDiffRange[]>;
   copy: ReturnType<typeof useSessionCopy>;
 }
 
@@ -441,6 +492,7 @@ const UnifiedHunkRows = memo(function UnifiedHunkRows({
   onCancelComment,
   onDeleteReview,
   tokensForLine,
+  inlineDiffMap,
   copy,
 }: UnifiedHunkRowsProps) {
   return (
@@ -471,6 +523,7 @@ const UnifiedHunkRows = memo(function UnifiedHunkRows({
             lineNum={lineNum}
             sign={sign}
             tokens={tokensForLine(line, side)}
+            inlineRanges={inlineDiffMap.get(line)}
             canComment={canComment && lineNum !== undefined}
             commentLabel={commentLabel}
             onOpenComment={onOpenComment}
@@ -493,6 +546,7 @@ const UnifiedLineFragment = memo(function UnifiedLineFragment({
   lineNum,
   sign,
   tokens,
+  inlineRanges,
   canComment,
   commentLabel,
   onOpenComment,
@@ -508,6 +562,7 @@ const UnifiedLineFragment = memo(function UnifiedLineFragment({
   lineNum: number | undefined;
   sign: string;
   tokens: HighlightToken[] | undefined;
+  inlineRanges: readonly InlineDiffRange[] | undefined;
   canComment: boolean;
   commentLabel: string;
   onOpenComment: (side: "old" | "new", line: number | undefined, text: string) => void;
@@ -536,7 +591,7 @@ const UnifiedLineFragment = memo(function UnifiedLineFragment({
               +
             </button>
           )}
-          {renderTokenLine(tokens, line.text)}
+          {renderTokenLine(tokens, line.text, inlineRanges, line.kind)}
         </td>
       </tr>
       {matchingReviews.map((review) => (
@@ -577,6 +632,8 @@ const SplitPairRows = memo(function SplitPairRows({
   editingRight,
   leftTokens,
   rightTokens,
+  leftInlineRanges,
+  rightInlineRanges,
   onOpenComment,
   onSubmitComment,
   onCancelComment,
@@ -592,6 +649,8 @@ const SplitPairRows = memo(function SplitPairRows({
   editingRight: boolean;
   leftTokens: HighlightToken[] | undefined;
   rightTokens: HighlightToken[] | undefined;
+  leftInlineRanges: readonly InlineDiffRange[] | undefined;
+  rightInlineRanges: readonly InlineDiffRange[] | undefined;
   onOpenComment: (side: "old" | "new", line: number | undefined, text: string) => void;
   onSubmitComment: (commentText: string) => void;
   onCancelComment: () => void;
@@ -625,7 +684,7 @@ const SplitPairRows = memo(function SplitPairRows({
                   +
                 </button>
               )}
-              {renderTokenLine(leftTokens, leftLine.text)}
+              {renderTokenLine(leftTokens, leftLine.text, leftInlineRanges, leftLine.kind)}
             </>
           ) : (
             " "
@@ -648,7 +707,7 @@ const SplitPairRows = memo(function SplitPairRows({
                   +
                 </button>
               )}
-              {renderTokenLine(rightTokens, rightLine.text)}
+              {renderTokenLine(rightTokens, rightLine.text, rightInlineRanges, rightLine.kind)}
             </>
           ) : (
             " "

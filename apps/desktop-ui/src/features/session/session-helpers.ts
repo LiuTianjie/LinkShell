@@ -642,6 +642,8 @@ export interface SessionCopy {
   viewChangesLabel: string;
   viewErrorDetails: string;
   hideErrorDetails: string;
+  retryTurnAction: string;
+  switchModelAction: string;
   copyBranch: string;
   branchCopied: string;
 
@@ -713,8 +715,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     emptyDirectory: "此目录下没有子文件夹",
 
     composerPlaceholder: "输入任务、@引用文件、粘贴图片，或输入 / 执行命令",
-    composerBusyPlaceholder: "继续补充说明：回车加入发送队列，或点击「插话」立即送达",
-    composerInterruptPlaceholder: "继续补充说明：回车加入发送队列，或点击「中断并发送」先停下这一轮",
+    composerBusyPlaceholder: "补充说明，回车排队发送",
+    composerInterruptPlaceholder: "补充说明，回车排队发送",
     interruptSendLabel: "中断并发送",
     selectionActions: "所选文字",
     selectionAskSide: "在侧边问答中提问",
@@ -828,6 +830,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     viewChangesLabel: "查看代码变更",
     viewErrorDetails: "查看详情",
     hideErrorDetails: "收起详情",
+    retryTurnAction: "重试",
+    switchModelAction: "切换模型",
     copyBranch: "复制分支名",
     branchCopied: "已复制分支名",
     loadingHistory: "正在加载会话记录",
@@ -895,8 +899,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     emptyDirectory: "No subdirectories here",
 
     composerPlaceholder: "Ask anything, @mention files, paste images, or type / for commands",
-    composerBusyPlaceholder: "Add follow-up instructions: Enter queues, or click Steer to interrupt",
-    composerInterruptPlaceholder: "Add follow-up instructions: Enter queues, or click Interrupt & Send to stop this turn first",
+    composerBusyPlaceholder: "Add a follow-up — Enter to queue",
+    composerInterruptPlaceholder: "Add a follow-up — Enter to queue",
     interruptSendLabel: "Interrupt & Send",
     selectionActions: "Selected text",
     selectionAskSide: "Ask in Side Chat",
@@ -1010,6 +1014,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     viewChangesLabel: "View code changes",
     viewErrorDetails: "Show details",
     hideErrorDetails: "Hide details",
+    retryTurnAction: "Retry",
+    switchModelAction: "Switch model",
     copyBranch: "Copy branch name",
     branchCopied: "Branch copied",
     loadingHistory: "Loading conversation",
@@ -1077,8 +1083,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     emptyDirectory: "サブフォルダがありません",
 
     composerPlaceholder: "指示を入力、@でファイル参照、画像貼付、または / でコマンド",
-    composerBusyPlaceholder: "追記を入力：Enter でキュー追加、「割り込み送信」で即時送信",
-    composerInterruptPlaceholder: "追記を入力：Enter でキュー追加、「中断して送信」で今のターンを止めて送信",
+    composerBusyPlaceholder: "追記を入力（Enter でキューに追加）",
+    composerInterruptPlaceholder: "追記を入力（Enter でキューに追加）",
     interruptSendLabel: "中断して送信",
     selectionActions: "選択したテキスト",
     selectionAskSide: "サイド質問で聞く",
@@ -1192,6 +1198,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     viewChangesLabel: "変更を表示",
     viewErrorDetails: "詳細を表示",
     hideErrorDetails: "詳細を隠す",
+    retryTurnAction: "再試行",
+    switchModelAction: "モデルを切替",
     copyBranch: "ブランチ名をコピー",
     branchCopied: "ブランチ名をコピーしました",
     loadingHistory: "会話を読み込み中",
@@ -1623,7 +1631,7 @@ export function timelineItemSearchText(item: TimelineItem): string {
       result = [item.title, item.optionName].filter(Boolean).join("\n");
       break;
     case "tool": {
-      const label = toolLabel(item);
+      const label = toolLabel(item, getDesktopLocale());
       const changes = item.content.flatMap((entry) => {
         if (entry.type === "diff") return [entry.path, entry.oldText ?? "", entry.newText];
         if (entry.type === "patch") return [entry.path, entry.movePath ?? "", entry.diff];
@@ -1967,6 +1975,7 @@ function stripMarkdownPreview(text: string): string {
 export function summarizeSubagentActivity(
   item: ToolItem,
   copy: Pick<SessionCopy, "subagentThinking" | "subagentWritingReply">,
+  locale: Locale = getDesktopLocale(),
 ): { activity?: string; stepCount: number } {
   const children = item.sub?.items;
   if (!children || children.length === 0) return { stepCount: 0 };
@@ -1977,7 +1986,7 @@ export function summarizeSubagentActivity(
     if (child.kind === "tool") stepCount += 1;
     if (activity !== undefined) continue;
     if (child.kind === "tool") {
-      activity = toolLabelText(toolLabel(child));
+      activity = toolLabelText(toolLabel(child, locale));
     } else if (child.kind === "thought" && child.streaming) {
       activity = copy.subagentThinking;
     } else if (child.kind === "agent" && child.text.trim()) {

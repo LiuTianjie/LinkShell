@@ -1,4 +1,5 @@
 import {
+  Fragment,
   memo,
   useCallback,
   useEffect,
@@ -38,6 +39,7 @@ import {
 import type { Connection } from "../../core/connections";
 import {
   changeLines,
+  computeHunksInlineDiffs,
   diffLines,
   diffReviewSessionKey,
   diffReviewStore,
@@ -45,9 +47,12 @@ import {
   formatDiffReviewPrompt,
   hunks,
   normalizeReviewPath,
+  overlayInlineDiffOnTokens,
+  splitDiffDisplayPath,
   useDiffReviews,
   type DiffLine,
   type DiffReviewComment,
+  type InlineDiffRange,
 } from "../../core/line-diff";
 import {
   grammarForPath,
@@ -93,21 +98,6 @@ interface UnifiedChangeEntry {
  * show clean repo-relative paths while preserving raw paths for host RPCs.
  */
 export const toRepoRelativePath = normalizeReviewPath;
-
-function splitDisplayPath(displayPath: string): {
-  basename: string;
-  parentDir: string;
-} {
-  const normalized = displayPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  const slashIdx = normalized.lastIndexOf("/");
-  if (slashIdx < 0) {
-    return { basename: normalized || displayPath, parentDir: "" };
-  }
-  return {
-    basename: normalized.slice(slashIdx + 1) || normalized,
-    parentDir: normalized.slice(0, slashIdx),
-  };
-}
 
 type DiffChangeContent = Extract<ToolCallContent, { type: "diff" | "patch" }>;
 
@@ -378,17 +368,47 @@ function pairDiffLinesForSplit(lines: readonly DiffLine[]): SplitDiffPair[] {
 function renderTokenLine(
   tokens: HighlightToken[] | undefined,
   fallbackText: string,
+  inlineRanges?: readonly InlineDiffRange[],
+  kind?: DiffLine["kind"],
 ): ReactNode {
-  if (!tokens || tokens.length === 0) return fallbackText || " ";
-  return tokens.map((tok, i) =>
-    tok.color ? (
-      <span key={i} data-syntax-token="" style={{ color: tok.color }}>
-        {tok.content}
-      </span>
+  if (!fallbackText) return " ";
+  const markClass =
+    kind === "add"
+      ? "ls-diff-inline-add"
+      : kind === "del"
+        ? "ls-diff-inline-del"
+        : undefined;
+  if (!markClass || !inlineRanges || inlineRanges.length === 0) {
+    if (!tokens || tokens.length === 0) return fallbackText;
+    return tokens.map((tok, i) =>
+      tok.color ? (
+        <span key={i} data-syntax-token="" style={{ color: tok.color }}>
+          {tok.content}
+        </span>
+      ) : (
+        tok.content
+      ),
+    );
+  }
+  const segments = overlayInlineDiffOnTokens(fallbackText, tokens, inlineRanges);
+  return segments.map((seg, segIdx) => {
+    const content = seg.tokens.map((tok, tokIdx) =>
+      tok.color ? (
+        <span key={tokIdx} data-syntax-token="" style={{ color: tok.color }}>
+          {tok.content}
+        </span>
+      ) : (
+        tok.content
+      ),
+    );
+    return seg.changed ? (
+      <mark key={segIdx} className={markClass}>
+        {content}
+      </mark>
     ) : (
-      tok.content
-    ),
-  );
+      <Fragment key={segIdx}>{content}</Fragment>
+    );
+  });
 }
 
 interface ActiveCommentDraft {
@@ -580,6 +600,10 @@ const DiffFileCard = memo(function DiffFileCard({
     () => (isOpen ? hunks(entry.lines, 3) : []),
     [entry.lines, isOpen],
   );
+  const inlineDiffMap = useMemo(
+    () => (isOpen && !entry.binary ? computeHunksInlineDiffs(visibleHunks) : new Map<DiffLine, readonly InlineDiffRange[]>()),
+    [entry.binary, isOpen, visibleHunks],
+  );
   const flattenedLines = useMemo(() => {
     if (!isOpen || layout !== "unified") return [];
     const out: Array<DiffLine | { kind: "skip"; count: number }> = [];
@@ -760,7 +784,7 @@ const DiffFileCard = memo(function DiffFileCard({
   };
 
   const { basename, parentDir } = useMemo(
-    () => splitDisplayPath(entry.path),
+    () => splitDiffDisplayPath(entry.path),
     [entry.path],
   );
 
@@ -853,7 +877,7 @@ const DiffFileCard = memo(function DiffFileCard({
               {flattenedLines.map((row, idx) => {
                 if (row.kind === "skip") {
                   return (
-                    <div key={`skip-${idx}`} className="inspector-diff-row">
+                    <div key={`skip-${idx}`} className="inspector-diff-row" data-kind="skip">
                       <span />
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-ln">…</span>
@@ -896,7 +920,12 @@ const DiffFileCard = memo(function DiffFileCard({
                       <span className="inspector-diff-ln">{row.new ?? ""}</span>
                       <span className="inspector-diff-sign">{sign}</span>
                       <span className="inspector-diff-code">
-                        {renderTokenLine(tokensForLine(row, side), row.text)}
+                        {renderTokenLine(
+                          tokensForLine(row, side),
+                          row.text,
+                          inlineDiffMap.get(row),
+                          row.kind,
+                        )}
                       </span>
                     </div>
                     {renderSavedAndDraft(side, targetLine)}
@@ -911,7 +940,7 @@ const DiffFileCard = memo(function DiffFileCard({
               {splitHunks.map((hunk, hIdx) => (
                 <div key={`hunk-${hIdx}`}>
                   {hunk.skipped > 0 ? (
-                    <div className="inspector-diff-row">
+                    <div className="inspector-diff-row" data-kind="skip">
                       <span />
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-ln">…</span>
@@ -965,6 +994,8 @@ const DiffFileCard = memo(function DiffFileCard({
                               ? renderTokenLine(
                                   tokensForLine(pair.left, "old"),
                                   pair.left.text,
+                                  inlineDiffMap.get(pair.left),
+                                  pair.left.kind,
                                 )
                               : ""}
                           </span>
@@ -1010,6 +1041,8 @@ const DiffFileCard = memo(function DiffFileCard({
                               ? renderTokenLine(
                                   tokensForLine(pair.right, "new"),
                                   pair.right.text,
+                                  inlineDiffMap.get(pair.right),
+                                  pair.right.kind,
                                 )
                               : ""}
                           </span>
