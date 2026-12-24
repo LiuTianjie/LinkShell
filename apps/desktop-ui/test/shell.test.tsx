@@ -3011,7 +3011,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     const primitivesCss = readFileSync(
       resolve(__dirname, "../src/styles/primitives.css"),
       "utf8",
-    );
+    ).replace(/\r\n/g, "\n");
     const utilitiesIdx = primitivesCss.indexOf("@layer utilities");
     const collapseDimIdx = primitivesCss.indexOf(
       ':not(.ls-split-resizer)[data-collapse-armed="true"] {\n    opacity: 0.52;',
