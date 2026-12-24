@@ -1,6 +1,6 @@
 {
   "name": "@linkshell/windows",
-  "version": "0.10.164",
+  "version": "0.10.165",
   "private": true,
   "type": "module",
   "scripts": {
