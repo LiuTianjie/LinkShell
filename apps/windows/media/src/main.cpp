@@ -476,6 +476,11 @@ int main(int argc, char** argv) {
           if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
             it->second->HandleConfigure(msg);
           }
+        } else if (type == "rtc.input") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = screen_sessions.find(v); it != screen_sessions.end() && msg.contains("event") && msg["event"].is_object()) {
+            it->second->HandleExternalInput(msg["event"]);
+          }
         } else if (type == "rtc.audio") {
           std::string v = msg.value("v", std::string{});
           if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {

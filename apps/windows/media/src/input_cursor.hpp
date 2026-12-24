@@ -32,10 +32,12 @@ struct CursorShapePayload {
 class InputCursorController {
  public:
   using LogFn = std::function<void(const std::string&)>;
+  using ElevatedBlockedFn = std::function<void(const std::string&)>;
 
   explicit InputCursorController(LogFn log = {});
   ~InputCursorController();
 
+  void SetElevatedBlockedCallback(ElevatedBlockedFn cb);
   void SetDisplay(const DisplayInfo& display);
   void SetGeneration(std::optional<int64_t> generation);
   void SetSuspended(bool suspended);
@@ -59,20 +61,25 @@ class InputCursorController {
   void DrainServicePipe();
   void CloseServicePipe();
 
-  void SendMouse(DWORD flags, int dx = 0, int dy = 0, DWORD data = 0);
-  void SendVirtualKey(WORD vk, bool up, bool extended = false);
-  void SendScanCode(WORD scan, bool up, bool extended);
-  void SendUnicodeText(const std::string& utf8);
+  bool SendMouse(DWORD flags, int dx = 0, int dy = 0, DWORD data = 0);
+  bool SendVirtualKey(WORD vk, bool up, bool extended = false);
+  bool SendScanCode(WORD scan, bool up, bool extended);
+  bool SendUnicodeText(const std::string& utf8);
 
   static bool MapW3CCodeToScan(const std::string& code, WORD* out_scan, bool* out_extended);
   static WORD MapNamedKeyToVk(const std::string& name, bool* out_extended, uint8_t* out_shift_state = nullptr);
 
   LogFn log_;
+  ElevatedBlockedFn on_elevated_blocked_;
+  int64_t last_elev_blocked_ms_ = -60'000;
   mutable std::mutex mu_;
   DisplayInfo display_{};
   bool suspended_ = false;
   std::optional<int64_t> active_generation_;
   int64_t newest_event_ = -1;
+  bool has_last_move_ = false;
+  double last_move_x_ = 0.0;
+  double last_move_y_ = 0.0;
 
   bool left_down_ = false;
   bool right_down_ = false;

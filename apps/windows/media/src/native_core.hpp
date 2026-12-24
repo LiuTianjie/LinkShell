@@ -1149,6 +1149,14 @@ inline uint32_t SanitizeTurnMaxKbps(int64_t relay_kbps) noexcept {
   return static_cast<uint32_t>(relay_kbps);
 }
 
+// Non-modal overlays with explicit cutout holes (e.g. stageNotice toasts, LiveHud, popovers cut out
+// via SetWindowRgn) must NOT suppress remote clicks on the uncovered area of the DXGI stage —
+// matching macOS ScreenClip. Only unmeasured / full-screen overlays (`overlay_open && !has_cutout_holes`)
+// suppress native input.
+inline bool ShouldSuppressNativeOverlayInput(bool overlay_open, bool has_cutout_holes) noexcept {
+  return overlay_open && !has_cutout_holes;
+}
+
 struct IceServerSpec {
   std::vector<std::string> urls;
   std::string username;

@@ -196,6 +196,8 @@ export function NativeMetalStage({
     buildNativeTelemetrySnapshot({}, codecChoice, displayFps),
   );
   const [error, setError] = useState<string | undefined>(undefined);
+  const [notice, setNotice] = useState<string | undefined>(undefined);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [failureCode, setFailureCode] = useState<ScreenFailureCode | undefined>(undefined);
 
   const pictureAspect =
@@ -402,7 +404,13 @@ export function NativeMetalStage({
   }, [revision]);
 
   // A retry scheduled by a session that is gone must not restart its successor.
-  useEffect(() => () => clearTimeout(retryTimerRef.current), []);
+  useEffect(
+    () => () => {
+      clearTimeout(retryTimerRef.current);
+      clearTimeout(noticeTimerRef.current);
+    },
+    [],
+  );
 
   // Measure initial stage width before starting the native session so `startTarget` and
   // `desiredTargetRef` match from frame 0, then debounce subsequent window resizes.
@@ -491,6 +499,8 @@ export function NativeMetalStage({
     latestTelemetryRef.current = initialTelemetry;
     callbacksRef.current.onTelemetryChange?.(initialTelemetry);
     setError(undefined);
+    setNotice(undefined);
+    clearTimeout(noticeTimerRef.current);
     setFailureCode(undefined);
 
     const teardown = () => {
@@ -887,6 +897,14 @@ export function NativeMetalStage({
                 if (!alive) return;
                 try {
                   const message = screenSignal(raw);
+                  if (typeof message.notice === "string" && message.notice) {
+                    const text = message.notice.slice(0, 400);
+                    setNotice(text);
+                    clearTimeout(noticeTimerRef.current);
+                    noticeTimerRef.current = setTimeout(() => {
+                      setNotice((current) => (current === text ? undefined : current));
+                    }, 6_000);
+                  }
                   postNativeScreen(id, "signal", { message });
                   const nativeSignal = message.native as
                     | { t?: unknown; relayed?: unknown }
@@ -1067,6 +1085,7 @@ export function NativeMetalStage({
       taken: failureCode === "taken_over" || error === SCREEN_TAKEN,
       idle: failureCode === "idle_timeout" || error === SCREEN_IDLE,
       error: error ?? nativeStatus.controlError,
+      notice,
       telemetry: {
         ...latestTelemetryRef.current,
         ...buildNativeTelemetrySnapshot(nativeStatus, codecChoice, displayFps),
@@ -1086,6 +1105,7 @@ export function NativeMetalStage({
     error,
     failureCode,
     nativeStatus,
+    notice,
     onStatusChange,
     retrying,
   ]);

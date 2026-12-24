@@ -533,6 +533,13 @@ int main() {
     });
     assert(with_turn.has_turn_relay);
     assert(with_turn.stun_servers_csv == "turn.itool.tech:3478");
+
+    // Non-modal cutouts (stageNotice, LiveHud, SetWindowRgn popovers) must keep DXGI clicks active;
+    // only unmeasured full-screen overlays without holes suppress input.
+    assert(!ShouldSuppressNativeOverlayInput(false, false));
+    assert(!ShouldSuppressNativeOverlayInput(false, true));
+    assert(!ShouldSuppressNativeOverlayInput(true, true));
+    assert(ShouldSuppressNativeOverlayInput(true, false));
   }
 
   std::cout << "helper_core_test passed\n";

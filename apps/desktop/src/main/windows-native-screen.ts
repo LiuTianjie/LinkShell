@@ -332,6 +332,12 @@ export class WindowsNativeScreenManager {
     }
   }
 
+  raise(): void {
+    if (this.ready && this.child && this.visible) {
+      this.writeRaw({ type: "raise" });
+    }
+  }
+
   stop(): void {
     this.clearStartupTimer();
     const prev = this.child;

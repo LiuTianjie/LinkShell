@@ -18,6 +18,7 @@ constexpr wchar_t kViewerWindowClass[] = L"LinkShellDxgiViewerWindow";
 constexpr UINT kWmApplyLayout = WM_APP + 101;
 constexpr UINT kWmApplyVisible = WM_APP + 102;
 constexpr UINT kWmApplyCursor = WM_APP + 103;
+constexpr UINT kWmRaiseTop = WM_APP + 104;
 
 using DCompCreateDeviceFn = HRESULT(WINAPI*)(IDXGIDevice*, REFIID, void**);
 
@@ -301,6 +302,14 @@ void DxgiPresenter::SetVisible(bool visible) {
   }
 }
 
+void DxgiPresenter::RaiseToTop() {
+  if (!visible_.load()) return;
+  HWND h = hwnd_.load();
+  if (h && IsWindow(h)) {
+    PostMessageW(h, kWmRaiseTop, 0, 0);
+  }
+}
+
 void DxgiPresenter::SetSmooth(bool smooth) {
   smooth_.store(smooth);
 }
@@ -401,8 +410,34 @@ LRESULT CALLBACK DxgiPresenter::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     return 0;
   }
   if (msg == kWmApplyVisible) {
-    ShowWindow(hwnd, wp != 0 ? SW_SHOWNA : SW_HIDE);
+    if (wp != 0) {
+      ViewerRect r;
+      {
+        std::lock_guard<std::mutex> lock(self->layout_mu_);
+        r = self->rect_;
+      }
+      const bool show = r.width > 0 && r.height > 0;
+      SetWindowPos(
+          hwnd,
+          HWND_TOP,
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    } else {
+      ShowWindow(hwnd, SW_HIDE);
+    }
     return 0;
+  }
+  if (msg == kWmRaiseTop) {
+    if (self->visible_.load() && GetWindow(hwnd, GW_HWNDPREV) != nullptr) {
+      SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    return 0;
+  }
+  if (msg == WM_MOUSEACTIVATE) {
+    return MA_ACTIVATE;
   }
   if (msg == kWmApplyCursor) {
     POINT pt{};
@@ -506,6 +541,18 @@ void DxgiPresenter::WindowThreadMain(HWND parent_hwnd, ViewerRect initial_rect, 
 
   is_child_window_ = true;
   hwnd_.store(child);
+  // CreateWindowExW places a new WS_CHILD at the bottom of its sibling Z-order (behind Electron's
+  // Chrome_RenderWidgetHostHWND). While DirectComposition topMost=TRUE still paints video visually
+  // on top, Win32 hit-testing sends every mouse click to Chromium unless we raise to HWND_TOP here.
+  const bool show_initially = visible_.load() && initial_rect.width > 0 && initial_rect.height > 0;
+  SetWindowPos(
+      child,
+      HWND_TOP,
+      initial_rect.x,
+      initial_rect.y,
+      w,
+      h,
+      SWP_NOACTIVATE | (show_initially ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
   ApplyCutoutRegion(child, initial_rect, initial_holes);
 
   std::string sc_err;
@@ -894,6 +941,10 @@ bool DxgiPresenter::PresentFrame(const DecodedGpuFrame& frame) {
     resize_needed_ = false;
   }
   if (!visible_.load() || cur_rect.width <= 0 || cur_rect.height <= 0) return true;
+  // Self-heal sibling Z-order if Chromium re-raised Chrome_RenderWidgetHostHWND during focus/DPI/navigation.
+  if (HWND h = hwnd_.load(); h && IsWindow(h) && GetWindow(h, GW_HWNDPREV) != nullptr) {
+    PostMessageW(h, kWmRaiseTop, 0, 0);
+  }
   if (need_resize) {
     if (!ResizeSwapChainIfNeeded(cur_rect.width, cur_rect.height)) {
       return false;

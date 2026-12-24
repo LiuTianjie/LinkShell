@@ -2,24 +2,24 @@
   <!-- Neutrals are the dark desktopNeutrals of apps/desktop-ui/src/theme.ts (sheet, inset, label,
        secondaryLabel, tertiaryLabel, separatorStrong, fill, fillStrong; Selection is tokens.css
        control-bg). test/theme.test.mjs keeps them equal. -->
-  <SolidColorBrush x:Key="Background" Color="#111216"/>
-  <SolidColorBrush x:Key="Sidebar" Color="#090A0D"/>
-  <SolidColorBrush x:Key="Primary" Color="#F0F2F5"/>
-  <SolidColorBrush x:Key="Secondary" Color="#B4BAC6"/>
-  <SolidColorBrush x:Key="Tertiary" Color="#8B92A0"/>
+  <SolidColorBrush x:Key="Background" Color="#1F1F1D"/>
+  <SolidColorBrush x:Key="Sidebar" Color="#161614"/>
+  <SolidColorBrush x:Key="Primary" Color="#F2F0EA"/>
+  <SolidColorBrush x:Key="Secondary" Color="#BCB9B0"/>
+  <SolidColorBrush x:Key="Tertiary" Color="#98958C"/>
   <!-- One line colour also draws the progress and switch tracks, so it is the strong separator. -->
-  <SolidColorBrush x:Key="Line" Color="#21FFFFFF"/>
-  <SolidColorBrush x:Key="Selection" Color="#17181C"/>
+  <SolidColorBrush x:Key="Line" Color="#26F2F0EA"/>
+  <SolidColorBrush x:Key="Selection" Color="#252421"/>
   <!-- Hover lays Fill over a control, pressing FillStrong (docs/design/visual-system.md). -->
-  <SolidColorBrush x:Key="Fill" Color="#11FFFFFF"/>
-  <SolidColorBrush x:Key="FillStrong" Color="#1FFFFFFF"/>
+  <SolidColorBrush x:Key="Fill" Color="#11F2F0EA"/>
+  <SolidColorBrush x:Key="FillStrong" Color="#1FF2F0EA"/>
   <!-- Dark values from apps/client/src/theme/brand-colors.json (the installer is dark only): Accent
        for focus and words, AccentFill under white, which the paler Accent can't carry. -->
-  <SolidColorBrush x:Key="Accent" Color="#8D9BFF"/>
-  <SolidColorBrush x:Key="AccentFill" Color="#5263E8"/>
-  <SolidColorBrush x:Key="AccentHover" Color="#4D5FE0"/>
+  <SolidColorBrush x:Key="Accent" Color="#E38466"/>
+  <SolidColorBrush x:Key="AccentFill" Color="#B54F32"/>
+  <SolidColorBrush x:Key="AccentHover" Color="#C65A3B"/>
   <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF"/>
-  <SolidColorBrush x:Key="Danger" Color="#FF7B72"/>
+  <SolidColorBrush x:Key="Danger" Color="#F2747B"/>
   <Style TargetType="TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource Primary}"/>
     <Setter Property="TextWrapping" Value="Wrap"/>

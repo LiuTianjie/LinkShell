@@ -104,11 +104,17 @@ InputCursorController::~InputCursorController() {
   CloseServicePipe();
 }
 
+void InputCursorController::SetElevatedBlockedCallback(ElevatedBlockedFn cb) {
+  std::lock_guard<std::mutex> lock(mu_);
+  on_elevated_blocked_ = std::move(cb);
+}
+
 void InputCursorController::SetDisplay(const DisplayInfo& display) {
   std::lock_guard<std::mutex> lock(mu_);
   display_ = display;
   if (svc_screen_ != display.screen) CloseServicePipe();
   newest_event_ = -1;
+  has_last_move_ = false;
   last_cursor_x_ = -1.0;
   last_cursor_y_ = -1.0;
   last_hcursor_ = nullptr;
@@ -181,6 +187,13 @@ bool InputCursorController::ForwardToService(const json& event) {
     HANDLE h = CreateFileW(
         L"\\\\.\\pipe\\LinkShellScreenServiceV1",
         GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
+      if (WaitNamedPipeW(L"\\\\.\\pipe\\LinkShellScreenServiceV1", 250)) {
+        h = CreateFileW(
+            L"\\\\.\\pipe\\LinkShellScreenServiceV1",
+            GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+      }
+    }
     if (h == INVALID_HANDLE_VALUE) return false;
     json handshake = {{"token", cached_svc_token_}, {"mode", "control"}, {"screen", display_.screen}, {"w", 1920}, {"h", 1080}, {"fps", 30}, {"quality", 80}};
     std::string hs = handshake.dump() + "\n";
@@ -202,37 +215,37 @@ bool InputCursorController::ForwardToService(const json& event) {
   return true;
 }
 
-void InputCursorController::SendMouse(DWORD flags, int dx, int dy, DWORD data) {
+bool InputCursorController::SendMouse(DWORD flags, int dx, int dy, DWORD data) {
   INPUT in{};
   in.type = INPUT_MOUSE;
   in.mi.dx = dx;
   in.mi.dy = dy;
   in.mi.mouseData = data;
   in.mi.dwFlags = flags;
-  SendInput(1, &in, sizeof(INPUT));
+  return SendInput(1, &in, sizeof(INPUT)) == 1;
 }
 
-void InputCursorController::SendVirtualKey(WORD vk, bool up, bool extended) {
+bool InputCursorController::SendVirtualKey(WORD vk, bool up, bool extended) {
   INPUT in{};
   in.type = INPUT_KEYBOARD;
   in.ki.wVk = vk;
   in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
   in.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
-  SendInput(1, &in, sizeof(INPUT));
+  return SendInput(1, &in, sizeof(INPUT)) == 1;
 }
 
-void InputCursorController::SendScanCode(WORD scan, bool up, bool extended) {
+bool InputCursorController::SendScanCode(WORD scan, bool up, bool extended) {
   INPUT in{};
   in.type = INPUT_KEYBOARD;
   in.ki.wVk = 0;
   in.ki.wScan = scan;
   in.ki.dwFlags = KEYEVENTF_SCANCODE | (up ? KEYEVENTF_KEYUP : 0) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
-  SendInput(1, &in, sizeof(INPUT));
+  return SendInput(1, &in, sizeof(INPUT)) == 1;
 }
 
-void InputCursorController::SendUnicodeText(const std::string& utf8) {
+bool InputCursorController::SendUnicodeText(const std::string& utf8) {
   std::wstring wide = Utf8ToWide(utf8);
-  if (wide.empty()) return;
+  if (wide.empty()) return true;
   std::vector<INPUT> inputs;
   inputs.reserve(wide.size() * 2);
   for (wchar_t ch : wide) {
@@ -255,9 +268,8 @@ void InputCursorController::SendUnicodeText(const std::string& utf8) {
     inputs.push_back(down);
     inputs.push_back(up);
   }
-  if (!inputs.empty()) {
-    SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
-  }
+  if (inputs.empty()) return true;
+  return SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) == static_cast<UINT>(inputs.size());
 }
 
 void InputCursorController::ReleaseAll() {
@@ -277,186 +289,222 @@ void InputCursorController::ReleaseAll() {
 }
 
 bool InputCursorController::HandleEvent(const json& event, bool lossy) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (suspended_ || !event.is_object()) return false;
-  if (!event.contains("t") || !event["t"].is_string()) return false;
+  ElevatedBlockedFn blocked_cb;
+  std::string blocked_msg;
+  bool accepted = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (suspended_ || !event.is_object()) return false;
+    if (!event.contains("t") || !event["t"].is_string()) return false;
 
-  // Reject stale input from a prior display configuration generation.
-  if (active_generation_) {
-    if (event.contains("screenGeneration") && event["screenGeneration"].is_number_integer()) {
-      int64_t g = event["screenGeneration"].get<int64_t>();
-      if (g != *active_generation_) return false;
-    }
-  }
-
-  // Drop out-of-order lossy pointer events (exact parity with ScreenInputOrder).
-  if (event.contains("i") && event["i"].is_number_integer()) {
-    int64_t num = event["i"].get<int64_t>();
-    if (lossy && num <= newest_event_) return false;
-    if (num > newest_event_) newest_event_ = num;
-  }
-
-  std::string type = event["t"].get<std::string>();
-
-  // Forward to LinkShellScreenService when targeting UAC / Lock Screen / elevated Admin window
-  // (including clicks aimed at background elevated windows and physical keydown/keyup scan codes).
-  bool force_elev_check = (type != "move" && type != "scroll");
-  std::optional<POINT> target_pt;
-  if ((type == "down" || type == "up" || type == "scroll") &&
-      event.contains("x") && event.contains("y") &&
-      event["x"].is_number() && event["y"].is_number() &&
-      display_.width > 0 && display_.height > 0) {
-    double cx = std::clamp(event["x"].get<double>(), 0.0, 1.0);
-    double cy = std::clamp(event["y"].get<double>(), 0.0, 1.0);
-    POINT pt{};
-    pt.x = display_.bounds.left + static_cast<int>(std::llround(cx * std::max(1, display_.width - 1)));
-    pt.y = display_.bounds.top + static_cast<int>(std::llround(cy * std::max(1, display_.height - 1)));
-    target_pt = pt;
-  }
-  if (ShouldForwardElevated(force_elev_check, target_pt)) {
-    // If a 7-byte click/scroll carries pinned coordinates, ensure the elevated worker moves
-    // the cursor to (x, y) before applying the button/scroll event.
-    if ((type == "down" || type == "up" || type == "scroll") &&
-        event.contains("x") && event.contains("y") &&
-        event["x"].is_number() && event["y"].is_number()) {
-      json move_ev = {{"t", "move"}, {"x", event["x"]}, {"y", event["y"]}};
-      ForwardToService(move_ev);
-    }
-    if (ForwardToService(event)) return true;
-  }
-
-  auto move_cursor_normalized = [&](double raw_x, double raw_y) {
-    double x = std::clamp(raw_x, 0.0, 1.0);
-    double y = std::clamp(raw_y, 0.0, 1.0);
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
-    int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
-    int px = display_.bounds.left + static_cast<int>(std::llround(x * std::max(1, display_.width - 1)));
-    int py = display_.bounds.top + static_cast<int>(std::llround(y * std::max(1, display_.height - 1)));
-    int abs_x = static_cast<int>((static_cast<int64_t>(px - vx) * 65535) / vw);
-    int abs_y = static_cast<int>((static_cast<int64_t>(py - vy) * 65535) / vh);
-    SendMouse(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE, abs_x, abs_y);
-  };
-
-  if (type == "move") {
-    if (!event.contains("x") || !event.contains("y") || !event["x"].is_number() || !event["y"].is_number()) return false;
-    move_cursor_normalized(event["x"].get<double>(), event["y"].get<double>());
-    return true;
-  }
-
-  if (type == "keydown" || type == "keyup") {
-    if (!event.contains("c") || !event["c"].is_string()) return false;
-    std::string code = event["c"].get<std::string>();
-    WORD scan = 0;
-    bool ext = false;
-    if (!MapW3CCodeToScan(code, &scan, &ext)) return false;
-    bool up = (type == "keyup");
-    uint32_t packed = (static_cast<uint32_t>(ext ? 1 : 0) << 16) | scan;
-    if (up) held_scans_.erase(packed);
-    else held_scans_.insert(packed);
-    SendScanCode(scan, up, ext);
-    return true;
-  }
-
-  if (type == "text") {
-    if (event.contains("s") && event["s"].is_string()) {
-      SendUnicodeText(event["s"].get<std::string>());
-      return true;
-    }
-    return false;
-  }
-
-  // Validate action BEFORE pressing any modifier keys (especially VK_LWIN) so unknown types
-  // or unmapped key names never trigger stray modifier taps (e.g. popping open the Start menu).
-  WORD key_vk = 0;
-  bool key_ext = false;
-  uint8_t key_shift_state = 0;
-  bool key_unicode_fallback = false;
-  std::string key_str;
-  if (type == "key") {
-    if (!event.contains("k") || !event["k"].is_string()) return false;
-    key_str = event["k"].get<std::string>();
-    key_vk = MapNamedKeyToVk(key_str, &key_ext, &key_shift_state);
-    if (key_vk == 0) {
-      bool has_mods = event.contains("m") && event["m"].is_array() && !event["m"].empty();
-      std::wstring wide = Utf8ToWide(key_str);
-      if (!has_mods && wide.size() == 1) {
-        key_unicode_fallback = true;
-      } else {
-        return false;
+    // Reject stale input from a prior display configuration generation.
+    if (active_generation_) {
+      if (event.contains("screenGeneration") && event["screenGeneration"].is_number_integer()) {
+        int64_t g = event["screenGeneration"].get<int64_t>();
+        if (g != *active_generation_) return false;
       }
     }
-  } else if (type != "down" && type != "up" && type != "scroll") {
-    return false;
-  }
 
-  // Optional modifier wrapping for down/up/scroll/key.
-  std::vector<WORD> pressed_mods;
-  auto push_mod = [&](WORD vk) {
-    if (vk == 0) return;
-    if (std::find(pressed_mods.begin(), pressed_mods.end(), vk) != pressed_mods.end()) return;
-    SendVirtualKey(vk, false, vk == VK_LWIN);
-    pressed_mods.push_back(vk);
-  };
-  if (event.contains("m") && event["m"].is_array()) {
-    for (const auto& m : event["m"]) {
-      if (!m.is_string()) continue;
-      std::string ms = m.get<std::string>();
-      WORD vk = 0;
-      if (ms == "cmd") vk = VK_LWIN;
-      else if (ms == "ctrl") vk = VK_CONTROL;
-      else if (ms == "alt") vk = VK_MENU;
-      else if (ms == "shift") vk = VK_SHIFT;
-      push_mod(vk);
+    // Drop out-of-order lossy pointer events (exact parity with ScreenInputOrder for shared-seq WebRTC).
+    if (event.contains("i") && event["i"].is_number_integer()) {
+      int64_t num = event["i"].get<int64_t>();
+      if (lossy && num <= newest_event_) return false;
+      if (num > newest_event_) newest_event_ = num;
     }
-  }
-  if (type == "key" && key_vk != 0) {
-    if ((key_shift_state & 1) != 0) push_mod(VK_SHIFT);
-    if ((key_shift_state & 2) != 0) push_mod(VK_CONTROL);
-    if ((key_shift_state & 4) != 0) push_mod(VK_MENU);
-  }
 
-  if (type == "down" || type == "up") {
-    // Apply pinned (x, y) from 7-byte click payloads atomically before button state changes.
-    if (event.contains("x") && event.contains("y") && event["x"].is_number() && event["y"].is_number()) {
+    std::string type = event["t"].get<std::string>();
+
+    const bool has_event_xy =
+        event.contains("x") && event.contains("y") && event["x"].is_number() && event["y"].is_number();
+    if (has_event_xy && (type == "move" || type == "down" || type == "up" || type == "scroll")) {
+      last_move_x_ = std::clamp(event["x"].get<double>(), 0.0, 1.0);
+      last_move_y_ = std::clamp(event["y"].get<double>(), 0.0, 1.0);
+      has_last_move_ = true;
+    }
+
+    // Forward to LinkShellScreenService when targeting UAC / Lock Screen / elevated Admin window
+    // (including clicks aimed at background elevated windows and physical keydown/keyup scan codes).
+    bool force_elev_check = (type != "move" && type != "scroll");
+    std::optional<POINT> target_pt;
+    if ((type == "down" || type == "up" || type == "scroll") && display_.width > 0 && display_.height > 0) {
+      if (has_event_xy || has_last_move_) {
+        double cx = has_event_xy ? std::clamp(event["x"].get<double>(), 0.0, 1.0) : last_move_x_;
+        double cy = has_event_xy ? std::clamp(event["y"].get<double>(), 0.0, 1.0) : last_move_y_;
+        POINT pt{};
+        pt.x = display_.bounds.left + static_cast<int>(std::llround(cx * std::max(1, display_.width - 1)));
+        pt.y = display_.bounds.top + static_cast<int>(std::llround(cy * std::max(1, display_.height - 1)));
+        target_pt = pt;
+      }
+    }
+    if (ShouldForwardElevated(force_elev_check, target_pt)) {
+      // Ensure the elevated worker positions the cursor accurately before button/scroll actions,
+      // both for 7-byte native clicks and for WebRTC clicks whose preceding `move` was unelevated.
+      if ((type == "down" || type == "up" || type == "scroll") && (has_event_xy || has_last_move_)) {
+        double mx = has_event_xy ? std::clamp(event["x"].get<double>(), 0.0, 1.0) : last_move_x_;
+        double my = has_event_xy ? std::clamp(event["y"].get<double>(), 0.0, 1.0) : last_move_y_;
+        json move_ev = {{"t", "move"}, {"x", mx}, {"y", my}};
+        ForwardToService(move_ev);
+      }
+      if (ForwardToService(event)) return true;
+    }
+
+    auto maybe_note_uipi_block = [&](bool sent_ok) {
+      if (type != "down" && type != "key" && type != "keydown" && type != "text") return;
+      const bool default_desk = IsDefaultDesktopActive();
+      const bool target_elev = !default_desk || IsTargetOrForegroundElevated(target_pt);
+      if (sent_ok && !target_elev) return;
+      int64_t now = NowMillis();
+      if (now - last_elev_blocked_ms_ < 6000) return;
+      last_elev_blocked_ms_ = now;
+      blocked_msg = !default_desk
+                        ? "Windows 正处于锁屏或 UAC 安全桌面，无法直接点击。请在电脑端 LinkShell「设置 › 远程屏幕」中启用「系统控制服务」，或解锁后重试。"
+                        : "当前窗口以管理员权限运行，Windows 阻止了远程点击。请在电脑端 LinkShell「设置 › 远程屏幕」中启用「系统控制服务」，或先切回普通窗口。";
+      if (log_) {
+        log_(std::string("remote input blocked by Windows UIPI/secure desktop (") +
+             (!default_desk ? "secure_desktop" : (sent_ok ? "elevated_window" : "sendinput_denied")) +
+             ", service_token=" + (cached_svc_token_.empty() ? "none" : "present") + ")");
+      }
+      blocked_cb = on_elevated_blocked_;
+    };
+
+    auto move_cursor_normalized = [&](double raw_x, double raw_y) -> bool {
+      double x = std::clamp(raw_x, 0.0, 1.0);
+      double y = std::clamp(raw_y, 0.0, 1.0);
+      int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+      int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+      int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
+      int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
+      int px = display_.bounds.left + static_cast<int>(std::llround(x * std::max(1, display_.width - 1)));
+      int py = display_.bounds.top + static_cast<int>(std::llround(y * std::max(1, display_.height - 1)));
+      int abs_x = static_cast<int>((static_cast<int64_t>(px - vx) * 65535) / vw);
+      int abs_y = static_cast<int>((static_cast<int64_t>(py - vy) * 65535) / vh);
+      return SendMouse(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE, abs_x, abs_y);
+    };
+
+    if (type == "move") {
+      if (!has_event_xy) return false;
       move_cursor_normalized(event["x"].get<double>(), event["y"].get<double>());
+      return true;
     }
-    bool down = (type == "down");
-    std::string b = event.contains("b") && event["b"].is_string() ? event["b"].get<std::string>() : "left";
-    if (b == "right") {
-      SendMouse(down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP);
-      right_down_ = down;
-    } else if (b == "middle") {
-      SendMouse(down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP);
-      middle_down_ = down;
+
+    if (type == "keydown" || type == "keyup") {
+      if (!event.contains("c") || !event["c"].is_string()) return false;
+      std::string code = event["c"].get<std::string>();
+      WORD scan = 0;
+      bool ext = false;
+      if (!MapW3CCodeToScan(code, &scan, &ext)) return false;
+      bool up = (type == "keyup");
+      uint32_t packed = (static_cast<uint32_t>(ext ? 1 : 0) << 16) | scan;
+      if (up) held_scans_.erase(packed);
+      else held_scans_.insert(packed);
+      bool sent_ok = SendScanCode(scan, up, ext);
+      maybe_note_uipi_block(sent_ok);
+      accepted = true;
+    } else if (type == "text") {
+      if (!event.contains("s") || !event["s"].is_string()) return false;
+      bool sent_ok = SendUnicodeText(event["s"].get<std::string>());
+      maybe_note_uipi_block(sent_ok);
+      accepted = true;
     } else {
-      SendMouse(down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP);
-      left_down_ = down;
-    }
-  } else if (type == "scroll") {
-    if (event.contains("x") && event.contains("y") && event["x"].is_number() && event["y"].is_number()) {
-      move_cursor_normalized(event["x"].get<double>(), event["y"].get<double>());
-    }
-    double dx = event.contains("dx") && event["dx"].is_number() ? event["dx"].get<double>() : 0.0;
-    double dy = event.contains("dy") && event["dy"].is_number() ? event["dy"].get<double>() : 0.0;
-    int idy = std::clamp(static_cast<int>(std::llround(dy)), -12000, 12000);
-    int idx = std::clamp(static_cast<int>(std::llround(dx)), -12000, 12000);
-    if (idy != 0) SendMouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(idy));
-    if (idx != 0) SendMouse(MOUSEEVENTF_HWHEEL, 0, 0, static_cast<DWORD>(-idx));
-  } else if (type == "key") {
-    if (key_unicode_fallback) {
-      SendUnicodeText(key_str);
-    } else {
-      SendVirtualKey(key_vk, false, key_ext);
-      SendVirtualKey(key_vk, true, key_ext);
+      // Validate action BEFORE pressing any modifier keys (especially VK_LWIN) so unknown types
+      // or unmapped key names never trigger stray modifier taps (e.g. popping open the Start menu).
+      WORD key_vk = 0;
+      bool key_ext = false;
+      uint8_t key_shift_state = 0;
+      bool key_unicode_fallback = false;
+      std::string key_str;
+      if (type == "key") {
+        if (!event.contains("k") || !event["k"].is_string()) return false;
+        key_str = event["k"].get<std::string>();
+        key_vk = MapNamedKeyToVk(key_str, &key_ext, &key_shift_state);
+        if (key_vk == 0) {
+          bool has_mods = event.contains("m") && event["m"].is_array() && !event["m"].empty();
+          std::wstring wide = Utf8ToWide(key_str);
+          if (!has_mods && wide.size() == 1) {
+            key_unicode_fallback = true;
+          } else {
+            return false;
+          }
+        }
+      } else if (type != "down" && type != "up" && type != "scroll") {
+        return false;
+      }
+
+      // Optional modifier wrapping for down/up/scroll/key.
+      std::vector<WORD> pressed_mods;
+      auto push_mod = [&](WORD vk) {
+        if (vk == 0) return;
+        if (std::find(pressed_mods.begin(), pressed_mods.end(), vk) != pressed_mods.end()) return;
+        SendVirtualKey(vk, false, vk == VK_LWIN);
+        pressed_mods.push_back(vk);
+      };
+      if (event.contains("m") && event["m"].is_array()) {
+        for (const auto& m : event["m"]) {
+          if (!m.is_string()) continue;
+          std::string ms = m.get<std::string>();
+          WORD vk = 0;
+          if (ms == "cmd") vk = VK_LWIN;
+          else if (ms == "ctrl") vk = VK_CONTROL;
+          else if (ms == "alt") vk = VK_MENU;
+          else if (ms == "shift") vk = VK_SHIFT;
+          push_mod(vk);
+        }
+      }
+      if (type == "key" && key_vk != 0) {
+        if ((key_shift_state & 1) != 0) push_mod(VK_SHIFT);
+        if ((key_shift_state & 2) != 0) push_mod(VK_CONTROL);
+        if ((key_shift_state & 4) != 0) push_mod(VK_MENU);
+      }
+
+      bool sent_ok = true;
+      if (type == "down" || type == "up") {
+        // Apply pinned (x, y) from 7-byte click payloads atomically before button state changes.
+        if (has_event_xy) {
+          sent_ok = move_cursor_normalized(event["x"].get<double>(), event["y"].get<double>()) && sent_ok;
+        }
+        bool down = (type == "down");
+        std::string b = event.contains("b") && event["b"].is_string() ? event["b"].get<std::string>() : "left";
+        if (b == "right") {
+          sent_ok = SendMouse(down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP) && sent_ok;
+          right_down_ = down;
+        } else if (b == "middle") {
+          sent_ok = SendMouse(down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP) && sent_ok;
+          middle_down_ = down;
+        } else {
+          sent_ok = SendMouse(down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP) && sent_ok;
+          left_down_ = down;
+        }
+      } else if (type == "scroll") {
+        if (has_event_xy) {
+          move_cursor_normalized(event["x"].get<double>(), event["y"].get<double>());
+        }
+        double dx = event.contains("dx") && event["dx"].is_number() ? event["dx"].get<double>() : 0.0;
+        double dy = event.contains("dy") && event["dy"].is_number() ? event["dy"].get<double>() : 0.0;
+        int idy = std::clamp(static_cast<int>(std::llround(dy)), -12000, 12000);
+        int idx = std::clamp(static_cast<int>(std::llround(dx)), -12000, 12000);
+        if (idy != 0) SendMouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(idy));
+        if (idx != 0) SendMouse(MOUSEEVENTF_HWHEEL, 0, 0, static_cast<DWORD>(-idx));
+      } else if (type == "key") {
+        if (key_unicode_fallback) {
+          sent_ok = SendUnicodeText(key_str);
+        } else {
+          sent_ok = SendVirtualKey(key_vk, false, key_ext);
+          SendVirtualKey(key_vk, true, key_ext);
+        }
+      }
+
+      for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+        SendVirtualKey(*it, true, *it == VK_LWIN);
+      }
+      maybe_note_uipi_block(sent_ok);
+      accepted = true;
     }
   }
 
-  for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-    SendVirtualKey(*it, true, *it == VK_LWIN);
+  if (blocked_cb && !blocked_msg.empty()) {
+    blocked_cb(blocked_msg);
   }
-  return true;
+  return accepted;
 }
 
 std::optional<std::pair<double, double>> InputCursorController::PollCursor(bool force) {

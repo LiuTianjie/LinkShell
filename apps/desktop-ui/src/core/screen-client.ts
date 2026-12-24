@@ -1353,6 +1353,9 @@ export class ScreenReceiver {
       else if (next.available && this.controlWanted) this.controlAsked = true;
       this.set({ control: next });
     }
+    if (typeof message.notice === "string" && message.notice) {
+      this.notice(message.notice.slice(0, 400));
+    }
     const cursor = asRecord(message.cursor);
     if (cursor) {
       const x = asFraction(cursor.x);

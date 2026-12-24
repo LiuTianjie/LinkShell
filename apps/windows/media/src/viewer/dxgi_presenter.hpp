@@ -70,6 +70,7 @@ class DxgiPresenter {
 
   void SetLayout(const ViewerRect& rect, const std::vector<ViewerRect>& holes, bool overlay_open);
   void SetVisible(bool visible);
+  void RaiseToTop();
   void SetSmooth(bool smooth);
   void SetFullscreen(bool fullscreen);
   void SetCustomCursor(HCURSOR cursor);

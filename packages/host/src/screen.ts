@@ -12,7 +12,7 @@ import { buildLinuxCapturePlan, buildX11CaptureArgs, JpegFrameSplitter, listLinu
 import { LADDER, Pacer, RELAY_LEVEL, rung } from "./screen-pacer.js";
 import { SCREEN_IDLE, SCREEN_TAKEN, viewerPage } from "./screen-viewer.js";
 import { screenMeasurementLog } from "./screen-metrics.js";
-import { captureWindows, configureWindowsCapture, WindowsFrameSplitter, windowsDisplays, windowsHelper, windowsProfile } from "./windows-screen.js";
+import { captureWindows, configureWindowsCapture, WINDOWS_SHARING_DISABLED_MESSAGE, WindowsFrameSplitter, windowsDisplays, windowsHelper, windowsProfile, windowsScreenSharingEnabled } from "./windows-screen.js";
 import { closeWindowsMediaEngine, windowsMediaEngine } from "./windows-media.js";
 import { WindowsVideoSession, windowsMedia, type ScreenVideoSession } from "./windows-video.js";
 import { fallbackProfile, fallbackSize, SCREEN_RETAIN_MS, screenConfiguration, screenIdleMs, type ScreenConfiguration } from "./screen-session.js";
@@ -310,9 +310,11 @@ interface VideoViewer {
 const RECENT_TOKENS = 4;
 type ScreenRtcOffReason = "rtc_unsupported_fallback" | "negotiation_failed" | "transport_disconnected";
 type HostVideoSession = ScreenVideoSession & {
-  /** Native UDP transports own input & cursor directly; publish trust state without spawning InputControl. */
+  /** Native/embedded transports own input & cursor directly; publish trust state without spawning InputControl. */
   watchControl?: (listener: (state: ControlState) => void) => () => void;
   promptControl?: () => void;
+  /** Optional WebSocket fallback input sink for transports that own input internally (e.g. LinkShell.Media.exe). */
+  sendInput?: (message: unknown) => void;
 };
 
 /** The loopback viewer server; started on first use, one capture per watching device. */
@@ -488,6 +490,7 @@ export class ScreenShare {
 
   private async listDisplays(): Promise<Capturable[]> {
     if (process.platform === "win32") {
+      if (!windowsScreenSharingEnabled()) throw RpcError.app("not_supported", WINDOWS_SHARING_DISABLED_MESSAGE);
       const native = windowsMediaEngine(this.log);
       if (native) {
         try {
@@ -594,6 +597,9 @@ export class ScreenShare {
   async access(ask: boolean): Promise<ScreenAccess> {
     if (process.platform === "win32") {
       const found = Boolean(windowsHelper());
+      if (!windowsScreenSharingEnabled()) {
+        return { supported: true, ffmpeg: found, recording: false, control: false, app: "LinkShell", problem: WINDOWS_SHARING_DISABLED_MESSAGE };
+      }
       try {
         const displays = await windowsDisplays();
         return { supported: true, ffmpeg: true, recording: displays.length > 0, control: true, app: "LinkShell" };
@@ -822,6 +828,10 @@ export class ScreenShare {
     };
 
     if (process.platform === "win32") {
+      if (!windowsScreenSharingEnabled()) {
+        viewer.refuse(WINDOWS_SHARING_DISABLED_MESSAGE);
+        return "refused";
+      }
       const nativeEngine = windowsMediaEngine(this.log);
       if (!nativeEngine || typeof nativeEngine.offerNativeVideo !== "function") return undefined;
       const status = await nativeEngine.status().catch(() => undefined);
@@ -897,6 +907,8 @@ export class ScreenShare {
             viewer.path(message.relayed === true);
           } else if (kind === "native.activity") {
             viewer.activity();
+          } else if (kind === "control.hint" && typeof message.message === "string" && message.message) {
+            viewer.tell({ notice: message.message.slice(0, 400) });
           } else if (kind === "native.candidate" && typeof message.candidate === "string" && message.candidate.length > 0) {
             const { v: _viewer, t: _kind, ...rest } = message;
             viewer.tell({ native: { ...rest, t: "candidate" } });
@@ -1123,8 +1135,12 @@ export class ScreenShare {
    * Has the app offer the screen to this viewer as a video track. False when it can't (no app, an
    * app without the media engine): the picture then goes down the socket.
    */
-  private async offerVideo(screen: number, maxWidth: number | undefined, maxFps: number | undefined, diagnostics: boolean, codec: "hevc" | undefined, turn: boolean, viewer: VideoViewer): Promise<ScreenVideoSession | "refused" | undefined> {
+  private async offerVideo(screen: number, maxWidth: number | undefined, maxFps: number | undefined, diagnostics: boolean, codec: "hevc" | undefined, turn: boolean, viewer: VideoViewer): Promise<HostVideoSession | "refused" | undefined> {
     if (process.platform === "win32" && process.env.LINKSHELL_SCREEN_VIDEO !== "off") {
+      if (!windowsScreenSharingEnabled()) {
+        viewer.refuse(WINDOWS_SHARING_DISABLED_MESSAGE);
+        return "refused";
+      }
       const nativeEngine = windowsMediaEngine(this.log);
       if (nativeEngine) {
         const lending = turn ? this.lendRelay() : undefined;
@@ -1182,6 +1198,8 @@ export class ScreenShare {
               viewer.path(message.relayed === true);
             } else if (kind === "rtc.activity") {
               viewer.activity();
+            } else if (kind === "control.hint" && typeof message.message === "string" && message.message) {
+              viewer.tell({ notice: message.message.slice(0, 400) });
             } else if (kind === "rtc.offer" || kind === "rtc.ice" || kind === "rtc.state" || (kind === "rtc.stats" && diagnostics && Date.now() - lastStats >= 5000)) {
               if (kind === "rtc.stats") lastStats = Date.now();
               if (kind === "rtc.state" && message.connection !== reached) {
@@ -1204,6 +1222,11 @@ export class ScreenShare {
             configure: configuration => nativeEngine.configureVideo(id, configuration),
             signal: message => nativeEngine.signal(id, message),
             setAudio: enabled => nativeEngine.setAudio(id, enabled),
+            watchControl: (listener) => {
+              listener({ available: true, trusted: true, app: "LinkShell" });
+              return () => {};
+            },
+            sendInput: (message) => nativeEngine.sendVideoInput(id, message),
             end: () => nativeEngine.endVideo(id),
           };
         }
@@ -1451,7 +1474,7 @@ export class ScreenShare {
     };
     const startControl = async (preparing = false, replayIfRunning = false) => {
       if (!live() || (!inputEnabled && !preparing) || desired.paused || !controlRequested) return;
-      if (video?.native) {
+      if (video?.native || video?.watchControl) {
         if (nativeControlStop) {
           if (replayIfRunning && lastControlState !== undefined) {
             tell({ control: lastControlState });
@@ -1951,6 +1974,8 @@ export class ScreenShare {
       ) {
         if (video?.native) {
           if (kind === "prompt") video.promptControl?.();
+        } else if (video?.sendInput) {
+          video.sendInput(message);
         } else {
           control?.send(message);
         }

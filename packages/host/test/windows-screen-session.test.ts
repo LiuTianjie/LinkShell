@@ -49,6 +49,11 @@ type FakeWindowsMediaEngine = {
   offerNativeVideo: ReturnType<typeof vi.fn>;
   configureNativeVideo: ReturnType<typeof vi.fn>;
   setNativeAudio: ReturnType<typeof vi.fn>;
+  offerVideo?: ReturnType<typeof vi.fn>;
+  configureVideo?: ReturnType<typeof vi.fn>;
+  setAudio?: ReturnType<typeof vi.fn>;
+  sendVideoInput?: ReturnType<typeof vi.fn>;
+  endVideo?: ReturnType<typeof vi.fn>;
   signal: ReturnType<typeof vi.fn>;
   endNativeVideo: ReturnType<typeof vi.fn>;
 };
@@ -238,5 +243,65 @@ describe("Windows screen session integration", () => {
     } finally {
       turnHost.stop();
     }
+  });
+
+  it("handles LinkShell.Media.exe WebRTC control directly without spawning InputControl and forwards elevated UIPI hints", async () => {
+    const routes = new Map<string, (message: Record<string, unknown>) => void>();
+    const nativeEngine: FakeWindowsMediaEngine = {
+      routes,
+      status: vi.fn(async () => ({
+        recording: true,
+        trusted: true,
+        app: "LinkShell",
+        video: true,
+        videoReconfigure: true,
+        nativeTransport: true,
+        keys: true,
+        hevc: true,
+        hwH264: true,
+      })),
+      displays: vi.fn(async () => displays),
+      offerNativeVideo: vi.fn(),
+      configureNativeVideo: vi.fn(),
+      setNativeAudio: vi.fn(),
+      offerVideo: vi.fn(async (id: string, _offer: Record<string, unknown>, route: (msg: Record<string, unknown>) => void) => {
+        routes.set(id, route);
+        route({ t: "rtc.offer", v: id, sdp: "v=0" });
+      }),
+      configureVideo: vi.fn(),
+      setAudio: vi.fn(),
+      sendVideoInput: vi.fn(),
+      endVideo: vi.fn((id: string) => { routes.delete(id); }),
+      signal: vi.fn(),
+      endNativeVideo: vi.fn(),
+    };
+    state.nativeEngine = nativeEngine;
+
+    const socket = new Socket();
+    // Connect via WebRTC (`wantsNative = false`) with `controlInit = true`.
+    internals.stream(socket, 0, false, true, 1920, 60, false, undefined, true, undefined, false, true, false);
+    await settle();
+
+    expect(nativeEngine.offerVideo).toHaveBeenCalledTimes(1);
+    expect(state.controls).toHaveLength(0);
+    const sent = socket.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+    expect(sent).toContainEqual({ control: { available: true, trusted: true, app: "LinkShell" } });
+
+    // WebSocket fallback input routes through LinkShell.Media.exe (`sendVideoInput`), never InputControl.
+    socket.receive({ t: "down", b: "left" });
+    await settle();
+    const videoId = nativeEngine.offerVideo!.mock.calls[0]![0] as string;
+    expect(nativeEngine.sendVideoInput).toHaveBeenCalledWith(videoId, { t: "down", b: "left" });
+    expect(state.controls).toHaveLength(0);
+
+    // Elevated-window UIPI hint from LinkShell.Media.exe forwards as `{ notice }` to the viewer.
+    routes.get(videoId)?.({
+      t: "control.hint",
+      v: videoId,
+      code: "windows_elevated_window",
+      message: "当前窗口以管理员权限运行，Windows 阻止了远程点击。",
+    });
+    const afterHint = socket.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+    expect(afterHint).toContainEqual({ notice: "当前窗口以管理员权限运行，Windows 阻止了远程点击。" });
   });
 });

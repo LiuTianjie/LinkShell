@@ -275,12 +275,13 @@ class NativeViewerSession {
     const bool fullscreen = JsonBool(cmd, "fullscreen", false);
     fullscreen_.store(fullscreen);
     const bool audio_muted = JsonBool(cmd, "audioMuted", false);
+    ViewerRect rect = cmd.contains("rect") ? ParseRect(cmd["rect"]) : ViewerRect{};
+    std::vector<ViewerRect> holes = cmd.contains("holes") ? ParseHoles(cmd["holes"]) : std::vector<ViewerRect>{};
     {
       std::lock_guard<std::mutex> lock(state_mu_);
       overlay_open_ = JsonBool(cmd, "overlayOpen", false);
+      has_cutout_holes_ = !holes.empty();
     }
-    ViewerRect rect = cmd.contains("rect") ? ParseRect(cmd["rect"]) : ViewerRect{};
-    std::vector<ViewerRect> holes = cmd.contains("holes") ? ParseHoles(cmd["holes"]) : std::vector<ViewerRect>{};
 
     std::string err;
     if (!decoder_.Initialize(&err)) {
@@ -360,17 +361,22 @@ class NativeViewerSession {
       ViewerRect rect = cmd.contains("rect") ? ParseRect(cmd["rect"]) : ViewerRect{};
       std::vector<ViewerRect> holes = cmd.contains("holes") ? ParseHoles(cmd["holes"]) : std::vector<ViewerRect>{};
       bool overlay_open = JsonBool(cmd, "overlayOpen", false);
-      bool became_open = false;
+      bool became_occluded = false;
       {
         std::lock_guard<std::mutex> lock(state_mu_);
-        became_open = overlay_open && !overlay_open_;
+        const bool was_occluded = linkshell::native_core::ShouldSuppressNativeOverlayInput(overlay_open_, has_cutout_holes_);
         overlay_open_ = overlay_open;
+        has_cutout_holes_ = !holes.empty();
+        const bool now_occluded = linkshell::native_core::ShouldSuppressNativeOverlayInput(overlay_open_, has_cutout_holes_);
+        became_occluded = now_occluded && !was_occluded;
       }
-      if (became_open) {
+      if (became_occluded) {
         SendReleaseAll();
       }
       presenter_.SetLayout(rect, holes, overlay_open);
       UpdateControlGate();
+    } else if (type == "raise") {
+      presenter_.RaiseToTop();
     } else if (type == "visible") {
       bool vis = JsonBool(cmd, "enabled", true);
       bool was_visible = visible_.exchange(vis);
@@ -1264,8 +1270,9 @@ class NativeViewerSession {
 
   bool CanSendInputLocked() const {
     return !stopped_.load() && visible_.load() && connected_.load() && received_first_frame_.load() &&
-           control_requested_ && control_trusted_ && !paused_ && !overlay_open_ && pending_config_req_ < 0 &&
-           (!configurable_ || active_generation_ > 0);
+           control_requested_ && control_trusted_ && !paused_ &&
+           !linkshell::native_core::ShouldSuppressNativeOverlayInput(overlay_open_, has_cutout_holes_) &&
+           pending_config_req_ < 0 && (!configurable_ || active_generation_ > 0);
   }
 
   void RequestControlIfReady() {
@@ -1389,6 +1396,7 @@ class NativeViewerSession {
   bool configurable_ = false;
   bool paused_ = false;
   bool overlay_open_ = false;
+  bool has_cutout_holes_ = false;
   int pending_config_req_ = -1;
   uint32_t active_generation_ = 0;
   bool control_requested_ = false;

@@ -399,6 +399,7 @@ function heard(message) {
     if (mode !== "view") explain(was);
     refresh();
   }
+  if (typeof message.notice === "string" && message.notice) hint(message.notice, 6000);
   if (message.cursor) echo(message.cursor.x, message.cursor.y);
 }
 `;

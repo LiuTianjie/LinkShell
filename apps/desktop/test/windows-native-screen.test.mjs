@@ -296,4 +296,29 @@ test("WindowsNativeScreenManager keeps viewer alive on non-fatal errors and stop
   assert.match(preloadSrc, /getDisplayFps/);
   const updaterSrc = readFileSync(new URL("../src/main/updater-controller.ts", import.meta.url), "utf8");
   assert.match(updaterSrc, /prepareLocalMediaShutdown\(\)/);
+  assert.match(mainSrc, /windowsNativeScreen\.raise\(\)/);
+});
+
+test("WindowsNativeScreenManager.raise() sends raise IPC only when ready and visible", async () => {
+  const child = makeFakeChild();
+  const mgr = new WindowsNativeScreenManager(() => child, () => true);
+  const hwnd = Buffer.alloc(8);
+  hwnd.writeBigUInt64LE(0x2222n, 0);
+
+  mgr.start(hwnd, "C:\\LinkShell\\LinkShell.Viewer.exe", { id: "raise-1", type: "start" }, 1, () => {});
+  // Not ready yet -> raise is a no-op
+  mgr.raise();
+  child.stdout.write(`${JSON.stringify({ type: "ready" })}\n`);
+  await new Promise((r) => setTimeout(r, 20));
+  const beforeCount = child.written.length;
+  mgr.raise();
+  assert.equal(child.written.length, beforeCount + 1);
+  assert.deepEqual(child.written.at(-1), { type: "raise" });
+
+  // Hidden -> raise is suppressed
+  mgr.setVisible(false);
+  const hiddenCount = child.written.length;
+  mgr.raise();
+  assert.equal(child.written.length, hiddenCount);
+  mgr.stop();
 });

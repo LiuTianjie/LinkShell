@@ -704,7 +704,12 @@ NativeScreenSender::NativeScreenSender(std::string viewer_id, std::shared_ptr<D3
     : viewer_id_(std::move(viewer_id)),
       d3d_(std::move(d3d)),
       ipc_(ipc),
-      input_([ipc](const std::string& m) { if (ipc) ipc->Log(m); }) {}
+      input_([ipc](const std::string& m) { if (ipc) ipc->Log(m); }) {
+  input_.SetElevatedBlockedCallback([this](const std::string& message) {
+    if (closed_.load()) return;
+    Emit({{"t", "control.hint"}, {"code", "windows_elevated_window"}, {"message", message}});
+  });
+}
 
 NativeScreenSender::~NativeScreenSender() {
   Close();
@@ -1192,6 +1197,11 @@ void NativeScreenSender::OnPointerEvent(
   QueuedInputItem item{};
   item.is_lossy_pointer = true;
   item.generation = generation;
+  // Rust InputReceiverGate already enforces monotonic ordering independently for pointer_seq and
+  // reliable_seq, and input_thread_ processes queued events in strict FIFO order. Do NOT stamp
+  // `"i": seq` here: pointer_seq and reliable_seq are separate counters, so mixing them into
+  // InputCursorController's shared `newest_event_` drops every mouse move after reliable clicks/keys!
+  (void)seq;
   if (has_scroll) {
     item.is_pure_move = false;
     item.event = {
@@ -1200,7 +1210,6 @@ void NativeScreenSender::OnPointerEvent(
         {"y", ny},
         {"dx", linkshell::native_core::DecodeScrollFromI16(scroll_dx)},
         {"dy", linkshell::native_core::DecodeScrollFromI16(scroll_dy)},
-        {"i", seq},
         {"screenGeneration", generation},
     };
     auto mods = DecodeModifiers(mods_mask);
@@ -1211,7 +1220,6 @@ void NativeScreenSender::OnPointerEvent(
         {"t", "move"},
         {"x", nx},
         {"y", ny},
-        {"i", seq},
         {"screenGeneration", generation},
     };
   }
@@ -1248,6 +1256,7 @@ std::optional<json> NativeScreenSender::UnpackCompactInput(
     uint8_t kind,
     const uint8_t* payload,
     size_t len) {
+  (void)seq;
   switch (kind) {
     case LS_INPUT_MOUSE_DOWN:
     case LS_INPUT_MOUSE_UP: {
@@ -1259,7 +1268,6 @@ std::optional<json> NativeScreenSender::UnpackCompactInput(
           {"t", kind == LS_INPUT_MOUSE_DOWN ? "down" : "up"},
           {"b", btn},
           {"n", static_cast<int>(click.clicks)},
-          {"i", seq},
           {"screenGeneration", generation},
       };
       if (click.has_coords) {
@@ -1278,7 +1286,6 @@ std::optional<json> NativeScreenSender::UnpackCompactInput(
           {"t", "scroll"},
           {"dx", linkshell::native_core::DecodeScrollFromI16(dxi)},
           {"dy", linkshell::native_core::DecodeScrollFromI16(dyi)},
-          {"i", seq},
           {"screenGeneration", generation},
       };
       auto mods = DecodeModifiers(payload[4]);
@@ -1292,7 +1299,6 @@ std::optional<json> NativeScreenSender::UnpackCompactInput(
       json ev = {
           {"t", kind == LS_INPUT_KEY_DOWN ? "keydown" : "keyup"},
           {"c", code},
-          {"i", seq},
           {"screenGeneration", generation},
       };
       if (payload[0] != 0) ev["r"] = true;
@@ -1301,7 +1307,7 @@ std::optional<json> NativeScreenSender::UnpackCompactInput(
     case LS_INPUT_KEY_PRESS: {
       if (!payload || len < 2) return std::nullopt;
       std::string key(reinterpret_cast<const char*>(payload + 1), len - 1);
-      json ev = {{"t", "key"}, {"k", key}, {"i", seq}, {"screenGeneration", generation}};
+      json ev = {{"t", "key"}, {"k", key}, {"screenGeneration", generation}};
       auto mods = DecodeModifiers(payload[0]);
       if (!mods.empty()) ev["m"] = std::move(mods);
       return ev;
@@ -1309,14 +1315,17 @@ std::optional<json> NativeScreenSender::UnpackCompactInput(
     case LS_INPUT_TEXT: {
       if (!payload || len == 0) return std::nullopt;
       std::string s(reinterpret_cast<const char*>(payload), len);
-      return json{{"t", "text"}, {"s", s}, {"i", seq}, {"screenGeneration", generation}};
+      return json{{"t", "text"}, {"s", s}, {"screenGeneration", generation}};
     }
     case LS_INPUT_RELEASE_ALL:
       return json{{"t", "releaseAll"}};
     case LS_INPUT_JSON_COMPAT: {
       if (!payload || len == 0) return std::nullopt;
       auto parsed = json::parse(payload, payload + len, nullptr, false);
-      if (parsed.is_object()) return parsed;
+      if (parsed.is_object()) {
+        parsed.erase("i");
+        return parsed;
+      }
       return std::nullopt;
     }
     default:

@@ -332,6 +332,13 @@ export class WindowsMediaEngine {
     if (this.videoRoutes.has(id)) this.write({ t: "rtc.audio", v: id, enabled });
   }
 
+  sendVideoInput(id: string, event: unknown): void {
+    if (!this.videoRoutes.has(id)) return;
+    const parsed = inputEvent.safeParse(event);
+    if (!parsed.success) return;
+    this.write({ t: "rtc.input", v: id, event: parsed.data });
+  }
+
   endVideo(id: string): void {
     this.cancelConfigurations(id);
     if (!this.videoRoutes.delete(id)) return;

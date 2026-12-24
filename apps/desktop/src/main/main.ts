@@ -503,7 +503,10 @@ function createWindow() {
   window.on("focus", () => {
     if (!created.isDestroyed() && !visible && created.isVisible() && !created.isMinimized()) setVisible(true);
     pageVisibility.userReturned();
-    if (WINDOWS && !created.isDestroyed()) created.flashFrame(false);
+    if (WINDOWS && !created.isDestroyed()) {
+      created.flashFrame(false);
+      windowsNativeScreen.raise();
+    }
     syncImmersivePresentation();
     updateWindowSurface();
     send("linkshell-desktop-focus", { focused: true });

@@ -1,9 +1,20 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { AppDisplay, StreamProfile } from "./input.js";
+
+export const WINDOWS_SHARING_DISABLED_MESSAGE =
+  "请在 Windows 电脑的 LinkShell「设置 › 远程屏幕」中开启「允许远程查看与控制这台电脑」";
+
+/** True unless the user turned off remote screen sharing in LinkShell Windows Desktop settings. */
+export function windowsScreenSharingEnabled(): boolean {
+  if (process.platform !== "win32") return true;
+  const dir = process.env.LINKSHELL_HOME || join(homedir(), ".linkshell");
+  return !existsSync(join(dir, "windows-screen-disabled"));
+}
 
 const JPEG_PROFILES = [
   { width: 2560, fps: 30, quality: 88 },

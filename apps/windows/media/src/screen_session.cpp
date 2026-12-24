@@ -197,7 +197,12 @@ ScreenSession::ScreenSession(
       d3d_(std::move(d3d)),
       ipc_(ipc),
       vdd_(std::make_unique<VddController>([ipc](const std::string& m) { ipc->Log(m); })),
-      input_(std::make_unique<InputCursorController>([ipc](const std::string& m) { ipc->Log(m); })) {}
+      input_(std::make_unique<InputCursorController>([ipc](const std::string& m) { ipc->Log(m); })) {
+  input_->SetElevatedBlockedCallback([this](const std::string& message) {
+    if (closed_.load() || !ipc_) return;
+    ipc_->Emit({{"t", "control.hint"}, {"v", viewer_id_}, {"code", "windows_elevated_window"}, {"message", message}});
+  });
+}
 
 ScreenSession::~ScreenSession() {
   Close();
@@ -942,6 +947,18 @@ void ScreenSession::OnConnectionState(webrtc::PeerConnectionInterface::PeerConne
     if (src && !paused_.load() && !matching_.load()) src->ResendLatest();
   }
   ipc_->Emit({{"t", "rtc.state"}, {"v", viewer_id_}, {"connection", ConnectionStateString(state)}});
+}
+
+void ScreenSession::HandleExternalInput(const json& event) {
+  if (closed_.load() || !input_ || !event.is_object()) return;
+  bool accepted = input_->HandleEvent(event, /*lossy=*/false);
+  if (accepted) {
+    int64_t now = NowMillis();
+    if (now - last_activity_ms_ >= 5000) {
+      last_activity_ms_ = now;
+      ipc_->Emit({{"t", "rtc.activity"}, {"v", viewer_id_}});
+    }
+  }
 }
 
 void ScreenSession::OnDataChannelMessage(const std::string& label, const webrtc::DataBuffer& buffer) {
