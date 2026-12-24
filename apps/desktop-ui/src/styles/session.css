@@ -796,11 +796,12 @@
   }
 
   .ls-turn-user-bubble {
-    inline-size: 100%;
-    padding: 12px 16px;
-    border-radius: var(--ls-radius-xl);
-    background: var(--ls-user-bubble);
-    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    inline-size: fit-content;
+    max-inline-size: 100%;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--ls-user-bubble) 82%, transparent);
+    border: 0;
     color: var(--ls-fg);
     font-size: var(--ls-text-md);
     line-height: 1.62;
@@ -1371,9 +1372,9 @@
 
   /* Shiki Code Fence (`overflow: clip` per MWG `css-layout`) */
   .ls-code-fence {
-    margin-block: 12px 14px;
+    margin-block: 10px 14px;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
     background: var(--ls-code);
     contain: layout style;
     overflow: clip;
@@ -1388,9 +1389,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    min-block-size: 32px;
-    padding-inline: 14px 8px;
-    border-block-end: 1px solid var(--ls-border-subtle);
+    min-block-size: 30px;
+    padding-inline: 12px 6px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background: transparent;
   }
 
@@ -1418,13 +1419,13 @@
     box-shadow: inset 0 0 0 2px var(--ls-accent);
   }
 
-  /* Markdown GFM Table */
+  /* Markdown GFM Table (Unboxed editorial horizontal hairlines, zero outer card frame) */
   .ls-md-table-wrap {
-    margin-block: 8px 14px;
+    margin-block: 6px 14px;
     overflow-x: auto;
-    border: 1px solid var(--ls-border);
-    border-radius: var(--ls-radius-md);
-    background: var(--ls-plain);
+    border: 0;
+    border-radius: 0;
+    background: transparent;
   }
 
   .ls-md-table-wrap table {
@@ -1436,14 +1437,19 @@
 
   .ls-md-table-wrap th,
   .ls-md-table-wrap td {
-    padding: 8px 12px;
-    border-block-end: 1px solid var(--ls-border-subtle);
+    padding: 8px 12px 8px 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     text-align: start;
   }
 
+  .ls-md-table-wrap th:last-child,
+  .ls-md-table-wrap td:last-child {
+    padding-inline-end: 0;
+  }
+
   .ls-md-table-wrap th {
-    background: var(--ls-bg);
-    border-block-end-color: var(--ls-border);
+    background: transparent;
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
     font-weight: 600;
     color: var(--ls-fg-2);
   }
@@ -1451,10 +1457,6 @@
   .ls-md-table-wrap td[data-numeric="true"] {
     text-align: end;
     font-variant-numeric: tabular-nums;
-  }
-
-  .ls-md-table-wrap tbody tr:nth-child(even) td {
-    background: color-mix(in oklab, var(--ls-bg) 52%, transparent);
   }
 
   .ls-md-table-wrap tbody tr:hover td {
@@ -1603,18 +1605,13 @@
 
   .ls-timeline-tool-log,
   .ls-timeline-thought-log {
+    border: 0;
     border-color: transparent;
     background-color: transparent;
-    border-radius: var(--ls-radius-md);
-    transition: background-color 120ms ease, border-color 120ms ease;
-  }
-
-  /* Shift the collapsed wrapper itself instead of its inner trigger so `.ls-collapsible-log`'s
-     `overflow: clip` never trims the trigger's left padding or focus ring. */
-  .ls-timeline-tool-log:not([data-open="true"]),
-  .ls-timeline-thought-log:not([data-open="true"]) {
+    border-radius: 0;
     margin-inline-start: -6px;
     overflow: visible;
+    transition: background-color 120ms ease, border-color 120ms ease;
   }
 
   .ls-timeline-tool-log .ls-collapsible-log__trigger,
@@ -1625,45 +1622,29 @@
     color: var(--ls-fg-3);
   }
 
-  .ls-timeline-tool-log:not([data-open="true"]) .ls-collapsible-log__trigger:hover,
-  .ls-timeline-thought-log:not([data-open="true"]) .ls-collapsible-log__trigger:hover {
+  .ls-timeline-tool-log .ls-collapsible-log__trigger:hover,
+  .ls-timeline-thought-log .ls-collapsible-log__trigger:hover {
     background-color: var(--ls-hover);
-  }
-
-  .ls-timeline-tool-log[data-open="true"],
-  .ls-timeline-thought-log[data-open="true"] {
-    border-color: var(--ls-border);
-    background-color: var(--ls-card);
+    color: var(--ls-fg-2);
   }
 
   .ls-timeline-tool-log[data-open="true"] .ls-collapsible-log__trigger,
   .ls-timeline-thought-log[data-open="true"] .ls-collapsible-log__trigger {
-    padding: 6px 10px;
-    border-radius: 0;
     color: var(--ls-fg-2);
   }
 
-  /* Diff tools already render a self-contained `.ls-diff-block`: keep the outer disclosure frameless
-     so edit diffs never appear double-boxed. */
-  .ls-timeline-tool-log[data-open="true"]:has(.ls-diff-block) {
-    border-color: transparent;
-    background-color: transparent;
-    overflow: visible;
-  }
-
-  .ls-timeline-tool-log[data-open="true"]:has(.ls-diff-block) .ls-collapsible-log__trigger {
-    margin-inline-start: -6px;
-    padding: 3px 6px;
-    border-radius: var(--ls-radius-sm);
-    color: var(--ls-fg-2);
-  }
-
-  .ls-timeline-tool-log[data-open="true"]:has(.ls-diff-block) .ls-collapsible-log__trigger:hover {
-    background-color: var(--ls-hover);
-  }
-
-  .ls-timeline-tool-log[data-open="true"]:has(.ls-diff-block) .ls-collapsible-log__inner {
+  .ls-timeline-tool-log[data-open="true"] .ls-collapsible-log__inner,
+  .ls-timeline-thought-log[data-open="true"] .ls-collapsible-log__inner {
     border-block-start: 0;
+    border-inline-start: var(--ls-hairline) solid var(--ls-border);
+    margin-inline-start: 14px;
+    padding: 4px 0 4px 12px;
+  }
+
+  /* Diff tools already render a self-contained `.ls-diff-block`: keep full width under trigger. */
+  .ls-timeline-tool-log[data-open="true"]:has(.ls-diff-block) .ls-collapsible-log__inner {
+    border-inline-start: 0;
+    margin-inline-start: 6px;
     padding: 4px 0 2px;
   }
 
@@ -1761,11 +1742,11 @@
 
   .ls-tool-pre {
     margin: 0;
-    padding: 10px 12px;
+    padding: 9px 12px;
     max-block-size: 320px;
     overflow: auto;
-    border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border-subtle);
+    border-radius: var(--ls-radius-sm);
+    border: 0;
     background: var(--ls-code);
     color: var(--ls-code-fg);
     font-family: var(--font-mono);
@@ -1780,18 +1761,19 @@
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
-    padding-inline: 4px;
+    padding-inline: 2px;
   }
 
-  /* Subagent Group & Spawn Card (flat hairline surface per visual-system.md — ZERO drop shadows or colored left stripes) */
+  /* Subagent Group & Spawn Rows (flat unboxed hairline list — zero nested boxes) */
   .ls-subagent-group {
     padding: 0;
     margin-inline: 0;
-    margin-block: 2px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline, 1px) solid var(--ls-border);
-    background: var(--ls-card);
-    overflow: clip;
+    margin-block: 4px;
+    border-radius: 0;
+    border: 0;
+    border-block: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background: transparent;
+    overflow: visible;
     contain: layout style;
   }
 
@@ -1800,8 +1782,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 7px 12px;
-    background: var(--ls-bg);
+    padding: 7px 0;
+    background: transparent;
     border-block-end: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-xs);
@@ -1851,12 +1833,12 @@
     inline-size: 100%;
     display: flex;
     align-items: center;
-    justify-content: center;
-    padding: 7px 12px;
+    justify-content: flex-start;
+    padding: 6px 0;
     border: 0;
     border-block-start: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
-    background: var(--ls-bg);
-    color: var(--ls-fg-2);
+    background: transparent;
+    color: var(--ls-fg-3);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     font-weight: 500;
@@ -1865,7 +1847,7 @@
   }
 
   .ls-subagent-group__more:hover {
-    background: var(--ls-hover);
+    background: transparent;
     color: var(--ls-fg);
   }
 
@@ -1875,30 +1857,30 @@
   }
 
   .ls-subagent-card {
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline, 1px) solid var(--ls-border);
-    background: var(--ls-card);
+    border-radius: var(--ls-radius-sm);
+    border: 0;
+    border-block: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background: transparent;
     overflow: clip;
     transition: border-color 120ms ease-out, background-color 120ms ease-out;
   }
 
   .ls-subagent-card[data-grouped="true"] {
     border: 0;
-    border-radius: 0;
+    border-radius: var(--ls-radius-sm);
     background: transparent;
   }
 
   .ls-subagent-card[data-agent-failed="true"] {
-    border-color: color-mix(in oklab, var(--ls-danger) 28%, var(--ls-border));
+    border-block-color: color-mix(in oklab, var(--ls-danger) 28%, var(--ls-border-subtle));
   }
 
   .ls-subagent-card[data-tab-open="true"] {
-    border-color: color-mix(in oklab, var(--ls-accent) 46%, var(--ls-border));
-    background: color-mix(in oklab, var(--ls-accent-soft) 36%, var(--ls-card));
+    background: var(--ls-selection);
   }
 
   .ls-subagent-card[data-grouped="true"][data-tab-open="true"] {
-    background: color-mix(in oklab, var(--ls-accent-soft) 45%, transparent);
+    background: var(--ls-selection);
   }
 
   .ls-subagent-card__head,
@@ -1908,7 +1890,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 12px;
+    padding: 7px 6px;
     min-inline-size: 0;
     border: 0;
     background: transparent;
@@ -2023,10 +2005,10 @@
     font-weight: 500;
   }
 
-  /* Diff Block (Unified & Split + Line Review Comments) */
+  /* Diff Block (Unified & Split + Line Review Comments — single calm surface, no stacked header bar) */
   .ls-diff-block {
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
     background: var(--ls-code);
     contain: layout style;
     overflow: clip;
@@ -2037,10 +2019,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding-inline: 10px;
+    padding-inline: 12px;
     padding-block: 6px;
-    background: var(--ls-bg);
-    border-block-end: 1px solid var(--ls-border-subtle);
+    background: transparent;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
   }
 
   .ls-diff-path {
@@ -2122,9 +2104,9 @@
     display: inline-flex;
     align-items: center;
     gap: 2px;
-    padding: 2px;
-    border-radius: var(--ls-radius-sm);
-    background: var(--ls-inset);
+    padding: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
   }
 
   .ls-diff-mode-btn {
@@ -2134,16 +2116,21 @@
     inline-size: 24px;
     block-size: 22px;
     border: 0;
-    border-radius: 4px;
+    border-radius: var(--ls-radius-xs);
     background: transparent;
     color: var(--ls-fg-3);
     cursor: pointer;
   }
 
+  .ls-diff-mode-btn:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg-2);
+  }
+
   .ls-diff-mode-btn[data-active="true"] {
-    background: var(--ls-card);
+    background: var(--ls-selection);
     color: var(--ls-fg);
-    box-shadow: var(--ls-shadow-card);
+    box-shadow: none;
   }
 
   .ls-diff-scroll {
@@ -2334,12 +2321,14 @@
     gap: 6px;
   }
 
-  /* Plan, Notice, Error & Live Activity Rows */
+  /* Plan, Notice, Error & Live Activity Rows (flat editorial hairline blocks — zero boxed cards) */
   .ls-plan-card {
-    border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border);
-    background: var(--ls-card);
-    overflow: clip;
+    border-radius: 0;
+    border: 0;
+    border-block: var(--ls-hairline) solid var(--ls-border);
+    background: transparent;
+    overflow: visible;
+    padding-block: 4px;
   }
 
   .ls-plan-header {
@@ -2347,9 +2336,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 10px 14px;
-    border-block-end: 1px solid var(--ls-border-subtle);
-    background: var(--ls-bg);
+    padding: 6px 0 8px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: transparent;
   }
 
   .ls-plan-title {
@@ -2373,11 +2362,11 @@
   }
 
   .ls-plan-markdown {
-    padding: 8px 14px 12px;
+    padding: 8px 0 6px;
   }
 
   .ls-plan-entries {
-    padding: 10px 14px;
+    padding: 8px 0 6px;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -2406,10 +2395,10 @@
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    padding: 10px 14px;
+    padding: 9px 12px;
     border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline, 1px) solid var(--ls-border);
-    background: var(--ls-surface-2, var(--ls-bg));
+    border: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
     font-size: var(--ls-text-sm);
     color: var(--ls-fg-2);
   }
@@ -2417,9 +2406,12 @@
   /* Transient session notices span the workspace under the header, as a strip, not a card. */
   .ls-notice-card.ls-notice-card--strip {
     align-items: center;
+    padding: 8px 16px;
     border-radius: 0;
     border-inline: 0;
     border-block-start: 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
   }
 
   .ls-notice-card__text {
@@ -2449,16 +2441,16 @@
   }
 
   .ls-notice-card[data-level="warning"] {
-    border-color: var(--ls-border-strong);
-    background: var(--ls-surface-2, var(--ls-bg));
+    border-color: var(--ls-border);
+    background: var(--ls-bg);
   }
 
-  /* Calm Session Error Card: uniform 1px border on all 4 sides, zero colored left stripes (#73) */
+  /* Calm Session Error Block: uniform subtle hairline, zero colored left stripes */
   .ls-error-card {
     border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline, 1px) solid var(--ls-border);
-    background: var(--ls-surface-2, var(--ls-bg));
-    padding: 11px 14px;
+    border: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -2644,42 +2636,44 @@
     color: var(--ls-fg-3);
   }
 
+  /* Quiet borderless inline cancel link on the live status row (no boxed button inside chat prose) */
   .ls-live-stop-btn {
     display: inline-flex;
     align-items: center;
     flex-shrink: 0;
     white-space: nowrap;
-    min-block-size: 22px;
-    padding-inline: 8px;
+    min-block-size: 20px;
+    padding-inline: 5px;
     border-radius: var(--ls-radius-xs);
-    border: 1px solid var(--ls-border);
-    background: var(--ls-control-bg);
-    color: var(--ls-fg-2);
+    border: 0;
+    background: transparent;
+    color: var(--ls-fg-3);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+    transition: background-color 100ms ease, color 100ms ease;
   }
 
   .ls-live-stop-btn:hover {
-    background: var(--ls-control-hover);
-    border-color: var(--ls-border-strong);
+    background: var(--ls-hover);
     color: var(--ls-fg);
   }
 
   /* ==========================================================================
-   * 5. Cohesive Approval & Question Cards
-   *    - Unified card surface (no boxed grey header/footer bands or rim shadows)
-   *    - Warm status dot in header + recessed code well + numbered 1..9 keycaps
+   * 5. In-Chat Approval & Question Prompts (1:1 Claude Code Desktop pattern)
+   *    - Lives cleanly inside the conversation stream (decoupled from Composer)
+   *    - Single quiet hairline container, zero left highlight bar, zero chunky buttons
+   *    - Full-width numbered choice rows (`1 允许`, `2 总是允许`, `3 拒绝`)
    * ========================================================================== */
   .ls-approval-card,
   .ls-async-question-card {
-    border-radius: var(--ls-radius-xl);
-    border: 1px solid var(--ls-border-strong);
-    background: var(--ls-card);
-    box-shadow: var(--ls-shadow-card);
+    border-radius: 12px;
+    border: var(--ls-hairline) solid var(--ls-border);
+    background: var(--ls-plain);
+    box-shadow: none;
     overflow: clip;
+    padding: 0;
     display: flex;
     flex-direction: column;
     outline: none;
@@ -2696,7 +2690,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 12px 16px 8px;
+    padding: 12px 14px 8px;
     background: transparent;
     min-inline-size: 0;
   }
@@ -2711,17 +2705,17 @@
   .ls-approval-title {
     font-size: var(--ls-text-base);
     line-height: 20px;
-    font-weight: 600;
+    font-weight: 500;
     color: var(--ls-fg);
     min-inline-size: 0;
   }
 
   .ls-approval-body,
   .ls-async-question-body {
-    padding: 4px 16px 12px;
+    padding: 0 14px 12px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
 
   .ls-async-question-list {
@@ -2781,11 +2775,11 @@
 
   .ls-approval-pre {
     margin: 0;
-    padding: 10px 12px;
-    max-block-size: 260px;
+    padding: 9px 12px;
+    max-block-size: 240px;
     overflow: auto;
     border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border-subtle);
+    border: 0;
     background: var(--ls-code);
     color: var(--ls-code-fg);
     font-family: var(--font-mono);
@@ -2808,20 +2802,137 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: flex-end;
-    gap: 8px;
-    padding: 10px 16px 12px;
+    gap: 6px;
+    padding: 8px 12px;
     background: transparent;
     border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  /* 1:1 Claude Code Desktop vertical numbered choice list (zero chunky buttons in chat) */
+  .ls-approval-actions[data-layout="choices"] {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 2px;
+    padding: 5px;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .ls-approval-choice {
+    appearance: none;
+    inline-size: 100%;
+    min-block-size: 34px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: var(--ls-radius-md);
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 400;
+    text-align: start;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 100ms ease-out, color 100ms ease-out;
+  }
+
+  .ls-approval-choice[data-role="allow"] {
+    order: 1;
+    color: var(--ls-fg);
+    font-weight: 500;
+    background: var(--ls-hover);
+  }
+
+  .ls-approval-actions[data-layout="choices"]:has(.ls-approval-choice:not([data-primary="true"]):hover)
+    .ls-approval-choice[data-primary="true"] {
+    background: transparent;
+  }
+
+  .ls-approval-choice[data-role="always"] {
+    order: 2;
+  }
+
+  .ls-approval-choice[data-role="reject"] {
+    order: 3;
+  }
+
+  .ls-approval-choice[data-role="stop"] {
+    order: 4;
+  }
+
+  .ls-approval-choice::before {
+    content: attr(data-choice-num);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 19px;
+    block-size: 19px;
+    border-radius: 5px;
+    background: var(--ls-fill);
+    color: var(--ls-fg-3);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    transition: background-color 100ms ease-out, color 100ms ease-out;
+  }
+
+  .ls-approval-choice[data-primary="true"]::before {
+    background: var(--ls-selection);
+    color: var(--ls-fg);
+  }
+
+  .ls-approval-choice[data-shortcut]::after {
+    content: attr(data-shortcut);
+    margin-inline-start: auto;
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-approval-choice:hover:not(:disabled) {
+    background: var(--ls-selection);
+    color: var(--ls-fg);
+  }
+
+  .ls-approval-choice:hover:not(:disabled)::before {
+    background: var(--ls-fill-strong);
+    color: var(--ls-fg);
+  }
+
+  .ls-approval-choice:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--ls-accent);
+  }
+
+  .ls-approval-choice:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .ls-approval-shortcut-hint {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     margin-inline-end: auto;
     font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
     user-select: none;
+  }
+
+  .ls-approval-shortcut-hint .ls-kbd {
+    border: 0;
+    background: transparent;
+    padding-inline: 0;
+    min-inline-size: 0;
+    color: var(--ls-fg-3);
   }
 
   .ls-question-fieldset {
@@ -2844,7 +2955,7 @@
   .ls-question-options {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 2px;
   }
 
   .ls-question-option {
@@ -2852,11 +2963,12 @@
     display: flex;
     align-items: flex-start;
     gap: 10px;
-    padding-inline: 11px;
-    padding-block: 9px;
-    border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border);
-    background: var(--ls-plain);
+    margin-inline: -8px;
+    padding-inline: 8px;
+    padding-block: 7px;
+    border-radius: var(--ls-radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
     cursor: pointer;
     user-select: none;
     transition:
@@ -2866,13 +2978,13 @@
 
   .ls-question-option:hover {
     background: var(--ls-hover);
-    border-color: var(--ls-border-strong);
+    border-color: transparent;
   }
 
   .ls-question-option:has(input:checked),
   .ls-question-option[data-checked="true"] {
-    background: var(--ls-card-raised);
-    border-color: var(--ls-border-strong);
+    background: var(--ls-selection);
+    border-color: transparent;
   }
 
   .ls-question-option:has(input:focus-visible) {
@@ -2887,23 +2999,22 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    inline-size: 20px;
-    block-size: 20px;
+    inline-size: 19px;
+    block-size: 19px;
     margin-block-start: 1px;
-    border-radius: var(--ls-radius-sm);
-    border: 1px solid var(--ls-border-strong);
-    background: var(--ls-control-bg);
-    color: var(--ls-fg-2);
+    border-radius: 5px;
+    border: 0;
+    background: var(--ls-fill);
+    color: var(--ls-fg-3);
     font-family: var(--font-mono);
-    font-size: var(--ls-text-xs);
-    font-weight: 600;
+    font-size: 11px;
+    font-weight: 500;
     line-height: 1;
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
     transition:
       background-color 100ms ease,
-      color 100ms ease,
-      border-color 100ms ease;
+      color 100ms ease;
   }
 
   .ls-question-keycap[data-kind="checkbox"] {
@@ -3450,19 +3561,19 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 8px 12px;
-    border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border);
-    background: var(--ls-card);
+    padding: 7px 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
     font-size: var(--ls-text-sm);
     color: var(--ls-fg);
   }
 
   .ls-composer-queue-bar {
-    border-radius: var(--ls-radius-md);
-    border: 1px solid var(--ls-border);
-    background: var(--ls-card);
-    padding: 8px 12px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
+    padding: 7px 10px;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -3762,10 +3873,11 @@
     align-items: center;
     gap: 12px;
     inline-size: 100%;
-    padding: 12px 16px;
-    border: 1px solid var(--ls-border);
-    border-radius: var(--ls-radius-md);
-    background: var(--ls-card);
+    padding: 10px 8px;
+    border: 0;
+    border-block: var(--ls-hairline) solid var(--ls-border-subtle);
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
     color: var(--ls-fg);
     text-align: start;
     font: inherit;

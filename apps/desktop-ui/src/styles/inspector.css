@@ -31,7 +31,7 @@
     overflow: clip;
     display: flex;
     flex-direction: column;
-    background-color: var(--ls-bg);
+    background-color: var(--ls-plain);
     color: var(--ls-fg);
   }
 
@@ -83,7 +83,7 @@
     gap: 4px;
     padding-inline: 8px 10px;
     overflow: clip;
-    background-color: var(--ls-bg);
+    background-color: var(--ls-plain);
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     -webkit-app-region: drag;
     user-select: none;
@@ -178,8 +178,8 @@
   .ls-inspector-tab[aria-selected="true"],
   .ls-inspector-tab[data-active="true"] {
     color: var(--ls-fg);
-    background-color: var(--ls-card);
-    border-color: var(--ls-border);
+    background-color: var(--ls-selection);
+    border-color: transparent;
     box-shadow: none;
     padding-inline: 8px 5px;
     font-weight: 500;
@@ -328,9 +328,9 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 1px 5px;
-    border-radius: var(--ls-radius-xs);
-    background-color: var(--ls-fill);
+    padding: 0;
+    border-radius: 0;
+    background-color: transparent;
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
     line-height: 14px;
@@ -404,6 +404,12 @@
     gap: 10px;
   }
 
+  /* Flush edge-to-edge layout for Changes tree + Diff sections (zero card-in-pane nesting) */
+  .inspector-panel-scroll:has(> .inspector-change-tree, > .inspector-diff-card) {
+    padding: 0 0 18px;
+    gap: 0;
+  }
+
   .inspector-subbar {
     display: flex;
     align-items: center;
@@ -412,7 +418,7 @@
     gap: 6px;
     padding: 7px 10px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
-    background-color: var(--ls-bg);
+    background-color: var(--ls-plain);
     flex-shrink: 0;
   }
 
@@ -431,31 +437,30 @@
   .inspector-segmented {
     display: inline-flex;
     align-items: center;
-    padding: 2px;
+    padding: 0;
     gap: 2px;
     border-radius: var(--ls-radius-sm);
-    background-color: var(--ls-inset);
-    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
+    border: 0;
   }
 
   .inspector-segmented-btn {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    block-size: 22px;
+    block-size: 24px;
     padding-inline: 8px;
-    border: var(--ls-hairline) solid transparent;
+    border: 0;
     border-radius: var(--ls-radius-xs);
     background: transparent;
-    color: var(--ls-fg-2);
+    color: var(--ls-fg-3);
     font-size: var(--ls-text-sm);
     line-height: 1;
     cursor: pointer;
     white-space: nowrap;
     transition:
       background-color 110ms ease-out,
-      color 110ms ease-out,
-      border-color 110ms ease-out;
+      color 110ms ease-out;
   }
 
   .inspector-segmented-btn:not([aria-pressed="true"]):not([aria-selected="true"]):not([data-active="true"]):hover {
@@ -466,8 +471,7 @@
   .inspector-segmented-btn[aria-pressed="true"],
   .inspector-segmented-btn[aria-selected="true"],
   .inspector-segmented-btn[data-active="true"] {
-    background-color: var(--ls-card);
-    border-color: var(--ls-border);
+    background-color: var(--ls-selection);
     color: var(--ls-fg);
     box-shadow: none;
     font-weight: 500;
@@ -538,28 +542,28 @@
   }
 
   /* =========================================================================
-   * 3. Neutral File-Extension Badges (.inspector-ext-badge)
+   * 3. Neutral File-Extension Labels (.inspector-ext-badge)
    * ========================================================================= */
   .inspector-ext-badge {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-inline-size: 22px;
+    min-inline-size: 20px;
     block-size: 16px;
-    padding-inline: 4px;
-    border-radius: var(--ls-radius-xs);
+    padding-inline: 0;
+    border-radius: 0;
     font-family: var(--font-mono);
     font-size: var(--ls-text-xs);
     font-weight: 600;
     line-height: 1;
     flex-shrink: 0;
     user-select: none;
-    background-color: var(--ls-fill);
-    color: var(--ls-fg-2);
+    background-color: transparent;
+    color: var(--ls-fg-3);
   }
 
   /* =========================================================================
-   * 4. ChangesPanel: Single Header Row, Flat Tree & Flush Code Diff Cards
+   * 4. ChangesPanel: Edge-to-Edge Flat Tree & Unboxed Hairline Diff Sections
    * ========================================================================= */
   .inspector-change-branchbar {
     box-sizing: border-box;
@@ -568,12 +572,12 @@
     justify-content: space-between;
     flex-wrap: nowrap;
     gap: 6px;
-    block-size: 38px;
-    min-block-size: 38px;
-    max-block-size: 38px;
-    padding: 0 10px;
+    block-size: 36px;
+    min-block-size: 36px;
+    max-block-size: 36px;
+    padding: 0 12px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
-    background-color: var(--ls-bg);
+    background-color: var(--ls-plain);
     flex-shrink: 0;
     overflow-x: auto;
     overflow-y: clip;
@@ -595,11 +599,11 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    max-inline-size: 118px;
-    padding: 2px 6px;
-    border-radius: var(--ls-radius-xs);
-    background-color: var(--ls-inset);
-    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    max-inline-size: 124px;
+    padding: 0 2px;
+    border-radius: 0;
+    background-color: transparent;
+    border: 0;
     color: var(--ls-fg-2);
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
@@ -608,10 +612,11 @@
   }
 
   .inspector-change-tree {
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
-    padding: 4px;
+    border-radius: 0;
+    border: 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    background-color: transparent;
+    padding: 6px 8px;
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -670,7 +675,7 @@
   }
 
   .inspector-change-tree-file-row[data-selected="true"] {
-    background-color: var(--ls-accent-soft);
+    background-color: var(--ls-selection);
   }
 
   .inspector-change-tree-file-row[data-selected="true"] .inspector-change-tree-file {
@@ -757,20 +762,21 @@
     min-inline-size: 0;
   }
 
-  /* Offscreen layout virtualization for large multi-file diffs */
+  /* Offscreen layout virtualization for large multi-file diffs (edge-to-edge unboxed) */
   .inspector-diff-card {
     content-visibility: auto;
     contain-intrinsic-size: auto 96px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    border-radius: 0;
+    border: 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    background-color: transparent;
     overflow: clip;
   }
 
   .inspector-diff-card > .ls-disclosure__summary {
     min-block-size: 34px;
-    padding: 6px 10px;
-    background-color: var(--ls-bg);
+    padding: 7px 12px;
+    background-color: transparent;
   }
 
   .inspector-diff-card > .ls-disclosure__summary > .ls-disclosure__title {
@@ -1023,7 +1029,7 @@
     overflow: clip;
     display: flex;
     flex-direction: column;
-    background-color: var(--ls-bg);
+    background-color: var(--ls-plain);
     color: var(--ls-fg);
   }
 
@@ -1035,12 +1041,12 @@
     justify-content: space-between;
     flex-wrap: nowrap;
     gap: 6px;
-    block-size: 38px;
-    min-block-size: 38px;
-    max-block-size: 38px;
-    padding: 0 10px;
+    block-size: 36px;
+    min-block-size: 36px;
+    max-block-size: 36px;
+    padding: 0 12px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
-    background-color: var(--ls-bg);
+    background-color: var(--ls-plain);
     flex-shrink: 0;
     overflow-x: auto;
     overflow-y: clip;
@@ -1082,7 +1088,7 @@
   .ls-files-search {
     padding: 8px 10px 6px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
-    background-color: var(--ls-bg);
+    background-color: var(--ls-plain);
     flex-shrink: 0;
   }
 
@@ -1123,7 +1129,7 @@
   }
 
   .inspector-file-row[data-selected="true"] {
-    background-color: var(--ls-accent-soft);
+    background-color: var(--ls-selection);
     border-color: transparent;
     color: var(--ls-fg);
     font-weight: 500;
@@ -1183,12 +1189,12 @@
     justify-content: space-between;
     flex-wrap: nowrap;
     gap: 6px;
-    block-size: 38px;
-    min-block-size: 38px;
-    max-block-size: 38px;
-    padding: 0 10px;
+    block-size: 36px;
+    min-block-size: 36px;
+    max-block-size: 36px;
+    padding: 0 12px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
-    background-color: var(--ls-bg);
+    background-color: var(--ls-plain);
     flex-shrink: 0;
     overflow-x: auto;
     overflow-y: clip;

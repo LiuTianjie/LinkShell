@@ -15,6 +15,7 @@ import {
   type QuestionAnswer,
 } from "@linkshell/wire";
 import { openExternalUrl } from "@/bridge/desktop-bridge";
+import { formatShortcut } from "@/bridge/shortcuts";
 import { reportDesktopError, useI18n, type Connection } from "@/core";
 import { DesktopIcon } from "@/icons";
 import { Badge, Button, Input, Kbd, StatusDot, isImeComposing, useDialogs } from "@/primitives";
@@ -154,6 +155,33 @@ export function ApprovalCard({
     () => (!asks ? choices.find((choice) => choice.role === "allow") : undefined),
     [asks, choices],
   );
+  // Visual 1..N ordering mirrors Claude Code's vertical choice list (Allow -> Always -> Deny -> Stop)
+  // while preserving canonical DOM button ordering for accessibility/test contracts.
+  const orderedPermissionChoices = useMemo(() => {
+    if (asks) return [];
+    const rank = (role: PermissionChoice["role"] | undefined): number => {
+      switch (role) {
+        case "allow":
+          return 0;
+        case "always":
+          return 1;
+        case "reject":
+          return 2;
+        case "stop":
+          return 3;
+        default:
+          return 4;
+      }
+    };
+    return [...choices].sort((a, b) => rank(a.role) - rank(b.role));
+  }, [asks, choices]);
+  const visualIndexByOptionId = useMemo(() => {
+    const map = new Map<string, number>();
+    orderedPermissionChoices.forEach((choice, idx) => {
+      map.set(choice.option.optionId, idx + 1);
+    });
+    return map;
+  }, [orderedPermissionChoices]);
 
   const invokeOption = async (optionId: string) => {
     if (disabled) return;
@@ -248,13 +276,7 @@ export function ApprovalCard({
       return;
     }
 
-    if (
-      !asks ||
-      !permission.questions ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.altKey
-    ) {
+    if (event.metaKey || event.ctrlKey || event.altKey) {
       return;
     }
 
@@ -270,6 +292,18 @@ export function ApprovalCard({
     }
 
     if (event.key < "1" || event.key > "9") return;
+
+    // 1..9 quick-select on Claude-Code-style vertical permission choice rows
+    if (!asks) {
+      const chosen = orderedPermissionChoices[Number(event.key) - 1];
+      if (chosen) {
+        event.preventDefault();
+        void invokeOption(chosen.option.optionId);
+      }
+      return;
+    }
+
+    if (!permission.questions) return;
 
     const focusedQuestionId = target
       ?.closest("[data-question-id]")
@@ -465,16 +499,11 @@ export function ApprovalCard({
         )}
       </div>
 
-      <div className="ls-approval-actions">
+      <div className="ls-approval-actions" data-layout={asks ? "footer" : "choices"}>
         {asks && !disabled && !validationError ? (
           <span className="ls-approval-shortcut-hint" aria-hidden="true">
             <Kbd shortcut="Mod+Enter" />
             <span>{copy.submitAnswers}</span>
-          </span>
-        ) : !asks && !disabled && allowChoice ? (
-          <span className="ls-approval-shortcut-hint" aria-hidden="true">
-            <Kbd shortcut="Mod+Enter" />
-            <span>{allowChoice.label}</span>
           </span>
         ) : null}
         {asks ? (
@@ -482,7 +511,8 @@ export function ApprovalCard({
             {choices.map((choice) => (
               <Button
                 key={choice.option.optionId}
-                variant="secondary"
+                variant="ghost"
+                size="sm"
                 disabled={disabled}
                 onClick={() => void invokeOption(choice.option.optionId)}
               >
@@ -491,6 +521,7 @@ export function ApprovalCard({
             ))}
             <Button
               variant="primary"
+              size="sm"
               loading={busy}
               disabled={disabled || Boolean(validationError)}
               onClick={() => void submitQuestionAnswers()}
@@ -500,17 +531,22 @@ export function ApprovalCard({
           </>
         ) : (
           choices.map((choice) => {
-            // 审批卡: only 允许 is the filled primary; 拒绝, 始终允许 and 停止 are all secondary.
-            const variant = choice.role === "allow" ? "primary" : "secondary";
+            const num = visualIndexByOptionId.get(choice.option.optionId) ?? 1;
+            const isPrimary = choice.role === "allow";
             return (
-              <Button
+              <button
                 key={choice.option.optionId}
-                variant={variant}
+                type="button"
+                className="ls-approval-choice"
+                data-role={choice.role ?? "other"}
+                data-primary={isPrimary ? "true" : undefined}
+                data-choice-num={String(num)}
+                data-shortcut={isPrimary && !disabled ? formatShortcut({ key: "enter" }) : undefined}
                 disabled={disabled}
                 onClick={() => void invokeOption(choice.option.optionId)}
               >
                 {choice.label}
-              </Button>
+              </button>
             );
           })
         )}

@@ -178,11 +178,11 @@
   .computer-switcher-trigger__route {
     flex-shrink: 0;
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 400;
     color: var(--ls-fg-3);
-    padding: 1px 5px;
-    border-radius: 4px;
-    background-color: var(--ls-hover);
+    padding: 0;
+    border-radius: 0;
+    background-color: transparent;
   }
 
   .computer-switcher-trigger__chevron {
@@ -403,6 +403,14 @@
     align-items: center;
     gap: 8px;
     min-inline-size: 0;
+  }
+
+  /* Quiet borderless shortcut hints inside the sidebar rail */
+  .desktop-sidebar .ls-kbd {
+    border-color: transparent;
+    background-color: transparent;
+    padding-inline: 2px;
+    color: var(--ls-fg-3);
   }
 
   /* Navigation Places (.desktop-places .desktop-place — E2E invariant!) */
@@ -1018,7 +1026,7 @@
   .tree-session__badges {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 8px;
     flex-shrink: 0;
   }
 
@@ -1026,30 +1034,30 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    padding: 0.5px 5px;
-    border-radius: 4px;
+    padding: 0;
+    border-radius: 0;
     font-size: 12px;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     /* A state reads as one word: it never wraps or gives way to the title beside it. */
     white-space: nowrap;
     flex-shrink: 0;
-    background-color: var(--ls-hover);
+    background-color: transparent;
     color: var(--ls-fg-3);
   }
 
   .tree-session__pill--waiting {
-    background-color: var(--ls-waiting-soft);
+    background-color: transparent;
     color: var(--ls-waiting);
   }
 
   .tree-session__pill--running {
-    background-color: var(--ls-running-soft);
+    background-color: transparent;
     color: var(--ls-running);
   }
 
   .tree-session__pill--danger {
-    background-color: var(--ls-danger-soft);
+    background-color: transparent;
     color: var(--ls-danger);
   }
 
@@ -1178,6 +1186,13 @@
     background-color: var(--ls-plain);
   }
 
+  /* Restrained header status indicator: dot + clean text without a solid pill box */
+  .desktop-main-header .ls-badge {
+    background-color: transparent;
+    border-color: transparent;
+    padding-inline: 2px;
+  }
+
   .workspace-topbar__left {
     flex: 1 1 auto;
     min-inline-size: 0;
@@ -1275,11 +1290,11 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding-inline: 7px;
-    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    padding-inline: 6px;
+    border: var(--ls-hairline) solid transparent;
     border-radius: var(--ls-radius-sm);
-    background-color: var(--ls-bg);
-    color: var(--ls-fg-2);
+    background-color: transparent;
+    color: var(--ls-fg-3);
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
@@ -1292,7 +1307,7 @@
 
   .workspace-computer-chip:hover {
     background-color: var(--ls-hover);
-    border-color: var(--ls-border);
+    border-color: transparent;
     color: var(--ls-fg);
   }
 
@@ -1648,8 +1663,8 @@
     align-items: center;
     justify-content: space-between;
     padding-inline: 12px;
-    border-block-start: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-inset);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
     font-size: 12px;
     color: var(--ls-fg-3);
   }
@@ -1800,10 +1815,11 @@
     align-items: center;
     justify-content: space-between;
     gap: 14px;
-    padding: 12px 14px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    padding: 12px 0;
+    border-radius: 0;
+    border: 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
     flex-wrap: wrap;
   }
 
@@ -1836,7 +1852,7 @@
 
   .home-recent-section__heading {
     margin: 0;
-    padding-inline: 2px;
+    padding-inline: 0;
     font-size: 12px;
     font-weight: 600;
     color: var(--ls-fg-3);
@@ -1846,20 +1862,23 @@
   .home-recent-list {
     display: flex;
     flex-direction: column;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
-    overflow: clip;
+    border-radius: 0;
+    border: 0;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
+    overflow: visible;
   }
 
   .home-recent-row {
-    inline-size: 100%;
+    inline-size: calc(100% + 16px);
+    margin-inline: -8px;
     min-block-size: 38px;
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 7px 12px;
+    padding: 7px 8px;
     border: 0;
+    border-radius: var(--ls-radius-sm);
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background: transparent;
     color: var(--ls-fg);
@@ -1904,7 +1923,7 @@
 
   /* =========================================================================
    * 8. Unified Single-Row Entity Lists (Computers Fleet, Projects, Archive)
-   *    - Single-column grouped list
+   *    - Flat unboxed hairline-divided rows (zero heavy outer card wrapper)
    *    - Strict min-inline-size: 0 + .ls-truncate on text, flex-shrink: 0 on actions
    * ========================================================================= */
   .ls-entity-list {
@@ -1914,10 +1933,11 @@
     max-inline-size: 100%;
     display: flex;
     flex-direction: column;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
-    overflow: clip;
+    border-radius: 0;
+    border: 0;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
+    overflow: visible;
   }
 
   .ls-entity-list > :not(:last-child) {
@@ -1933,15 +1953,17 @@
 
   .ls-entity-row {
     box-sizing: border-box;
-    inline-size: 100%;
+    inline-size: calc(100% + 16px);
+    margin-inline: -8px;
     min-inline-size: 0;
-    max-inline-size: 100%;
-    min-block-size: 52px;
+    max-inline-size: calc(100% + 16px);
+    min-block-size: 48px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 8px 14px;
+    padding: 8px 8px;
+    border-radius: var(--ls-radius-sm);
     background-color: transparent;
     transition: background-color 110ms ease-out;
   }
@@ -1994,11 +2016,11 @@
     position: absolute;
     inset-block-end: -2px;
     inset-inline-end: -2px;
-    box-shadow: 0 0 0 1.5px var(--ls-card);
+    box-shadow: 0 0 0 1.5px var(--ls-plain);
   }
 
   .ls-entity-row:hover .ls-entity-row__status-dot {
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ls-hover), var(--ls-card));
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ls-hover), var(--ls-plain));
   }
 
   .ls-entity-row__chevron {
@@ -2085,9 +2107,9 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
-    padding: 4px 10px 8px 34px;
-    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
-    background-color: color-mix(in srgb, var(--ls-inset) 55%, transparent);
+    padding: 2px 0 8px 28px;
+    border-block-start: 0;
+    background-color: transparent;
   }
 
   .ls-entity-subrow {
@@ -2134,11 +2156,11 @@
     position: absolute;
     inset-block-end: -2px;
     inset-inline-end: -2px;
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ls-inset) 55%, var(--ls-card));
+    box-shadow: 0 0 0 1.5px var(--ls-plain);
   }
 
   .ls-entity-subrow:hover .ls-entity-subrow__dot {
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ls-hover), var(--ls-card));
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ls-hover), var(--ls-plain));
   }
 
   .ls-entity-subrow__title {
@@ -2149,9 +2171,9 @@
   .ls-entity-subrow__subdir {
     flex: 0 2 auto;
     max-inline-size: 200px;
-    padding: 1px 6px;
-    border-radius: 4px;
-    background-color: var(--ls-hover);
+    padding: 0;
+    border-radius: 0;
+    background-color: transparent;
     font-family: var(--font-mono);
     font-size: 12px;
     color: var(--ls-fg-3);
@@ -2429,11 +2451,11 @@
   }
 
   .home-recent-row__lead .tree-session__dot {
-    box-shadow: 0 0 0 1.5px var(--ls-card);
+    box-shadow: 0 0 0 1.5px var(--ls-plain);
   }
 
   .home-recent-row:hover .home-recent-row__lead .tree-session__dot {
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ls-hover), var(--ls-card));
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ls-hover), var(--ls-plain));
   }
 
   .sidebar-empty-hint[data-state="loading"] {
@@ -2593,7 +2615,7 @@
 
   .ls-start-agent-pill[data-selected="true"] {
     background-color: var(--ls-selection);
-    border-color: var(--ls-border);
+    border-color: transparent;
     color: var(--ls-fg);
     font-weight: 600;
   }

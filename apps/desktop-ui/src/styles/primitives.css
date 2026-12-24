@@ -103,12 +103,12 @@
   .ls-btn[data-variant="secondary"] {
     background-color: var(--ls-control-bg);
     color: var(--ls-fg);
-    border-color: var(--ls-border-strong);
+    border-color: var(--ls-border);
   }
 
   .ls-btn[data-variant="secondary"]:hover:not(:disabled) {
     background-color: var(--ls-control-hover);
-    border-color: color-mix(in oklab, var(--ls-border-strong) 84%, var(--ls-fg) 16%);
+    border-color: var(--ls-border-strong);
   }
 
   .ls-btn[data-variant="secondary"]:active:not(:disabled) {
@@ -268,8 +268,8 @@
     block-size: 20px;
     padding-inline: 6px;
     border-radius: var(--ls-radius-xs);
-    border: var(--ls-hairline) solid var(--ls-border-subtle);
-    background-color: var(--ls-inset);
+    border: var(--ls-hairline) solid transparent;
+    background-color: var(--ls-hover);
     color: var(--ls-fg-2);
     font-size: var(--ls-text-sm);
     line-height: 16px;
@@ -956,7 +956,7 @@
     block-size: 32px;
     padding-inline: 10px 26px;
     border-radius: var(--ls-radius-sm);
-    border: var(--ls-hairline) solid var(--ls-border-strong);
+    border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-control-bg);
     color: var(--ls-fg);
     font-family: var(--font-sans);
@@ -1369,8 +1369,8 @@
    * ========================================================================= */
   .ls-disclosure {
     border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
     overflow: clip;
   }
 
@@ -1745,7 +1745,7 @@
     block-size: 32px;
     padding-inline: 10px;
     border-radius: var(--ls-radius-sm);
-    border: var(--ls-hairline) solid var(--ls-border-strong);
+    border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-control-bg);
     color: var(--ls-fg);
     font-family: var(--font-sans);
@@ -1814,7 +1814,7 @@
     block-size: 32px;
     padding-inline: 10px;
     border-radius: var(--ls-radius-sm);
-    border: var(--ls-hairline) solid var(--ls-border-strong);
+    border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-control-bg);
     cursor: text;
     -webkit-app-region: no-drag;
@@ -1930,13 +1930,14 @@
 
   /* =========================================================================
    * 10. Responsive & Sortable Data Table (`.ls-table-*`)
+   *     Unboxed hairline-ruled table (zero outer card frame)
    * ========================================================================= */
   .ls-table-container {
     inline-size: 100%;
     overflow-x: auto;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    border-radius: 0;
+    border: 0;
+    background-color: transparent;
   }
 
   .ls-table {
@@ -1947,16 +1948,21 @@
   }
 
   .ls-table__th {
-    padding: 8px 12px;
+    padding: 8px 12px 8px 0;
     border-block-end: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-bg);
-    color: var(--ls-fg-2);
+    background-color: transparent;
+    color: var(--ls-fg-3);
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     font-weight: 500;
     text-align: start;
     white-space: nowrap;
     user-select: none;
+  }
+
+  .ls-table__th:last-child,
+  .ls-table__td:last-child {
+    padding-inline-end: 0;
   }
 
   .ls-table__th[data-align="right"],
@@ -1998,7 +2004,7 @@
   }
 
   .ls-table__td {
-    padding: 9px 12px;
+    padding: 9px 12px 9px 0;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     color: var(--ls-fg);
   }

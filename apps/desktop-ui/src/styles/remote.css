@@ -28,9 +28,9 @@
     gap: 10px;
     padding-inline: 14px;
     overflow: clip;
-    background-color: light-dark(#f8f9fb, #0c0d10);
+    background-color: var(--ls-plain);
     border-block-end: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
-    box-shadow: inset 0 1px 0 light-dark(rgb(255 255 255 / 0.7), rgb(255 255 255 / 0.025));
+    box-shadow: none;
     user-select: none;
     flex-shrink: 0;
   }
@@ -54,7 +54,7 @@
     min-block-size: 38px;
     max-block-size: 38px;
     padding-inline: 14px;
-    background-color: light-dark(#f8f9fb, #0c0d10);
+    background-color: var(--ls-plain);
     -webkit-app-region: no-drag;
   }
 
@@ -309,20 +309,17 @@
   }
 
   /* =========================================================================
-   * 2. Sculpted Mode Switch, HUD Pills & Fusion Status Badge
+   * 2. Restrained Mode Switch, HUD Pills & Fusion Status Badge
    * ========================================================================= */
   .ls-remote-mode-switch {
     display: inline-flex;
     align-items: center;
     gap: 2px;
     padding: 2px;
-    border-radius: 8px;
-    background-color: light-dark(#ebedf2, #08090c);
-    border: var(--ls-hairline, 1px) solid light-dark(rgb(20 22 26 / 0.08), rgb(255 255 255 / 0.065));
-    box-shadow: light-dark(
-      inset 0 1px 2px rgb(15 17 22 / 0.05),
-      inset 0 1px 2px rgb(0 0 0 / 0.5)
-    );
+    border-radius: var(--ls-radius-sm);
+    background-color: var(--ls-inset);
+    border: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    box-shadow: none;
     flex-shrink: 0;
   }
 
@@ -333,7 +330,7 @@
     block-size: 24px;
     padding-inline: 9px;
     border: var(--ls-hairline, 1px) solid transparent;
-    border-radius: 6px;
+    border-radius: var(--ls-radius-xs);
     background: transparent;
     color: var(--ls-fg-3);
     font-family: var(--font-sans);
@@ -345,8 +342,7 @@
     transition:
       background-color 120ms ease-out,
       border-color 120ms ease-out,
-      color 120ms ease-out,
-      box-shadow 120ms ease-out;
+      color 120ms ease-out;
   }
 
   .ls-remote-mode-switch__btn:hover:not(:disabled) {
@@ -355,12 +351,10 @@
 
   .ls-remote-mode-switch__btn[aria-pressed="true"] {
     background: var(--ls-control-bg);
-    border-color: light-dark(rgb(20 22 26 / 0.11), rgb(255 255 255 / 0.095));
+    border-color: var(--ls-border);
     color: var(--ls-fg);
     font-weight: 600;
-    box-shadow:
-      var(--ls-rim-light, inset 0 1px 0 light-dark(rgb(255 255 255 / 0.9), rgb(255 255 255 / 0.06))),
-      var(--ls-shadow-control, light-dark(0 1px 2px rgb(15 17 22 / 0.07), 0 1px 3px rgb(0 0 0 / 0.45)));
+    box-shadow: none;
   }
 
   .ls-remote-mode-switch__btn:disabled {
@@ -406,13 +400,11 @@
     gap: 5px;
     block-size: 23px;
     padding-inline: 8px;
-    border-radius: 6px;
-    border: var(--ls-hairline, 1px) solid light-dark(rgb(20 22 26 / 0.11), rgb(255 255 255 / 0.09));
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline, 1px) solid var(--ls-border);
     background: var(--ls-control-bg);
     color: var(--ls-fg);
-    box-shadow:
-      var(--ls-rim-light, inset 0 1px 0 light-dark(rgb(255 255 255 / 0.9), rgb(255 255 255 / 0.055))),
-      var(--ls-shadow-control, light-dark(0 1px 2px rgb(15 17 22 / 0.06), 0 1px 3px rgb(0 0 0 / 0.42)));
+    box-shadow: none;
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     font-weight: 500;
@@ -422,13 +414,12 @@
     cursor: pointer;
     transition:
       background-color 120ms ease-out,
-      border-color 120ms ease-out,
-      transform 120ms ease-out;
+      border-color 120ms ease-out;
   }
 
   .ls-fusion-status-badge:hover {
     background: var(--ls-control-hover);
-    border-color: light-dark(rgb(20 22 26 / 0.16), rgb(255 255 255 / 0.14));
+    border-color: var(--ls-border-strong);
   }
 
   .ls-fusion-status-badge:focus-visible {
@@ -627,18 +618,17 @@
     flex-shrink: 0;
   }
 
-  /* Active Fused Windows Sculpted Island */
+  /* Active Fused Windows Section (flat hairline section, zero nested card-in-island) */
   .ls-fusion-active-section {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 14px 16px;
-    border-radius: var(--ls-radius-md);
-    background-color: light-dark(#f6f7fa, #111216);
-    border: var(--ls-hairline, 1px) solid light-dark(rgb(20 22 26 / 0.08), rgb(255 255 255 / 0.07));
-    box-shadow:
-      var(--ls-rim-island, inset 0 1px 0 light-dark(rgb(255 255 255 / 0.85), rgb(255 255 255 / 0.045))),
-      var(--ls-shadow-island, light-dark(0 2px 8px rgb(15 17 22 / 0.04), 0 8px 24px rgb(0 0 0 / 0.28)));
+    gap: 10px;
+    padding: 0 0 16px;
+    border-radius: 0;
+    background-color: transparent;
+    border: 0;
+    border-block-end: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    box-shadow: none;
   }
 
   .ls-fusion-section-head {
@@ -683,22 +673,20 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 9px 11px;
-    border-radius: var(--ls-radius-md);
-    background: var(--ls-card);
-    border: var(--ls-hairline, 1px) solid light-dark(rgb(20 22 26 / 0.09), rgb(255 255 255 / 0.08));
-    box-shadow:
-      inset 0 1px 0 light-dark(rgb(255 255 255 / 0.9), rgb(255 255 255 / 0.05)),
-      light-dark(0 1px 2px rgb(15 17 22 / 0.05), 0 2px 6px rgb(0 0 0 / 0.34));
+    padding: 8px 10px;
+    border-radius: var(--ls-radius-sm);
+    background: var(--ls-bg);
+    border: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    box-shadow: none;
     transition:
       border-color 140ms ease-out,
-      box-shadow 140ms ease-out,
-      transform 140ms ease-out;
+      background-color 140ms ease-out;
   }
 
   .ls-fusion-active-card:hover,
   .ls-fusion-active-card:focus-within {
-    border-color: light-dark(rgb(20 22 26 / 0.15), rgb(255 255 255 / 0.14));
+    border-color: var(--ls-border);
+    background: var(--ls-hover);
   }
 
   .ls-fusion-active-card__info {
@@ -884,31 +872,26 @@
     align-items: center;
     justify-content: flex-start;
     gap: 9px;
-    padding: 16px 12px 13px;
+    padding: 14px 10px 12px;
     border-radius: var(--ls-radius-md);
-    background: var(--ls-card);
-    border: var(--ls-hairline, 1px) solid light-dark(rgb(20 22 26 / 0.08), rgb(255 255 255 / 0.07));
-    box-shadow:
-      inset 0 1px 0 light-dark(rgb(255 255 255 / 0.9), rgb(255 255 255 / 0.045)),
-      light-dark(0 1px 3px rgb(15 17 22 / 0.04), 0 3px 8px rgb(0 0 0 / 0.28));
+    background: transparent;
+    border: var(--ls-hairline, 1px) solid transparent;
+    box-shadow: none;
     transition:
-      background 140ms ease-out,
-      border-color 140ms ease-out,
-      box-shadow 140ms ease-out,
-      transform 140ms ease-out;
+      background-color 140ms ease-out,
+      border-color 140ms ease-out;
   }
 
   .ls-fusion-app-card:hover,
   .ls-fusion-app-card:focus-within {
-    background: var(--ls-card-raised);
-    border-color: light-dark(rgb(20 22 26 / 0.15), rgb(255 255 255 / 0.13));
-    box-shadow:
-      inset 0 1px 0 light-dark(#ffffff, rgb(255 255 255 / 0.075)),
-      light-dark(0 8px 18px -4px rgb(15 17 22 / 0.08), 0 10px 24px -4px rgb(0 0 0 / 0.45));
+    background: var(--ls-hover);
+    border-color: var(--ls-border-subtle);
+    box-shadow: none;
   }
 
   .ls-fusion-app-card[data-running="true"] {
-    border-color: light-dark(rgb(26 127 55 / 0.28), rgb(63 185 80 / 0.28));
+    background: var(--ls-bg);
+    border-color: var(--ls-border-subtle);
   }
 
   .ls-fusion-app-card__launch {
@@ -1327,11 +1310,12 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    padding: 8px 10px;
-    border-radius: 8px;
-    background-color: var(--ls-inset, light-dark(#f2f3f6, #0b0c0f));
-    border: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
-    box-shadow: inset 0 1px 2px light-dark(rgb(15 17 22 / 0.03), rgb(0 0 0 / 0.35));
+    padding: 6px 0;
+    border-radius: 0;
+    background-color: transparent;
+    border: 0;
+    border-block-end: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    box-shadow: none;
   }
 
   .ls-remote-telemetry-cell__label {

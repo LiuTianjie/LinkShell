@@ -333,38 +333,10 @@
     container-type: inline-size;
   }
 
-  /* Refined Floating Sheet Edge when Sidebar is expanded:
-     - macOS / Linux: crisp floating sheet over warm vibrant sidebar rail
-     - Windows: crisp left border aligned flush at y=0 with titleBarOverlay */
-  .desktop-root:not([data-sidebar-collapsed="true"]):not([data-fullscreen="true"]):not([data-platform="windows"])
-    :is(.desktop-main) {
-    margin-block: 6px;
-    margin-inline-end: 6px;
-    border-radius: var(--ls-radius-xl);
-    border: var(--ls-hairline) solid var(--ls-border);
-    box-shadow: var(--ls-shadow-island);
-  }
-
-  .desktop-root[data-inspector-open="true"]:not([data-sidebar-collapsed="true"]):not([data-fullscreen="true"]):not([data-platform="windows"])
-    .desktop-main {
-    margin-inline-end: 0;
-    border-start-end-radius: 0;
-    border-end-end-radius: 0;
-    border-inline-end: 0;
-  }
-
-  .desktop-root[data-inspector-open="true"]:not([data-sidebar-collapsed="true"]):not([data-fullscreen="true"]):not([data-platform="windows"])
-    .desktop-inspector {
-    margin-block: 6px;
-    margin-inline-end: 6px;
-    border-start-end-radius: var(--ls-radius-xl);
-    border-end-end-radius: var(--ls-radius-xl);
-    border-block: var(--ls-hairline) solid var(--ls-border);
-    border-inline-end: var(--ls-hairline) solid var(--ls-border);
-    box-shadow: var(--ls-shadow-island);
-  }
-
-  .desktop-root[data-platform="windows"]:not([data-sidebar-collapsed="true"]) .desktop-main {
+  /* Restrained Edge-to-Edge Split Plane:
+     Sidebar rail meets the main canvas along a single crisp hairline with zero outer floating-island
+     framing or shadows, avoiding box-inside-box layering across every workspace view. */
+  .desktop-root:not([data-sidebar-collapsed="true"]) .desktop-main {
     border-inline-start: var(--ls-hairline) solid var(--ls-border);
   }
 

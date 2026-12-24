@@ -754,6 +754,27 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     }
     tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
     expect(tabs.map((t) => t.dataset.tabValue)).toEqual(["new-tab"]);
+    expect(routerStore.getState().inspectorOpen).toBe(true);
+
+    // Clicking close once more when only the empty `new-tab` remains collapses the right inspector
+    const emptyCloseBtn = tablist.querySelector<HTMLElement>(".ls-inspector-tab__close")!;
+    expect(emptyCloseBtn).not.toBeNull();
+    await act(async () => {
+      emptyCloseBtn.click();
+    });
+    expect(routerStore.getState().inspectorOpen).toBe(false);
+
+    // Re-opening on empty `new-tab` and pressing Cmd+W (`closeActiveInspectorTab`) also collapses it
+    await act(async () => {
+      routerStore.getState().toggleInspector(true);
+    });
+    expect(routerStore.getState().inspectorOpen).toBe(true);
+    let closedByShortcut = false;
+    await act(async () => {
+      closedByShortcut = closeActiveInspectorTab();
+    });
+    expect(closedByShortcut).toBe(true);
+    expect(routerStore.getState().inspectorOpen).toBe(false);
 
     // Open `terminal` tab -> dock-to-bottom button renders on header
     await act(async () => {

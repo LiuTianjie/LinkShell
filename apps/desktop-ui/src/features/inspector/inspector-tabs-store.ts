@@ -294,6 +294,16 @@ export function closeInspectorTab(
   tabId: string,
 ): void {
   const key = inspectorScopeKey(computerKey, sessionId);
+  const before = inspectorTabsStore.getState().byScope[key] ?? DEFAULT_SCOPE_TABS;
+  // Once no tool tabs remain (only the empty `new-tab` placeholder is left), closing again collapses the panel.
+  if (
+    before.tabs.length === 1 &&
+    before.tabs[0]?.id === "new-tab" &&
+    tabId === "new-tab"
+  ) {
+    routerStore.getState().toggleInspector(false);
+    return;
+  }
   let nextActiveKind: InspectorTabKind = "new-tab";
   inspectorTabsStore.setState((state) => {
     const current = state.byScope[key] ?? DEFAULT_SCOPE_TABS;
@@ -356,14 +366,17 @@ export async function requestCloseInspectorTab(
 }
 
 /**
- * Cmd+W inside the inspector: closes the visible scope's active tab. False when there is
- * nothing of the inspector's to close, so the caller can fall back to its own behaviour.
+ * Cmd+W inside the inspector: closes the visible scope's active tab, or collapses the panel
+ * when only the empty `new-tab` placeholder remains. False when the inspector is closed.
  */
 export function closeActiveInspectorTab(): boolean {
   if (!activeScope || !routerStore.getState().inspectorOpen) return false;
   const { computerKey, sessionId } = activeScope;
   const scope = getInspectorScopeTabs(computerKey, sessionId);
-  if (scope.tabs.length === 1 && scope.tabs[0]?.id === "new-tab") return false;
+  if (scope.tabs.length === 1 && scope.tabs[0]?.id === "new-tab") {
+    routerStore.getState().toggleInspector(false);
+    return true;
+  }
   const target = scope.tabs.find((t) => t.id === scope.activeId) ?? scope.tabs[0];
   if (!target) return false;
   void requestCloseInspectorTab(computerKey, sessionId, target.id);

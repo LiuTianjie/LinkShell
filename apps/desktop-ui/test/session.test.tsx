@@ -832,6 +832,13 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
         "Always Allow",
         "Decline & Stop",
       ]);
+      // Claude Code visual 1..N order: Allow (1) -> Always Allow (2) -> Decline (3) -> Decline & Stop (4)
+      expect(firstCardButtons.map((b) => b.getAttribute("data-choice-num"))).toEqual([
+        "3",
+        "1",
+        "2",
+        "4",
+      ]);
 
       await act(async () => {
         firstCardButtons[1]!.click(); // Click `允许`

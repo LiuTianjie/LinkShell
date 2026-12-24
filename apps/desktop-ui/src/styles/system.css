@@ -55,10 +55,10 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 9px 11px;
-    border-radius: var(--ls-radius-md);
-    background-color: var(--ls-card);
-    border: var(--ls-hairline) solid var(--ls-border);
+    padding: 4px 10px 6px;
+    border-radius: 0;
+    background-color: transparent;
+    border: 0;
     min-inline-size: 0;
   }
 
@@ -182,8 +182,8 @@
     justify-content: space-between;
     gap: 12px;
     min-block-size: 52px;
-    padding: 10px 22px;
-    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    padding: 12px 28px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     background-color: var(--ls-plain);
     flex-shrink: 0;
   }
@@ -227,21 +227,21 @@
     min-block-size: 0;
     overflow-y: auto;
     scrollbar-gutter: stable;
-    padding: 16px 24px 36px;
+    padding: 16px 28px 32px;
   }
 
   .ls-system-scroll--flush {
     display: flex;
     flex-direction: column;
     overflow: clip;
-    padding: 14px 22px 18px;
+    padding: 14px 24px 18px;
   }
 
   .ls-system-stack {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    max-inline-size: 688px;
+    gap: 22px;
+    max-inline-size: 660px;
   }
 
   .ls-system-stack--dialog {
@@ -249,17 +249,18 @@
   }
 
   /* =========================================================================
-   * 2. Flat Hairline Grouped Cards, Rows, Banners & Inline Sub-Panels
+   * 2. Restrained Editorial Settings Sections & Hairline-Divided Rows
+   *    Zero boxed outer cards — whitespace and crisp 1px hairlines create hierarchy.
    * ========================================================================= */
   .ls-system-banner {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 10px 14px;
+    padding: 10px 12px;
     border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    border: 0;
+    background-color: var(--ls-bg);
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     color: var(--ls-fg);
@@ -270,12 +271,10 @@
   }
 
   .ls-system-banner[data-tone="warning"] {
-    border-color: color-mix(in oklab, var(--ls-waiting) 38%, var(--ls-border));
     background-color: var(--ls-waiting-soft);
   }
 
   .ls-system-banner[data-tone="danger"] {
-    border-color: color-mix(in oklab, var(--ls-danger) 38%, var(--ls-border));
     background-color: var(--ls-danger-soft);
   }
 
@@ -290,7 +289,7 @@
   .ls-system-group {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 0;
     min-inline-size: 0;
   }
 
@@ -299,7 +298,8 @@
     align-items: baseline;
     justify-content: space-between;
     gap: 8px;
-    padding-inline: 2px;
+    padding: 0 0 8px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
   }
 
   .ls-system-group__title {
@@ -307,8 +307,8 @@
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     font-weight: 600;
-    letter-spacing: 0.02em;
-    color: var(--ls-fg-3);
+    letter-spacing: 0.01em;
+    color: var(--ls-fg-2);
   }
 
   .ls-system-group__meta {
@@ -321,10 +321,10 @@
   .ls-system-card {
     display: flex;
     flex-direction: column;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
-    overflow: clip;
+    border-radius: 0;
+    border: 0;
+    background-color: transparent;
+    overflow: visible;
   }
 
   .ls-system-row {
@@ -333,8 +333,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px 16px;
-    min-block-size: 46px;
-    padding: 10px 14px;
+    min-block-size: 44px;
+    padding: 10px 0;
     background-color: transparent;
     border: 0;
     inline-size: 100%;
@@ -350,6 +350,10 @@
   }
 
   button.ls-system-row {
+    margin-inline: -8px;
+    padding-inline: 8px;
+    inline-size: calc(100% + 16px);
+    border-radius: var(--ls-radius-sm);
     cursor: pointer;
     transition: background-color var(--ls-dur-fast) var(--ls-ease-out);
   }
@@ -402,6 +406,13 @@
     justify-content: flex-end;
   }
 
+  /* Quiet status text beside form controls in system rows instead of competing pill boxes */
+  .ls-system-row__controls .ls-badge:not([data-tone="ok"]):not([data-tone="waiting"]):not([data-tone="danger"]) {
+    background-color: transparent;
+    padding-inline: 2px;
+    color: var(--ls-fg-3);
+  }
+
   /* Alone on a wrapped line, `space-between` puts an item at the start: the controls would jump
      from the right edge to under the title, while controls that wrap among themselves stay right
      (`flex-end` above). The auto margin keeps them on the right in every case. */
@@ -423,7 +434,7 @@
   }
 
   .ls-system-note {
-    margin: 2px 2px 0;
+    margin: 8px 0 0;
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     color: var(--ls-fg-3);
@@ -466,29 +477,31 @@
     flex-shrink: 0;
   }
 
-  /* Inline Expandable Editor (eliminates modal-on-modal stacking!) */
+  /* Inline Expandable Editor (flat indented guide, zero box-in-box!) */
   .ls-system-inline-panel {
     display: flex;
     flex-direction: column;
     gap: 12px;
-    padding: 15px 16px;
-    background-color: var(--ls-bg);
+    padding: 12px 0 14px 16px;
+    margin-block: 4px;
+    border-inline-start: var(--ls-hairline) solid var(--ls-border);
+    background-color: transparent;
   }
 
   .ls-system-radio-list {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 2px;
   }
 
   .ls-system-radio-card {
     display: flex;
     align-items: flex-start;
     gap: 10px;
-    padding: 10px 12px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    padding: 8px 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid transparent;
+    background-color: transparent;
     cursor: pointer;
     transition:
       border-color var(--ls-dur-fast) var(--ls-ease-out),
@@ -496,12 +509,12 @@
   }
 
   .ls-system-radio-card:hover:not([data-disabled="true"]) {
-    border-color: var(--ls-border-strong);
+    background-color: var(--ls-hover);
   }
 
   .ls-system-radio-card[data-checked="true"] {
-    border-color: var(--ls-accent);
-    background-color: var(--ls-card-raised);
+    border-color: transparent;
+    background-color: var(--ls-selection);
   }
 
   .ls-system-radio-card[data-disabled="true"] {
@@ -541,15 +554,16 @@
     gap: 8px;
   }
 
-  /* Referral Card */
+  /* Referral Strip (flat hairline section, zero outer box) */
   .ls-referral-card {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 12px 14px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    gap: 6px;
+    padding: 12px 0;
+    border-radius: 0;
+    border: 0;
+    border-block: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
   }
 
   .ls-referral-card__top,
@@ -591,8 +605,8 @@
     display: flex;
     align-items: center;
     gap: 18px;
-    padding: 15px 16px;
-    background-color: var(--ls-bg);
+    padding: 16px 0;
+    background-color: transparent;
     border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
   }
 
@@ -696,10 +710,12 @@
 
   .ls-usage-kpis {
     display: grid;
-    /* The window is never narrower than 940px, so a width query never fires: let the cards
+    /* The window is never narrower than 940px, so a width query never fires: let the metrics
        reflow by their own width instead, so en/ja labels are not cut. */
     grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
-    gap: 8px;
+    gap: 16px 24px;
+    padding-block: 14px;
+    border-block: var(--ls-hairline) solid var(--ls-border-subtle);
   }
 
   @media (max-width: 860px) {
@@ -712,11 +728,11 @@
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    gap: 6px;
-    padding: 11px 12px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    gap: 4px;
+    padding: 0;
+    border-radius: 0;
+    border: 0;
+    background-color: transparent;
     min-inline-size: 0;
   }
 
@@ -730,10 +746,10 @@
   }
 
   .ls-usage-kpi__value {
-    font-size: var(--ls-text-lg);
-    line-height: var(--ls-leading-lg);
+    font-size: var(--ls-text-xl);
+    line-height: var(--ls-leading-xl);
     font-weight: 600;
-    letter-spacing: -0.015em;
+    letter-spacing: -0.02em;
     color: var(--ls-fg);
     font-variant-numeric: tabular-nums;
     overflow: clip;
@@ -752,10 +768,10 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: 10px 14px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    padding: 0;
+    border-radius: 0;
+    border: 0;
+    background-color: transparent;
   }
 
   .ls-usage-roi__title {
@@ -777,11 +793,12 @@
   .ls-usage-chart-card {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 13px 15px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    gap: 12px;
+    padding: 16px 0 4px;
+    border-radius: 0;
+    border: 0;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
   }
 
   .ls-usage-chart-head {
@@ -1112,9 +1129,9 @@
     gap: 10px;
     min-block-size: 260px;
     padding: 16px 12px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    border-radius: 0;
+    border: 0;
+    background-color: transparent;
   }
 
   .ls-signin-waiting h3 {
