@@ -144,7 +144,7 @@ describe("stylesheet guards", () => {
     ]);
     // The real primitives must parse too, or the guards below would pass on nothing.
     const btn = parseRules("primitives.css").find((rule) => rule.selectors.includes(".ls-btn"));
-    expect(btn?.declarations).toContainEqual(["block-size", "32px"]);
+    expect(btn?.declarations).toContainEqual(["block-size", "var(--ls-ctrl-md)"]);
   });
 
   it("never gives one bare class different box geometry in two component stylesheets", () => {
@@ -206,5 +206,18 @@ describe("stylesheet guards", () => {
     const primitivesCss = readFileSync(resolve(STYLES_DIR, "primitives.css"), "utf8");
     expect(systemCss).not.toMatch(/--sys-/);
     expect(primitivesCss).not.toMatch(/--sys-/);
+  });
+
+  it("gates focus rings on keyboard modality and renders markdown images as block figures", () => {
+    const tokensCss = readFileSync(resolve(STYLES_DIR, "tokens.css"), "utf8");
+    expect(tokensCss).toMatch(
+      /:root:not\(\[data-focus-modality="keyboard"\]\)\s*\{[^}]*--ls-focus-outline:\s*none;[^}]*--ls-focus-ring:\s*none;/,
+    );
+
+    const mdImgWrap = parseRules("session.css").find((rule) =>
+      rule.selectors.includes(".ls-markdown .ls-md-image-wrap"),
+    );
+    expect(mdImgWrap?.declarations).toContainEqual(["display", "block"]);
+    expect(mdImgWrap?.declarations).toContainEqual(["inline-size", "fit-content"]);
   });
 });

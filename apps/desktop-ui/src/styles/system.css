@@ -1096,7 +1096,7 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    block-size: 36px;
+    block-size: var(--ls-ctrl-lg);
     padding-inline: 10px;
     border-radius: var(--ls-radius-sm);
     border: var(--ls-hairline) solid var(--ls-border-strong);

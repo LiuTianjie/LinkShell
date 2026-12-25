@@ -175,8 +175,8 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    block-size: 28px;
-    min-block-size: 28px;
+    block-size: var(--ls-ctrl-sm);
+    min-block-size: var(--ls-ctrl-sm);
     max-inline-size: 188px;
     padding-inline: 8px 5px;
     border-radius: var(--ls-radius-sm);
@@ -2259,8 +2259,11 @@
 
   .ls-preview-port-trigger:focus-visible {
     outline: none;
-    border-color: var(--ls-border-strong);
     box-shadow: var(--ls-focus-ring);
+  }
+
+  :root[data-focus-modality="keyboard"] .ls-preview-port-trigger:focus-visible {
+    border-color: var(--ls-border-strong);
   }
 
   .ls-preview-url-pill {
@@ -3430,8 +3433,11 @@
 
   .ls-sidechat-starter-chip:focus-visible {
     outline: none;
-    border-color: var(--ls-border-strong);
     box-shadow: var(--ls-focus-ring);
+  }
+
+  :root[data-focus-modality="keyboard"] .ls-sidechat-starter-chip:focus-visible {
+    border-color: var(--ls-border-strong);
   }
 
   .ls-sidechat-starter-chip:disabled {
@@ -3591,8 +3597,8 @@
     margin: 0;
     min-inline-size: 0;
     flex: 1 1 auto;
-    font-size: var(--ls-text-md);
-    line-height: var(--ls-leading-md);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
     font-weight: 600;
     color: var(--ls-fg);
   }
@@ -3649,10 +3655,10 @@
 
   .ls-swarm-tablist .ls-tab {
     flex: 0 0 auto;
-    block-size: 32px;
+    block-size: 28px;
     padding-inline: 0;
     gap: 5px;
-    font-size: var(--ls-text-base);
+    font-size: var(--ls-text-sm);
     color: var(--ls-fg-3);
   }
 
@@ -4912,7 +4918,7 @@
   }
 
   .ls-swarm-hex-member:hover .ls-swarm-hex-member__node,
-  .ls-swarm-hex-member:focus-visible .ls-swarm-hex-member__node {
+  :root[data-focus-modality="keyboard"] .ls-swarm-hex-member:focus-visible .ls-swarm-hex-member__node {
     stroke: var(--ls-accent);
   }
 
@@ -5008,7 +5014,7 @@
 
   .ls-swarm-node[data-hovered="true"] .ls-swarm-node__pill,
   .ls-swarm-node:hover .ls-swarm-node__pill,
-  .ls-swarm-node:focus-visible .ls-swarm-node__pill {
+  :root[data-focus-modality="keyboard"] .ls-swarm-node:focus-visible .ls-swarm-node__pill {
     stroke: var(--ls-accent);
     fill: var(--ls-card-raised);
   }

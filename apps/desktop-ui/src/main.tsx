@@ -1,7 +1,12 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { getDesktopCapability } from "./bridge";
-import { handleAccountOAuthCallback, installWindowVisibility, syncCodeFontFromStorage } from "./core";
+import {
+  handleAccountOAuthCallback,
+  installFocusModality,
+  installWindowVisibility,
+  syncCodeFontFromStorage,
+} from "./core";
 import { initObservability } from "./core/observability";
 import { App, resolveStoredAppearance } from "./App";
 import { ErrorBoundary } from "./primitives/ErrorBoundary";
@@ -15,6 +20,7 @@ const desktopCapability = getDesktopCapability();
 applyDesktopAppearance(resolveStoredAppearance());
 syncCodeFontFromStorage();
 installWindowVisibility();
+installFocusModality();
 // Strictly opt-in: no-op unless both VITE_LUMA_EYE_URL and VITE_LUMA_EYE_KEY are configured.
 initObservability();
 

@@ -23,11 +23,11 @@ export const DESKTOP_ICON_METRICS: Record<
   DesktopIconSize,
   { readonly px: number; readonly strokeWidth: number }
 > = {
-  xs: { px: 12, strokeWidth: 1.65 },
-  sm: { px: 16, strokeWidth: 1.5 },
-  md: { px: 18, strokeWidth: 1.5 },
-  lg: { px: 20, strokeWidth: 1.45 },
-  xl: { px: 28, strokeWidth: 1.35 },
+  xs: { px: 12, strokeWidth: 1.6 },
+  sm: { px: 14, strokeWidth: 1.55 },
+  md: { px: 16, strokeWidth: 1.5 },
+  lg: { px: 18, strokeWidth: 1.45 },
+  xl: { px: 24, strokeWidth: 1.35 },
 };
 
 export function resolveIconMetrics(size: DesktopIconSize | number = "sm"): {
@@ -39,7 +39,7 @@ export function resolveIconMetrics(size: DesktopIconSize | number = "sm"): {
   }
   const px = Math.max(10, Math.round(size));
   const strokeWidth =
-    px <= 13 ? 1.65 : px <= 18 ? 1.5 : px <= 22 ? 1.45 : 1.35;
+    px <= 12 ? 1.6 : px <= 15 ? 1.55 : px <= 17 ? 1.5 : px <= 20 ? 1.45 : 1.35;
   return { px, strokeWidth };
 }
 

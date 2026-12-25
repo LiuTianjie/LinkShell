@@ -50,14 +50,14 @@ const keepAwake = new KeepAwake(powerSaveBlocker);
 let locale: MainLocale = "zh";
 const t = (key: MainKey, params?: Record<string, string | number>) => translateMain(locale, key, params);
 
-// A 42 px toolbar: macOS traffic lights sit optically centered in it at { x: 15, y: 13 }.
-const TOOLBAR = 42;
-const TRAFFIC_LIGHTS = { x: 15, y: 13 };
+// A 38 px toolbar: macOS traffic lights sit optically centered in it at { x: 14, y: 11 }.
+const TOOLBAR = 38;
+const TRAFFIC_LIGHTS = { x: 14, y: 11 };
 const MAC = process.platform === "darwin";
 const WINDOWS = process.platform === "win32";
 /** The page's own ground where the window is not translucent (`--ls-ground` L0). */
 const ground = () => (nativeTheme.shouldUseDarkColors ? "#161615" : "#f3f2ee");
-/** Windows draws its caption buttons over the page's 42 px title row (--chrome-h), in the page's ink (`--ls-fg`). */
+/** Windows draws its caption buttons over the page's 38 px title row (--chrome-h), in the page's ink (`--ls-fg`). */
 const overlay = () => ({ color: "#00000000", symbolColor: nativeTheme.shouldUseDarkColors ? "#f2f0ea" : "#1a1918", height: TOOLBAR });
 
 let surfaceDark: boolean | undefined;

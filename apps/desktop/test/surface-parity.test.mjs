@@ -19,7 +19,8 @@ test("Windows and macOS cold-start ground, loading shell, and titleBarOverlay ma
     mainSource,
     /const overlay = \(\) => \(\{ color: "#00000000", symbolColor: nativeTheme\.shouldUseDarkColors \? "#f2f0ea" : "#1a1918", height: TOOLBAR \}\);/,
   );
-  assert.match(mainSource, /const TOOLBAR = 42;/);
+  assert.match(mainSource, /const TOOLBAR = 38;/);
+  assert.match(tokensCss, /--chrome-h:\s*38px;/);
   assert.match(mainSource, /<meta name="color-scheme" content="light dark">/);
   assert.match(mainSource, /background:light-dark\(#f3f2ee,#161615\)/);
   assert.doesNotMatch(mainSource, /background:light-dark\(#f2f3f6,#090a0c\)/);

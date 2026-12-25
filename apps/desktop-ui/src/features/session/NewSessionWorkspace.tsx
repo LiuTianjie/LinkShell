@@ -821,7 +821,7 @@ export function NewSessionWorkspace({
                       <span>
                         {shownModel ? formatModelOptionLabel(shownModel, locale) : copy.defaultModel}
                       </span>
-                      <DesktopIcon name="chevron-down" size="xs" />
+                      <DesktopIcon name="chevron-down" size={11} />
                     </button>
                   }
                 >
@@ -878,7 +878,7 @@ export function NewSessionWorkspace({
                         size="xs"
                       />
                       <span>{configOptionDisplayLabel(option, locale)}</span>
-                      <DesktopIcon name="chevron-down" size="xs" />
+                      <DesktopIcon name="chevron-down" size={11} />
                     </button>
                   }
                 >

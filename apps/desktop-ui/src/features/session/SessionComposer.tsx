@@ -1449,7 +1449,7 @@ function SessionConfigChipMenu({
             <DesktopIcon name={iconName} size="xs" />
           )}
           <span>{displayLabel}</span>
-          <DesktopIcon name="chevron-down" size="xs" />
+          <DesktopIcon name="chevron-down" size={11} />
         </button>
       }
     >
@@ -1482,7 +1482,7 @@ function ContextUsageRing({
   if (used === undefined || !total || total <= 0) return null;
 
   const pct = Math.min(100, Math.max(0, Math.round((used / total) * 100)));
-  const radius = 6;
+  const radius = 5;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - pct / 100);
   const strokeColor =
@@ -1497,26 +1497,26 @@ function ContextUsageRing({
       content={`${label}: ${pct}% (${used.toLocaleString()} / ${total.toLocaleString()})`}
     >
       <span className="ls-context-ring" aria-label={`${label} ${pct}%`}>
-        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
           <circle
-            cx="8"
-            cy="8"
+            cx="7"
+            cy="7"
             r={radius}
             fill="none"
             stroke="var(--ls-border-strong)"
-            strokeWidth="2"
+            strokeWidth="1.75"
           />
           <circle
-            cx="8"
-            cy="8"
+            cx="7"
+            cy="7"
             r={radius}
             fill="none"
             stroke={strokeColor}
-            strokeWidth="2"
+            strokeWidth="1.75"
             strokeDasharray={circumference}
             strokeDashoffset={dashOffset}
             strokeLinecap="round"
-            transform="rotate(-90 8 8)"
+            transform="rotate(-90 7 7)"
           />
         </svg>
         <span>{pct}%</span>

@@ -32,3 +32,4 @@ export * from "./attention";
 export * from "./desktop-sound";
 export * from "./composer-send-key";
 export * from "./window-visibility";
+export * from "./focus-modality";

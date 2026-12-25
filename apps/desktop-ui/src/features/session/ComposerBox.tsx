@@ -799,7 +799,7 @@ export function ComposerBox({
           >
             <DesktopIcon
               name={slashTagIcon(activeSlashTag.command.name)}
-              size={15}
+              size={13}
               className="ls-composer-cmd-token__icon"
             />
             <span className="ls-composer-cmd-token__name">
@@ -821,7 +821,7 @@ export function ComposerBox({
           value={displayValue}
           disabled={disabled}
           autoFocus={autoFocus}
-          rows={activeSlashTag ? 1 : 2}
+          rows={1}
           onChange={(e) => {
             resetHistoryBrowse();
             const nextBody = e.target.value;
@@ -845,6 +845,7 @@ export function ComposerBox({
             <IconButton
               icon="paperclip"
               size="icon-sm"
+              className="ls-composer-attach-btn"
               label={t("desktop.composer.attachFile")}
               disabled={disabled}
               onClick={() => fileInputRef.current?.click()}

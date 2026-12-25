@@ -161,16 +161,23 @@
     --code-token-changed: var(--ls-waiting);
 
     /* -----------------------------------------------------------------------
-     * 6. Spatial Geometry, Radii & Typography Scale
+     * 6. Spatial Geometry, Control Ladder, Radii & Typography Scale
+     *    Aligned with macOS HIG / Antigravity / Codex / Linear desktop density.
      * ----------------------------------------------------------------------- */
-    --chrome-h: 42px;
-    --surface-tabs-h: 34px;
-    --sidebar-footer-h: 44px;
-    --sidebar-w: 256px;
+    --chrome-h: 38px;
+    --surface-tabs-h: 32px;
+    --sidebar-footer-h: 38px;
+    --sidebar-w: 248px;
     --inspector-w: 380px;
     --ls-win-caption-w: 138px;
     --titlebar-left-inset: 16px;
     --caption-inset: 12px;
+
+    /* Canonical Desktop Control Height Ladder */
+    --ls-ctrl-xs: 22px;
+    --ls-ctrl-sm: 26px;
+    --ls-ctrl-md: 28px;
+    --ls-ctrl-lg: 34px;
 
     --ls-radius-xs: 4px;
     --ls-radius-sm: 6px;
@@ -178,7 +185,7 @@
     /* Kept as an alias: the spec has no 10px step, so "large" containers are 8 (cards) or 12 (dialogs). */
     --ls-radius-lg: var(--ls-radius-md);
     --ls-radius-xl: 12px;
-    --ls-radius-composer: 16px;
+    --ls-radius-composer: 14px;
 
     --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text",
       "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
@@ -190,13 +197,13 @@
     --ls-code-line-height: 20px;
 
     --ls-text-xs: 11px;
-    --ls-leading-xs: 16px;
+    --ls-leading-xs: 15px;
     --ls-text-sm: 12px;
-    --ls-leading-sm: 18px;
+    --ls-leading-sm: 16px;
     --ls-text-base: 13px;
-    --ls-leading-base: 20px;
+    --ls-leading-base: 19px;
     --ls-text-md: 14px;
-    --ls-leading-md: 22px;
+    --ls-leading-md: 20px;
     --ls-text-lg: 16px;
     --ls-leading-lg: 22px;
     --ls-text-xl: 20px;
@@ -230,6 +237,15 @@
 
   :root[data-theme="dark"] {
     color-scheme: dark;
+  }
+
+  /* Strict Keyboard-Only Focus Modality (Electron / Chromium guard):
+     Mouse clicks, OS window switches (Cmd+Tab), screenshot shortcuts, and pointer-driven
+     programmatic focus restoration NEVER paint lingering focus outlines on buttons/rows.
+     Pressing Tab or arrow navigation keys immediately sets `data-focus-modality="keyboard"`. */
+  :root:not([data-focus-modality="keyboard"]) {
+    --ls-focus-outline: none;
+    --ls-focus-ring: none;
   }
 
   @media (min-resolution: 2dppx) {
