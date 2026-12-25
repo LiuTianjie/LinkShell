@@ -226,7 +226,8 @@ describe("long messages between host and device", () => {
     const records = splitMessage("x".repeat(300_000), 1);
     phone.send(records[0]!);
     phone.send(records[2]!);
-    await until(() => phone.host.closed);
+    // The local close callback can run before the gateway receives its WebSocket notification.
+    await until(() => phone.host.closed && phone.closes().length > 0);
     expect(phone.closes().map((entry) => (entry.frame as { reason?: string }).reason)).toEqual(["bad frame"]);
     expect(phone.host.received).toEqual([]);
 
