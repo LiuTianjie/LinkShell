@@ -66,6 +66,54 @@ import { UsageRing } from "./usage-ring";
 import { StatusDot } from "./status";
 import { VoiceInputBar } from "./voice-input-bar";
 
+const MODE_SLASH_COMMANDS = new Set([
+  "swarm",
+  "boost",
+  "plan",
+  "goal",
+  "teamwork",
+  "teamwork-preview",
+  "grill-me",
+  "browser",
+  "schedule",
+]);
+
+const ZERO_ARG_LOCAL_ACTIONS = new Set([
+  "new",
+  "clear_draft",
+  "stop",
+  "fork",
+  "changes",
+  "tasks",
+  "context",
+  "status",
+  "commands",
+]);
+
+function parseLeadingMobileSlashTag(
+  value: string,
+  commands: readonly Command[],
+): { command: Command; rawName: string; rest: string; isMode: boolean } | null {
+  if (commands.length === 0) return null;
+  const normalized = value.replace(/^／/, "/");
+  const match = /^\/([a-zA-Z0-9_.:-]+) ([\s\S]*)$/.exec(normalized);
+  if (!match) return null;
+  const rawName = match[1]!;
+  const key = rawName.toLowerCase();
+  const found = commands.find(
+    (cmd) =>
+      cmd.name.toLowerCase() === key ||
+      cmd.aliases?.some((alias) => alias.toLowerCase() === key),
+  );
+  if (!found || (found.action && ZERO_ARG_LOCAL_ACTIONS.has(found.action))) return null;
+  return {
+    command: found,
+    rawName,
+    rest: match[2] ?? "",
+    isMode: MODE_SLASH_COMMANDS.has(found.name.toLowerCase()),
+  };
+}
+
 const MAX_ATTACHMENTS = 4;
 /** How far the cards' glass shadow reaches past them (pt); the composer's side padding bounds `side`. */
 const CARD_SHADOW = { top: 10, side: 10, bottom: 14 };
@@ -227,7 +275,12 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       }),
     [props.sessionId],
   );
-  const slashQuery = commandQuery(text);
+  const activeSlashTag = useMemo(
+    () => parseLeadingMobileSlashTag(text, props.commands),
+    [props.commands, text],
+  );
+  const displayText = activeSlashTag ? activeSlashTag.rest : text;
+  const slashQuery = activeSlashTag ? undefined : commandQuery(text);
   const suggestions = useMemo(
     () => (slashQuery === undefined ? [] : matchCommands(props.commands, slashQuery, locale)),
     [props.commands, slashQuery, locale],
@@ -235,7 +288,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const hasCommands = tier !== "terminal";
 
   // `@file` fuzzy project autocomplete
-  const atMention = useMemo(() => (slashQuery === undefined ? extractAtMention(text, selectionEnd) : undefined), [slashQuery, text, selectionEnd]);
+  const atMention = useMemo(() => (slashQuery === undefined ? extractAtMention(displayText, selectionEnd) : undefined), [slashQuery, displayText, selectionEnd]);
   const hasAtMention = Boolean(atMention);
   const atMentionQuery = atMention?.query;
   const cwd = props.cwd;
@@ -682,7 +735,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                       accessibilityLabel={`@${entry.relativePath}`}
                       onPress={() => {
                         haptics.selection();
-                        setText(applyAtMention(text, entry.relativePath, selectionEnd));
+                        const nextBody = applyAtMention(displayText, entry.relativePath, selectionEnd);
+                        setText(activeSlashTag ? `/${activeSlashTag.rawName} ${nextBody}` : nextBody);
                       }}
                       style={({ pressed }) => ({
                         flexDirection: "row",
@@ -910,27 +964,124 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               </View>
             ) : null}
             <View style={{ flexDirection: compact && !voice.recording ? "row" : "column", alignItems: compact && !voice.recording ? "center" : "stretch", gap: compact && !voice.recording ? 4 : 0 }}>
-              <TextInput
-                ref={input}
-                value={text}
-                onChangeText={setText}
-                onSelectionChange={(e) => setSelectionEnd(e.nativeEvent.selection.end)}
-                // Typing goes on through a reconnect or offline outbox; hard blocks disable input.
-                editable={!desktopDriving && !hardBlocked}
-                multiline
-                placeholder={
-                  blocked
-                    ? blocked.title
-                    : voice.recording
-                      ? pick({ zh: "正在聆听…（说话会自动转为文字）", en: "Listening… (speech converts to text)", ja: "聞き取り中…（音声がテキストに変換されます）" })
-                      : placeholder
-                }
-                placeholderTextColor={colors.placeholder as string}
-                selectionColor={colors.accent}
-                style={[type.callout, { color: colors.label, maxHeight: textMaxHeight, minHeight: 44, flex: compact && !voice.recording ? 1 : undefined, minWidth: 0, paddingHorizontal: 8, paddingTop: 10, paddingBottom: 6 }]}
-                accessibilityLabel={t("composer.send")}
-                submitBehavior="newline"
-              />
+              <View
+                style={{
+                  flexDirection: activeSlashTag ? "row" : "column",
+                  flexWrap: activeSlashTag ? "wrap" : "nowrap",
+                  alignItems: activeSlashTag ? "center" : "stretch",
+                  gap: activeSlashTag ? 6 : 0,
+                  flex: compact && !voice.recording ? 1 : undefined,
+                  minWidth: 0,
+                  paddingHorizontal: activeSlashTag ? 8 : 0,
+                  paddingTop: activeSlashTag ? 6 : 0,
+                }}
+              >
+                {activeSlashTag ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={pick({
+                      zh: `移除 /${activeSlashTag.command.name}`,
+                      en: `Remove /${activeSlashTag.command.name}`,
+                      ja: `/${activeSlashTag.command.name} を削除`,
+                    })}
+                    hitSlop={6}
+                    onPress={() => {
+                      haptics.selection();
+                      setText(activeSlashTag.rest);
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      paddingHorizontal: 3,
+                      paddingVertical: 2,
+                      borderRadius: 6,
+                      backgroundColor: pressed ? colors.fill : "transparent",
+                    })}
+                  >
+                    <Icon
+                      sf={
+                        activeSlashTag.command.name.toLowerCase() === "swarm" ||
+                        activeSlashTag.command.name.toLowerCase() === "teamwork"
+                          ? "hexagon"
+                          : activeSlashTag.command.name.toLowerCase() === "boost"
+                            ? "sparkles"
+                            : "command"
+                      }
+                      md={
+                        activeSlashTag.command.name.toLowerCase() === "swarm" ||
+                        activeSlashTag.command.name.toLowerCase() === "teamwork"
+                          ? "hub"
+                          : activeSlashTag.command.name.toLowerCase() === "boost"
+                            ? "auto_awesome"
+                            : "terminal"
+                      }
+                      size={15}
+                      color={activeSlashTag.isMode ? colors.accent : colors.secondaryLabel}
+                    />
+                    <Text
+                      style={[
+                        type.callout,
+                        {
+                          fontWeight: "500",
+                          color: activeSlashTag.isMode ? colors.accent : colors.label,
+                        },
+                      ]}
+                    >
+                      {activeSlashTag.isMode
+                        ? activeSlashTag.command.name
+                        : `/${activeSlashTag.command.name}`}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                <TextInput
+                  ref={input}
+                  value={displayText}
+                  onChangeText={(nextBody) =>
+                    setText(activeSlashTag ? `/${activeSlashTag.rawName} ${nextBody}` : nextBody)
+                  }
+                  onKeyPress={(e) => {
+                    if (
+                      e.nativeEvent.key === "Backspace" &&
+                      activeSlashTag &&
+                      (displayText.length === 0 || selectionEnd === 0)
+                    ) {
+                      haptics.selection();
+                      setText(activeSlashTag.rest);
+                    }
+                  }}
+                  onSelectionChange={(e) => setSelectionEnd(e.nativeEvent.selection.end)}
+                  // Typing goes on through a reconnect or offline outbox; hard blocks disable input.
+                  editable={!desktopDriving && !hardBlocked}
+                  multiline
+                  placeholder={
+                    blocked
+                      ? blocked.title
+                      : voice.recording
+                        ? pick({ zh: "正在聆听…（说话会自动转为文字）", en: "Listening… (speech converts to text)", ja: "聞き取り中…（音声がテキストに変換されます）" })
+                        : activeSlashTag?.command.hint
+                          ? activeSlashTag.command.hint.replace(/^[<[]|[>\]]$/g, "").trim() || placeholder
+                          : placeholder
+                  }
+                  placeholderTextColor={colors.placeholder as string}
+                  selectionColor={colors.accent}
+                  style={[
+                    type.callout,
+                    {
+                      color: colors.label,
+                      maxHeight: textMaxHeight,
+                      minHeight: activeSlashTag ? 34 : 44,
+                      flex: activeSlashTag || (compact && !voice.recording) ? 1 : undefined,
+                      minWidth: activeSlashTag ? 100 : 0,
+                      paddingHorizontal: activeSlashTag ? 2 : 8,
+                      paddingTop: activeSlashTag ? 6 : 10,
+                      paddingBottom: 6,
+                    },
+                  ]}
+                  accessibilityLabel={t("composer.send")}
+                  submitBehavior="newline"
+                />
+              </View>
               {/* Keep the toolbar mounted while recording so a hold-to-talk Pressable keeps its touch responder for slide-up-to-cancel and release. */}
               <View style={{ position: "relative" }}>
                 <View

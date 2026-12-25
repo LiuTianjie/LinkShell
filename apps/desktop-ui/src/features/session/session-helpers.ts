@@ -590,6 +590,7 @@ export interface SessionCopy {
   quotedSelectionToast: string;
   quotedContentLabel: string;
   removeQuote: string;
+  removeSlashCommand: (name: string) => string;
   insertQuoteAsText: string;
   quotedLinesCount: (lines: number) => string;
   workspaceFolderLabel: string;
@@ -640,8 +641,6 @@ export interface SessionCopy {
   copyMessage: string;
   quoteMessage: string;
   reuseMessage: string;
-  jumpBottomWaiting: string;
-  jumpBottomStreaming: string;
   pendingDelivery: string;
   acceptedDelivery: string;
   failedDelivery: string;
@@ -794,6 +793,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     quotedSelectionToast: "已引用到输入框",
     quotedContentLabel: "引用内容",
     removeQuote: "移除引用",
+    removeSlashCommand: (name) => `移除 /${name}`,
     insertQuoteAsText: "展开到输入框",
     quotedLinesCount: (lines) => `${lines} 行`,
     workspaceFolderLabel: "工作目录",
@@ -842,8 +842,6 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     copyMessage: "复制内容",
     quoteMessage: "引用到回复",
     reuseMessage: "重新编辑",
-    jumpBottomWaiting: "有待处理审批 · 跳到底部",
-    jumpBottomStreaming: "正在输出 · 跳到底部",
     pendingDelivery: "发送中",
     acceptedDelivery: "已送达",
     failedDelivery: "发送失败",
@@ -995,6 +993,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     quotedSelectionToast: "Quoted to composer",
     quotedContentLabel: "Quoted",
     removeQuote: "Remove quote",
+    removeSlashCommand: (name) => `Remove /${name}`,
     insertQuoteAsText: "Insert into input",
     quotedLinesCount: (lines) => (lines === 1 ? "1 line" : `${lines} lines`),
     workspaceFolderLabel: "Workspace folder",
@@ -1043,8 +1042,6 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     copyMessage: "Copy message",
     quoteMessage: "Quote in reply",
     reuseMessage: "Reuse in composer",
-    jumpBottomWaiting: "Approval needed · Jump to bottom",
-    jumpBottomStreaming: "Generating · Jump to bottom",
     pendingDelivery: "Sending",
     acceptedDelivery: "Delivered",
     failedDelivery: "Delivery failed",
@@ -1196,6 +1193,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     quotedSelectionToast: "入力欄に引用しました",
     quotedContentLabel: "引用",
     removeQuote: "引用を削除",
+    removeSlashCommand: (name) => `/${name} を削除`,
     insertQuoteAsText: "入力欄に展開",
     quotedLinesCount: (lines) => `${lines} 行`,
     workspaceFolderLabel: "作業フォルダ",
@@ -1244,8 +1242,6 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     copyMessage: "コピー",
     quoteMessage: "返信に引用",
     reuseMessage: "入力欄に再入力",
-    jumpBottomWaiting: "承認待ち · 最新へ",
-    jumpBottomStreaming: "出力中 · 最新へ",
     pendingDelivery: "送信中",
     acceptedDelivery: "送信済み",
     failedDelivery: "送信失敗",

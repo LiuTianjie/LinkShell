@@ -997,7 +997,7 @@ export function SessionContent({
             <AsyncQuestionCard sessionId={id} questions={summaryAsyncQuestions} agentName={look.name} disabled={!online} />
           ) : null}
           {viewGoal ? <GoalCard sessionId={id} goal={viewGoal} /> : null}
-          {swarm ? <SwarmLiveBar sessionId={id} swarm={swarm} /> : null}
+          {swarm?.live ? <SwarmLiveBar sessionId={id} swarm={swarm} /> : null}
           {tasksRunning > 0 || subagentsRunning > 0 || hasLiveWorkflow ? (
             <LiveWorkflowsBar sessionId={id} subagentsRunning={subagentsRunning} />
           ) : null}
@@ -1121,9 +1121,6 @@ export function SessionContent({
           hasSubagents={hasSubagents}
           subagentsLive={subagentsRunning > 0 || tasksRunning > 0}
           subagentsLabel={subagentsLabel}
-          hasSwarm={hasSwarm}
-          swarmLive={swarmLive}
-          onOpenSwarm={openSwarm}
           hasMcpToolbar={hasMcpToolbar}
           mcpAppsCount={mcpAppsCount}
           moreMenuItems={moreMenuItems}
@@ -1159,7 +1156,7 @@ export function SessionContent({
                             branch={branch}
                             ownBranch={!!summary.worktree}
                             live={turnActive}
-                            actions={(started ? 1 : 0) + (hasSubagents ? 1 : 0) + (hasSwarm ? 1 : 0) + (changeCount > 0 ? 1 : 0) + (hasMcpToolbar ? 1 : 0) + 1}
+                            actions={(started ? 1 : 0) + (hasSubagents ? 1 : 0) + (changeCount > 0 ? 1 : 0) + (hasMcpToolbar ? 1 : 0) + 1}
                           />
                         ),
                 }}
@@ -1212,18 +1209,6 @@ export function SessionContent({
                           label: subagentsLabel,
                           live: subagentsRunning > 0 || tasksRunning > 0,
                           onPress: () => router.push({ pathname: "/session/[id]/agents", params: { id } }),
-                        },
-                      ]
-                    : []),
-                  ...(hasSwarm
-                    ? [
-                        {
-                          kind: "button" as const,
-                          key: "swarm",
-                          icon: { sf: "hexagon", md: "hub" } as const,
-                          label: pick({ zh: "Swarm 看板", en: "Swarm Board", ja: "Swarm ボード" }),
-                          live: swarmLive,
-                          onPress: openSwarm,
                         },
                       ]
                     : []),
@@ -1304,24 +1289,7 @@ export function SessionContent({
 
           <Animated.View pointerEvents="box-none" style={[{ position: "absolute", left: 0, right: 0, bottom: 0 }, composerKeyboardStyle]}>
             {!atEnd && items.length > 0 ? (() => {
-              const firstPermission = view?.permissions[0];
-              const waitingAnswer =
-                Boolean(firstPermission?.questions?.length) ||
-                (!firstPermission && Boolean(summary.asyncQuestions?.length));
-              const waitingApproval = Boolean(firstPermission && !firstPermission.questions?.length);
-              const jumpTone =
-                waitingApproval || waitingAnswer
-                  ? "waiting"
-                  : turnActive || promptProgress !== undefined
-                    ? "running"
-                    : "idle";
-              const jumpLabel = waitingApproval
-                ? pick({ zh: "等你确认 · 跳到底部", en: "Needs approval · Jump to bottom", ja: "承認待ち · 最新へ" })
-                : waitingAnswer
-                  ? pick({ zh: "等你回答 · 跳到底部", en: "Needs answer · Jump to bottom", ja: "回答待ち · 最新へ" })
-                  : jumpTone === "running"
-                    ? pick({ zh: "正在输出 · 跳到底部", en: "Streaming · Jump to bottom", ja: "出力中 · 最新へ" })
-                    : pick({ zh: "回到底部", en: "Jump to bottom", ja: "最新へ移動" });
+              const jumpLabel = pick({ zh: "回到底部", en: "Jump to bottom", ja: "最新へ移動" });
               return (
                 <Animated.View
                   entering={fadeEntering(reduced)}
@@ -1338,24 +1306,14 @@ export function SessionContent({
                     <Glass
                       interactive
                       style={{
+                        width: 36,
                         height: 36,
-                        paddingHorizontal: 13,
                         borderRadius: 18,
-                        flexDirection: "row",
                         alignItems: "center",
                         justifyContent: "center",
-                        gap: 6,
                       }}
                     >
-                      {jumpTone === "waiting" ? (
-                        <StatusDot color={colors.waiting} />
-                      ) : jumpTone === "running" ? (
-                        <StatusDot color={colors.running} />
-                      ) : null}
-                      <Text numberOfLines={1} style={[type.caption, { color: colors.label, fontWeight: "600" }]}>
-                        {jumpLabel}
-                      </Text>
-                      <Icon sf="arrow.down" md="arrow_downward" size={13} color={colors.secondaryLabel} weight="semibold" />
+                      <Icon sf="arrow.down" md="arrow_downward" size={16} color={colors.label} weight="medium" />
                     </Glass>
                   </Pressable>
                 </Animated.View>

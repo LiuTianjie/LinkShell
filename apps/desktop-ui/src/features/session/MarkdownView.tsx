@@ -11,6 +11,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import { useStore } from "zustand";
 import renderMarkdown, { type Components, type Options as MarkdownOptions } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { HostImageCache, normalizeMarkdownForDisplay, normalizeMathDelimiters } from "@linkshell/client-core";
@@ -20,14 +21,22 @@ import {
   engine,
   markdownBlocks,
   renderHighlightedTokens,
+  routerStore,
   useHighlight,
   useMathPlugins,
   useSmoothText,
   type Connection,
   type MathPluginBundle,
 } from "@/core";
-import { CopyButton, usePrimitiveLabels } from "@/primitives";
+import { CopyButton, StatusDot, usePrimitiveLabels } from "@/primitives";
 import { DesktopIcon } from "@/icons";
+import {
+  inspectorScopeKey,
+  inspectorTabsStore,
+  openInspectorTab,
+  toggleSwarmInspectorTab,
+} from "../inspector/inspector-tabs-store";
+import { useSwarmDiscovery } from "../inspector/swarm-discovery";
 import { CopyImageButton, downloadImageFile } from "./ImageLightboxDialog";
 import { supportsCustomHighlights } from "./session-search";
 import {
@@ -82,6 +91,113 @@ function parseMarkdownBlock(
 
 export function clearParsedMarkdownForTests(): void {
   parsedBlocks.clear();
+  autoOpenedSidecarSwarms.clear();
+}
+
+export interface SidecarSwarmTarget {
+  autoOpen: boolean;
+}
+
+const autoOpenedSidecarSwarms = new Set<string>();
+
+/** Parses Antigravity `sidecar://swarm/swarm_board` links (e.g. `?auto_open=false`). */
+export function parseSwarmSidecarHref(href: string): SidecarSwarmTarget | null {
+  const trimmed = href.trim();
+  if (!/^sidecar:\/\/swarm\/swarm_board(?:\/|\?|$)/i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return { autoOpen: parsed.searchParams.get("auto_open") === "true" };
+  } catch {
+    return { autoOpen: false };
+  }
+}
+
+/**
+ * Antigravity-aligned `sidecar://swarm/swarm_board` inline pill.
+ * - Appears as an interactive toggle pill only when the session's host supports Swarm and a swarm exists (or is still probing).
+ * - Toggles the flat Swarm Inspector tab open/closed on click (per `ui-plugin-navigation` spec).
+ * - Respects `?auto_open=false` (never auto-pops on historical messages or manual-open links); only auto-opens once when `auto_open=true` during live streaming.
+ */
+function SwarmSidecarPill({
+  href,
+  target,
+  streaming,
+  computerKey,
+  connection,
+  sessionId,
+  children,
+}: {
+  href: string;
+  target: SidecarSwarmTarget;
+  streaming: boolean;
+  computerKey?: string;
+  connection?: Connection;
+  sessionId?: string;
+  children: ReactNode;
+}) {
+  const online = useStore(connection?.store ?? engine.state, (state) =>
+    "status" in state ? state.status === "online" : false,
+  );
+  const discovery = useSwarmDiscovery({
+    computerKey: computerKey ?? "",
+    sessionId,
+    connection,
+    online,
+    hasSwarmSubagent: Boolean(computerKey && sessionId),
+  });
+  const inspectorOpen = useStore(routerStore, (s) => s.inspectorOpen);
+  const scopeKey = computerKey ? inspectorScopeKey(computerKey, sessionId) : "";
+  const activeTabId = useStore(
+    inspectorTabsStore,
+    (s) => (scopeKey ? s.byScope[scopeKey]?.activeId : undefined),
+  );
+  const isSwarmOpen = Boolean(inspectorOpen && activeTabId === "swarm");
+
+  const available = Boolean(
+    computerKey &&
+      sessionId &&
+      discovery.status !== "unsupported" &&
+      discovery.status !== "none",
+  );
+
+  useEffect(() => {
+    if (!available || !target.autoOpen || !streaming || !computerKey || !sessionId) return;
+    const dedupeKey = `${computerKey}::${sessionId}::${href}`;
+    if (autoOpenedSidecarSwarms.has(dedupeKey)) return;
+    autoOpenedSidecarSwarms.add(dedupeKey);
+    openInspectorTab(
+      computerKey,
+      sessionId,
+      { id: "swarm", kind: "swarm" },
+      { openPanel: true },
+    );
+  }, [available, computerKey, href, sessionId, streaming, target.autoOpen]);
+
+  if (!available || !computerKey || !sessionId) {
+    return <span className="ls-sidecar-pill--unavailable">{children}</span>;
+  }
+
+  const isLive = Boolean(discovery.snapshot?.live);
+
+  return (
+    <button
+      type="button"
+      className="ls-sidecar-pill"
+      data-sidecar="swarm"
+      data-testid="swarm-sidecar-pill"
+      data-live={isLive ? "true" : undefined}
+      data-open={isSwarmOpen ? "true" : undefined}
+      aria-pressed={isSwarmOpen}
+      onClick={() => {
+        toggleSwarmInspectorTab(computerKey, sessionId);
+      }}
+    >
+      <DesktopIcon name="swarm-hive" size="xs" />
+      <span>{children}</span>
+      {isLive ? <StatusDot tone="ok" size="sm" /> : null}
+      <DesktopIcon name="chevron-right" size="xs" className="ls-sidecar-pill__chevron" />
+    </button>
+  );
 }
 
 function safeMarkdownUrlTransform(url: string): string {
@@ -601,14 +717,29 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
       a({ href, children }) {
         const safeHref = href ?? "";
         const plainText = extractPlainText(children).trim();
+        const swarmTarget = parseSwarmSidecarHref(safeHref);
+        const content = domMarkQuery
+          ? highlightTextNodes(children, domMarkQuery)
+          : children;
+        if (swarmTarget) {
+          return (
+            <SwarmSidecarPill
+              href={safeHref}
+              target={swarmTarget}
+              streaming={streaming}
+              computerKey={computerKey}
+              connection={connection}
+              sessionId={sessionId}
+            >
+              {content}
+            </SwarmSidecarPill>
+          );
+        }
         const resolvedTarget =
           resolveFileHrefTarget(safeHref, cwd) ??
           (!safeHref ? resolveFileHrefTarget(plainText, cwd) : null);
         const fileTarget = computerKey ? resolvedTarget : null;
         const isExternal = /^(?:https?:|mailto:|tel:)/i.test(safeHref);
-        const content = domMarkQuery
-          ? highlightTextNodes(children, domMarkQuery)
-          : children;
         if (!fileTarget && !isExternal) {
           return <span>{content}</span>;
         }

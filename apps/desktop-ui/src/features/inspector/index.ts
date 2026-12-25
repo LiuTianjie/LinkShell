@@ -28,4 +28,5 @@ export {
   reopenLastClosedInspectorTab,
   reorderInspectorTabs,
   resetInspectorTabsForTests,
+  toggleSwarmInspectorTab,
 } from "./inspector-tabs-store";

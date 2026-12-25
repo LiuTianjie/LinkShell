@@ -989,7 +989,7 @@
     display: inline-flex;
     align-items: center;
     inline-size: 100%;
-    min-inline-size: 120px;
+    min-inline-size: 0;
     block-size: 32px;
     padding-inline: 10px 26px;
     border-radius: var(--ls-radius-sm);

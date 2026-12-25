@@ -5,14 +5,17 @@ import {
   splitMarkdownImages,
   type MarkdownSegment,
 } from "@linkshell/client-core";
-import { memo, useMemo, type ComponentProps } from "react";
-import { Platform, View, useColorScheme } from "react-native";
+import { memo, use, useMemo, type ComponentProps } from "react";
+import { Platform, Pressable, View, useColorScheme } from "react-native";
 import { Text } from "@/components/fixed-text";
+import { Icon } from "@/components/icon";
+import { openSwarmBoard } from "@/components/swarm/swarm-banner";
+import { TimelineSession } from "@/components/timeline/context";
 import { ContentBoundary } from "./content-boundary";
 import { openLink, useLinkBase } from "@/lib/links";
 import { useLocale, type Locale } from "@/lib/locale";
 import { EnrichedMarkdownText, type MarkdownStyle, type TextContextMenuItem, type TextSelectionMenuConfig } from "react-native-enriched-markdown";
-import { palette, type Palette } from "@/theme/colors";
+import { colors as themeColors, palette, type Palette } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 import { MathBlock } from "./math-block";
 import { MarkdownImage } from "./timeline/attachments";
@@ -96,6 +99,39 @@ const SELECTION_MENU: Record<Locale, TextSelectionMenuConfig> = {
   },
 };
 
+const STANDALONE_SWARM_LINK_RE =
+  /^\[([^\]]+)\]\((sidecar:\/\/swarm\/swarm_board[^)\s]*)\)$/i;
+
+type RichMarkdownSegment =
+  | MarkdownSegment
+  | { kind: "math"; tex: string }
+  | { kind: "swarm-pill"; label: string; url: string };
+
+function splitSwarmSidecarPills(markdown: string): RichMarkdownSegment[] {
+  if (!markdown.includes("sidecar://swarm/swarm_board")) {
+    return [{ kind: "markdown", text: markdown }];
+  }
+  const lines = markdown.split("\n");
+  const out: RichMarkdownSegment[] = [];
+  let buffer: string[] = [];
+  const flush = () => {
+    const joined = buffer.join("\n").trim();
+    if (joined) out.push({ kind: "markdown", text: joined });
+    buffer = [];
+  };
+  for (const line of lines) {
+    const match = STANDALONE_SWARM_LINK_RE.exec(line.trim());
+    if (match) {
+      flush();
+      out.push({ kind: "swarm-pill", label: match[1]!.trim(), url: match[2]!.trim() });
+    } else {
+      buffer.push(line);
+    }
+  }
+  flush();
+  return out;
+}
+
 /** Agent markdown, rendered natively; the tail fades in while it streams. */
 const MarkdownBody = memo(function MarkdownBody({
   text,
@@ -112,15 +148,22 @@ const MarkdownBody = memo(function MarkdownBody({
   const dark = useColorScheme() === "dark";
   const colors = dark ? palette.dark : palette.light;
   const base = useLinkBase();
+  const sessionId = use(TimelineSession);
   const { locale } = useLocale();
   const style = useMemo(() => markdownStyle(colors, variant), [colors, variant]);
-  const segments = useMemo((): Array<MarkdownSegment | { kind: "math"; tex: string }> => {
+  const segments = useMemo((): RichMarkdownSegment[] => {
     const normalized = normalizeMarkdownForDisplay(text);
     const mathSegments = splitMarkdownDisplayMath(normalized);
-    const out: Array<MarkdownSegment | { kind: "math"; tex: string }> = [];
+    const out: RichMarkdownSegment[] = [];
     for (const seg of mathSegments) {
-      if (seg.kind === "math") out.push(seg);
-      else out.push(...splitMarkdownImages(replaceInlineMathWithUnicode(seg.text)));
+      if (seg.kind === "math") {
+        out.push(seg);
+      } else {
+        for (const piece of splitMarkdownImages(replaceInlineMathWithUnicode(seg.text))) {
+          if (piece.kind === "markdown") out.push(...splitSwarmSidecarPills(piece.text));
+          else out.push(piece);
+        }
+      }
     }
     return out;
   }, [text]);
@@ -137,7 +180,7 @@ const MarkdownBody = memo(function MarkdownBody({
         streamingAnimation={streaming}
         enableTaskListItemToggle={false}
         selectionColor={selectionColor}
-        onLinkPress={({ url }) => openLink(url, base)}
+        onLinkPress={({ url }) => openLink(url, base, sessionId)}
         contextMenuItems={menu}
         selectionMenuConfig={SELECTION_MENU[locale]}
       />
@@ -149,6 +192,37 @@ const MarkdownBody = memo(function MarkdownBody({
       {segments.map((segment, index) =>
         segment.kind === "image" ? (
           <MarkdownImage key={`img:${index}:${segment.url}`} url={segment.url} alt={segment.alt} />
+        ) : segment.kind === "swarm-pill" ? (
+          sessionId ? (
+            <Pressable
+              key={`swarm:${index}:${segment.url}`}
+              accessibilityRole="button"
+              accessibilityLabel={segment.label}
+              onPress={() => openSwarmBoard(sessionId)}
+              style={({ pressed }) => ({
+                alignSelf: "flex-start",
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                height: 32,
+                paddingHorizontal: 12,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: colors.separator,
+                backgroundColor: pressed ? themeColors.fill : themeColors.inset,
+              })}
+            >
+              <Icon sf="hexagon" md="hub" size={14} color={colors.secondaryLabel} />
+              <Text style={[type.footnote, { color: colors.label, fontWeight: "500" }]}>
+                {segment.label}
+              </Text>
+              <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} />
+            </Pressable>
+          ) : (
+            <Text key={`swarm:${index}`} style={[type.footnote, { color: colors.secondaryLabel }]}>
+              {segment.label}
+            </Text>
+          )
         ) : segment.kind === "math" ? (
           <ContentBoundary
             key={`math:${index}`}
@@ -169,7 +243,7 @@ const MarkdownBody = memo(function MarkdownBody({
             streamingAnimation={streaming && index === segments.length - 1}
             enableTaskListItemToggle={false}
             selectionColor={selectionColor}
-            onLinkPress={({ url }) => openLink(url, base)}
+            onLinkPress={({ url }) => openLink(url, base, sessionId)}
             contextMenuItems={menu}
             selectionMenuConfig={SELECTION_MENU[locale]}
           />

@@ -19,7 +19,7 @@ import {
   type Connection,
   type PastedTextBlock,
 } from "@/core";
-import { DesktopIcon } from "@/icons";
+import { DesktopIcon, type DesktopIconName } from "@/icons";
 import { IconButton, Tooltip, isImeComposing } from "@/primitives";
 import { ImageLightboxDialog, type LightboxImage } from "./ImageLightboxDialog";
 import type { ComposerQuoteItem } from "./composer-quotes";
@@ -32,6 +32,105 @@ import {
   type ComposerAttachment,
   type SlashCommandItem,
 } from "./session-helpers";
+
+const MODE_SLASH_COMMANDS = new Set([
+  "swarm",
+  "boost",
+  "plan",
+  "goal",
+  "teamwork",
+  "teamwork-preview",
+  "grill-me",
+  "browser",
+  "schedule",
+]);
+
+export interface ActiveSlashTag {
+  command: SlashCommandItem;
+  /** The exact slash token prefix kept in the underlying draft string (`/<rawName> `). */
+  rawName: string;
+  /** Remaining prompt text after the leading `/<rawName> `. */
+  rest: string;
+  isMode: boolean;
+}
+
+const ZERO_ARG_LOCAL_ACTIONS = new Set([
+  "new",
+  "clear_draft",
+  "stop",
+  "fork",
+  "changes",
+  "tasks",
+  "context",
+  "status",
+  "commands",
+]);
+
+/**
+ * Extracts a committed leading slash command (`/<cmd> <rest>`) so ComposerBox can render it
+ * as an atomic inline tag while keeping the underlying draft string as the single source of truth.
+ * Zero-argument instant local actions (e.g. `/clear`, `/stop`, `/fork`) stay plain text so typing
+ * or editing invalid arguments never traps subsequent text behind a sticky tag.
+ */
+export function parseLeadingSlashTag(
+  value: string,
+  commands: readonly SlashCommandItem[],
+): ActiveSlashTag | null {
+  if (commands.length === 0) return null;
+  const normalized = value.replace(/^／/, "/");
+  const match = /^\/([a-zA-Z0-9_.:-]+) ([\s\S]*)$/.exec(normalized);
+  if (!match) return null;
+  const rawName = match[1]!;
+  const key = rawName.toLowerCase();
+  const found = commands.find(
+    (cmd) =>
+      cmd.name.toLowerCase() === key ||
+      cmd.aliases?.some((alias) => alias.toLowerCase() === key),
+  );
+  if (!found || (found.action && ZERO_ARG_LOCAL_ACTIONS.has(found.action))) {
+    return null;
+  }
+  return {
+    command: found,
+    rawName,
+    rest: match[2] ?? "",
+    isMode: MODE_SLASH_COMMANDS.has(found.name.toLowerCase()),
+  };
+}
+
+function slashTagIcon(name: string): DesktopIconName {
+  switch (name.toLowerCase()) {
+    case "swarm":
+    case "teamwork":
+    case "teamwork-preview":
+      return "swarm-hive";
+    case "boost":
+      return "sparkles";
+    case "plan":
+    case "goal":
+      return "list-checks";
+    case "browser":
+      return "globe";
+    case "schedule":
+      return "clock";
+    case "model":
+    case "effort":
+    case "mode":
+      return "sliders";
+    default:
+      return "terminal";
+  }
+}
+
+function formatSlashHintPlaceholder(
+  cmd: SlashCommandItem,
+  fallback: string,
+): string {
+  const rawHint = cmd.hint?.trim();
+  if (!rawHint) return fallback;
+  const unwrapped = rawHint.replace(/^[<[]|[>\]]$/g, "").trim();
+  return unwrapped || fallback;
+}
 
 interface ComposerBoxProps {
   value: string;
@@ -108,22 +207,31 @@ export function ComposerBox({
   const historyDraftRef = useRef("");
   const historySnapshotRef = useRef<readonly string[]>([]);
 
-  const [caretOffset, setCaretOffset] = useState(value.length);
+  const activeSlashTag = useMemo(
+    () => parseLeadingSlashTag(value, commands),
+    [commands, value],
+  );
+  const displayValue = activeSlashTag ? activeSlashTag.rest : value;
+
+  const [caretOffset, setCaretOffset] = useState(displayValue.length);
   const [dragging, setDragging] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<LightboxImage | null>(null);
   const [dismissedPopupKey, setDismissedPopupKey] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [fileCandidates, setFileCandidates] = useState<ProjectFileEntry[]>([]);
 
-  const slashQuery = useMemo(() => extractCommandQuery(value), [value]);
+  const slashQuery = useMemo(
+    () => (activeSlashTag ? null : extractCommandQuery(value)),
+    [activeSlashTag, value],
+  );
   const matchingCommands = useMemo(
     () => (slashQuery !== null ? filterSlashCommands(commands, slashQuery) : []),
     [commands, slashQuery],
   );
 
   const atMatch = useMemo(
-    () => (slashQuery === null ? detectAtFileMention(value, caretOffset) : null),
-    [caretOffset, slashQuery, value],
+    () => (slashQuery === null ? detectAtFileMention(displayValue, caretOffset) : null),
+    [caretOffset, displayValue, slashQuery],
   );
   const atActive = atMatch !== null;
   const atQuery = atMatch?.query;
@@ -204,8 +312,23 @@ export function ComposerBox({
       const el = textareaRef.current;
       if (el) {
         el.focus();
-        el.setSelectionRange(next.length, next.length);
-        setCaretOffset(next.length);
+        // Leading command lifts into an atomic tag; textarea now starts cleanly at body index 0.
+        el.setSelectionRange(0, 0);
+        setCaretOffset(0);
+      }
+    });
+  };
+
+  const removeSlashTag = () => {
+    if (!activeSlashTag) return;
+    onChange(activeSlashTag.rest);
+    setDismissedPopupKey(null);
+    queueMicrotask(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(0, 0);
+        setCaretOffset(0);
       }
     });
   };
@@ -213,9 +336,10 @@ export function ComposerBox({
   const applyFileMention = (entry: ProjectFileEntry) => {
     if (!atMatch) return;
     const inserted = `@${entry.relativePath}${entry.isDir ? "/" : " "}`;
-    const next = value.slice(0, atMatch.start) + inserted + value.slice(atMatch.end);
+    const nextBody =
+      displayValue.slice(0, atMatch.start) + inserted + displayValue.slice(atMatch.end);
     const nextCaret = atMatch.start + inserted.length;
-    onChange(next);
+    onChange(activeSlashTag ? `/${activeSlashTag.rawName} ${nextBody}` : nextBody);
     if (!entry.isDir) setDismissedPopupKey(activePopupKey);
     queueMicrotask(() => {
       const el = textareaRef.current;
@@ -287,6 +411,23 @@ export function ComposerBox({
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     // CRITICAL (`modern-web-guidance` / CJK IME rule): NEVER intercept keys while IME is composing!
     if (isImeComposing(event)) return;
+
+    // Atomic whole-tag deletion: pressing Backspace at caret 0 removes the entire slash command chip.
+    if (
+      event.key === "Backspace" &&
+      activeSlashTag &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
+      const el = event.currentTarget;
+      if ((el.selectionStart ?? 0) === 0 && (el.selectionEnd ?? 0) === 0) {
+        event.preventDefault();
+        resetHistoryBrowse();
+        removeSlashTag();
+        return;
+      }
+    }
 
     if (event.key === "Tab" && event.shiftKey && onCycleMode) {
       event.preventDefault();
@@ -420,10 +561,17 @@ export function ComposerBox({
     }
   };
 
+  const effectivePlaceholder = dragging
+    ? copy.dropFilesHint
+    : activeSlashTag
+      ? formatSlashHintPlaceholder(activeSlashTag.command, placeholder)
+      : placeholder;
+
   return (
     <div
       className="ls-composer-box"
       data-dragging={dragging || undefined}
+      data-has-command={activeSlashTag ? "true" : undefined}
       onDragOver={(e) => {
         if (e.dataTransfer?.types?.includes("Files")) {
           e.preventDefault();
@@ -629,30 +777,67 @@ export function ComposerBox({
       )}
 
       {/* Native contextmenu is intentionally untouched so macOS/Windows Cut/Copy/Paste/Spellcheck work natively. */}
-      <textarea
-        ref={textareaRef}
-        className="ls-composer-textarea"
-        aria-label={textareaAriaLabel}
-        aria-controls={popupCount > 0 ? listboxId : undefined}
-        aria-expanded={popupCount > 0 || undefined}
-        aria-activedescendant={activeOptionId}
-        placeholder={dragging ? copy.dropFilesHint : placeholder}
-        value={value}
-        disabled={disabled}
-        autoFocus={autoFocus}
-        rows={2}
-        onChange={(e) => {
-          resetHistoryBrowse();
-          onChange(e.target.value);
-          setCaretOffset(e.target.selectionStart ?? e.target.value.length);
-          setDismissedPopupKey(null);
+      <div
+        className="ls-composer-input-row"
+        data-has-command={activeSlashTag ? "true" : undefined}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) textareaRef.current?.focus();
         }}
-        onSelect={(e) => {
-          setCaretOffset(e.currentTarget.selectionStart ?? value.length);
-        }}
-        onKeyDown={handleKeyDown}
-        onPaste={handlePaste}
-      />
+      >
+        {activeSlashTag ? (
+          <button
+            type="button"
+            className="ls-composer-cmd-token"
+            data-command={activeSlashTag.command.name}
+            data-mode={activeSlashTag.isMode ? "true" : undefined}
+            data-testid="composer-slash-tag"
+            disabled={disabled}
+            aria-label={copy.removeSlashCommand(activeSlashTag.command.name)}
+            title={`${activeSlashTag.command.description} (${copy.removeSlashCommand(activeSlashTag.command.name)})`}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={removeSlashTag}
+          >
+            <DesktopIcon
+              name={slashTagIcon(activeSlashTag.command.name)}
+              size={15}
+              className="ls-composer-cmd-token__icon"
+            />
+            <span className="ls-composer-cmd-token__name">
+              {activeSlashTag.isMode
+                ? activeSlashTag.command.name
+                : `/${activeSlashTag.command.name}`}
+            </span>
+          </button>
+        ) : null}
+
+        <textarea
+          ref={textareaRef}
+          className="ls-composer-textarea"
+          aria-label={textareaAriaLabel}
+          aria-controls={popupCount > 0 ? listboxId : undefined}
+          aria-expanded={popupCount > 0 || undefined}
+          aria-activedescendant={activeOptionId}
+          placeholder={effectivePlaceholder}
+          value={displayValue}
+          disabled={disabled}
+          autoFocus={autoFocus}
+          rows={activeSlashTag ? 1 : 2}
+          onChange={(e) => {
+            resetHistoryBrowse();
+            const nextBody = e.target.value;
+            onChange(
+              activeSlashTag ? `/${activeSlashTag.rawName} ${nextBody}` : nextBody,
+            );
+            setCaretOffset(e.target.selectionStart ?? nextBody.length);
+            setDismissedPopupKey(null);
+          }}
+          onSelect={(e) => {
+            setCaretOffset(e.currentTarget.selectionStart ?? displayValue.length);
+          }}
+          onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+        />
+      </div>
 
       <div className="ls-composer-footer">
         <div className="ls-composer-chips">

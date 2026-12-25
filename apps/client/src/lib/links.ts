@@ -1,5 +1,5 @@
 import { parseFileLink } from "@linkshell/client-core";
-import { router } from "expo-router";
+import { router, type Href } from "expo-router";
 import * as WebBrowser from "expo-web-browser";
 import { createContext, use } from "react";
 import { Linking } from "react-native";
@@ -44,9 +44,20 @@ export function openFile(target: FileTarget): void {
   });
 }
 
-export function openLink(url: string, base?: string): void {
+/** Recognizes Antigravity `sidecar://swarm/swarm_board` links emitted in chat replies. */
+export function isSwarmSidecarUrl(url: string): boolean {
+  return /^sidecar:\/\/swarm\/swarm_board(?:\/|\?|$)/i.test(url.trim());
+}
+
+export function openLink(url: string, base?: string, sessionId?: string): void {
   const trimmed = url.trim();
   if (!trimmed) return;
+  if (isSwarmSidecarUrl(trimmed)) {
+    if (sessionId) {
+      router.push({ pathname: "/session/[id]/swarm", params: { id: sessionId } } as unknown as Href);
+    }
+    return;
+  }
   const file = fileTarget(trimmed, base);
   if (file) {
     openFile(file);

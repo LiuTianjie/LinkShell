@@ -48,6 +48,11 @@ import {
 } from "../src/features/inspector/swarm-graph";
 import { SessionHeaderActions } from "../src/features/session/SessionHeaderActions";
 import {
+  MarkdownView,
+  clearParsedMarkdownForTests,
+} from "../src/features/session/MarkdownView";
+import { SessionComposer } from "../src/features/session/SessionComposer";
+import {
   DialogProvider,
   clearToasts,
   toastStore,
@@ -311,6 +316,10 @@ function createMockSwarmRig(options?: {
     },
     sessions: { [sessionId]: session },
     views: { [sessionId]: view },
+    ready: { [sessionId]: true },
+    queueing: {},
+    outbox: {},
+    workflows: {},
     subagentViews: {},
     subagents: { [sessionId]: options?.subagents ?? [] },
     tasks: { [sessionId]: {} },
@@ -1269,10 +1278,12 @@ describe("SwarmPanel 4-view UI, lazy loading, polling & workbench integration", 
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it("integrates 1-click Swarm entry in SessionHeaderActions, InspectorNewTabView, and flat InspectorWorkbench tab", async () => {
+  it("opens Swarm UI from Antigravity sidecar://swarm/swarm_board pill (not top-right header) with exact availability & toggle rules", async () => {
+    clearParsedMarkdownForTests();
     const rig = createMockSwarmRig({
       computerKey: "comp-workbench",
       sessionId: "antigravity:sess-swarm-1",
+      turnMode: "swarm",
     });
     engine.state.setState({
       connection: rig.connection,
@@ -1291,6 +1302,17 @@ describe("SwarmPanel 4-view UI, lazy loading, polling & workbench integration", 
               computerKey="comp-workbench"
               sessionId="antigravity:sess-swarm-1"
             />
+            <MarkdownView
+              text={"Swarm workers briefed.\n\n[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false)"}
+              computerKey="comp-workbench"
+              connection={rig.connection}
+              sessionId="antigravity:sess-swarm-1"
+              cwd="/Users/dev/project"
+            />
+            <SessionComposer
+              connection={rig.connection}
+              session={rig.store.getState().sessions["antigravity:sess-swarm-1"]!}
+            />
             <InspectorWorkbench
               computerKey="comp-workbench"
               sessionId="antigravity:sess-swarm-1"
@@ -1302,27 +1324,35 @@ describe("SwarmPanel 4-view UI, lazy loading, polling & workbench integration", 
     });
     await flushMicrotasks(6);
 
-    // SessionHeaderActions shows compact Swarm pill button
-    const headerSwarmBtn = container.querySelector<HTMLButtonElement>(
-      '[data-testid="session-header-swarm-btn"]',
-    );
-    expect(headerSwarmBtn).not.toBeNull();
-    expect(headerSwarmBtn?.getAttribute("data-live")).toBe("true");
-    expect(headerSwarmBtn?.textContent).toContain("Swarm");
+    // Top-right SessionHeaderActions must stay uncluttered (NO bloated Swarm button)
+    expect(container.querySelector('[data-testid="session-header-swarm-btn"]')).toBeNull();
 
-    // InspectorNewTabView also renders the Swarm tool card
+    // `auto_open=false` must NOT forcibly auto-open the Swarm pane on render
+    expect(routerStore.getState().inspectorOpen).toBe(false);
+
+    // Chat message renders clickable Antigravity sidecar pill
+    const sidecarPill = container.querySelector<HTMLButtonElement>(
+      '[data-testid="swarm-sidecar-pill"]',
+    );
+    expect(sidecarPill).not.toBeNull();
+    expect(sidecarPill?.textContent).toContain("Open the Swarm UI");
+    expect(sidecarPill?.getAttribute("data-live")).toBe("true");
+    expect(sidecarPill?.getAttribute("aria-pressed")).toBe("false");
+
+    // InspectorNewTabView also renders the Swarm tool card when a swarm exists
     expect(
       container.querySelector('[data-testid="inspector-newtab-swarm-card"]'),
     ).not.toBeNull();
 
-    // 1 click on SessionHeaderActions Swarm button opens Inspector & activates flat swarm tab
+    // Clicking the sidecar pill opens the Inspector & activates the flat swarm tab
     await act(async () => {
-      headerSwarmBtn?.click();
+      sidecarPill?.click();
     });
     await flushMicrotasks(4);
 
     expect(routerStore.getState().inspectorOpen).toBe(true);
     expect(routerStore.getState().inspectorTab).toBe("swarm");
+    expect(sidecarPill?.getAttribute("aria-pressed")).toBe("true");
     expect(
       container.querySelector('[data-testid="inspector-workbench"]')?.getAttribute(
         "data-active-tab",
@@ -1330,7 +1360,26 @@ describe("SwarmPanel 4-view UI, lazy loading, polling & workbench integration", 
     ).toBe("swarm");
     expect(container.querySelector('[data-testid="swarm-panel"]')).not.toBeNull();
 
-    // Re-verify opening directly via openInspectorTab in zh & ja locales
+    // Clicking the sidecar pill a second time toggles the Swarm pane closed (Antigravity behavior)
+    await act(async () => {
+      sidecarPill?.click();
+    });
+    await flushMicrotasks(3);
+    expect(routerStore.getState().inspectorOpen).toBe(false);
+
+    // Clicking the live `• Swarm` status pill above the composer also opens the Swarm tab
+    const composerSwarmPill = container.querySelector<HTMLButtonElement>(
+      '[data-testid="composer-swarm-pill"]',
+    );
+    expect(composerSwarmPill).not.toBeNull();
+    await act(async () => {
+      composerSwarmPill?.click();
+    });
+    await flushMicrotasks(4);
+    expect(routerStore.getState().inspectorOpen).toBe(true);
+    expect(routerStore.getState().inspectorTab).toBe("swarm");
+
+    // Re-verify zh & ja locales inside SwarmPanel
     await act(async () => {
       setDesktopLocalePreference("zh");
     });
@@ -1354,5 +1403,39 @@ describe("SwarmPanel 4-view UI, lazy loading, polling & workbench integration", 
     });
     const tabs = getInspectorScopeTabs("comp-workbench", "antigravity:sess-swarm-1").tabs;
     expect(tabs.filter((t) => t.kind === "swarm")).toHaveLength(1);
+  });
+
+  it("hides interactive sidecar Swarm pill when session has no swarm or host is outdated", async () => {
+    clearParsedMarkdownForTests();
+    const rig = createMockSwarmRig({
+      computerKey: "comp-empty-swarm",
+      sessionId: "antigravity:sess-no-swarm",
+      loadSwarmImpl: async () => ({ swarm: null }),
+    });
+    engine.state.setState({
+      connection: rig.connection,
+      computers: [rig.connection.computer],
+    });
+
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DialogProvider>
+            <MarkdownView
+              text="[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false)"
+              computerKey="comp-empty-swarm"
+              connection={rig.connection}
+              sessionId="antigravity:sess-no-swarm"
+            />
+          </DialogProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushMicrotasks(5);
+
+    expect(container.querySelector('[data-testid="swarm-sidecar-pill"]')).toBeNull();
+    expect(container.querySelector(".ls-sidecar-pill--unavailable")?.textContent).toBe(
+      "Open the Swarm UI",
+    );
   });
 });

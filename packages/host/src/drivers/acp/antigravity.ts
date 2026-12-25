@@ -603,6 +603,7 @@ interface TranscriptStep {
   type?: string;
   status?: string;
   created_at?: string;
+  model?: string;
   content?: string;
   error?: string;
   thinking?: string;
@@ -611,6 +612,34 @@ interface TranscriptStep {
   input_tokens?: number;
   cache_read_tokens?: number;
   output_tokens?: number;
+}
+
+/**
+ * Resolves the context window (tokens) for an Antigravity model ID or display label.
+ * Prefers server-reported values from `GetCascadeModelConfigData` when available, then falls
+ * back to known family limits (Gemini 4 Neon/Carbon/Hydrogen/Orchestrator = 1M; Claude = 200k
+ * unless explicitly 1M; GPT-OSS = 128k; GPT-5 = 400k).
+ */
+export function antigravityContextWindow(
+  model: string | undefined,
+  knownWindows?: ReadonlyMap<string, number>,
+): number {
+  const trimmed = model?.trim();
+  if (trimmed) {
+    const exact = knownWindows?.get(trimmed) ?? knownWindows?.get(trimmed.toLowerCase());
+    if (typeof exact === "number" && Number.isFinite(exact) && exact > 0) return Math.trunc(exact);
+  }
+  const lower = trimmed?.toLowerCase() ?? "";
+  if (/(?:\[2m\]|(?:-|_)2m\b)/i.test(lower)) return 2_000_000;
+  if (/(?:\[1m\]|(?:-|_)1m\b|\b1m\s*context)/i.test(lower)) return 1_000_000;
+  if (/(?:\[200k\]|(?:-|_)200k\b)/i.test(lower)) return 200_000;
+  if (/(?:\[128k\]|(?:-|_)128k\b)/i.test(lower)) return 128_000;
+  if (/\b(?:claude|sonnet|opus|haiku)\b/i.test(lower)) return 200_000;
+  if (/\b(?:gpt-oss|llama|deepseek|qwen)\b/i.test(lower)) return 128_000;
+  if (/\bgpt-5\b/i.test(lower)) return 400_000;
+  if (/\bgpt-4\b/i.test(lower)) return 128_000;
+  if (/\bo[134](?:-|\b)/i.test(lower)) return 200_000;
+  return 1_000_000;
 }
 
 /** Used only while the language server can't be asked (GetSlashCommands); mirrors its system commands. */
@@ -1416,6 +1445,8 @@ function planUpdateFromStepsCall(call: TranscriptToolCall): SessionUpdate | unde
 export interface TranscriptParseState {
   goal: SessionGoal | null;
   lastModelLabel?: string;
+  /** Latest raw model id reported on a `PLANNER_RESPONSE` step (e.g. `gemini-4-neon-xhigh`). */
+  lastStepModel?: string;
   lastStepIndex?: number;
   /** A reply whose tool calls are still waiting for their outputs (the GENERIC steps that follow). */
   openCalls?: { stepIndex: number; calls: TranscriptToolCall[]; consumed: number };
@@ -1572,13 +1603,18 @@ export function newTranscriptParseState(): TranscriptParseState {
 function parseTranscriptSteps(
   parsed: { index: number; step: TranscriptStep }[],
   state: TranscriptParseState,
+  contextWindows?: ReadonlyMap<string, number>,
 ): { items: HistoryItem[]; pendingAskQuestion?: PendingDesktopAskQuestion } {
   const items: HistoryItem[] = [];
   let pendingAskQuestion: PendingDesktopAskQuestion | undefined;
-  let lastPlanner = -1;
+  let lastPlannerWithUsage = -1;
   for (let i = parsed.length - 1; i >= 0; i--) {
-    if (parsed[i]!.step.type === "PLANNER_RESPONSE") {
-      lastPlanner = i;
+    const candidate = parsed[i]!.step;
+    if (
+      candidate.type === "PLANNER_RESPONSE" &&
+      (candidate.input_tokens ?? 0) + (candidate.cache_read_tokens ?? 0) > 0
+    ) {
+      lastPlannerWithUsage = i;
       break;
     }
   }
@@ -1781,15 +1817,41 @@ function parseTranscriptSteps(
         }
       }
 
-      // Each step is a distinct usage record; only the latest supplies context occupancy.
+      // Each step is a distinct usage record; only the latest step with input tokens supplies context occupancy.
+      const stepModel = typeof step.model === "string" && step.model.trim() ? step.model.trim() : undefined;
+      if (stepModel) state.lastStepModel = stepModel;
+      const usageModel = stepModel ?? state.lastStepModel ?? state.lastModelLabel;
       const input = (step.input_tokens ?? 0) + (step.cache_read_tokens ?? 0);
       if (input > 0 || (step.output_tokens ?? 0) > 0) {
         const timestamp = Date.parse(step.created_at ?? "");
-        updates.push({ sessionUpdate: "usage_update",
-          usedTokens: i === lastPlanner || (lastPlanner >= 0 && parsed[lastPlanner]!.index === stepIndex) ? input : undefined,
-          ...(Number.isFinite(timestamp) ? { accounting: { id: `agy:step:${stepIndex}`, scope: "turn" as const, timestamp, model: state.lastModelLabel } } : {}),
-          tokens: { totalTokens: input + (step.output_tokens ?? 0), inputTokens: step.input_tokens ?? 0,
-            outputTokens: step.output_tokens ?? 0, cachedReadTokens: step.cache_read_tokens ?? 0 },
+        const isContextSnapshot =
+          input > 0 &&
+          (i === lastPlannerWithUsage ||
+            (lastPlannerWithUsage >= 0 && parsed[lastPlannerWithUsage]!.index === stepIndex));
+        updates.push({
+          sessionUpdate: "usage_update",
+          ...(isContextSnapshot
+            ? {
+                usedTokens: input,
+                contextWindow: antigravityContextWindow(usageModel, contextWindows),
+              }
+            : {}),
+          ...(Number.isFinite(timestamp)
+            ? {
+                accounting: {
+                  id: `agy:step:${stepIndex}`,
+                  scope: "turn" as const,
+                  timestamp,
+                  ...(usageModel ? { model: usageModel } : {}),
+                },
+              }
+            : {}),
+          tokens: {
+            totalTokens: input + (step.output_tokens ?? 0),
+            inputTokens: step.input_tokens ?? 0,
+            outputTokens: step.output_tokens ?? 0,
+            cachedReadTokens: step.cache_read_tokens ?? 0,
+          },
         });
       }
 
@@ -1823,6 +1885,7 @@ function parseTranscriptLines(lines: string[], startLine: number): { index: numb
 export function parseAntigravityTranscript(
   transcriptPath: string,
   fromLine = 0,
+  contextWindows?: ReadonlyMap<string, number>,
 ): {
   items: HistoryItem[];
   nextLine: number;
@@ -1846,8 +1909,8 @@ export function parseAntigravityTranscript(
   const complete = text.endsWith("\n") ? text : text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   const scanLimit = Math.min(fromLine, lines.length);
-  parseTranscriptSteps(parseTranscriptLines(lines.slice(0, scanLimit), 0), state);
-  const result = parseTranscriptSteps(parseTranscriptLines(lines.slice(scanLimit), scanLimit), state);
+  parseTranscriptSteps(parseTranscriptLines(lines.slice(0, scanLimit), 0), state, contextWindows);
+  const result = parseTranscriptSteps(parseTranscriptLines(lines.slice(scanLimit), scanLimit), state, contextWindows);
   return {
     items: result.items,
     nextLine: lines.length,
@@ -1872,6 +1935,7 @@ export class TranscriptTail {
     private path: string,
     readonly state: TranscriptParseState,
     offset: number,
+    private readonly contextWindows?: ReadonlyMap<string, number>,
   ) {
     this.offset = offset;
   }
@@ -1911,7 +1975,7 @@ export class TranscriptTail {
     if (end === 0) return { items: [], changed: true };
     let steps = parseTranscriptLines(data.subarray(0, end).toString("utf8").split("\n"), 0);
     if (skipThrough !== undefined) steps = steps.filter((entry) => entry.index > skipThrough!);
-    const result = parseTranscriptSteps(steps, this.state);
+    const result = parseTranscriptSteps(steps, this.state, this.contextWindows);
     return { ...result, changed: true };
   }
 }
@@ -2484,6 +2548,7 @@ export class AntigravityDriver extends AcpDriver {
   /** Conversations a device has open: their watchers outlive the turn. */
   private readonly watchedSessions = new Set<string>();
   private desktopModelsCache?: { at: number; models: { value: string; name: string; description?: string }[] };
+  private readonly desktopModelContextWindows = new Map<string, number>();
   private desktopDefaultModel?: string;
   private desktopRowsCache?: { at: number; rows: Map<string, DesktopRow>; parentById: Map<string, string> };
   private readonly slashCache = new Map<string, { at: number; commands: DesktopSlashCommand[] }>();
@@ -2512,6 +2577,10 @@ export class AntigravityDriver extends AcpDriver {
 
   protected override hasSide(): boolean {
     return this.sideRunner.available();
+  }
+
+  protected override fallbackContextWindow(model: string | undefined): number | undefined {
+    return antigravityContextWindow(model, this.desktopModelContextWindows);
   }
 
   override async sideAsk(nativeId: string, request: SideRequest, out: SideOutput, signal: AbortSignal): Promise<void> {
@@ -3281,6 +3350,11 @@ export class AntigravityDriver extends AcpDriver {
           modelOrAlias?: { model?: string; alias?: string };
           tagTitle?: string;
           isRecommended?: boolean;
+          maxInputTokens?: number;
+          contextWindow?: number;
+          maxContextLength?: number;
+          maxContextTokens?: number;
+          tokenLimit?: number;
         }[];
         clientModelSorts?: {
           name?: string;
@@ -3307,6 +3381,19 @@ export class AntigravityDriver extends AcpDriver {
           const value = entry.modelOrAlias?.model ?? entry.modelOrAlias?.alias;
           const name = entry.label?.trim();
           if (!value || !name) return undefined;
+          const reportedWindow =
+            entry.contextWindow ??
+            entry.maxInputTokens ??
+            entry.maxContextTokens ??
+            entry.maxContextLength ??
+            entry.tokenLimit;
+          if (typeof reportedWindow === "number" && Number.isFinite(reportedWindow) && reportedWindow > 0) {
+            const tokens = Math.trunc(reportedWindow);
+            this.desktopModelContextWindows.set(value, tokens);
+            this.desktopModelContextWindows.set(value.toLowerCase(), tokens);
+            this.desktopModelContextWindows.set(name, tokens);
+            this.desktopModelContextWindows.set(name.toLowerCase(), tokens);
+          }
           return {
             value,
             name,
@@ -4097,7 +4184,7 @@ export class AntigravityDriver extends AcpDriver {
     const initialRunning = this.isConversationRunningInDesktop(nativeId);
 
     const watcher: DesktopWatcher = {
-      tail: new TranscriptTail(path, state, initial?.offset ?? 0),
+      tail: new TranscriptTail(path, state, initial?.offset ?? 0, this.desktopModelContextWindows),
       lastStepIndex: state.lastStepIndex ?? existing?.lastStepIndex ?? 0,
       running: initialRunning,
       detached: false,
@@ -4198,7 +4285,9 @@ export class AntigravityDriver extends AcpDriver {
     const transcriptPath = this.transcriptPathFor(nativeId);
     if (this.desktopMode || (transcriptPath && existsSync(transcriptPath))) {
       await this.ensureStarted();
-      const parsed = transcriptPath ? parseAntigravityTranscript(transcriptPath, 0) : undefined;
+      const parsed = transcriptPath
+        ? parseAntigravityTranscript(transcriptPath, 0, this.desktopModelContextWindows)
+        : undefined;
       const aliases = this.desktopAliasesFor(nativeId);
       const items = (parsed?.items ?? []).map((item) => {
         const aliasedId = aliases.get(item.itemId);
@@ -4248,6 +4337,37 @@ export class AntigravityDriver extends AcpDriver {
           itemId: `agy:goal-idle:${parsed?.lastStepIndex ?? items.length}`,
           updates: [{ sessionUpdate: "ls_goal", goal: null }],
         });
+      }
+      // Backfill context occupancy for already-imported sessions whose stored `usage_update` predated `contextWindow`.
+      const latestContextUsage = (() => {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const ups = items[i]!.updates;
+          for (let j = ups.length - 1; j >= 0; j--) {
+            const u = ups[j]!;
+            if (
+              u.sessionUpdate === "usage_update" &&
+              typeof u.usedTokens === "number" &&
+              u.usedTokens > 0 &&
+              typeof u.contextWindow === "number" &&
+              u.contextWindow > 0
+            ) {
+              return { usedTokens: u.usedTokens, contextWindow: u.contextWindow };
+            }
+          }
+        }
+        return undefined;
+      })();
+      if (latestContextUsage) {
+        const snapshotKey = `${latestContextUsage.usedTokens}/${latestContextUsage.contextWindow}`;
+        const memory = this.host?.state(this.id, nativeId);
+        if (memory?.get("agy-context-usage") !== snapshotKey) {
+          this.host?.update(this.id, nativeId, {
+            sessionUpdate: "usage_update",
+            usedTokens: latestContextUsage.usedTokens,
+            contextWindow: latestContextUsage.contextWindow,
+          });
+          memory?.set("agy-context-usage", snapshotKey);
+        }
       }
       void this.emitDesktopConfig(nativeId, watcher.selectedModel).catch(() => {});
       return items;

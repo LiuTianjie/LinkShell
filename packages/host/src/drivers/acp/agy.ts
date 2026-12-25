@@ -5,6 +5,7 @@ import { RpcError, type MethodResult, type SessionConfigOption } from "@linkshel
 import { probeAgent } from "../../process.js";
 import type { AttachContext, HistoryItem, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
 import { AgySideRunner } from "./agy-side.js";
+import { antigravityContextWindow } from "./antigravity.js";
 import { ListedSessions, readCliSummaries, type CliSummaries } from "./antigravity/storage.js";
 import { antigravityInteraction } from "./antigravity-questions.js";
 import type { AcpQuestionMapper } from "./questions.js";
@@ -224,6 +225,10 @@ export class AgyDriver extends AcpDriver {
 
   protected override hasSide(): boolean {
     return true;
+  }
+
+  protected override fallbackContextWindow(model: string | undefined): number | undefined {
+    return antigravityContextWindow(model);
   }
 
   override async sideAsk(nativeId: string, request: SideRequest, out: SideOutput, signal: AbortSignal): Promise<void> {

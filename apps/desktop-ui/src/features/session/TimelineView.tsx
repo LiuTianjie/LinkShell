@@ -1303,19 +1303,7 @@ export function TimelineView({
   // instead of collapsing to 72px and poisoning `heightCacheRef`.
   const allowHistoricalCV = !isVirtualized && !lowerSearchQuery;
   const showLiveRow = turnActive || promptPhase !== undefined;
-  const hasPendingApproval =
-    view.permissions.length > 0 || Boolean(session.asyncQuestions?.length);
-  const jumpBottomStatus: "waiting" | "running" | "idle" = hasPendingApproval
-    ? "waiting"
-    : showLiveRow
-      ? "running"
-      : "idle";
-  const jumpBottomLabel =
-    jumpBottomStatus === "waiting"
-      ? copy.jumpBottomWaiting
-      : jumpBottomStatus === "running"
-        ? copy.jumpBottomStreaming
-        : t("desktop.timeline.jumpToBottom");
+  const jumpBottomLabel = t("desktop.timeline.jumpToBottom");
 
   const renderTimelineRow = (
     row: TurnTimelineRow,
@@ -1607,17 +1595,12 @@ export function TimelineView({
               type="button"
               className="ls-jump-bottom-btn"
               data-visible={!isAtBottom}
-              data-status={jumpBottomStatus}
+              aria-label={jumpBottomLabel}
+              title={jumpBottomLabel}
               tabIndex={isAtBottom ? -1 : undefined}
               onClick={scrollToBottom}
             >
-              {jumpBottomStatus === "waiting" ? (
-                <StatusDot tone="waiting" />
-              ) : jumpBottomStatus === "running" ? (
-                <StatusDot tone="running" />
-              ) : null}
-              <DesktopIcon name="arrow-down" size="xs" />
-              <span>{jumpBottomLabel}</span>
+              <DesktopIcon name="arrow-down" size="sm" />
             </button>
           </div>
         </div>
@@ -2074,6 +2057,12 @@ const UserTurnRow = memo(function UserTurnRow({
       ? formatTimelineClock(item.ts, Date.now(), locale, copy.yesterdayLabel)
       : "";
 
+  const hasBubbleContent = Boolean(
+    (item.agentMessages && item.agentMessages.length > 0) ||
+      (replies && replies.length > 0) ||
+      parsedView.text,
+  );
+
   return (
     <div className="ls-turn-user">
       {turnMode && (
@@ -2081,56 +2070,57 @@ const UserTurnRow = memo(function UserTurnRow({
           {turnModeLabel(turnMode, locale)}
         </span>
       )}
-      <div className="ls-turn-user-bubble">
-        {item.agentMessages && item.agentMessages.length > 0 && (
-          <div className="ls-turn-user-mail" data-before-text={parsedView.text ? "true" : undefined}>
-            {item.agentMessages.map((mail, idx) => (
-              <div key={idx} className="ls-turn-user-mail__item">
-                <strong>{mail.sender}: </strong>
-                {mail.summary || mail.body}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {replies && replies.length > 0 ? (
-          <div className="ls-turn-user-replies">
-            {replies.map((r, idx) => (
-              <div key={idx} className="ls-turn-user-replies__item">
-                <span>{r.question}: </span>
-                <strong>{r.answer}</strong>
-              </div>
-            ))}
-          </div>
-        ) : (
-          parsedView.text && (
-            <MarkdownView
-              text={parsedView.text}
-              computerKey={connection.computer.key}
+      {imageBlocks.length > 0 && (
+        <div className="ls-user-images" data-testid="user-turn-images">
+          {imageBlocks.map((img, idx) => (
+            <SessionImageThumb
+              key={idx}
+              block={img}
               connection={connection}
               sessionId={sessionId}
               cwd={cwd}
-              searchQuery={searchQuery}
-              onOpenImage={onOpenImage}
+              onOpen={onOpenImage}
             />
-          )
-        )}
+          ))}
+        </div>
+      )}
+      {hasBubbleContent && (
+        <div className="ls-turn-user-bubble">
+          {item.agentMessages && item.agentMessages.length > 0 && (
+            <div className="ls-turn-user-mail" data-before-text={parsedView.text ? "true" : undefined}>
+              {item.agentMessages.map((mail, idx) => (
+                <div key={idx} className="ls-turn-user-mail__item">
+                  <strong>{mail.sender}: </strong>
+                  {mail.summary || mail.body}
+                </div>
+              ))}
+            </div>
+          )}
 
-        {imageBlocks.length > 0 && (
-          <div className="ls-user-images">
-            {imageBlocks.map((img, idx) => (
-              <SessionImageThumb
-                key={idx}
-                block={img}
+          {replies && replies.length > 0 ? (
+            <div className="ls-turn-user-replies">
+              {replies.map((r, idx) => (
+                <div key={idx} className="ls-turn-user-replies__item">
+                  <span>{r.question}: </span>
+                  <strong>{r.answer}</strong>
+                </div>
+              ))}
+            </div>
+          ) : (
+            parsedView.text && (
+              <MarkdownView
+                text={parsedView.text}
+                computerKey={connection.computer.key}
                 connection={connection}
                 sessionId={sessionId}
                 cwd={cwd}
-                onOpen={onOpenImage}
+                searchQuery={searchQuery}
+                onOpenImage={onOpenImage}
               />
-            ))}
-          </div>
-        )}
-      </div>
+            )
+          )}
+        </div>
+      )}
 
       <div
         className="ls-turn-user-meta"
@@ -2391,7 +2381,7 @@ const AgentTurnRow = memo(function AgentTurnRow({
       )}
 
       {attachmentImages.length > 0 && (
-        <div className="ls-user-images">
+        <div className="ls-agent-images">
           {attachmentImages.map((img, idx) => (
             <SessionImageThumb
               key={idx}

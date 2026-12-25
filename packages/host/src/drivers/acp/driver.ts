@@ -1645,9 +1645,28 @@ export class AcpDriver implements AgentDriver {
     return [...options, ...state.config.filter((option) => option.source !== "configOptions" && !options.some((next) => next.id === option.id || next.category === option.category))];
   }
 
+  /** Optional fallback context window (tokens) when an ACP server omits `size` on usage reports. */
+  protected fallbackContextWindow(_model: string | undefined): number | undefined {
+    return undefined;
+  }
+
   /** Feeds an update through the item tracker and on to the host. */
   protected emit(nativeId: string, update: SessionUpdate): void {
     const state = this.sessions.get(nativeId);
+    if (update.sessionUpdate === "usage_update" && update.contextWindow === undefined) {
+      const model =
+        update.accounting?.model ??
+        state?.config.find((option) => option.category === "model")?.current;
+      const contextWindow = this.fallbackContextWindow(model);
+      const tokenUsed =
+        update.usedTokens ??
+        (update.tokens && update.tokens.inputTokens > 0
+          ? update.tokens.inputTokens + (update.tokens.cachedReadTokens ?? 0)
+          : undefined);
+      if (contextWindow !== undefined && tokenUsed !== undefined && tokenUsed > 0) {
+        update = { ...update, usedTokens: tokenUsed, contextWindow };
+      }
+    }
     const tracked = state ? state.tracker.feed(update) : [{ update }];
     for (const entry of tracked) this.publish(nativeId, entry.update, entry.itemId);
   }

@@ -111,9 +111,6 @@ export const PadSessionHeader = memo(function PadSessionHeader({
   hasSubagents,
   subagentsLive,
   subagentsLabel,
-  hasSwarm = false,
-  swarmLive = false,
-  onOpenSwarm,
   hasMcpToolbar,
   mcpAppsCount,
   moreMenuItems,
@@ -130,9 +127,6 @@ export const PadSessionHeader = memo(function PadSessionHeader({
   hasSubagents: boolean;
   subagentsLive: boolean;
   subagentsLabel: string;
-  hasSwarm?: boolean;
-  swarmLive?: boolean;
-  onOpenSwarm?: () => void;
   hasMcpToolbar: boolean;
   mcpAppsCount: number;
   moreMenuItems: HeaderMenuItem[];
@@ -309,19 +303,6 @@ export const PadSessionHeader = memo(function PadSessionHeader({
                   md="layers"
                   size={15}
                   color={subagentsLive ? colors.running : colors.secondaryLabel}
-                />
-              </HeaderIconButton>
-            ) : null}
-            {hasSwarm && onOpenSwarm ? (
-              <HeaderIconButton
-                accessibilityLabel={pick({ zh: "Swarm 看板", en: "Swarm Board", ja: "Swarm ボード" })}
-                onPress={onOpenSwarm}
-              >
-                <Icon
-                  sf="hexagon"
-                  md="hub"
-                  size={15}
-                  color={swarmLive ? colors.running : colors.secondaryLabel}
                 />
               </HeaderIconButton>
             ) : null}

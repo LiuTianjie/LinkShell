@@ -565,29 +565,14 @@ describe("session conversation & composer UX redesign", () => {
     expect(agentTime?.getAttribute("title")).toBe(formatExactTimestamp(tsAgent));
     expect(userTime?.getAttribute("title")).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
 
-    // Status-aware Jump-to-Bottom pill reflects running state, then waiting approval state
+    // Antigravity-style circular icon-only Jump-to-Bottom button (no text label, no highlighted border/dot)
     const jumpBtn = container.querySelector<HTMLButtonElement>(".ls-jump-bottom-btn")!;
-    expect(jumpBtn.getAttribute("data-status")).toBe("running");
-    expect(jumpBtn.textContent).toMatch(/正在输出|Generating|出力中/);
-
-    await act(async () => {
-      connection.store.setState({
-        views: {
-          [sessionId]: {
-            ...connection.store.getState().views[sessionId]!,
-            permissions: [
-              {
-                requestId: "perm-1",
-                title: "Approve build",
-                options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
-              },
-            ],
-          },
-        },
-      });
-    });
-    expect(jumpBtn.getAttribute("data-status")).toBe("waiting");
-    expect(jumpBtn.textContent).toMatch(/待处理审批|Approval needed|承認待ち/);
+    expect(jumpBtn).not.toBeNull();
+    expect(jumpBtn.textContent?.trim()).toBe("");
+    expect(jumpBtn.getAttribute("data-status")).toBeNull();
+    expect(jumpBtn.querySelector(".ls-status-dot")).toBeNull();
+    expect(jumpBtn.querySelector('[data-icon="arrow-down"]')).not.toBeNull();
+    expect(jumpBtn.getAttribute("aria-label")).toBeTruthy();
 
     // User bubble quick actions: Quote attaches to composerQuotes; Re-edit prefills composer draft
     const draftKey = draftKeyFor(DESKTOP_LOCAL, sessionId);
@@ -826,5 +811,200 @@ describe("session conversation & composer UX redesign", () => {
     const attachmentPills = container.querySelectorAll(".ls-attachment-pill");
     expect(attachmentPills).toHaveLength(1);
     expect(attachmentPills[0]?.textContent).toContain("notes.txt");
+  });
+
+  it("renders selected slash commands (e.g. /swarm via Tab) as atomic inline tags with whole-block Backspace and x removal", async () => {
+    const sessionId = "antigravity:slash-tag-1";
+    const sendSpy = vi.fn(async () => "started" as const);
+    const { connection } = makeMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "antigravity",
+            nativeId: "slash-tag-1",
+            cwd: "/Users/dev/claude-remote",
+            title: "Antigravity Slash Tag Test",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: 1000,
+            updatedAt: 2000,
+            lastSeq: 1,
+            archived: false,
+          },
+        },
+        ready: { [sessionId]: true },
+        views: {
+          [sessionId]: {
+            ...emptyView(sessionId),
+            commands: [
+              { name: "swarm", description: "Launch multi-agent swarm", hint: "<任务描述>" },
+              { name: "boost", description: "Deep thinking mode", hint: "<task>" },
+            ],
+          },
+        },
+      },
+      actions: {
+        send: sendSpy as unknown as ClientActions["send"],
+      },
+    });
+    engine.state.setState({
+      connection,
+      computers: [connection.computer],
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+
+    const draftKey = draftKeyFor(DESKTOP_LOCAL, sessionId);
+    const textarea = container.querySelector<HTMLTextAreaElement>(".ls-composer-textarea")!;
+
+    // 1. Type `/sw` -> popup opens -> press Tab -> lifts `/swarm` into an atomic mode tag
+    await act(async () => {
+      composerDrafts.getState().update(draftKey, "/sw");
+    });
+    expect(container.querySelector(".ls-composer-popup")).not.toBeNull();
+
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    });
+    const tag = container.querySelector<HTMLButtonElement>('[data-testid="composer-slash-tag"]');
+    expect(tag).not.toBeNull();
+    expect(tag?.getAttribute("data-command")).toBe("swarm");
+    expect(tag?.getAttribute("data-mode")).toBe("true");
+    expect(tag?.textContent).toBe("swarm");
+    expect(container.querySelector(".ls-composer-cmd-tag__remove")).toBeNull();
+    expect(textarea.value).toBe("");
+    expect(textarea.placeholder).toBe("任务描述");
+    expect(composerDrafts.getState().read(draftKey)).toBe("/swarm ");
+
+    // 2. Typing body appends to `/swarm <body...>` while keeping the atomic token
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(textarea, "优化桌面体验");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(composerDrafts.getState().read(draftKey)).toBe("/swarm 优化桌面体验");
+    expect(container.querySelector('[data-testid="composer-slash-tag"]')).not.toBeNull();
+
+    // 3. Pressing Backspace at caret 0 deletes the ENTIRE `/swarm` token atomically while keeping body text
+    textarea.setSelectionRange(0, 0);
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[data-testid="composer-slash-tag"]')).toBeNull();
+    expect(textarea.value).toBe("优化桌面体验");
+    expect(composerDrafts.getState().read(draftKey)).toBe("优化桌面体验");
+
+    // 4. Re-select `/swarm`, add prompt, and verify clicking the borderless token removes it atomically
+    await act(async () => {
+      composerDrafts.getState().update(draftKey, "/swarm 重构模块");
+    });
+    const tokenBtn = container.querySelector<HTMLButtonElement>('[data-testid="composer-slash-tag"]')!;
+    expect(tokenBtn).not.toBeNull();
+    await act(async () => {
+      tokenBtn.click();
+    });
+    expect(container.querySelector('[data-testid="composer-slash-tag"]')).toBeNull();
+    expect(composerDrafts.getState().read(draftKey)).toBe("重构模块");
+
+    // 5. Submitting with active `/swarm` tag sends `/swarm <prompt>` cleanly
+    await act(async () => {
+      composerDrafts.getState().update(draftKey, "/swarm 端到端验证");
+    });
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy.mock.calls[0]![1]).toEqual([{ type: "text", text: "/swarm 端到端验证" }]);
+  });
+
+  it("renders user message images outside and above the text bubble as compact square thumbnails, and omits empty bubble for image-only messages", async () => {
+    const sessionId = "codex:user-images-above";
+    const tinyPng =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const { connection } = makeMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "codex",
+            nativeId: "user-images-above",
+            cwd: "/Users/dev/claude-remote",
+            title: "User Images Above Bubble",
+            state: "idle",
+            pendingPermissions: 0,
+            createdAt: 1000,
+            updatedAt: 2000,
+            lastSeq: 2,
+            archived: false,
+          },
+        },
+        ready: { [sessionId]: true },
+        views: {
+          [sessionId]: {
+            ...emptyView(sessionId),
+            items: [
+              {
+                kind: "user",
+                id: "u-img-text",
+                ts: 1500,
+                blocks: [
+                  { type: "text", text: "看看这两张截图的键盘效果" },
+                  { type: "image", mimeType: "image/png", data: tinyPng },
+                  { type: "image", mimeType: "image/png", data: tinyPng },
+                ],
+              },
+              {
+                kind: "user",
+                id: "u-img-only",
+                ts: 1600,
+                blocks: [{ type: "image", mimeType: "image/png", data: tinyPng }],
+              },
+            ],
+          },
+        },
+      },
+    });
+    engine.state.setState({
+      connection,
+      computers: [connection.computer],
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+
+    const userTurns = container.querySelectorAll<HTMLElement>(".ls-turn-user");
+    expect(userTurns).toHaveLength(2);
+
+    // 1. Text + 2 images: `.ls-user-images` sits OUTSIDE and BEFORE `.ls-turn-user-bubble`
+    const firstTurn = userTurns[0]!;
+    const firstImages = firstTurn.querySelector<HTMLElement>(".ls-user-images")!;
+    const firstBubble = firstTurn.querySelector<HTMLElement>(".ls-turn-user-bubble")!;
+    expect(firstImages).not.toBeNull();
+    expect(firstBubble).not.toBeNull();
+    expect(firstBubble.contains(firstImages)).toBe(false);
+    expect(
+      Boolean(
+        firstImages.compareDocumentPosition(firstBubble) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+    expect(firstImages.querySelectorAll(".ls-user-image-thumb")).toHaveLength(2);
+
+    // 2. Image-only user turn renders `.ls-user-images` without an empty text bubble
+    const secondTurn = userTurns[1]!;
+    expect(secondTurn.querySelector(".ls-user-images")).not.toBeNull();
+    expect(secondTurn.querySelector(".ls-turn-user-bubble")).toBeNull();
   });
 });

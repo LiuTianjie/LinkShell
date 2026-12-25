@@ -1002,6 +1002,26 @@ export function promotePlaceholderTerminalTab(
   });
 }
 
+/** Toggles the flat Swarm Board inspector tab open/closed (matches Antigravity `sidecar://` pill behavior). */
+export function toggleSwarmInspectorTab(
+  computerKey: string,
+  sessionId: string | undefined,
+): boolean {
+  const scope = getInspectorScopeTabs(computerKey, sessionId);
+  const { inspectorOpen } = routerStore.getState();
+  if (inspectorOpen && scope.activeId === "swarm") {
+    routerStore.getState().toggleInspector(false);
+    return false;
+  }
+  openInspectorTab(
+    computerKey,
+    sessionId,
+    { id: "swarm", kind: "swarm" },
+    { openPanel: true },
+  );
+  return true;
+}
+
 export function resetInspectorTabsForTests(): void {
   inspectorTabsStore.setState({ byScope: {}, drafts: {}, closedByScope: {} });
   activeScope = undefined;

@@ -171,6 +171,15 @@ export const DOMAIN_ICON_GLYPHS = {
     </>
   ),
 
+  /** 多智能体蜂巢协同 (Swarm Hive): Three interlocked hexagonal cells. */
+  "swarm-hive": (
+    <>
+      <path d="M12 3.25L15.75 5.4V9.7L12 11.85L8.25 9.7V5.4L12 3.25Z" />
+      <path d="M8.25 9.7L12 11.85V16.15L8.25 18.3L4.5 16.15V11.85L8.25 9.7Z" />
+      <path d="M15.75 9.7L19.5 11.85V16.15L15.75 18.3L12 16.15V11.85L15.75 9.7Z" />
+    </>
+  ),
+
   /** Token 与协作价值统计 (Usage Telemetry): Three instrument columns over baseline. */
   "usage-meter": (
     <>

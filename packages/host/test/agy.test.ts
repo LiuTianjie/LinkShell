@@ -13,6 +13,8 @@ import {
 } from "../src/drivers/acp/agy.js";
 import {
   AntigravityDriver,
+  TranscriptTail,
+  antigravityContextWindow,
   desktopModeFromPolicy,
   parseAntigravityTranscript,
   policyFromDesktopMode,
@@ -1342,6 +1344,99 @@ describe("AgyDriver session availability", () => {
     const broken = storageDriver(brokenHome);
     expect(broken.nativeSessionAvailability("kept", brokenHome)).toBe("available");
     expect(broken.nativeSessionAvailability("absent", brokenHome)).toBe("unknown");
+  });
+
+  it("emits Antigravity contextWindow + usedTokens on transcript parse and live TranscriptTail, even when a trailing planner step has 0 tokens", () => {
+    expect(antigravityContextWindow("gemini-4-neon-xhigh")).toBe(1_000_000);
+    expect(antigravityContextWindow("Gemini 4 Carbon (High)")).toBe(1_000_000);
+    expect(antigravityContextWindow("claude-opus-4-6")).toBe(200_000);
+    expect(antigravityContextWindow("claude-sonnet-4-6[1m]")).toBe(1_000_000);
+    expect(antigravityContextWindow("gpt-oss-120b-medium")).toBe(128_000);
+    expect(
+      antigravityContextWindow("MODEL_CUSTOM", new Map([["MODEL_CUSTOM", 512_000]])),
+    ).toBe(512_000);
+
+    const dir = makeTempDir("ls-agy-context-window-");
+    const transcriptPath = join(dir, "transcript.jsonl");
+    const initialLines = [
+      JSON.stringify({
+        step_index: 1,
+        type: "USER_INPUT",
+        content: "Inspect the codebase",
+        created_at: "2026-12-25T01:00:00Z",
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 13_166,
+        cache_read_tokens: 78_170,
+        output_tokens: 621,
+        content: "Working on it.",
+        created_at: "2026-12-25T01:00:05Z",
+      }),
+      // Trailing running/streaming step whose tokens are not reported yet
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        status: "RUNNING",
+        model: "gemini-4-neon-xhigh",
+        thinking: "Still thinking...",
+        created_at: "2026-12-25T01:00:09Z",
+      }),
+    ];
+    writeFileSync(transcriptPath, `${initialLines.join("\n")}\n`, "utf8");
+
+    const parsed = parseAntigravityTranscript(transcriptPath);
+    const usageUpdates = parsed.items
+      .flatMap((item) => item.updates)
+      .filter((u) => u.sessionUpdate === "usage_update");
+    expect(usageUpdates).toHaveLength(1);
+    expect(usageUpdates[0]).toMatchObject({
+      sessionUpdate: "usage_update",
+      usedTokens: 91_336,
+      contextWindow: 1_000_000,
+      accounting: {
+        id: "agy:step:2",
+        scope: "turn",
+        model: "gemini-4-neon-xhigh",
+      },
+      tokens: {
+        inputTokens: 13_166,
+        cachedReadTokens: 78_170,
+        outputTokens: 621,
+        totalTokens: 91_957,
+      },
+    });
+
+    // Incremental TranscriptTail update switches to a Claude model and updates contextWindow to 200k
+    const tail = new TranscriptTail(transcriptPath, parsed.state, parsed.endOffset);
+    writeFileSync(
+      transcriptPath,
+      `${initialLines.join("\n")}\n${JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "claude-opus-4-6",
+        input_tokens: 10_000,
+        cache_read_tokens: 50_000,
+        output_tokens: 400,
+        content: "Done.",
+        created_at: "2026-12-25T01:00:15Z",
+      })}\n`,
+      "utf8",
+    );
+    const tailed = tail.read(transcriptPath);
+    const tailUsage = tailed.items
+      .flatMap((item) => item.updates)
+      .filter((u) => u.sessionUpdate === "usage_update");
+    expect(tailUsage).toHaveLength(1);
+    expect(tailUsage[0]).toMatchObject({
+      sessionUpdate: "usage_update",
+      usedTokens: 60_000,
+      contextWindow: 200_000,
+    });
   });
 });
 

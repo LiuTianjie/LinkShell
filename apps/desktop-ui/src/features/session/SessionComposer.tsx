@@ -61,7 +61,11 @@ import {
   useComposerQuotes,
   type ComposerQuoteItem,
 } from "./composer-quotes";
-import { openInspectorTab, openSubagentInInspector } from "../inspector";
+import {
+  openInspectorTab,
+  openSubagentInInspector,
+  toggleSwarmInspectorTab,
+} from "../inspector";
 import { quoteMarkdown } from "../inspector/side-chat-store";
 import {
   buildPromptContentBlocks,
@@ -1184,12 +1188,24 @@ export const SessionComposer = memo(function SessionComposer({
         {/* Live running subagents status pill (shown only when running > 0) */}
         {hasStatusPills && (
           <div className="ls-composer-status-pills">
-            {turnMode && (
-              <span className="ls-status-pill" data-mode={turnMode}>
-                <StatusDot tone="running" />
-                <span>{turnModeLabel(turnMode, locale)}</span>
-              </span>
-            )}
+            {turnMode &&
+              (turnMode === "swarm" ? (
+                <button
+                  type="button"
+                  className="ls-status-pill"
+                  data-mode={turnMode}
+                  data-testid="composer-swarm-pill"
+                  onClick={() => toggleSwarmInspectorTab(computerKey, session.id)}
+                >
+                  <StatusDot tone="running" />
+                  <span>{turnModeLabel(turnMode, locale)}</span>
+                </button>
+              ) : (
+                <span className="ls-status-pill" data-mode={turnMode}>
+                  <StatusDot tone="running" />
+                  <span>{turnModeLabel(turnMode, locale)}</span>
+                </span>
+              ))}
             {pill.running > 0 && (
             <button
               type="button"
