@@ -184,6 +184,8 @@ describe("LiveSessionManager", () => {
     hub?: import("../src/hub.js").SessionHub;
     createAdapter?: () => RealtimeBrainAdapter;
     createShadowEar?: () => LiveShadowEar;
+    grounder?: import("../src/live/session.js").LiveSessionManagerOptions["grounder"];
+    operator?: import("../src/live/session.js").LiveSessionManagerOptions["operator"];
   } = {}) {
     const dir = mkdtempSync(join(tmpdir(), "ls-live-test-"));
     dirs.push(dir);
@@ -212,6 +214,8 @@ describe("LiveSessionManager", () => {
       openRunner: opts.openRunner ?? (async () => {}),
       createAdapter: opts.createAdapter ?? (() => adapter),
       ...(opts.createShadowEar ? { createShadowEar: opts.createShadowEar } : {}),
+      ...(opts.grounder ? { grounder: opts.grounder } : {}),
+      ...(opts.operator ? { operator: opts.operator } : {}),
       overrideRecoverMs: opts.overrideRecoverMs ?? 45,
       roiWaitMs: opts.roiWaitMs ?? 40,
       postActionFrameWaitMs: opts.postActionFrameWaitMs ?? 80,
@@ -230,6 +234,59 @@ describe("LiveSessionManager", () => {
     });
     return { dir, logs, manager, helper, adapter, events };
   }
+
+  async function sendFrame(helper: FakeHelper, adapter: FakeAdapter): Promise<void> {
+    const client = createConnection(helper.pipeSocketPath!);
+    await new Promise<void>((r) => client.once("connect", () => r()));
+    client.write(encodeLivePipeFrame(LIVE_FRAME_VIDEO, 0, Buffer.alloc(0), Buffer.from("screen")));
+    for (let i = 0; i < 50 && adapter.videoFrames.length === 0; i += 1) await new Promise((r) => setTimeout(r, 10));
+    client.end();
+  }
+
+  const execsOf = (helper: FakeHelper) => helper.sent.filter((m) => m.msg.t === "live.exec").map((m) => m.msg.actions);
+
+  it("clicks where the grounder finds the described control on the current frame", async () => {
+    const seen: string[] = [];
+    const { manager, helper, adapter } = createHarness({
+      grounder: {
+        locate: async (req) => {
+          seen.push(`${req.jpeg.toString()}|${req.target}`);
+          return { kind: "point", point: [0.4, 0.6], model: "m", ms: 1 };
+        },
+      },
+    });
+    const started = await manager.start({});
+    await sendFrame(helper, adapter);
+    adapter.callbacks?.onToolCalls([{ id: "g1", name: "click", args: { target: "排队消息的垃圾桶", x: 100, y: 100 } }]);
+    for (let i = 0; i < 100 && adapter.toolResponses.length === 0; i += 1) await new Promise((r) => setTimeout(r, 10));
+    expect(seen).toEqual(["screen|排队消息的垃圾桶"]);
+    expect(execsOf(helper).at(-1)).toMatchObject([{ kind: "click", x: 0.4, y: 0.6 }]);
+    expect(adapter.toolResponses[0]?.result).toMatchObject({ ok: true, grounded: true });
+    await manager.stop(started.liveId);
+  });
+
+  it("runs an operate job's actions through the helper and stops it on barge-in", async () => {
+    let bargeIn = () => {};
+    const after: boolean[] = [];
+    const { manager, helper, adapter } = createHarness({
+      operator: async (goal, deps) => {
+        const picture = await deps.screen();
+        const first = await deps.execute("click", { target: "归档", x: 250, y: 500 });
+        after.push(deps.aborted());
+        bargeIn();
+        after.push(deps.aborted());
+        return { ok: first.ok === true, summary: `${goal}:${picture?.toString()}`, steps: 1 };
+      },
+    });
+    const started = await manager.start({});
+    bargeIn = () => void manager.bargeIn(started.liveId, "manual");
+    await sendFrame(helper, adapter);
+    adapter.callbacks?.onToolCalls([{ id: "o1", name: "operate", args: { goal: "归档邮件" } }]);
+    for (let i = 0; i < 100 && after.length < 2; i += 1) await new Promise((r) => setTimeout(r, 10));
+    expect(after).toEqual([false, true]);
+    expect(execsOf(helper).at(-1)).toMatchObject([{ kind: "click", x: 0.25, y: 0.5 }]);
+    await manager.stop(started.liveId);
+  });
 
   it("defaults to unified copilot mode while keeping explicit tutor mode read-only with overlay annotations", async () => {
     const { manager, helper, adapter } = createHarness();

@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Dive grounding bench</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; font: 13px -apple-system, "PingFang SC", sans-serif; color: #1f2328; background: #fff; }
+  .a { position: absolute; white-space: nowrap; display: flex; align-items: center; }
+  .c { justify-content: center; }
+  .ic { justify-content: center; color: #4a4f57; }
+  .btn { justify-content: center; border: 1px solid #d0d4da; border-radius: 6px; background: #fff; }
+  .primary { background: #0a6cff; color: #fff; border-color: #0a6cff; }
+  .muted { color: #7a808a; }
+  .line { position: absolute; background: #e3e6ea; }
+  .panel { position: absolute; }
+  svg { display: block; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+</style>
+<body></body>
+<script>
+const ICONS = {
+  trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13",
+  archive: "M3 4h18v4H3zM5 8v12h14V8M10 12h4",
+  spam: "M8 3h8l5 5v8l-5 5H8l-5-5V8zM12 7v6M12 16v1",
+  mail: "M3 5h18v14H3zM3 6l9 7 9-7",
+  clock: "M12 3a9 9 0 100 18 9 9 0 000-18zM12 7v5l3 2",
+  refresh: "M20 12a8 8 0 11-2-5M20 4v4h-4",
+  more: "M12 5v.5M12 12v.5M12 19v.5",
+  star: "M12 3l3 6 6 1-4.5 4.5 1 6.500L12 18l-5.500 3 1-6.500L3 10l6-1z",
+  check: "M5 5h14v14H5z",
+  plus: "M12 5v14M5 12h14",
+  edit: "M4 20h4L19 9l-4-4L4 16zM13 7l4 4",
+  send: "M4 12l16-8-6 16-3-7z",
+  mic: "M9 4h6v10H9zM5 11a7 7 0 0014 0M12 18v3",
+  clip: "M8 12l7-7a3 3 0 014 4l-9 9a5 5 0 01-7-7l8-8",
+  gear: "M12 8a4 4 0 100 8 4 4 0 000-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2",
+  search: "M10 4a6 6 0 100 12 6 6 0 000-12zM15 15l5 5",
+  wifi: "M2 9a15 15 0 0120 0M5 13a10 10 0 0114 0M9 17a4 4 0 016 0",
+  battery: "M2 8h17v8H2zM21 11v2M4 10h10v4H4z",
+  bell: "M6 16V11a6 6 0 0112 0v5l2 2H4zM10 21h4",
+  back: "M15 5l-7 7 7 7",
+  forward: "M9 5l7 7-7 7",
+  share: "M12 4v11M8 8l4-4 4 4M5 12v8h14v-8",
+  folder: "M3 6h6l2 2h10v11H3z",
+  play: "M8 5l11 7-11 7z",
+  airplay: "M5 17H3V5h18v12h-2M12 15l5 6H7z",
+  volume: "M4 9h4l5-4v14l-5-4H4zM17 9a4 4 0 010 6",
+  close: "M6 6l12 12M18 6L6 18",
+  down: "M5 9l7 7 7-7",
+  grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  list: "M8 6h12M8 12h12M8 18h12M4 6v.5M4 12v.5M4 18v.5",
+  download: "M12 4v11M8 11l4 4 4-4M5 20h14",
+  copy: "M8 8h12v12H8zM4 16V4h12",
+  thumb: "M7 11v9H4v-9zM7 11l4-8c2 0 3 1 2 4l-1 3h7l-2 10H7",
+};
+const icon = (name, size) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}"><path d="${ICONS[name]}"/></svg>`;
+const targets = [];
+let html = "";
+const box = (x, y, w, h, cls, content = "", style = "", id = "") =>
+  (html += `<div class="${cls}" ${id ? `data-id="${id}"` : ""} style="left:${x}px;top:${y}px;width:${w}px;height:${h}px;${style}">${content}</div>`);
+/** A clickable target; `ask` is what the user would say for it. */
+const t = (id, ask, x, y, w, h, content, cls = "a ic", style = "") => {
+  targets.push({ id, ask });
+  box(x, y, w, h, cls, content, style, id);
+};
+const menubar = (app, items) => {
+  box(0, 0, 1920, 25, "panel", "", "background:#f4f2f0;border-bottom:1px solid #ddd");
+  box(14, 0, 14, 25, "a", "&#63743;");
+  box(40, 0, 80, 25, "a", `<b>${app}</b>`);
+  let x = 130;
+  for (const item of items) { box(x, 0, 50, 25, "a", item); x += 52; }
+};
+const statusIcons = () => {
+  t("sb-wifi", "点一下菜单栏右上角的 Wi-Fi 图标", 1704, 3, 20, 19, icon("wifi", 15));
+  t("sb-battery", "点菜单栏里的电池图标", 1732, 3, 26, 19, icon("battery", 19));
+  t("sb-search", "点菜单栏里的聚焦搜索放大镜", 1766, 3, 20, 19, icon("search", 14));
+  t("sb-bell", "点菜单栏里的铃铛通知图标", 1794, 3, 20, 19, icon("bell", 14));
+  box(1830, 0, 90, 25, "a", "12月25日 21:16");
+};
+
+const SCENES = {
+  mail() {
+    menubar("Google Chrome", ["文件", "编辑", "显示", "历史记录", "书签"]);
+    statusIcons();
+    box(0, 25, 1920, 38, "panel", "", "background:#dee1e6");
+    t("tab-close", "把当前这个浏览器标签页关掉（点标签上的小叉）", 262, 37, 16, 16, icon("close", 11));
+    box(90, 34, 170, 22, "a", "收件箱 - Gmail");
+    t("tab-new", "点浏览器新建标签页的加号", 292, 35, 24, 22, icon("plus", 14));
+    t("nav-back", "点浏览器的后退箭头", 12, 68, 26, 26, icon("back", 16));
+    t("nav-reload", "点浏览器地址栏左边的刷新按钮", 76, 68, 26, 26, icon("refresh", 16));
+    box(116, 68, 1600, 28, "a", "&nbsp;&nbsp;mail.google.com/mail/u/0/#inbox", "background:#f1f3f4;border-radius:14px");
+    box(0, 101, 1920, 1, "line");
+    t("compose", "点写邮件按钮", 16, 170, 140, 48, `${icon("edit", 18)}&nbsp;写邮件`, "a c", "background:#c2e7ff;border-radius:16px");
+    ["收件箱", "已加星标", "已延后", "已发送", "草稿", "垃圾邮件", "已删除邮件"].forEach((label, i) =>
+      t(`label-${i}`, `打开左侧的「${label}」`, 16, 240 + i * 32, 220, 28, `&nbsp;&nbsp;${label}`, "a"));
+    t("tool-selectall", "点邮件列表最上面那个全选复选框", 278, 160, 14, 14, "", "a", "border:2px solid #5f6368;border-radius:2px");
+    t("tool-archive", "点工具栏里的归档图标", 340, 155, 24, 24, icon("archive", 18));
+    t("tool-spam", "点工具栏里的举报垃圾邮件图标", 376, 155, 24, 24, icon("spam", 18));
+    t("tool-delete", "点工具栏里的删除图标", 412, 155, 24, 24, icon("trash", 18));
+    t("tool-unread", "点工具栏里的标记为未读图标", 460, 155, 24, 24, icon("mail", 18));
+    t("tool-snooze", "点工具栏里的延后图标", 496, 155, 24, 24, icon("clock", 18));
+    t("tool-more", "点工具栏里的三个点更多按钮", 544, 155, 24, 24, icon("more", 18));
+    const rows = [["Cloudflare", "Updates to our Terms and Privacy Policy"], ["GitHub", "[linkshell] Run failed: test.yml"], ["阿里云", "【账单通知】12月账单已出"], ["Apple", "你的收据来自 Apple"], ["Vercel", "Deployment ready for production"], ["招商银行", "信用卡电子账单"], ["Figma", "Kiro invited you to a file"], ["LinkedIn", "你有 3 条新的人脉邀请"], ["Google", "安全提醒：新设备登录"], ["Notion", "本周工作区动态"]];
+    rows.forEach(([from, subject], i) => {
+      const y = 196 + i * 40;
+      box(256, y + 39, 1650, 1, "line");
+      t(`row-check-${i}`, `勾选${from}那封邮件前面的复选框`, 278, y + 13, 14, 14, "", "a", "border:2px solid #9aa0a6;border-radius:2px");
+      t(`row-star-${i}`, `给${from}那封邮件加星标（点它的星星）`, 310, y + 11, 18, 18, icon("star", 16));
+      box(344, y, 180, 40, "a", `<b>${from}</b>`);
+      t(`row-subject-${i}`, `打开${from}发来的那封邮件`, 540, y + 10, 420, 20, subject, "a");
+      box(1820, y, 60, 40, "a", `12月${20 - i}日`);
+    });
+  },
+  ide() {
+    menubar("Antigravity", ["File", "Edit", "View", "Window", "Help"]);
+    statusIcons();
+    box(0, 25, 300, 1055, "panel", "", "background:#f7f8fa;border-right:1px solid #e3e6ea");
+    t("light-close", "点窗口左上角红色的关闭按钮", 14, 37, 12, 12, "", "a", "background:#ff5f57;border-radius:6px");
+    t("light-min", "点窗口左上角黄色的最小化按钮", 34, 37, 12, 12, "", "a", "background:#febc2e;border-radius:6px");
+    t("light-zoom", "点窗口左上角绿色的全屏按钮", 54, 37, 12, 12, "", "a", "background:#28c840;border-radius:6px");
+    t("new-chat", "新建一个会话", 16, 70, 140, 28, `${icon("plus", 14)}&nbsp;New Conversation`, "a");
+    box(16, 130, 100, 20, "a muted", "Projects");
+    ["PlaceToWorld", "linkshell", "luma-deploy", "stupidmirror"].forEach((name, i) => {
+      const y = 160 + i * 96;
+      box(16, y, 200, 24, "a", `${icon("folder", 14)}&nbsp;<b>${name}</b>`);
+      t(`proj-add-${i}`, `在 ${name} 项目下面新建会话（点它右边的小加号）`, 262, y + 4, 16, 16, icon("plus", 12));
+      t(`proj-more-${i}`, `点 ${name} 项目右边的三个点`, 240, y + 4, 16, 16, icon("more", 12));
+      box(36, y + 28, 200, 22, "a muted", `修复 ${name} 的构建`);
+      box(36, y + 54, 200, 22, "a muted", "整理发布说明");
+    });
+    t("settings", "打开左下角的设置齿轮", 16, 1044, 22, 22, icon("gear", 16));
+    box(360, 60, 1100, 22, "a", "<b>排查点击不准的问题</b>");
+    box(360, 120, 1000, 22, "a", "我先检查坐标换算和 Retina 缩放。");
+    t("thought", "展开那个 Thought for 8s 的思考过程", 360, 160, 110, 18, "Thought for 8s ›", "a muted");
+    box(360, 200, 1000, 22, "a", "原因是归一化坐标和像素坐标混用了。下面是修改后的代码。");
+    t("copy-code", "点代码块右上角的复制图标", 1420, 246, 18, 18, icon("copy", 14));
+    box(360, 240, 1090, 160, "panel", "", "background:#f4f5f7;border-radius:8px;z-index:-1");
+    t("thumb-up", "给这条回复点个赞", 360, 420, 18, 18, icon("thumb", 14));
+    box(360, 786, 1100, 40, "panel", "", "border:1px solid #e3e6ea;border-radius:8px");
+    box(376, 796, 700, 20, "a muted", "排队中：顺便把滚动也修一下");
+    t("queue-edit", "编辑那条排队中的消息", 1352, 798, 16, 16, icon("edit", 13));
+    t("queue-send", "把排队的那条消息立刻发出去", 1384, 798, 16, 16, icon("send", 13));
+    t("queue-delete", "删掉那条排队中的消息", 1416, 798, 16, 16, icon("trash", 13));
+    t("queue-collapse", "把排队消息收起来", 1300, 766, 80, 16, "Collapse ⌄", "a muted");
+    box(360, 840, 1100, 110, "panel", "", "border:1px solid #c9ced6;border-radius:12px");
+    t("composer", "点一下消息输入框", 376, 852, 700, 20, "Ask anything, @ to mention, / for workflows", "a muted");
+    t("attach", "点输入框里的回形针添加附件", 376, 912, 22, 22, icon("clip", 16));
+    t("model", "打开输入框下面的模型选择", 410, 912, 150, 22, "Gemini 3.8 Pro ⌄", "a");
+    t("mic", "点输入框里的麦克风", 1388, 912, 22, 22, icon("mic", 16));
+    t("send", "点发送按钮", 1420, 910, 26, 26, icon("send", 16), "a ic", "background:#e8ecf2;border-radius:13px");
+  },
+  finder() {
+    menubar("访达", ["文件", "编辑", "显示", "前往", "窗口", "帮助"]);
+    statusIcons();
+    box(0, 25, 1920, 1055, "panel", "", "background:linear-gradient(135deg,#3a6ea5,#8fb3d9)");
+    box(360, 140, 1100, 660, "panel", "", "background:#fff;border-radius:10px;box-shadow:0 10px 40px #0005");
+    t("win-close", "把这个访达窗口关掉", 376, 156, 12, 12, "", "a", "background:#ff5f57;border-radius:6px");
+    t("win-min", "把访达窗口最小化", 396, 156, 12, 12, "", "a", "background:#febc2e;border-radius:6px");
+    t("win-zoom", "把访达窗口全屏", 416, 156, 12, 12, "", "a", "background:#28c840;border-radius:6px");
+    t("f-back", "访达里返回上一级（左箭头）", 580, 152, 22, 22, icon("back", 15));
+    t("view-grid", "切换成图标视图", 1180, 152, 22, 22, icon("grid", 15));
+    t("view-list", "切换成列表视图", 1210, 152, 22, 22, icon("list", 15));
+    t("f-share", "点访达工具栏的分享按钮", 1260, 152, 22, 22, icon("share", 15));
+    t("f-search", "点访达窗口里的搜索图标", 1420, 152, 22, 22, icon("search", 15));
+    ["最近使用", "应用程序", "桌面", "文稿", "下载", "iCloud 云盘"].forEach((label, i) =>
+      t(`side-${i}`, `打开访达侧边栏的「${label}」`, 376, 200 + i * 28, 150, 24, `${icon("folder", 13)}&nbsp;${label}`, "a"));
+    ["发布清单.md", "报价单.pdf", "截图 2026-12-22.png", "合同-终版.docx", "合同-终版2.docx", "数据.csv", "演示.key", "备份.zip"].forEach((name, i) => {
+      const x = 580 + (i % 4) * 200, y = 220 + Math.floor(i / 4) * 150;
+      t(`file-${i}`, `选中文件「${name}」`, x, y, 150, 96, `<div style="text-align:center"><div style="width:56px;height:64px;margin:0 auto 8px;background:#dfe4ea;border-radius:6px"></div>${name}</div>`, "a c");
+    });
+    box(470, 1004, 980, 68, "panel", "", "background:#fff8;border-radius:18px");
+    [["访达", "#1e90ff"], ["Safari 浏览器", "#19b5fe"], ["邮件", "#2d7ff9"], ["信息", "#34c759"], ["地图", "#5ac27d"], ["照片", "#ff9f0a"], ["日历", "#ff453a"], ["备忘录", "#ffd60a"], ["音乐", "#fa2d55"], ["终端", "#111"], ["系统设置", "#8e8e93"], ["废纸篓", "#c7c7cc"]].forEach(([name, color], i) =>
+      t(`dock-${i}`, `点程序坞里的${name}`, 488 + i * 80, 1012, 52, 52, `<div title="${name}" style="font-size:11px">${name}</div>`, "a c", `background:${color};color:#fff;border-radius:12px`));
+  },
+  settings() {
+    menubar("系统设置", ["编辑", "显示", "窗口", "帮助"]);
+    statusIcons();
+    box(0, 25, 1920, 1055, "panel", "", "background:#d9dde3");
+    box(500, 100, 920, 860, "panel", "", "background:#f5f5f7;border-radius:12px;box-shadow:0 10px 40px #0004");
+    t("s-close", "关闭设置窗口", 516, 116, 12, 12, "", "a", "background:#ff5f57;border-radius:6px");
+    ["Wi-Fi", "蓝牙", "网络", "通知", "声音", "专注模式", "屏幕使用时间", "通用", "外观", "辅助功能", "控制中心", "隐私与安全性", "锁定屏幕"].forEach((label, i) =>
+      t(`nav-${i}`, `打开设置里的「${label}」`, 516, 150 + i * 34, 200, 28, `&nbsp;${label}`, "a"));
+    box(748, 116, 300, 24, "a", "<b>蓝牙</b>");
+    box(748, 160, 640, 44, "panel", "", "background:#fff;border-radius:8px");
+    box(764, 172, 200, 20, "a", "蓝牙");
+    t("bt-toggle", "把蓝牙开关关掉", 1334, 172, 38, 21, `<div style="width:17px;height:17px;margin-left:18px;border-radius:9px;background:#fff"></div>`, "a", "background:#34c759;border-radius:11px");
+    box(764, 226, 200, 20, "a muted", "我的设备");
+    ["AirPods Pro", "妙控键盘", "妙控鼠标", "HomePod mini", "iPhone"].forEach((name, i) => {
+      const y = 252 + i * 46;
+      box(748, y, 640, 45, "panel", "", "background:#fff;border-bottom:1px solid #e5e5ea");
+      box(764, y + 12, 220, 20, "a", name);
+      t(`dev-connect-${i}`, `连接${name}`, 1190, y + 11, 60, 22, "连接", "a btn");
+      t(`dev-forget-${i}`, `忽略${name}这个设备`, 1262, y + 11, 60, 22, "忽略", "a btn");
+      t(`dev-info-${i}`, `查看${name}的详细信息（那个圆圈 i）`, 1348, y + 14, 17, 17, "i", "a c", "border:1px solid #888;border-radius:9px;font-size:11px");
+    });
+    t("help", "点右下角的帮助问号", 1380, 920, 20, 20, "?", "a c", "border:1px solid #ccc;border-radius:10px;background:#fff");
+  },
+};
+
+const params = new URLSearchParams(location.search);
+SCENES[params.get("scene") || "mail"]();
+if (params.get("ruler") === "1") {
+  // Replica of LiveSomAnnotator.annotate (badges off) as drawn on a 1600x900 frame, in CSS px (x1.2).
+  const s = 1.2, w = 1920, h = 1080;
+  const tenths = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
+  for (const f of tenths) {
+    box(f * w, 0, s, h, "panel", "", "background:#0000001f");
+    box(0, f * h, w, s, "panel", "", "background:#0000001f");
+  }
+  const pill = (x, y, text) => box(x, y, 17 * s, 12 * s, "a c", text, "background:#0f121cc2;color:#f2f7ff;font:bold 10.8px Menlo;border-radius:3px");
+  for (const f of tenths) {
+    const label = "." + Math.round(f * 10);
+    pill(f * w - 8.5 * s, 2 * s, label);
+    pill(f * w - 8.5 * s, h - 14 * s, label);
+    pill(2 * s, f * h - 6 * s, label);
+    pill(w - 19 * s, f * h - 6 * s, label);
+  }
+}
+document.body.innerHTML = html;
+window.benchTargets = targets.map(({ id, ask }) => {
+  const r = document.querySelector(`[data-id="${id}"]`).getBoundingClientRect();
+  return { id, ask, rect: [r.x / 1920, r.y / 1080, r.width / 1920, r.height / 1080] };
+});
+</script>
+</html>

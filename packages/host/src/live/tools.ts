@@ -50,6 +50,7 @@ import {
   resolveChromeProfile,
   type ChromeProfileInfo,
 } from "./chrome-profiles.js";
+import type { GroundingResult } from "./grounder.js";
 import { validateWritePath, type GuardDecision, type LiveActionGuard } from "./guard.js";
 import {
   buildUiDigest,
@@ -946,20 +947,32 @@ export const ACTION_TOOLS: BrainToolDeclaration[] = [
   {
     name: "click",
     description:
-      "PREFER `text` = an exact label from the latest `ui.controls` (or clearly visible on screen), e.g. text='确定', text='7', text='全部清除'. For unlabeled/icon-only controls pass `x`,`y` on the 0–1000 grid (x = left→right, y = top→bottom), or copy the exact coordinate after '@' in `ui.controls`. Pass `app` when the control belongs to a specific app. Do NOT guess `axId` unless returned in this turn's `elements`/`nearbyElements`.",
+      "Click one control, when that single click finishes the request (otherwise use `operate`). Always give `target` (a short phrase that singles it out among look-alikes: what it is, its label or icon, which row, panel or app, e.g. '妙控键盘那一行的「忽略」按钮', '排队消息右侧的垃圾桶图标') and `x`,`y` where you see it (0–1000, x = left→right, y = top→bottom). Add `text` only when the control displays exactly that label. Host pinpoints the control on the full-resolution screen from `target`, so describe it well. Pass `app` when it belongs to a specific app. Do NOT guess `axId` unless returned in this turn's `elements`/`nearbyElements`.",
     parameters: {
       type: "object",
       properties: {
-        text: { type: "string", description: "Preferred: exact label from `ui.controls` or visible on a button, tab, link, dialog, chat row, keypad key, or Dock icon." },
-        app: { type: "string", description: "App that owns the control (e.g. '计算器'); Host brings it to the front first." },
-        axId: { type: "string", description: "ONLY use an exact `id` returned in `elements`/`nearbyElements`; ALWAYS pair with `near` or `text`." },
+        target: { type: "string", description: "Which control, specific enough to tell it from look-alikes." },
         x: { type: "number", description: "0–1000 grid (0 = left edge)." },
         y: { type: "number", description: "0–1000 grid (0 = top edge)." },
+        text: { type: "string", description: "The exact label shown on the control, if it has one (from `ui.controls` or the screen)." },
+        app: { type: "string", description: "App that owns the control (e.g. '计算器'); Host brings it to the front first." },
+        axId: { type: "string", description: "ONLY use an exact `id` returned in `elements`/`nearbyElements`; ALWAYS pair with `near` or `text`." },
         near: { type: "array", items: { type: "number" }, description: "Approximate [x,y] (0–1000) disambiguator / drift guard." },
         button: { type: "string", enum: ["left", "right"] },
         clicks: { type: "number", description: "1 for single click, 2 for double click." },
         ...DONE_PROPS,
       },
+      required: ["target", "x", "y"],
+    },
+  },
+  {
+    name: "operate",
+    description:
+      "Do any on-screen job that one call cannot finish: a stronger model looks, clicks, types and checks until it is done. Use it when the request needs two or more steps (select then press a button, create then choose), several items, finding something before acting on it, filling a form, or after your own attempt failed. `goal` must stand alone: every name, count and literal text the user gave, with 'this/that' resolved to what it refers to.",
+    parameters: {
+      type: "object",
+      properties: { goal: { type: "string", description: "The complete job in Chinese, self-contained." } },
+      required: ["goal"],
     },
   },
   {
@@ -1397,6 +1410,12 @@ export interface LiveToolContext {
     verifyAxMs?: number;
   }) => Promise<ClickTextResult>;
   requestRoi(rect: [number, number, number, number]): Promise<boolean | void>;
+  /** Pinpoints a described control on the current screen; undefined when there is no grounder or no answer. */
+  ground?: (target: string, hint?: [number, number]) => Promise<GroundingResult | undefined>;
+  /** Runs a multi-step job with the stronger model; `callId` lets a cancelled call stop it. */
+  operate?: (goal: string, callId: string) => Promise<Record<string, unknown>>;
+  /** Bumped when the user says something new, so an action thought up before that is dropped. */
+  steeringRev?: () => number;
   peekDisplay?: (display?: string) => Promise<PeekDisplayResult>;
   sendCanvas?: (payload: Record<string, unknown>) => Promise<CanvasCommandResult>;
   listCanvasIds?: () => string[];
@@ -2023,6 +2042,27 @@ export function resolveRelativeCanvasPlacement(
 }
 
 /** Same app? Compares bundle ids when both sides have one, else localized names. */
+/** Controls on screen whose whole label is `text`. */
+function exactLabelMatches(snap: LiveAxSnapshot | undefined, text: string): LiveAxElement[] {
+  const norm = (v: string | undefined) => (v ?? "").replace(/\s+/g, "").toLowerCase();
+  const wanted = norm(text);
+  if (!snap || !wanted) return [];
+  return snap.elements.filter(
+    (el) => !el.dis && isValidAxBounds(el.b) && !isSuspiciousEdgeSliver(el) && (norm(el.t) === wanted || norm(el.v) === wanted),
+  );
+}
+
+/** Is `point` on a control whose name is unique on screen and part of how the model described it? */
+function onNamedControl(snap: LiveAxSnapshot | undefined, point: [number, number], description: string): boolean {
+  const wanted = description.replace(/\s+/g, "").toLowerCase();
+  const [x, y] = point;
+  const under = snap?.elements.find(
+    (el) => UI_INTERACTIVE_ROLES.has(el.r) && x >= el.b[0] && x <= el.b[0] + el.b[2] && y >= el.b[1] && y <= el.b[1] + el.b[3],
+  );
+  const label = under?.t?.replace(/\s+/g, "").toLowerCase() ?? "";
+  return label.length >= 2 && wanted.includes(label) && exactLabelMatches(snap, under!.t!).length === 1;
+}
+
 function sameApp(
   front: { bundle: string; title: string } | undefined,
   target: { app: string; bundleId?: string } | undefined,
@@ -2208,6 +2248,17 @@ export async function executeLiveTool(
   }
 
   // ── Universal macOS AXMenuBar Capability Discovery & Trigger (`app_menu`) ──
+  if (name === "operate") {
+    const goal = typeof args.goal === "string" ? args.goal.trim().slice(0, 2000) : "";
+    if (!goal) return { result: { ok: false, error: "operate needs a goal" }, scheduling: "WHEN_IDLE" };
+    if (!ctx.operate || ctx.mode() !== "copilot") {
+      return { result: { ok: false, error: "operate unavailable; do the steps yourself." }, scheduling: "WHEN_IDLE" };
+    }
+    ctx.onActionTranscript(`开始处理：${goal.slice(0, 20)}`);
+    const outcome = await ctx.operate(goal, call.id);
+    return { result: outcome, scheduling: outcome.abortedReason === "barge_in" ? "SILENT" : "WHEN_IDLE" };
+  }
+
   if (name === "app_menu") {
     const action = String(args.action ?? "list").trim().toLowerCase() === "trigger" ? "trigger" : "list";
     if (action === "trigger" && ctx.mode() !== "copilot") {
@@ -3636,6 +3687,50 @@ export async function executeLiveTool(
     }
   }
 
+  // ── Grounding: settle where the click goes before anything is dispatched ──
+  // A label that names exactly one control near the model's point, or a point already on a control
+  // the description names, needs no second opinion (and no second or two of waiting).
+  // Everything else (icons, look-alikes, rows, anything outside the AX tree) is located on the picture.
+  let groundedLabel: string | undefined;
+  let grounded = false;
+  const rawDescription = typeof args.target === "string" ? args.target.trim() : "";
+  if ((name === "ax_click" || name === "click_xy") && !rawAxId && ctx.ground && (rawDescription || rawTargetText)) {
+    const exact = rawTargetText ? exactLabelMatches(ctx.axDelta.latest(), rawTargetText) : [];
+    const settled =
+      (exact.length === 1 && (!rawExplicitXY || axRectDistance(rawExplicitXY, exact[0]!.b) <= 0.06)) ||
+      (!rawTargetText && rawExplicitXY !== undefined && onNamedControl(ctx.axDelta.latest(), rawExplicitXY, rawDescription));
+    if (!settled) {
+      const epoch = ctx.epoch();
+      const steering = ctx.steeringRev?.();
+      const target = [rawDescription, rawTargetText && !rawDescription.includes(rawTargetText) ? `labelled "${rawTargetText}"` : ""]
+        .filter(Boolean)
+        .join(", ");
+      const found = await ctx.ground(target, parsedNear);
+      if (ctx.epoch() !== epoch || ctx.steeringRev?.() !== steering) {
+        return { result: { ok: false, abortedReason: "barge_in", dispatched: false }, scheduling: "SILENT" };
+      }
+      if (found?.kind === "point") {
+        name = "click_xy";
+        args = { ...args, x: found.point[0], y: found.point[1] };
+        groundedLabel = rawTargetText || undefined;
+        grounded = true;
+      } else if (found?.kind === "not_visible" && !rawTargetText) {
+        // With a label the AX tree and OCR still get a say; without one, clicking anyway is a guess.
+        ctx.onActionTranscript(`画面上没有找到「${rawDescription.slice(0, 14)}」`);
+        return {
+          result: {
+            ok: false,
+            dispatched: false,
+            notVisible: true,
+            error: `当前画面上没有「${rawDescription.slice(0, 80)}」，没有点击。`,
+            hint: "先滚动、展开或打开包含它的界面，看到它再点；如果不确定用户指什么，问一句。",
+          },
+          scheduling: "WHEN_IDLE",
+        };
+      }
+    }
+  }
+
   if (name === "ax_click" && !rawAxId && rawTargetText) {
     const textRes = await runClickText(rawTargetText, parsedNear, refocusedApp ? { refocusedApp } : {});
     if (textRes.result.ok === true || !rawExplicitXY || textRes.result.abortedReason === "barge_in" || textRes.result.abortedReason === "privacy") {
@@ -3910,7 +4005,7 @@ export async function executeLiveTool(
       return {
         result: {
           ok: false,
-          error: `click_xy coordinates must be normalized decimals in [0.0, 1.0] (got x=${String(args.x)}, y=${String(args.y)}). Read the 0.1-0.9 edge ruler and retry.`,
+          error: `click_xy coordinates must be normalized decimals in [0.0, 1.0] (got x=${String(args.x)}, y=${String(args.y)}). Retry with the 0–1000 grid.`,
         },
         scheduling: "WHEN_IDLE",
       };
@@ -3918,6 +4013,16 @@ export async function executeLiveTool(
     const snap = snapToNearbyControl(latestAx, pt);
     if (snap) snappedTo = snap.label;
     const target = snap?.point ?? pt;
+    if (groundedLabel) {
+      // The sensitive-button gate reads labels; a located point must not slip past it.
+      const under = ctx.axDelta.findElementAtPoint(target[0], target[1]);
+      guardTargetOverride = {
+        id: "grounded",
+        r: "btn",
+        t: [groundedLabel, under?.t].filter(Boolean).join(" "),
+        b: under?.b ?? [clamp01(target[0] - 0.01), clamp01(target[1] - 0.01), 0.02, 0.02],
+      };
+    }
     actions = [{ kind: "click", x: target[0], y: target[1], button: args.button === "right" ? "right" : "left", clicks: args.clicks === 2 ? 2 : 1 }];
   } else if (name === "drag_xy") {
     const from = Array.isArray(args.from)
@@ -4256,7 +4361,7 @@ export async function executeLiveTool(
     if (firstAction.kind === "ax_press") {
       hint = targetCenter
         ? `AX click failed; immediately call click_xy(x=${targetCenter[0]}, y=${targetCenter[1]}).`
-        : "AX element is stale or missing; pick an id from the newest AX snapshot or call click_xy using the 0.1-0.9 edge ruler.";
+        : "AX element is stale or missing; pick an id from the newest AX snapshot or call click_xy.";
     } else if (firstAction.kind === "ax_set_value") {
       hint = targetCenter
         ? `AX set_value failed; immediately call gui_batch with click(${targetCenter[0]}, ${targetCenter[1]}) then type.`
@@ -4361,6 +4466,7 @@ export async function executeLiveTool(
       ...(axDeltaText ? { axDelta: axDeltaText } : {}),
       ...(refocusedApp ? { refocusedApp } : {}),
       ...(snappedTo ? { snappedTo } : {}),
+      ...(grounded ? { grounded: true } : {}),
       ...(isKeyboardTool && execRes.ok && (execRes.postAx ?? ctx.axDelta.latest())
         ? { typedInto: (execRes.postAx ?? ctx.axDelta.latest())!.frontApp.title }
         : {}),

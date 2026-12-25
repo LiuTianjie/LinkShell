@@ -149,6 +149,8 @@ export class LiveActionGuard {
   private outputTokens = 0;
   private exactInputTokens = 0;
   private exactOutputTokens = 0;
+  private sideInputTokens = 0;
+  private sideOutputTokens = 0;
   private videoTokens = 0;
   private audioInTokens = 0;
   private audioOutTokens = 0;
@@ -224,6 +226,13 @@ export class LiveActionGuard {
     this.recomputeCost();
   }
 
+  /** The grounder's and operator's own requests: on top of the voice session, whose exact total doesn't include them. */
+  recordSideUsage(promptTokens: number, outputTokens: number): void {
+    if (promptTokens > 0) this.sideInputTokens += promptTokens;
+    if (outputTokens > 0) this.sideOutputTokens += outputTokens;
+    this.recomputeCost();
+  }
+
   setExactUsage(promptTokens: number, outputTokens: number): void {
     if (promptTokens > this.exactInputTokens) this.exactInputTokens = promptTokens;
     if (outputTokens > this.exactOutputTokens) this.exactOutputTokens = outputTokens;
@@ -239,8 +248,8 @@ export class LiveActionGuard {
     const sessionCost = (this.pricing.sessionPerMinute ?? 0) * elapsedMinutes;
     this.estimatedUsd =
       sessionCost +
-      ((this.inputTokens + extraInput) / 1_000_000) * this.pricing.inputPerMillion +
-      ((this.outputTokens + extraOutput) / 1_000_000) * this.pricing.outputPerMillion +
+      ((this.inputTokens + extraInput + this.sideInputTokens) / 1_000_000) * this.pricing.inputPerMillion +
+      ((this.outputTokens + extraOutput + this.sideOutputTokens) / 1_000_000) * this.pricing.outputPerMillion +
       (this.videoTokens / 1_000_000) * this.pricing.videoPerMillion +
       (this.audioInTokens / 1_000_000) * this.pricing.audioInPerMillion +
       (this.audioOutTokens / 1_000_000) * this.pricing.audioOutPerMillion;
@@ -255,8 +264,8 @@ export class LiveActionGuard {
     if (this.pricing.sessionPerMinute) this.recomputeCost(now);
     return {
       liveId,
-      inputTokens: Math.round(Math.max(this.inputTokens + this.videoTokens + this.audioInTokens, this.exactInputTokens)),
-      outputTokens: Math.round(Math.max(this.outputTokens + this.audioOutTokens, this.exactOutputTokens)),
+      inputTokens: Math.round(Math.max(this.inputTokens + this.videoTokens + this.audioInTokens, this.exactInputTokens) + this.sideInputTokens),
+      outputTokens: Math.round(Math.max(this.outputTokens + this.audioOutTokens, this.exactOutputTokens) + this.sideOutputTokens),
       framesSent: this.framesSent,
       estimatedUsd: Math.round(this.estimatedUsd * 10_000) / 10_000,
       budgetUsd: this.budgetUsd,

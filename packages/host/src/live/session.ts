@@ -43,7 +43,7 @@ import {
   type GeminiTranscribeCallbacks,
   type GeminiTranscribeOptions,
 } from "./adapters/gemini-transcribe.js";
-import type { BrainToolCall, BrainToolResponse, RealtimeBrainAdapter, ToolScheduling } from "./adapters/types.js";
+import type { BrainToolCall, BrainToolResponse, RealtimeBrainAdapter, ToolScheduling, GenerateContentUsage } from "./adapters/types.js";
 import { AxDeltaEncoder } from "./ax-delta.js";
 import {
   decodeAudioMeta,
@@ -64,6 +64,8 @@ import {
   matchesFastCommandDedup,
   type FastCommandDedupGroup,
 } from "./fast-commands.js";
+import { Grounder, type GroundingResult } from "./grounder.js";
+import { OPERATOR_SETTLE_MS, runOperator } from "./operator.js";
 import { LiveActionGuard, type GuardDecision } from "./guard.js";
 import type { SystemSkillParams, SystemSkillResult } from "./system-skills.js";
 import {
@@ -152,6 +154,7 @@ const GUI_LANE_TOOLS = new Set([
   "browser_action",
   "open_url",
   "run_in_terminal",
+  "operate",
 ]);
 
 function isGuiLaneTool(rawName: string): boolean {
@@ -181,6 +184,7 @@ export interface LiveShadowEar {
 }
 
 const VISUAL_MUTATING_TOOLS = new Set([
+  "operate",
   "app_menu",
   "click",
   "click_xy",
@@ -237,6 +241,13 @@ export interface LiveTurnToolTrace {
   missedTarget?: boolean;
   refocusedApp?: string;
   typedInto?: string;
+  /** The click point came from the screen grounder. */
+  grounded?: boolean;
+  /** Nothing was clicked: the described control was not on screen. */
+  notVisible?: boolean;
+  /** Actions an `operate` job ran, and what it reported. */
+  steps?: number;
+  summary?: string;
   /** App and control count of the `ui` digest the model received. */
   ui?: string;
   readouts?: string[];
@@ -427,6 +438,10 @@ interface ActiveLiveSession {
 }
 
 export interface LiveSessionManagerOptions {
+  /** Replaces the screen grounder (tests). */
+  grounder?: Pick<Grounder, "locate">;
+  /** Replaces the multi-step operator (tests). */
+  operator?: typeof runOperator;
   home: string;
   env?: () => NodeJS.ProcessEnv;
   hub?: SessionHub;
@@ -640,6 +655,10 @@ function extractToolTraceFields(result: Record<string, unknown>): Partial<LiveTu
     ...(typeof result.launched === "boolean" ? { launched: result.launched } : {}),
     ...(typeof result.app === "string" ? { app: result.app } : {}),
     ...(result.repeatDetected === true ? { repeatDetected: true } : {}),
+    ...(result.grounded === true ? { grounded: true } : {}),
+    ...(result.notVisible === true ? { notVisible: true } : {}),
+    ...(typeof result.steps === "number" ? { steps: result.steps } : {}),
+    ...(typeof result.summary === "string" ? { summary: sanitizeLiveTraceText(result.summary, 120) } : {}),
     ...(result.missedTarget === true ? { missedTarget: true } : {}),
     ...(typeof result.refocusedApp === "string" ? { refocusedApp: result.refocusedApp } : {}),
     ...(typeof result.typedInto === "string" ? { typedInto: result.typedInto } : {}),
@@ -688,7 +707,13 @@ export class LiveSessionManager {
   private readonly startupWorkspaceWaitMs: number;
   private readonly postActionFrameWaitMs: number;
 
+  private readonly grounder?: Pick<Grounder, "locate">;
+  private readonly operator?: typeof runOperator;
+
   constructor(private readonly options: LiveSessionManagerOptions) {
+    // Same rule as the shadow ear: a test that fakes the model must not reach the real API.
+    this.grounder = options.grounder ?? (options.createAdapter ? undefined : new Grounder());
+    this.operator = options.operator ?? (options.createAdapter ? undefined : runOperator);
     this.settings = options.settings ?? new LiveSettingsStore({ home: options.home, env: options.env });
     this.log = options.log ?? (() => {});
     this.overrideRecoverMs = options.overrideRecoverMs ?? HUMAN_OVERRIDE_RECOVER_MS;
@@ -2846,8 +2871,11 @@ export class LiveSessionManager {
       activeCanvasIds,
       includeTrailing,
     });
+    // Closing is not speculated: half a sentence is too little to close a window on. Stop there, so
+    // later clauses don't run ahead of it.
+    const stop = rawCmds.findIndex((cmd) => cmd.dedupGroup === "window_close");
     const now = Date.now();
-    const cmds = rawCmds.filter((cmd) => {
+    const cmds = (stop < 0 ? rawCmds : rawCmds.slice(0, stop)).filter((cmd) => {
       const lastTs = session.fastCmdLastExecutedAt.get(cmd.dedupKey);
       if (lastTs !== undefined && now - lastTs < FAST_CMD_COOLDOWN_MS) {
         return false;
@@ -2960,6 +2988,13 @@ export class LiveSessionManager {
       clickText: (params: { text: string; near?: [number, number]; maxDist?: number; button?: "left" | "right"; clicks?: number; verifyAxMs?: number }) =>
         this.clickTextOnHelper(session, params),
       requestRoi: (rect: [number, number, number, number]) => this.requestRoiFromHelper(session, rect),
+      steeringRev: () => session.steeringRev,
+      ...(this.grounder && session.geminiApiKey && this.options.env?.()?.LINKSHELL_DIVE_GROUNDING !== "off"
+        ? { ground: (target: string, hint?: [number, number]) => this.groundOnScreen(session, target, hint) }
+        : {}),
+      ...(this.operator && session.geminiApiKey
+        ? { operate: (goal: string, callId: string) => this.operateOnScreen(session, goal, callId) }
+        : {}),
       peekDisplay: (display?: string) => this.peekDisplayFromHelper(session, display),
       sendCanvas: (payload: Record<string, unknown>) => this.sendCanvasToHelper(session, payload),
       listCanvasIds: () => [...session.canvasObjects.keys()],
@@ -3165,6 +3200,81 @@ export class LiveSessionManager {
         scheduling: wasLocallyAborted ? "SILENT" : "WHEN_IDLE",
       };
     }
+  }
+
+  /** The screen as it is now, or nothing when Dive may not look. */
+  private async freshFrame(session: ActiveLiveSession): Promise<Buffer | undefined> {
+    if (session.privacyReason) return undefined;
+    session.lastFrameSentAt = 0;
+    this.options.helper.sendLive(session.id, { t: "live.captureNow", skipAx: true });
+    await this.waitForPostActionFrame(session, DEFAULT_POST_ACTION_FRAME_WAIT_MS);
+    const frame = session.latestVideoFrame;
+    if (!frame || session.privacyReason || this.active !== session) return undefined;
+    if (frame.displayGen !== undefined && frame.displayGen < session.displayGen) return undefined;
+    return frame.payload;
+  }
+
+  private recordSideUsage(session: ActiveLiveSession, usage: GenerateContentUsage): void {
+    session.guard.recordSideUsage(usage.promptTokenCount ?? 0, (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0));
+  }
+
+  private async groundOnScreen(
+    session: ActiveLiveSession,
+    target: string,
+    hint?: [number, number],
+  ): Promise<GroundingResult | undefined> {
+    const apiKey = session.geminiApiKey;
+    if (!this.grounder || !apiKey) return undefined;
+    // An earlier action in this batch may have changed the screen: look again before pointing.
+    const jpeg = await this.freshFrame(session);
+    if (!jpeg) return undefined;
+    const onUsage = (u: GenerateContentUsage) => this.recordSideUsage(session, u);
+    const result = await this.grounder.locate({ apiKey, env: this.options.env?.(), jpeg, target, onUsage, ...(hint ? { hint } : {}) });
+    if (result) {
+      this.log(`[live] grounded id=${session.id} model=${result.model} ms=${result.ms} result=${result.kind}`);
+    }
+    return result;
+  }
+
+  private async operateOnScreen(session: ActiveLiveSession, goal: string, callId: string): Promise<Record<string, unknown>> {
+    const apiKey = session.geminiApiKey;
+    if (!this.operator || !apiKey) return { ok: false, error: "operate unavailable" };
+    const epoch = session.bargeInEpoch;
+    const steering = session.steeringRev;
+    const aborted = () =>
+      this.active !== session ||
+      session.bargeInEpoch !== epoch ||
+      session.steeringRev !== steering ||
+      Boolean(session.privacyReason) ||
+      session.cancelledToolIds.has(callId) ||
+      session.abortedToolIds.has(callId) ||
+      session.guard.isBudgetExceeded();
+    const startedAt = Date.now();
+    let step = 0;
+    const outcome = await this.operator(goal, {
+      apiKey,
+      env: this.options.env?.(),
+      tools: ACTION_TOOLS,
+      aborted,
+      confirm: (summary) => this.awaitConfirm(session, { requireConfirm: true, reason: "任务里没有提到的操作", summary }, "click"),
+      onUsage: (u) => this.recordSideUsage(session, u),
+      screen: async () => {
+        if (step > 0) await new Promise((r) => setTimeout(r, OPERATOR_SETTLE_MS));
+        return this.freshFrame(session);
+      },
+      execute: async (name, args) => {
+        step += 1;
+        const base = this.buildToolContext(session, true);
+        const hint = typeof args.x === "number" && typeof args.y === "number" ? ([args.x / 1000, args.y / 1000] as [number, number]) : undefined;
+        // This model points well on its own: its point stands, with no second model asked.
+        const ctx = { ...base, operate: undefined, ground: hint ? async (): Promise<GroundingResult> => ({ kind: "point", point: hint, model: "operator", ms: 0 }) : undefined };
+        const res = await executeLiveTool({ id: `${callId}_${step}`, name, args }, ctx);
+        this.log(`[live] operate step=${step} id=${session.id} tool=${name} ${formatSafeToolArgs(name, args).slice(0, 160)} ok=${String(res.result.ok)}`);
+        return res.result;
+      },
+    });
+    this.log(`[live] operate done id=${session.id} ok=${String(outcome.ok)} steps=${outcome.steps} ms=${Date.now() - startedAt}${outcome.abortedReason ? ` reason=${outcome.abortedReason}` : ""}`);
+    return { ...outcome };
   }
 
   private requestRoiFromHelper(session: ActiveLiveSession, rect: [number, number, number, number]): Promise<boolean> {

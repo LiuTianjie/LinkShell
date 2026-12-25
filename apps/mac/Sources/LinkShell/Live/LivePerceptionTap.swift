@@ -2043,13 +2043,14 @@ final class LivePerceptionTap: NSObject, SCStreamOutput, SCStreamDelegate {
       return nil
     }
     let badges = drawSomElementBadges
-    let cg = LiveSomAnnotator.annotate(
-      cgImage: rawCG,
-      crop: crop,
-      axElements: badges ? axElements : [],
-      lastClickPoint: lastClickPoint,
-      drawElementBadges: badges
-    )
+    // The model gets the screen as it is. Rulers and the last-click marker covered menu bar, Dock and
+    // sidebar icons, and their 0.1-0.9 labels disagreed with the 0-1000 grid the tools ask for.
+    // Only the text-AX mode, whose element tags need them, still draws on the picture.
+    func forModel(_ image: CGImage) -> CGImage {
+      guard badges else { return image }
+      return LiveSomAnnotator.annotate(cgImage: image, crop: crop, axElements: axElements, lastClickPoint: lastClickPoint)
+    }
+    let cg = forModel(rawCG)
     for q in qualities {
       if let data = Self.encodeJPEG(cgImage: cg, quality: q), data.count <= maxBytes {
         return (data, width, height, q)
@@ -2060,13 +2061,7 @@ final class LivePerceptionTap: NSObject, SCStreamOutput, SCStreamDelegate {
     let smallH = max(2, Int((Double(height) * 0.75 / 2.0).rounded()) * 2)
     let shrunk = baseImage.transformed(by: CGAffineTransform(scaleX: CGFloat(smallW) / CGFloat(width), y: CGFloat(smallH) / CGFloat(height)))
     if let smallRaw = ciContext.createCGImage(shrunk, from: CGRect(x: 0, y: 0, width: smallW, height: smallH)) {
-      let smallCG = LiveSomAnnotator.annotate(
-        cgImage: smallRaw,
-        crop: crop,
-        axElements: badges ? axElements : [],
-        lastClickPoint: lastClickPoint,
-        drawElementBadges: badges
-      )
+      let smallCG = forModel(smallRaw)
       let fallbackQ = qualities.last ?? 0.48
       if let data = Self.encodeJPEG(cgImage: smallCG, quality: fallbackQ) {
         return (data, smallW, smallH, fallbackQ)

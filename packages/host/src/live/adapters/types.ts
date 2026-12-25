@@ -73,3 +73,10 @@ export interface RealtimeBrainAdapter {
   cancelResponse(): void;
   close(): void;
 }
+
+/** Tokens a generateContent request reports in `usageMetadata`. */
+export interface GenerateContentUsage {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+}

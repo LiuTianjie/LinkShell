@@ -228,7 +228,7 @@ describe("Live tools: SVG sanitizer, app aliases, gui_batch, pixel diff, and L0/
     expect(formatSafeToolArgs("type_text", { text: "my-secret-password" })).toBe("text=<18c>");
     expect(formatSafeToolArgs("write_file", { path: "/tmp/scene.py", content: "import bpy\n" })).toBe("path=/tmp/scene.py bytes=11");
     expect(formatSafeToolArgs("open_url", { url: "https://x.com?key=AIzaSy1234567890abcdefghijk" })).toContain("[REDACTED]");
-    expect(ACTION_TOOLS.length).toBeLessThanOrEqual(12);
+    expect(ACTION_TOOLS.length).toBeLessThanOrEqual(13);
 
     // desktop_canvas & end_session
     const canvasCalls: Array<Record<string, unknown>> = [];
@@ -613,7 +613,7 @@ describe("Live tools: SVG sanitizer, app aliases, gui_batch, pixel diff, and L0/
     const actionShell = ACTION_TOOLS.find((t) => t.name === "shell");
     const actionSystem = ACTION_TOOLS.find((t) => t.name === "system");
     expect(actionCanvas).toBeDefined();
-    expect(ACTION_TOOLS.length).toBeLessThanOrEqual(12);
+    expect(ACTION_TOOLS.length).toBeLessThanOrEqual(13);
 
     const acProps = (actionCanvas!.parameters as { properties: Record<string, { enum?: string[] }> }).properties;
     expect(acProps.anchor?.enum).toEqual([...CANVAS_ANCHORS]);
