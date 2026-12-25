@@ -5,7 +5,7 @@ import * as Clipboard from "expo-clipboard";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { confirmDelete, renameSession, toggleArchived } from "@/lib/session-actions";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Alert, AppState, type NativeScrollEvent, type NativeSyntheticEvent, Platform, Pressable, View } from "react-native";
+import { ActivityIndicator, Alert, AppState, type NativeScrollEvent, type NativeSyntheticEvent, Platform, Pressable, useColorScheme, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { useKeyboardState, useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
 import Animated, { useAnimatedStyle, useReducedMotion, useSharedValue } from "react-native-reanimated";
@@ -130,6 +130,7 @@ function HeaderTitle({
 }
 
 export function SessionScreen() {
+  useColorScheme();
   const { id, panel, quickVoice } = useLocalSearchParams<{ id: string; panel?: string; quickVoice?: string }>();
   const initialPanel: Panel | undefined =
     panel === "preview" || panel === "changes" || panel === "side" || panel === "terminal" || panel === "files"

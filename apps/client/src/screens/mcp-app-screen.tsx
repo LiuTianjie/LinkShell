@@ -434,6 +434,7 @@ export function McpAppScreen() {
           <View
             style={{
               flex: 1,
+              backgroundColor: colors.plain,
               ...(reportedSize?.height && (!containerSize?.height || reportedSize.height < containerSize.height)
                 ? { maxHeight: Math.max(240, reportedSize.height) }
                 : null),
@@ -474,7 +475,8 @@ export function McpAppScreen() {
                 }
                 return false;
               }}
-              style={{ flex: 1, backgroundColor: colors.plain as string }}
+              style={{ flex: 1, backgroundColor: "transparent" }}
+              containerStyle={{ flex: 1, backgroundColor: colors.plain }}
             />
           </View>
         ) : null}

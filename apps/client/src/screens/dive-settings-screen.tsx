@@ -201,7 +201,7 @@ export function DiveSettingsScreen() {
         <SheetHeader title={pick({ zh: "Dive 设置", en: "Dive Settings", ja: "Dive 設定" })} />
 
         {diveAccess.status === "pro_required" ? (
-          <View style={[styles.card, { borderWidth: StyleSheet.hairlineWidth, borderColor: colors.separator }]}>
+          <View style={[styles.card, { backgroundColor: colors.sheetCard, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.separator }]}>
             <View style={[styles.paddedRow, { gap: 4 }]}>
               <Text style={[type.callout, { fontWeight: "600", color: colors.waiting }]}>
                 {pick({
@@ -220,7 +220,7 @@ export function DiveSettingsScreen() {
             </View>
           </View>
         ) : diveAccess.status === "sign_in_required" ? (
-          <View style={styles.card}>
+          <View style={[styles.card, { backgroundColor: colors.sheetCard }]}>
             <View style={[styles.paddedRow, { gap: 10 }]}>
               <Text style={[type.subhead, { color: colors.secondaryLabel }]}>
                 {pick({
@@ -240,7 +240,7 @@ export function DiveSettingsScreen() {
         ) : null}
 
         {!online ? (
-          <View style={styles.card}>
+          <View style={[styles.card, { backgroundColor: colors.sheetCard }]}>
             <View style={styles.paddedRow}>
               <Text style={[type.callout, { color: colors.secondaryLabel }]}>
                 {pick({
@@ -266,10 +266,10 @@ export function DiveSettingsScreen() {
 
         {/* Model Selection Section */}
         <View style={{ gap: 8 }}>
-          <Text style={styles.sectionHeader}>
+          <Text style={[styles.sectionHeader, { color: colors.secondaryLabel }]}>
             {pick({ zh: "语音与操作模型", en: "Model", ja: "モデル" })}
           </Text>
-          <View style={styles.card}>
+          <View style={[styles.card, { backgroundColor: colors.sheetCard }]}>
             {profiles.length > 0 ? (
               profiles.map((profile, index) => {
                 const selected = profile.id === activeProfileId;
@@ -284,7 +284,7 @@ export function DiveSettingsScreen() {
                     onPress={() => void selectProfile(profile)}
                     style={({ pressed }) => [
                       styles.modelRow,
-                      index > 0 && styles.rowDivider,
+                      index > 0 && [styles.rowDivider, { borderTopColor: colors.separator }],
                       pressed && { backgroundColor: colors.fill },
                     ]}
                   >
@@ -370,10 +370,10 @@ export function DiveSettingsScreen() {
         {/* API Key Section */}
         {selectedProfile ? (
           <View style={{ gap: 8 }}>
-            <Text style={styles.sectionHeader}>
+            <Text style={[styles.sectionHeader, { color: colors.secondaryLabel }]}>
               {pick({ zh: "Gemini API 密钥（BYOK · 全档位共享）", en: "Gemini API Key (Shared)", ja: "Gemini API キー（共通）" })}
             </Text>
-            <View style={styles.card}>
+            <View style={[styles.card, { backgroundColor: colors.sheetCard }]}>
               <View style={[styles.paddedRow, { gap: 10 }]}>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <Text style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>
@@ -405,7 +405,7 @@ export function DiveSettingsScreen() {
                     autoCapitalize="none"
                     autoCorrect={false}
                     editable={online && !savingKey}
-                    style={[type.subhead, styles.keyInput, { color: colors.label }]}
+                    style={[type.subhead, styles.keyInput, { color: colors.label, backgroundColor: colors.fill }]}
                   />
                   <Button
                     title={pick({ zh: "保存", en: "Save", ja: "保存" })}
@@ -444,13 +444,11 @@ const styles = StyleSheet.create({
   sectionHeader: {
     ...type.footnote,
     fontWeight: "600",
-    color: colors.secondaryLabel,
     paddingHorizontal: 4,
   },
   card: {
     borderRadius: radius.card,
     borderCurve: "continuous",
-    backgroundColor: colors.sheetCard,
     overflow: "hidden",
   },
   paddedRow: {
@@ -467,7 +465,6 @@ const styles = StyleSheet.create({
   },
   rowDivider: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.separator,
   },
   badge: {
     paddingHorizontal: 6,
@@ -492,6 +489,5 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: radius.control,
     borderCurve: "continuous",
-    backgroundColor: colors.fill,
   },
 });

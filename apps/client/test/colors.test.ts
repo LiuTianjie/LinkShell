@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import brandColors from "../src/theme/brand-colors.json";
 
@@ -58,5 +60,19 @@ describe("Android appearance while the app remains loaded", () => {
     const { palette } = await import("@/theme/colors");
     expect(palette.light.accent).toBe(brandColors.accent[0]);
     expect(palette.dark.accent).toBe(brandColors.accent[1]);
+  });
+
+  it("overrides light-only markdown defaults and avoids module-level frozen theme colors", () => {
+    const markdownSrc = readFileSync(resolve(import.meta.dirname, "../src/components/markdown.tsx"), "utf8");
+    expect(markdownSrc).toMatch(/blockquote:[\s\S]*backgroundColor:\s*"transparent"/);
+    expect(markdownSrc).toMatch(/math:\s*\{[^}]*backgroundColor:\s*p\.code/);
+    expect(markdownSrc).toMatch(/highlight:\s*\{[^}]*backgroundColor:/);
+    expect(markdownSrc).toMatch(/underline:\s*\{/);
+
+    for (const rel of ["../src/screens/dive-settings-screen.tsx", "../src/components/error-boundary.tsx"]) {
+      const src = readFileSync(resolve(import.meta.dirname, rel), "utf8");
+      const sheet = src.slice(src.indexOf("StyleSheet.create("));
+      expect(sheet, rel).not.toContain("colors.");
+    }
   });
 });

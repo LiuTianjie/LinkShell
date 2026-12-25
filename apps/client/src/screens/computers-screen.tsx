@@ -1,6 +1,6 @@
 import { router } from "expo-router";
 import { useRef, useState } from "react";
-import { ScrollView, StyleSheet, View } from "react-native";
+import { ScrollView, StyleSheet, useColorScheme, View } from "react-native";
 import { usePageInsets } from "@/components/adaptive-page";
 import { ComputerAction, ComputerSheetHeading } from "@/components/computer-controls";
 import { ComputerList } from "@/components/computer-list";
@@ -10,6 +10,7 @@ import { sheetBottom } from "@/lib/sheet-bottom";
 import { colors } from "@/theme/colors";
 
 export function ComputersScreen() {
+  useColorScheme();
   const { pick } = useLocale();
   const insets = usePageInsets();
   const [adding, setAdding] = useState(false);

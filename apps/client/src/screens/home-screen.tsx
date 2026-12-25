@@ -5,7 +5,7 @@ import type { SessionSummary, TerminalInfo } from "@linkshell/wire";
 import { router, Stack } from "expo-router";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, useColorScheme, View } from "react-native";
 import ReanimatedSwipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -407,6 +407,7 @@ export function HomeScreen() {
 }
 
 function HomeWorkspace() {
+  useColorScheme();
   const insets = usePageInsets();
   const systemInsets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
@@ -1204,6 +1205,7 @@ function HomeList({
   inlineControls: boolean;
   allowEmbeddedTerminal: boolean;
 }) {
+  const scheme = useColorScheme();
   const focused = useIsFocused();
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
@@ -1499,7 +1501,7 @@ function HomeList({
         keyExtractor={(item) => item.key}
         getItemType={(item) => item.type}
         renderItem={renderItem}
-        extraData={`${selectedId ?? ""}:${now}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}`}
+        extraData={`${selectedId ?? ""}:${now}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}:${Platform.OS === "android" ? (scheme ?? "") : ""}`}
         estimatedItemSize={64}
         recycleItems
         contentInsetAdjustmentBehavior="never"

@@ -3,7 +3,7 @@ import { router, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
 import { usePageInsets } from "@/components/adaptive-page";
 import { Button } from "@/components/button";
-import { Alert, Platform, ScrollView, StyleSheet, Switch, View } from "react-native";
+import { Alert, Platform, ScrollView, StyleSheet, Switch, useColorScheme, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { SheetHeader } from "@/components/sheet-header";
 import { ConfigMenu } from "@/components/config-menu";
@@ -15,6 +15,7 @@ import { colors } from "@/theme/colors";
 import { type, radius } from "@/theme/type";
 
 export function SessionSettingsScreen() {
+  useColorScheme();
   const { id, option: selected } = useLocalSearchParams<{ id: string; option?: string }>();
   const insets = usePageInsets();
   const { pick, locale } = useLocale();

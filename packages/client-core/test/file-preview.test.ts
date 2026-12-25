@@ -5,6 +5,7 @@ import {
   countTextLines,
   isSameFileRevision,
   readFileAtLine,
+  staticHtmlPreview,
   type FileReadResult,
   type KnownFileRevision,
 } from "../src/index.js";
@@ -140,5 +141,14 @@ describe("file preview revision guard (F1)", () => {
       { offset: undefined, known: { size: 200, modifiedAt: 5000 } },
       { offset: 50, known: { size: 200, modifiedAt: 5000 } },
     ]);
+  });
+
+  it("staticHtmlPreview emits explicit dark/light surfaces so dark-mode WebViews never flash white", () => {
+    const auto = staticHtmlPreview("<p>Hello</p>");
+    expect(auto).toContain("@media(prefers-color-scheme:dark){html,body{background:#000;color:#f3f3f6}}");
+    const dark = staticHtmlPreview("<p>Hello</p>", "dark");
+    expect(dark).toContain(":root{color-scheme:dark}html,body{background:#000;color:#f3f3f6}");
+    const light = staticHtmlPreview("<p>Hello</p>", "light");
+    expect(light).toContain(":root{color-scheme:light}html,body{background:#fff;color:#101014}");
   });
 });

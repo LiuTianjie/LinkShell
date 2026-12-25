@@ -3,7 +3,7 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { ActivityIndicator, Platform, Pressable, useColorScheme, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "@/components/fixed-text";
 import type { SharedValue } from "react-native-reanimated";
 import { buildRowsCached, visible, type Row, type RowBuildCache } from "@/lib/timeline-rows";
@@ -112,6 +112,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   ref,
 ) {
   const headerHeight = useHeaderHeight();
+  const scheme = useColorScheme();
   const [previewInset, setPreviewInset] = useState<number | null>(null);
   const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
   const toggle = useCallback((key: string) => {
@@ -515,7 +516,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       keyExtractor={(row) => row.key}
       getItemType={(row) => (row.type === "item" ? row.item.kind : row.type)}
       renderItem={renderItem}
-      extraData={turnActive}
+      extraData={Platform.OS === "android" ? `${turnActive}:${scheme ?? ""}` : turnActive}
       estimatedItemSize={56}
       recycleItems
       alignItemsAtEnd={alignEnd}

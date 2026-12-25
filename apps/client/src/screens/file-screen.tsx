@@ -13,7 +13,7 @@ import * as Clipboard from "expo-clipboard";
 import { Image } from "expo-image";
 import { Stack, router, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Alert, FlatList, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { ActivityIndicator, Alert, FlatList, Platform, Pressable, ScrollView, StyleSheet, useColorScheme, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { usePageInsets } from "@/components/adaptive-page";
 import { AppMenu } from "@/components/app-menu";
@@ -276,6 +276,7 @@ export function FileContent({
   onDeleted?: (deletedPath: string) => void;
 }) {
   const [paneWidth, setPaneWidth] = useState<number | null>(null);
+  const scheme = useColorScheme();
   const headerTitleWidth = useHeaderTitleWidth(1);
   const { link } = useConnection();
   const { pick, t } = useLocale();
@@ -305,9 +306,9 @@ export function FileContent({
   const html = useMemo(
     () =>
       showHtmlPreview && file?.path === currentPath && file.kind === "text"
-        ? { html: staticHtmlPreview(file.text ?? "") }
+        ? { html: staticHtmlPreview(file.text ?? "", scheme === "dark" ? "dark" : "light") }
         : undefined,
-    [file, currentPath, showHtmlPreview],
+    [file, currentPath, showHtmlPreview, scheme],
   );
   const [wrap, setWrap] = useState(() => WRAPS.test(baseName(path)));
   const [editing, setEditing] = useState(false);
@@ -602,7 +603,7 @@ export function FileContent({
         const next = Math.round(event.nativeEvent.layout.width);
         if (next > 0) setPaneWidth((prev) => (prev === next ? prev : next));
       }}
-      style={{ flex: 1, minWidth: 0, backgroundColor: markdown ? colors.plain : colors.code }}
+      style={{ flex: 1, minWidth: 0, backgroundColor: markdown || html ? colors.plain : colors.code }}
     >
       <ContentWidth value={paneWidth}>
       {embedded ? (
@@ -677,7 +678,7 @@ export function FileContent({
           ),
           headerShadowVisible: false,
           headerTransparent: false,
-          headerStyle: { backgroundColor: (markdown ? colors.plain : colors.code) as string },
+          headerStyle: { backgroundColor: (markdown || html ? colors.plain : colors.code) as string },
         }}
       />
       <HeaderActions
@@ -710,7 +711,7 @@ export function FileContent({
           <EmptyState icon={{ sf: "doc", md: "description" }} title={pick({ zh: "这个文件没法预览", en: "Can't preview this file", ja: "このファイルはプレビューできません" })} message={`${fileSize(file.size)} · ${pick({ zh: "可以保存到手机后用别的 App 打开。", en: "Save it to the phone and open it in another app.", ja: "端末に保存して別のアプリで開けます。" })}`} action={saving.busy ? undefined : { title: pick({ zh: "保存到文件", en: "Save to Files", ja: "ファイルに保存" }), onPress: saving.save }} />
         </ScrollableState>
       ) : html ? (
-        <><WebView source={html} originWhitelist={["*"]} javaScriptEnabled={false} domStorageEnabled={false} allowFileAccess={false} allowUniversalAccessFromFileURLs={false} onShouldStartLoadWithRequest={request => request.url === "about:blank" || request.url.startsWith("data:text/html")} />{footer}</>
+        <><WebView source={html} originWhitelist={["*"]} javaScriptEnabled={false} domStorageEnabled={false} allowFileAccess={false} allowUniversalAccessFromFileURLs={false} style={{ flex: 1, backgroundColor: "transparent" }} containerStyle={{ flex: 1, backgroundColor: colors.plain }} onShouldStartLoadWithRequest={request => request.url === "about:blank" || request.url.startsWith("data:text/html")} />{footer}</>
       ) : markdown ? (
         <LinkBase value={directory}>
           <ScrollView contentContainerStyle={{ paddingVertical: 18, paddingBottom: insets.bottom + 32 }}>

@@ -83,35 +83,35 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     const scrubbedMessage = scrubTelemetryString(error.message || localText({ zh: "发生未知渲染异常", en: "Unknown rendering error", ja: "不明な描画エラー" }));
 
     return (
-      <View style={styles.root} accessibilityRole="alert">
-        <View style={styles.card}>
-          <Text style={styles.title}>{localText({ zh: "界面遇到意外错误", en: "Something went wrong", ja: "予期しないエラーが発生しました" })}</Text>
-          <Text style={styles.description}>
+      <View style={[styles.root, { backgroundColor: colors.background }]} accessibilityRole="alert">
+        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.separator }]}>
+          <Text style={[styles.title, { color: colors.label }]}>{localText({ zh: "界面遇到意外错误", en: "Something went wrong", ja: "予期しないエラーが発生しました" })}</Text>
+          <Text style={[styles.description, { color: colors.secondaryLabel }]}>
             {localText({ zh: "页面渲染发生异常，不会影响电脑上正在运行的任务。你可以尝试重新加载，或复制脱敏后的错误摘要用于排查。", en: "This page failed to render. Tasks running on your computer are not affected. Try reloading, or copy a redacted error summary for troubleshooting.", ja: "画面の描画でエラーが発生しました。PC で実行中のタスクには影響しません。再読み込みするか、匿名化したエラー概要をコピーして調査に使えます。" })}
           </Text>
-          <ScrollView style={styles.detailBox} contentContainerStyle={styles.detailContent}>
-            <Text style={styles.detailText} selectable>
+          <ScrollView style={[styles.detailBox, { backgroundColor: colors.inset }]} contentContainerStyle={styles.detailContent}>
+            <Text style={[styles.detailText, { color: colors.danger }]} selectable>
               {scrubbedMessage}
             </Text>
           </ScrollView>
           <View style={styles.actions}>
             <Pressable
-              style={styles.primaryButton}
+              style={[styles.primaryButton, { backgroundColor: colors.accentFill }]}
               accessibilityRole="button"
               accessibilityLabel={localText({ zh: "重新加载", en: "Reload", ja: "再読み込み" })}
               onPress={this.handleReset}
             >
-              <Text style={styles.primaryButtonText}>{localText({ zh: "重新加载", en: "Reload", ja: "再読み込み" })}</Text>
+              <Text style={[styles.primaryButtonText, { color: colors.onAccent }]}>{localText({ zh: "重新加载", en: "Reload", ja: "再読み込み" })}</Text>
             </Pressable>
             <Pressable
-              style={styles.secondaryButton}
+              style={[styles.secondaryButton, { backgroundColor: colors.fill }]}
               accessibilityRole="button"
               accessibilityLabel={localText({ zh: "复制错误摘要", en: "Copy error summary", ja: "エラー概要をコピー" })}
               onPress={() => {
                 void this.handleCopySummary();
               }}
             >
-              <Text style={styles.secondaryButtonText}>
+              <Text style={[styles.secondaryButtonText, { color: colors.label }]}>
                 {copied
                   ? localText({ zh: "已复制脱敏摘要", en: "Summary copied", ja: "概要をコピーしました" })
                   : localText({ zh: "复制错误摘要", en: "Copy error summary", ja: "エラー概要をコピー" })}
@@ -131,30 +131,24 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingHorizontal: 24,
     paddingVertical: 32,
-    backgroundColor: colors.background,
   },
   card: {
     width: "100%",
     maxWidth: 420,
     borderRadius: radius.panel,
-    backgroundColor: colors.card,
     padding: 20,
     gap: 12,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.separator,
   },
   title: {
     ...type.title3,
-    color: colors.label,
   },
   description: {
     ...type.subhead,
-    color: colors.secondaryLabel,
   },
   detailBox: {
     maxHeight: 140,
     borderRadius: radius.control,
-    backgroundColor: colors.inset,
   },
   detailContent: {
     padding: 12,
@@ -162,7 +156,6 @@ const styles = StyleSheet.create({
   detailText: {
     ...type.footnote,
     fontFamily: mono,
-    color: colors.danger,
   },
   actions: {
     flexDirection: "row",
@@ -176,12 +169,10 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     paddingHorizontal: 14,
     borderRadius: radius.control,
-    backgroundColor: colors.accentFill,
   },
   primaryButtonText: {
     ...type.subhead,
     fontWeight: "600",
-    color: colors.onAccent,
   },
   secondaryButton: {
     flex: 1,
@@ -190,11 +181,9 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     paddingHorizontal: 14,
     borderRadius: radius.control,
-    backgroundColor: colors.fill,
   },
   secondaryButtonText: {
     ...type.subhead,
     fontWeight: "600",
-    color: colors.label,
   },
 });

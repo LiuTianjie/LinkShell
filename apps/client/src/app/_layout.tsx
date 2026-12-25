@@ -73,7 +73,7 @@ export default function RootLayout() {
     [isDark],
   );
   return (
-    <GestureHandlerRootView style={{ flex: 1 }}>
+    <GestureHandlerRootView style={{ flex: 1, backgroundColor: colors.background }}>
       <KeyboardProvider>
         <ThemeProvider value={isDark ? dark : light}>
           <ErrorBoundary source="root">

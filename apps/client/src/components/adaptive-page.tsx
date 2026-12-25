@@ -1,5 +1,5 @@
 import { Children, createContext, use, useState, type ComponentType, type ReactNode } from "react";
-import { View } from "react-native";
+import { useColorScheme, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ContentWidth, useContentWidth } from "@/lib/content-width";
 import { colors } from "@/theme/colors";
@@ -24,6 +24,8 @@ type Options = { maxWidth?: number; surface?: "plain" | "background" | "sheet" |
 
 /** Native bars can move to either side; every page keeps its own readable width. */
 export function AdaptivePage({ children, maxWidth, surface = "background" }: Options & { children: ReactNode }) {
+  // On Android `colors.*` getters read the current scheme at render time; subscribe here so live theme switches repaint.
+  useColorScheme();
   const fallback = useSafeAreaInsets();
   const geometry = useLayoutGeometry();
   const insets = safeContentInsets(geometry.metrics, fallback);
@@ -41,7 +43,10 @@ export function AdaptivePage({ children, maxWidth, surface = "background" }: Opt
 }
 
 export function adaptiveScreen(Screen: ComponentType, options: Options = {}) {
-  return function AdaptiveRoute() { return <AdaptivePage {...options}><Screen /></AdaptivePage>; };
+  return function AdaptiveRoute() {
+    useColorScheme();
+    return <AdaptivePage {...options}><Screen /></AdaptivePage>;
+  };
 }
 
 function adaptiveGridColumns(width: number, minimum = 340, gap = 16, maxColumns = 3): number {

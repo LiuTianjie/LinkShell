@@ -20,7 +20,7 @@ import { mono, radius, type } from "@/theme/type";
 import { MathBlock } from "./math-block";
 import { MarkdownImage } from "./timeline/attachments";
 
-function markdownStyle(p: Palette, variant: "chat" | "thought"): MarkdownStyle {
+function markdownStyle(p: Palette, variant: "chat" | "thought", dark: boolean): MarkdownStyle {
   const body =
     variant === "thought"
       ? { fontSize: type.subhead.fontSize, lineHeight: 21, color: p.secondaryLabel }
@@ -34,7 +34,8 @@ function markdownStyle(p: Palette, variant: "chat" | "thought"): MarkdownStyle {
     h5: { ...body, fontWeight: "600", marginBottom: 4 },
     h6: { ...body, fontWeight: "600", color: p.secondaryLabel, marginBottom: 4 },
     list: { ...body, bulletColor: p.secondaryLabel, markerColor: p.secondaryLabel, gapWidth: 8, marginLeft: 18, itemSpacing: 4, marginBottom: 10 },
-    blockquote: { ...body, color: p.secondaryLabel, borderColor: p.quote, borderWidth: 3, gapWidth: 12, marginBottom: 10 },
+    // Explicitly clear the library's light-only #F9FAFB blockquote fill so dark mode never renders white boxes.
+    blockquote: { ...body, color: p.secondaryLabel, backgroundColor: "transparent", borderColor: p.quote, borderWidth: 3, gapWidth: 12, marginBottom: 10 },
     // Android resolves a named family through React Native's font manager, where "monospace"
     // falls back to the proportional default; empty means the library's own monospace.
     // The border matches the fill: the library's default is a pink outline.
@@ -60,6 +61,12 @@ function markdownStyle(p: Palette, variant: "chat" | "thought"): MarkdownStyle {
     },
     link: { color: p.accent, underline: false },
     strong: { color: variant === "thought" ? p.secondaryLabel : p.label },
+    underline: { color: body.color },
+    strikethrough: { color: p.tertiaryLabel },
+    highlight: { color: body.color, backgroundColor: dark ? "rgba(234,179,77,0.28)" : "rgba(254,240,138,0.65)" },
+    spoiler: { color: p.secondaryLabel },
+    math: { color: body.color, backgroundColor: p.code },
+    inlineMath: { color: body.color },
     table: {
       fontSize: type.subhead.fontSize,
       color: p.label,
@@ -150,7 +157,7 @@ const MarkdownBody = memo(function MarkdownBody({
   const base = useLinkBase();
   const sessionId = use(TimelineSession);
   const { locale } = useLocale();
-  const style = useMemo(() => markdownStyle(colors, variant), [colors, variant]);
+  const style = useMemo(() => markdownStyle(colors, variant, dark), [colors, variant, dark]);
   const segments = useMemo((): RichMarkdownSegment[] => {
     const normalized = normalizeMarkdownForDisplay(text);
     const mathSegments = splitMarkdownDisplayMath(normalized);
