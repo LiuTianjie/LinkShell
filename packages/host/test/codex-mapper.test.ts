@@ -327,6 +327,14 @@ describe("codex mapper", () => {
         { type: "resource_link", uri: "file:///w/shot.png", name: "shot.png" },
         { type: "resource_link", uri: "file:///D:/DEV/xian/_artifacts/slash.gif", name: "slash.gif" },
         { type: "resource_link", uri: "file:///w/src/a.ts", name: "a.ts" },
+        {
+          type: "resource",
+          resource: { uri: "attachment:notes.md", mimeType: "text/markdown", text: "# Hello" },
+        },
+        {
+          type: "resource",
+          resource: { uri: "attachment:clip.png", mimeType: "image/png", blob: "BBBB" },
+        },
       ]),
     ).toEqual([
       { type: "text", text: "look", text_elements: [] },
@@ -334,6 +342,8 @@ describe("codex mapper", () => {
       { type: "localImage", path: "/w/shot.png" },
       { type: "localImage", path: "D:/DEV/xian/_artifacts/slash.gif" },
       { type: "text", text: "@/w/src/a.ts", text_elements: [] },
+      { type: "text", text: '<context ref="notes.md">\n# Hello\n</context>', text_elements: [] },
+      { type: "image", url: "data:image/png;base64,BBBB" },
     ]);
   });
 });

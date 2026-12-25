@@ -2256,11 +2256,23 @@ function resolveDesktopTranscriptPath(dataDir: string, nativeId: string): string
 }
 
 function extForMimeType(mimeType: string): string {
-  const sub = mimeType.split("/")[1]?.toLowerCase() ?? "png";
+  const lower = mimeType.toLowerCase();
+  const sub = lower.split("/")[1]?.split(";")[0]?.trim() ?? "";
   if (sub === "jpeg" || sub === "jpg") return "jpg";
   if (sub === "webp") return "webp";
   if (sub === "gif") return "gif";
-  return "png";
+  if (sub === "png") return "png";
+  if (lower.startsWith("audio/")) {
+    if (sub === "mpeg" || sub === "mp3") return "mp3";
+    if (sub === "wav" || sub === "x-wav" || sub === "wave") return "wav";
+    if (sub === "mp4" || sub === "m4a" || sub === "x-m4a") return "m4a";
+    if (sub === "ogg" || sub === "opus") return "ogg";
+    if (sub === "aac") return "aac";
+    if (sub === "flac") return "flac";
+    if (sub === "webm") return "webm";
+    return "bin";
+  }
+  return lower.startsWith("image/") ? "png" : "bin";
 }
 
 interface DesktopPendingQuestionAction {
@@ -2987,6 +2999,8 @@ export class AntigravityDriver extends AcpDriver {
         ...this.capabilityState,
         permissions: true,
         images: true,
+        audio: true,
+        embeddedContext: true,
         models: true,
         modes: true,
       };
@@ -4744,7 +4758,13 @@ export class AntigravityDriver extends AcpDriver {
       .join("\n")
       .trim();
     const imageBlocks = content.filter((block): block is Extract<ContentBlock, { type: "image" }> => block.type === "image");
-    if (!text && imageBlocks.length === 0) throw RpcError.app("invalid_params", "没有可发送的内容");
+    const attachmentBlocks = content.filter(
+      (block): block is Extract<ContentBlock, { type: "resource_link" | "resource" | "audio" }> =>
+        block.type === "resource_link" || block.type === "resource" || block.type === "audio",
+    );
+    if (!text && imageBlocks.length === 0 && attachmentBlocks.length === 0) {
+      throw RpcError.app("invalid_params", "没有可发送的内容");
+    }
 
     let watcher = this.desktopWatchers.get(nativeId);
     if (!watcher) {
@@ -4758,7 +4778,7 @@ export class AntigravityDriver extends AcpDriver {
     }
 
     let displayBlocks: ContentBlock[] = content;
-    if (GOAL_STOP.test(text) && imageBlocks.length === 0) {
+    if (GOAL_STOP.test(text) && imageBlocks.length === 0 && attachmentBlocks.length === 0) {
       const hadGoal = watcher.goal?.status === "active";
       watcher.goal = null;
       if (!hadGoal) {
@@ -4782,34 +4802,161 @@ export class AntigravityDriver extends AcpDriver {
       this.host?.update(this.id, nativeId, { sessionUpdate: "ls_goal", goal: null });
     }
 
-    const media: { mimeType: string; inlineData: string; thumbnail: string; uri?: string }[] = [];
-    if (imageBlocks.length > 0 && desktop) {
+    const unwrapDesktopFileUri = (raw: string): string | undefined => {
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      if (trimmed.startsWith("file://")) {
+        const clean = trimmed.replace(/[?#].*$/, "");
+        const after = clean.slice("file://".length);
+        if (/^\/+[A-Za-z]:[\\/]/.test(after)) return after.replace(/^\/+/, "");
+        try {
+          return fileURLToPath(clean);
+        } catch {
+          return after;
+        }
+      }
+      if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) return trimmed;
+      return undefined;
+    };
+    const toDesktopFileUri = (localPath: string): string => {
+      if (/^[A-Za-z]:[\\/]/.test(localPath)) {
+        const normalized = localPath.replace(/\\/g, "/");
+        return `file:///${normalized
+          .split("/")
+          .map((seg, idx) => (idx === 0 ? seg : encodeURIComponent(seg)))
+          .join("/")}`;
+      }
+      try {
+        return pathToFileURL(localPath).href;
+      } catch {
+        return `file://${localPath}`;
+      }
+    };
+    const decodeAttachmentUriName = (uri: string): string => {
+      const stripped = uri.startsWith("attachment:") ? uri.slice("attachment:".length) : uri;
+      try {
+        return decodeURIComponent(stripped);
+      } catch {
+        return stripped;
+      }
+    };
+    const ensureUploadDir = (): string | undefined => {
+      if (!desktop) return undefined;
       const uploadDir = join(desktop.dataDir, "brain", nativeId, ".user_uploaded");
       try {
         mkdirSync(uploadDir, { recursive: true });
       } catch {
         // ignore mkdir error
       }
-      for (const img of imageBlocks) {
-        if (!img.data) continue;
-        const ext = extForMimeType(img.mimeType);
-        const fileName = `media_${Date.now()}_${randomBytes(4).toString("hex")}.${ext}`;
-        const filePath = join(uploadDir, fileName);
-        let savedUri: string | undefined;
-        try {
-          writeFileSync(filePath, Buffer.from(img.data, "base64"));
-          savedUri = filePath;
-        } catch {
-          // fallback to inlineData only
+      return uploadDir;
+    };
+    const saveUploadedBytes = (prefix: string, ext: string, base64: string): string | undefined => {
+      const uploadDir = ensureUploadDir();
+      if (!uploadDir) return undefined;
+      const safeExt = ext.replace(/[^a-z0-9._-]/gi, "") || "bin";
+      const filePath = join(uploadDir, `${prefix}_${Date.now()}_${randomBytes(4).toString("hex")}.${safeExt}`);
+      try {
+        writeFileSync(filePath, Buffer.from(base64, "base64"));
+        return filePath;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const media: { mimeType: string; inlineData: string; thumbnail: string; uri?: string }[] = [];
+    const attachmentLines: string[] = [];
+    const embeddedContexts: string[] = [];
+
+    for (const img of imageBlocks) {
+      if (!img.data) continue;
+      const savedUri = saveUploadedBytes("media", extForMimeType(img.mimeType), img.data);
+      media.push({
+        mimeType: img.mimeType,
+        inlineData: img.data,
+        thumbnail: img.data,
+        ...(savedUri ? { uri: savedUri } : {}),
+      });
+    }
+
+    const isNativeVisionImageMime = (mime?: string) =>
+      Boolean(mime && /^image\/(png|jpe?g|webp|gif)$/i.test(mime.split(";")[0]?.trim() ?? ""));
+
+    for (const block of attachmentBlocks) {
+      if (block.type === "resource_link") {
+        const localPath = unwrapDesktopFileUri(block.uri);
+        const isImg =
+          isNativeVisionImageMime(block.mimeType) ||
+          (!block.mimeType && /\.(png|jpe?g|gif|webp)$/i.test(localPath ?? block.name ?? block.uri));
+        if (localPath && isImg && existsSync(localPath)) {
+          try {
+            const info = statSync(localPath);
+            if (info.isFile() && info.size > 0 && info.size * 1.37 <= MAX_INLINE_IMAGE) {
+              const data = readFileSync(localPath).toString("base64");
+              const mimeType = isNativeVisionImageMime(block.mimeType)
+                ? block.mimeType!.split(";")[0]!.trim()
+                : /\.png$/i.test(localPath)
+                  ? "image/png"
+                  : /\.webp$/i.test(localPath)
+                    ? "image/webp"
+                    : /\.gif$/i.test(localPath)
+                      ? "image/gif"
+                      : "image/jpeg";
+              media.push({ mimeType, inlineData: data, thumbnail: data, uri: localPath });
+              continue;
+            }
+          } catch {
+            // Fall through to link reference if image read fails.
+          }
         }
-        media.push({
-          mimeType: img.mimeType,
-          inlineData: img.data,
-          thumbnail: img.data,
-          ...(savedUri ? { uri: savedUri } : {}),
-        });
+        if (localPath) {
+          const label = block.name || basename(localPath) || localPath;
+          attachmentLines.push(`[@${label}](${toDesktopFileUri(localPath)})`);
+        } else {
+          const label = block.name || block.uri;
+          attachmentLines.push(`[${label}](${block.uri})`);
+        }
+        continue;
+      }
+
+      if (block.type === "resource") {
+        const res = block.resource;
+        const label = decodeAttachmentUriName(res.uri);
+        if (typeof res.text === "string") {
+          const localPath = unwrapDesktopFileUri(res.uri);
+          if (localPath) {
+            attachmentLines.push(`[@${basename(localPath) || label}](${toDesktopFileUri(localPath)})`);
+          }
+          embeddedContexts.push(`<context ref="${label}">\n${res.text}\n</context>`);
+        } else if (typeof res.blob === "string" && res.blob.length > 0) {
+          const mimeType = res.mimeType || "application/octet-stream";
+          if (isNativeVisionImageMime(mimeType)) {
+            const savedUri = saveUploadedBytes("media", extForMimeType(mimeType), res.blob);
+            media.push({
+              mimeType,
+              inlineData: res.blob,
+              thumbnail: res.blob,
+              ...(savedUri ? { uri: savedUri } : {}),
+            });
+          } else {
+            const extMatch = /\.([a-z0-9]{1,8})$/i.exec(label);
+            const savedPath = saveUploadedBytes("file", extMatch?.[1] ?? "bin", res.blob);
+            if (savedPath) {
+              attachmentLines.push(`[@${label || basename(savedPath)}](${toDesktopFileUri(savedPath)})`);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (block.type === "audio" && block.data) {
+        const savedPath = saveUploadedBytes("audio", extForMimeType(block.mimeType), block.data);
+        if (savedPath) {
+          attachmentLines.push(`[@${basename(savedPath)}](${toDesktopFileUri(savedPath)})`);
+        }
       }
     }
+
+    const attachmentSuffix = [...attachmentLines, ...embeddedContexts].join("\n\n").trim();
 
     const planModel = await this.resolvePlanModelEnum(conn, nativeId, watcher.selectedModel);
     const inherited = await this.inheritedSettings(conn, nativeId);
@@ -4827,9 +4974,14 @@ export class AntigravityDriver extends AcpDriver {
     if (command) {
       items.push({ item: { slashCommand: { info: command.info } } });
       const rest = slash?.[2]?.trim();
-      if (rest) items.push({ text: ` ${rest}` });
+      const tail = [rest, attachmentSuffix].filter(Boolean).join("\n\n");
+      if (tail) items.push({ text: rest ? ` ${tail}` : `\n\n${tail}` });
+    } else if (text && attachmentSuffix) {
+      items.push({ text: `${text}\n\n${attachmentSuffix}` });
     } else if (text) {
       items.push({ text });
+    } else if (attachmentSuffix) {
+      items.push({ text: attachmentSuffix });
     } else {
       items.push({ text: "请查看附图" });
     }

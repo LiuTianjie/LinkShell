@@ -1641,6 +1641,33 @@ export function toCodexInput(content: ContentBlock[]): Json[] {
           ? [{ type: "localImage", path }]
           : [{ type: "text", text: `@${path}`, text_elements: [] }];
       }
+      case "resource": {
+        const { uri, text, blob, mimeType } = block.resource;
+        if (typeof text === "string") {
+          const ref = uri.startsWith("attachment:")
+            ? (() => {
+                try {
+                  return decodeURIComponent(uri.slice("attachment:".length));
+                } catch {
+                  return uri.slice("attachment:".length);
+                }
+              })()
+            : uri;
+          return [{ type: "text", text: `<context ref="${ref}">\n${text}\n</context>`, text_elements: [] }];
+        }
+        if (
+          typeof blob === "string" &&
+          blob.length > 0 &&
+          mimeType &&
+          /^image\/(png|jpe?g|webp|gif)$/i.test(mimeType.split(";")[0]?.trim() ?? "")
+        ) {
+          return [{ type: "image", url: `data:${mimeType};base64,${blob}` }];
+        }
+        if (uri) {
+          return [{ type: "text", text: `@${uri}`, text_elements: [] }];
+        }
+        return [];
+      }
       default:
         return [];
     }

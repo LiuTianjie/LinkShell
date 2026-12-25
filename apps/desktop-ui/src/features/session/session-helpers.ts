@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_INLINE_BYTES,
   UPLOAD_TIMEOUT_MS,
   attachmentsNeedUpload as coreAttachmentsNeedUpload,
   buildPromptContentBlocks as coreBuildPromptContentBlocks,
@@ -54,6 +56,10 @@ import type {
   SubagentInfo,
   Workflow,
 } from "@linkshell/wire";
+import {
+  readDesktopClipboardFileBytes,
+  type DesktopClipboardFile,
+} from "@/bridge";
 import {
   DESKTOP_LOCAL,
   engine,
@@ -1465,9 +1471,11 @@ export interface ComposerAttachment {
   mimeType: string;
   size: number;
   isImage: boolean;
+  /** True when this attachment points to a directory on the local host. */
+  isDir?: boolean;
   /** The bytes are UTF-8 text, whatever the type says: the only files an agent can be handed inline. */
   isText?: boolean;
-  /** Already uploaded host path (e.g. restored `resource_link` from queue); skips `fs.upload`. */
+  /** Already uploaded host path (e.g. restored `resource_link` from queue or local host file path); skips `fs.upload`. */
   uploadedPath?: string;
   /** Pre-encoded base64 payload (e.g. restored `image`/`audio`/`resource` blob from queue). */
   inlineBase64?: string;
@@ -1475,6 +1483,8 @@ export interface ComposerAttachment {
   inlineText?: string;
   previewUrl?: string;
 }
+
+const NATIVE_VISION_IMAGE = /^image\/(png|jpe?g|webp|gif)$/i;
 
 /**
  * The type a browser gives a file comes from the system's registry of extensions: on Windows a
@@ -1489,10 +1499,119 @@ export async function isUtf8Text(file: Blob): Promise<boolean> {
   }
 }
 
+export interface DroppedFileItem {
+  file: File;
+  isDir: boolean;
+}
+
+/**
+ * Extracts files from a drag-and-drop `DataTransfer`, preserving directory flags from
+ * `webkitGetAsEntry()` so Finder-dropped folders are linked cleanly on local hosts and
+ * rejected cleanly on remote hosts instead of failing with a raw `NotReadableError`.
+ */
+export function extractDroppedFiles(
+  transfer: DataTransfer | null | undefined,
+): DroppedFileItem[] {
+  if (!transfer) return [];
+  const items = Array.from(transfer.items ?? []);
+  const files = Array.from(transfer.files ?? []);
+  if (items.length > 0) {
+    const out: DroppedFileItem[] = [];
+    let fileIdx = 0;
+    for (const item of items) {
+      if (item.kind !== "file") continue;
+      const withEntry = item as {
+        webkitGetAsEntry?: () => { isDirectory?: boolean } | null;
+      };
+      const entry =
+        typeof withEntry.webkitGetAsEntry === "function"
+          ? withEntry.webkitGetAsEntry()
+          : null;
+      const file = item.getAsFile?.() ?? files[fileIdx];
+      fileIdx += 1;
+      if (file) {
+        out.push({ file, isDir: entry?.isDirectory === true });
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  return files.map((file) => ({ file, isDir: false }));
+}
+
+export function formatQueuedEntrySummary(
+  entry: Pick<QueueEntry, "text" | "images" | "attachments">,
+  locale: Locale = getDesktopLocale(),
+): string {
+  const totalAttachments = Math.max(entry.attachments ?? 0, entry.images ?? 0);
+  const nonImageAttachments = Math.max(0, totalAttachments - (entry.images ?? 0));
+  let badge = "";
+  if (totalAttachments > 0) {
+    if (nonImageAttachments === 0) {
+      badge =
+        locale === "en"
+          ? entry.images === 1
+            ? "1 image"
+            : `${entry.images} images`
+          : locale === "ja"
+            ? `画像 ${entry.images} 枚`
+            : `${entry.images} 张图片`;
+    } else {
+      badge =
+        locale === "en"
+          ? totalAttachments === 1
+            ? "1 attachment"
+            : `${totalAttachments} attachments`
+          : locale === "ja"
+            ? `添付 ${totalAttachments} 件`
+            : `${totalAttachments} 个附件`;
+    }
+  }
+  const text = entry.text.trim();
+  if (text && badge) return `${text} · ${badge}`;
+  return text || badge;
+}
+
 export async function prepareComposerAttachment(
   rawFile: File,
   locale: Locale = getDesktopLocale(),
+  options?: { localHostPath?: string; isDir?: boolean },
 ): Promise<ComposerAttachment> {
+  const localPath = options?.localHostPath?.trim() || undefined;
+  if (options?.isDir) {
+    const displayName = rawFile.name || (localPath ? basenameOfPath(localPath) : "") || "folder";
+    if (!localPath) {
+      throw new Error(remoteFolderPasteUnsupportedMessage(displayName, locale));
+    }
+    return {
+      id: crypto.randomUUID(),
+      file: rawFile,
+      name: displayName,
+      mimeType: "inode/directory",
+      size: 0,
+      isImage: false,
+      isDir: true,
+      isText: false,
+      uploadedPath: localPath,
+    };
+  }
+  const rawMimeType = rawFile.type || "application/octet-stream";
+  const isNativeImage = NATIVE_VISION_IMAGE.test(rawMimeType);
+
+  // When the file already lives on this local host, non-vision files (and oversized images)
+  // reference the real OS path directly via `resource_link` instead of duplicating into `session.cwd`.
+  if (localPath && (!isNativeImage || rawFile.size > MAX_ATTACHMENT_BYTES)) {
+    return {
+      id: crypto.randomUUID(),
+      file: rawFile,
+      name: rawFile.name || basenameOfPath(localPath) || "attachment",
+      mimeType: rawMimeType,
+      size: rawFile.size,
+      isImage: /^image\//i.test(rawMimeType),
+      isText: false,
+      uploadedPath: localPath,
+    };
+  }
+
   const processed = await shrinkImage(rawFile);
   coreValidateAttachmentSize(processed, locale);
   const mimeType = processed.type || "application/octet-stream";
@@ -1510,8 +1629,136 @@ export async function prepareComposerAttachment(
     size: processed.size,
     isImage,
     isText,
+    ...(localPath && isImage && processed.size > MAX_INLINE_BYTES
+      ? { uploadedPath: localPath }
+      : {}),
     previewUrl,
   };
+}
+
+function remoteFolderPasteUnsupportedMessage(name: string, locale: Locale): string {
+  if (locale === "en") return `Pasting folder "${name}" to a remote computer is not supported`;
+  if (locale === "ja") return `リモートコンピュータへのフォルダ「${name}」の貼り付けには対応していません`;
+  return `暂不支持向远程电脑粘贴文件夹「${name}」`;
+}
+
+/**
+ * Turns a file or folder returned by Electron's OS clipboard reader (Finder / Explorer copy)
+ * into a composer attachment. Local host sessions reference the real disk path directly;
+ * remote computer sessions read bytes through the authorized IPC bridge for upload/inlining.
+ */
+export async function prepareLocalPathAttachment(
+  entry: DesktopClipboardFile,
+  options: { isLocalHost: boolean; locale?: Locale },
+): Promise<ComposerAttachment> {
+  const locale = options.locale ?? getDesktopLocale();
+  const mimeType =
+    entry.mimeType || (entry.isDir ? "inode/directory" : "application/octet-stream");
+  const displayName = entry.name || basenameOfPath(entry.path) || "attachment";
+  const isNativeImage = !entry.isDir && NATIVE_VISION_IMAGE.test(mimeType);
+
+  if (options.isLocalHost) {
+    if (isNativeImage && entry.size <= MAX_ATTACHMENT_BYTES) {
+      try {
+        const data = await readDesktopClipboardFileBytes(entry.path);
+        const bytes = base64ToBytes(data.base64);
+        const file = new File([bytes], data.name || displayName, {
+          type: data.mimeType || mimeType,
+        });
+        return await prepareComposerAttachment(file, locale, {
+          localHostPath: entry.path,
+        });
+      } catch {
+        // Fall through to linking the local path directly if inline preview read fails.
+      }
+    }
+    return {
+      id: crypto.randomUUID(),
+      file: new File([], displayName, { type: mimeType }),
+      name: displayName,
+      mimeType,
+      size: entry.size,
+      isImage: !entry.isDir && /^image\//i.test(mimeType),
+      isDir: entry.isDir || undefined,
+      isText: false,
+      uploadedPath: entry.path,
+    };
+  }
+
+  if (entry.isDir) {
+    throw new Error(remoteFolderPasteUnsupportedMessage(displayName, locale));
+  }
+  coreValidateAttachmentSize({ name: displayName, size: entry.size }, locale);
+  const data = await readDesktopClipboardFileBytes(entry.path);
+  const bytes = base64ToBytes(data.base64);
+  const file = new File([bytes], data.name || displayName, {
+    type: data.mimeType || mimeType,
+  });
+  return prepareComposerAttachment(file, locale);
+}
+
+function decodeFileUriForMatch(candidate: string): string | null {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "file:") return null;
+    const decoded = decodeURIComponent(parsed.pathname);
+    return /^\/[A-Za-z]:\//.test(decoded) ? decoded.slice(1) : decoded;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when the plain text on the paste event is empty (Explorer) or consists solely of the
+ * filenames, paths, or `file://` URIs of the files currently on the OS clipboard (Finder / Linux).
+ */
+export function matchesFinderPastedText(
+  pastedText: string,
+  files: readonly DesktopClipboardFile[],
+): boolean {
+  if (files.length === 0) return false;
+  const trimmed = pastedText.trim();
+  if (!trimmed) return true;
+
+  const allowed = new Set<string>();
+  for (const file of files) {
+    const name = file.name.trim();
+    if (name) {
+      allowed.add(name);
+      const dotIdx = name.lastIndexOf(".");
+      if (dotIdx > 0) allowed.add(name.slice(0, dotIdx));
+    }
+    const rawPath = file.path.trim();
+    if (rawPath) {
+      allowed.add(rawPath);
+      allowed.add(rawPath.replace(/\\/g, "/"));
+    }
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return true;
+
+  for (const line of lines) {
+    const unquoted =
+      (line.startsWith("\"") && line.endsWith("\"")) ||
+      (line.startsWith("'") && line.endsWith("'"))
+        ? line.slice(1, -1)
+        : line;
+    if (allowed.has(unquoted) || allowed.has(unquoted.replace(/\\/g, "/"))) {
+      continue;
+    }
+    if (unquoted.startsWith("file://")) {
+      const decoded = decodeFileUriForMatch(unquoted);
+      if (decoded && (allowed.has(decoded) || allowed.has(decoded.replace(/\\/g, "/")))) {
+        continue;
+      }
+    }
+    return false;
+  }
+  return true;
 }
 
 export function revokeAttachmentPreviews(attachments: readonly ComposerAttachment[]): void {
@@ -1693,6 +1940,7 @@ export function restoreComposerDraftFromBlocks(blocks: readonly ContentBlock[]):
         mimeType,
         size: 0,
         isImage: /^image\//i.test(mimeType),
+        isDir: mimeType === "inode/directory" || undefined,
         isText: false,
         uploadedPath: item.uri,
       });
@@ -1721,6 +1969,11 @@ export function timelineItemSearchText(item: TimelineItem): string {
     case "user":
       result = [
         userMessageView(item.blocks).text,
+        ...item.blocks.flatMap((block) => {
+          if (block.type === "resource_link") return [block.name, block.uri];
+          if (block.type === "resource") return [block.resource.uri];
+          return [];
+        }),
         ...(item.agentMessages?.flatMap((mail) => [mail.sender, mail.summary, mail.body]) ?? []),
       ]
         .filter(Boolean)

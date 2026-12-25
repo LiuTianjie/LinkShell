@@ -1,6 +1,7 @@
 import type { SocketLike } from "@linkshell/client-core";
 import type {
   DesktopAppearance,
+  DesktopClipboardFile,
   DesktopErrorParams,
   DesktopInvokeMethod,
   DesktopInvokeParams,
@@ -21,6 +22,7 @@ import type {
 export type {
   DesktopAbout,
   DesktopAppearance,
+  DesktopClipboardFile,
   DesktopErrorParams,
   DesktopInvokeMethod,
   DesktopMenuBarAttentionItem,
@@ -129,6 +131,7 @@ interface ElectronPreloadBridge {
   stopLanDiscovery?(): Promise<void>;
   getLanHosts?(): Promise<LanHostEntry[]>;
   getHostWsTicket?(): Promise<DesktopWsTicket>;
+  getPathForFile?(file: File): string;
 }
 
 interface LinkShellAccountConfig {
@@ -1101,6 +1104,36 @@ export function updateDesktopMenuBarAttention(
 
 export function revealOnDesktop(path: string): Promise<unknown> {
   return desktopInvoke("reveal", { path }, 15_000);
+}
+
+/** Resolves the native filesystem path for a dropped/pasted/picked `File` in Electron (`webUtils.getPathForFile`). */
+export function getPathForDroppedFile(file: File): string {
+  const bridge = getPreloadBridge();
+  if (!bridge || typeof bridge.getPathForFile !== "function") return "";
+  try {
+    const resolved = bridge.getPathForFile(file);
+    return typeof resolved === "string" ? resolved.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Reads file/folder entries currently placed on the OS clipboard (Finder / Explorer copy) in Electron. */
+export async function readDesktopClipboardFiles(): Promise<DesktopClipboardFile[]> {
+  if (!getPreloadBridge()) return [];
+  try {
+    const res = await desktopInvoke("readClipboardFiles", {}, 5_000);
+    return Array.isArray(res?.files) ? res.files : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Reads bytes of a clipboard file authorized by `readDesktopClipboardFiles` (for uploading to remote hosts or image preview). */
+export function readDesktopClipboardFileBytes(
+  path: string,
+): Promise<{ name: string; mimeType: string; size: number; base64: string }> {
+  return desktopInvoke("readLocalFileBytes", { path }, 30_000);
 }
 
 export async function setSystemShortcutCapture(enabled: boolean): Promise<boolean> {

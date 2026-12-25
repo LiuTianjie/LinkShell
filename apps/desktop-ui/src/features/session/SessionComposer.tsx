@@ -24,7 +24,7 @@ import {
   type SessionConfigOption,
   type SessionSummary,
 } from "@linkshell/wire";
-import { formatShortcut } from "@/bridge";
+import { DESKTOP_LOCAL, formatShortcut, getPathForDroppedFile } from "@/bridge";
 import {
   composerDrafts,
   composerPendingSubmissions,
@@ -78,6 +78,7 @@ import {
   extractUserPromptHistory,
   formatConfigOptionLabel,
   formatConfigValueHint,
+  formatQueuedEntrySummary,
   isSubmissionConfirmedByHost,
   lastConfirmedItemId,
   prepareComposerAttachment,
@@ -92,6 +93,7 @@ import {
   useSessionCopy,
   useTransientActionError,
   type ComposerAttachment,
+  type DroppedFileItem,
 } from "./session-helpers";
 
 const EMPTY_SUBAGENTS: NonNullable<ClientState["subagents"][string]> = [];
@@ -127,7 +129,7 @@ interface SessionComposerProps {
   session: SessionSummary;
   view?: SessionView;
   onSystemFeedback?: (message: string) => void;
-  onRegisterFileDrop?: (handler: ((files: File[]) => void) | null) => void;
+  onRegisterFileDrop?: (handler: ((files: Array<File | DroppedFileItem>) => void) | null) => void;
 }
 
 export const SessionComposer = memo(function SessionComposer({
@@ -508,12 +510,21 @@ export const SessionComposer = memo(function SessionComposer({
 
   // Register full-canvas drag-and-drop file attachment bridge from SessionWorkspace.
   const ingestExternalFiles = useCallback(
-    async (files: File[]) => {
+    async (files: Array<File | DroppedFileItem>) => {
       if (handoffDriven || externalLocked) return;
+      const isLocalHost = computerKey === DESKTOP_LOCAL;
       const added: ComposerAttachment[] = [];
-      for (const rawFile of files) {
+      for (const entry of files) {
+        const rawFile = entry instanceof File ? entry : entry.file;
+        const isDir = entry instanceof File ? false : entry.isDir;
         try {
-          const prepared = await prepareComposerAttachment(rawFile, locale);
+          const localHostPath = isLocalHost
+            ? getPathForDroppedFile(rawFile) || undefined
+            : undefined;
+          const prepared = await prepareComposerAttachment(rawFile, locale, {
+            localHostPath,
+            isDir,
+          });
           added.push(prepared);
         } catch (error) {
           reportDesktopError(error);
@@ -524,7 +535,7 @@ export const SessionComposer = memo(function SessionComposer({
         clearSendError();
       }
     },
-    [clearSendError, externalLocked, handoffDriven, locale],
+    [clearSendError, computerKey, externalLocked, handoffDriven, locale],
   );
 
   useEffect(() => {
@@ -1126,7 +1137,9 @@ export const SessionComposer = memo(function SessionComposer({
             {queueItems.map((entry, idx) => (
               <div key={entry.clientMessageId} className="ls-composer-queue-row">
                 <DesktopIcon name="clock" size="xs" />
-                <span className="ls-composer-queue-text">{entry.text}</span>
+                <span className="ls-composer-queue-text">
+                  {formatQueuedEntrySummary(entry, locale)}
+                </span>
                 {!entry.pending && (
                   <>
                     {!externalLocked && (

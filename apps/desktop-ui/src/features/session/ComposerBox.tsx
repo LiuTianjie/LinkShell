@@ -11,6 +11,13 @@ import {
 } from "react";
 import type { ProjectFileEntry } from "@linkshell/wire";
 import {
+  DESKTOP_LOCAL,
+  getPathForDroppedFile,
+  isElectronRuntime,
+  readDesktopClipboardFiles,
+  type DesktopClipboardFile,
+} from "@/bridge";
+import {
   createPastedBlock,
   isLargePaste,
   reportDesktopError,
@@ -26,10 +33,14 @@ import type { ComposerQuoteItem } from "./composer-quotes";
 import {
   detectAtFileMention,
   extractCommandQuery,
+  extractDroppedFiles,
   filterSlashCommands,
+  matchesFinderPastedText,
   prepareComposerAttachment,
+  prepareLocalPathAttachment,
   useSessionCopy,
   type ComposerAttachment,
+  type DroppedFileItem,
   type SlashCommandItem,
 } from "./session-helpers";
 
@@ -212,6 +223,16 @@ export function ComposerBox({
     [commands, value],
   );
   const displayValue = activeSlashTag ? activeSlashTag.rest : value;
+  const isLocalHost = connection?.computer.key === DESKTOP_LOCAL;
+  const latestDisplayValueRef = useRef(displayValue);
+  latestDisplayValueRef.current = displayValue;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [caretOffset, setCaretOffset] = useState(displayValue.length);
   const [dragging, setDragging] = useState(false);
@@ -351,17 +372,40 @@ export function ComposerBox({
     });
   };
 
-  const ingestFiles = async (files: Iterable<File>) => {
+  const ingestFiles = async (files: Iterable<File | DroppedFileItem>) => {
     const added: ComposerAttachment[] = [];
-    for (const rawFile of files) {
+    for (const entry of files) {
+      const rawFile = entry instanceof File ? entry : entry.file;
+      const isDir = entry instanceof File ? false : entry.isDir;
       try {
-        const prepared = await prepareComposerAttachment(rawFile);
+        const localHostPath = isLocalHost
+          ? getPathForDroppedFile(rawFile) || undefined
+          : undefined;
+        const prepared = await prepareComposerAttachment(rawFile, undefined, {
+          localHostPath,
+          isDir,
+        });
         added.push(prepared);
       } catch (error) {
         reportDesktopError(error);
       }
     }
-    if (added.length > 0) {
+    if (added.length > 0 && mountedRef.current) {
+      onAddAttachments(added);
+    }
+  };
+
+  const ingestClipboardFiles = async (entries: readonly DesktopClipboardFile[]) => {
+    const added: ComposerAttachment[] = [];
+    for (const entry of entries) {
+      try {
+        const prepared = await prepareLocalPathAttachment(entry, { isLocalHost });
+        added.push(prepared);
+      } catch (error) {
+        reportDesktopError(error);
+      }
+    }
+    if (added.length > 0 && mountedRef.current) {
       onAddAttachments(added);
     }
   };
@@ -371,13 +415,76 @@ export function ComposerBox({
     const clipboardFiles = Array.from(event.clipboardData?.files ?? []);
     if (clipboardFiles.length > 0) {
       event.preventDefault();
+      // On macOS Finder copy, Chromium sometimes exposes only a file-icon PNG in
+      // `clipboardData.files` with no disk path; check the real OS file pasteboard first.
+      if (
+        isElectronRuntime() &&
+        clipboardFiles.every((file) => !getPathForDroppedFile(file))
+      ) {
+        void readDesktopClipboardFiles().then((osFiles) => {
+          if (!mountedRef.current) return;
+          if (osFiles.length > 0) {
+            void ingestClipboardFiles(osFiles);
+          } else {
+            void ingestFiles(clipboardFiles);
+          }
+        });
+        return;
+      }
       void ingestFiles(clipboardFiles);
       return;
     }
+
     const text = event.clipboardData?.getData("text/plain") ?? "";
     if (text && isLargePaste(text)) {
       event.preventDefault();
+      if (isElectronRuntime()) {
+        void readDesktopClipboardFiles().then((osFiles) => {
+          if (!mountedRef.current) return;
+          if (osFiles.length > 0 && matchesFinderPastedText(text, osFiles)) {
+            void ingestClipboardFiles(osFiles);
+          } else {
+            onAddPastedBlock(createPastedBlock(text));
+          }
+        });
+        return;
+      }
       onAddPastedBlock(createPastedBlock(text));
+      return;
+    }
+
+    // Finder / Explorer copies often leave `clipboardData.files` empty and place bare filenames
+    // (or empty string) in `text/plain`; detect OS clipboard files and replace the filename text.
+    if (isElectronRuntime()) {
+      const el = event.currentTarget;
+      const beforeDisplay = displayValue;
+      const selStart = el.selectionStart ?? beforeDisplay.length;
+      const slashPrefix = activeSlashTag ? `/${activeSlashTag.rawName} ` : "";
+      const normalizedPasted = text.replace(/\r\n?/g, "\n");
+      void readDesktopClipboardFiles().then((osFiles) => {
+        if (!mountedRef.current || osFiles.length === 0) return;
+        if (!matchesFinderPastedText(text, osFiles)) return;
+        const currentDisplay = latestDisplayValueRef.current;
+        if (
+          normalizedPasted.length > 0 &&
+          currentDisplay !== beforeDisplay &&
+          currentDisplay.slice(0, selStart) === beforeDisplay.slice(0, selStart) &&
+          currentDisplay.slice(selStart, selStart + normalizedPasted.length) === normalizedPasted
+        ) {
+          const nextDisplay =
+            currentDisplay.slice(0, selStart) +
+            currentDisplay.slice(selStart + normalizedPasted.length);
+          onChange(slashPrefix + nextDisplay);
+          queueMicrotask(() => {
+            const area = textareaRef.current;
+            if (area) {
+              area.setSelectionRange(selStart, selStart);
+              setCaretOffset(selStart);
+            }
+          });
+        }
+        void ingestClipboardFiles(osFiles);
+      });
     }
   };
 
@@ -386,7 +493,7 @@ export function ComposerBox({
     event.stopPropagation();
     setDragging(false);
     if (disabled) return;
-    const dropped = Array.from(event.dataTransfer?.files ?? []);
+    const dropped = extractDroppedFiles(event.dataTransfer);
     if (dropped.length > 0) {
       void ingestFiles(dropped);
     }
@@ -747,7 +854,7 @@ export function ComposerBox({
           ))}
 
           {attachments.map((item) => (
-            <span key={item.id} className="ls-attachment-pill" title={item.name}>
+            <span key={item.id} className="ls-attachment-pill" title={item.uploadedPath || item.name}>
               {item.previewUrl ? (
                 <button
                   type="button"
@@ -759,7 +866,10 @@ export function ComposerBox({
                 </button>
               ) : (
                 <>
-                  <DesktopIcon name={item.isImage ? "image" : "paperclip"} size="xs" />
+                  <DesktopIcon
+                    name={item.isDir ? "folder" : item.isImage ? "image" : "paperclip"}
+                    size="xs"
+                  />
                   <span className="ls-attachment-pill__name">{item.name}</span>
                 </>
               )}

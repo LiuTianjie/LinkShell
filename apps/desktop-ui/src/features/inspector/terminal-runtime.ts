@@ -6,8 +6,15 @@ import {
   hasHostFeature,
   uploadAttachmentBase64,
 } from "@linkshell/client-core";
-import { toBase64, type TerminalInfo } from "@linkshell/wire";
+import type { TerminalInfo } from "@linkshell/wire";
 import { createStore, type StoreApi } from "zustand/vanilla";
+import {
+  DESKTOP_LOCAL,
+  getPathForDroppedFile,
+  readDesktopClipboardFileBytes,
+  type DesktopClipboardFile,
+} from "../../bridge/desktop-bridge";
+import { fileToBase64 } from "../../core/attachments";
 import { codeFontStore } from "../../core/code-font";
 import type { Connection } from "../../core/connections";
 import { engine } from "../../core/engine";
@@ -1095,7 +1102,7 @@ class TerminalStageController {
     this.warmSessions.get(activeId)?.surface.focus();
   }
 
-  /** Uploads into the active terminal's folder and types the quoted paths. Throws host errors. */
+  /** Uploads into the active terminal's folder and types the quoted paths. Local host files/folders use their real disk path directly. */
   async uploadFilesToActive(
     files: readonly File[],
     fallbackDir?: string,
@@ -1113,18 +1120,25 @@ class TerminalStageController {
       connState.machine?.platform ?? conn.computer.machine.platform;
     const dir =
       termInfo?.cwd || fallbackDir || connState.machine?.home || "/tmp";
+    const isLocalHost = conn.computer.key === DESKTOP_LOCAL;
     const uploadedPaths: string[] = [];
 
     for (const file of files) {
+      if (isLocalHost) {
+        const localPath = getPathForDroppedFile(file);
+        if (localPath) {
+          uploadedPaths.push(shellQuotePath(localPath, targetPlatform));
+          continue;
+        }
+      }
       if (file.size > MAX_TERMINAL_UPLOAD_BYTES) {
         skipped.push(file.name);
         continue;
       }
-      const bytes = new Uint8Array(await file.arrayBuffer());
       const uploaded = await uploadAttachmentBase64({
         dir,
         name: file.name,
-        base64: toBase64(bytes),
+        base64: await fileToBase64(file),
         callUpload: (params, timeoutMs) =>
           conn.link.call("fs.upload", params, timeoutMs),
       });
@@ -1133,6 +1147,62 @@ class TerminalStageController {
 
     if (uploadedPaths.length > 0) {
       const joined = `${uploadedPaths.join(" ")} `;
+      const warm = this.warmSessions.get(activeId);
+      if (warm) {
+        warm.surface.paste(joined);
+      } else {
+        await conn.link.call("terminals.input", {
+          terminalId: activeId,
+          data: joined,
+        });
+      }
+    }
+    return { skipped };
+  }
+
+  /** Pastes Finder/Explorer clipboard files into the active terminal (quotes local paths directly; uploads to remote hosts). */
+  async pasteClipboardFilesToActive(
+    entries: readonly DesktopClipboardFile[],
+    fallbackDir?: string,
+  ): Promise<TerminalUploadResult> {
+    const conn = this.connection;
+    const activeId = this.store.getState().activeId;
+    const skipped: string[] = [];
+    if (!conn || !activeId || entries.length === 0) return { skipped };
+
+    const termInfo = this.store
+      .getState()
+      .terminals.find((t) => t.id === activeId);
+    const connState = conn.store.getState();
+    const targetPlatform =
+      connState.machine?.platform ?? conn.computer.machine.platform;
+    const dir =
+      termInfo?.cwd || fallbackDir || connState.machine?.home || "/tmp";
+    const isLocalHost = conn.computer.key === DESKTOP_LOCAL;
+    const pastedPaths: string[] = [];
+
+    for (const entry of entries) {
+      if (isLocalHost) {
+        pastedPaths.push(shellQuotePath(entry.path, targetPlatform));
+        continue;
+      }
+      if (entry.isDir || entry.size > MAX_TERMINAL_UPLOAD_BYTES) {
+        skipped.push(entry.name);
+        continue;
+      }
+      const data = await readDesktopClipboardFileBytes(entry.path);
+      const uploaded = await uploadAttachmentBase64({
+        dir,
+        name: data.name || entry.name,
+        base64: data.base64,
+        callUpload: (params, timeoutMs) =>
+          conn.link.call("fs.upload", params, timeoutMs),
+      });
+      pastedPaths.push(shellQuotePath(uploaded.path, targetPlatform));
+    }
+
+    if (pastedPaths.length > 0) {
+      const joined = `${pastedPaths.join(" ")} `;
       const warm = this.warmSessions.get(activeId);
       if (warm) {
         warm.surface.paste(joined);

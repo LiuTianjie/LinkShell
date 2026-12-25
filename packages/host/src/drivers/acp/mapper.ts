@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { contentBlockSchema, sessionGoalSchema } from "@linkshell/wire";
 import type {
   ContentBlock,
@@ -704,6 +705,27 @@ export function withoutContext(content: ContentBlock): ContentBlock | undefined 
   return rest ? { type: "text", text: rest } : undefined;
 }
 
+function toAcpResourceUri(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return raw;
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    const normalized = trimmed.replace(/\\/g, "/");
+    return `file:///${normalized
+      .split("/")
+      .map((seg, idx) => (idx === 0 ? seg : encodeURIComponent(seg)))
+      .join("/")}`;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("/")) {
+    try {
+      return pathToFileURL(trimmed).href;
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
 export function toAcpPrompt(content: ContentBlock[]): Json[] {
   return content.flatMap((block): Json[] => {
     switch (block.type) {
@@ -712,9 +734,18 @@ export function toAcpPrompt(content: ContentBlock[]): Json[] {
       case "image":
       case "audio":
         return block.data ? [{ ...block }] : [];
-      case "resource_link":
+      case "resource_link": {
+        const { kind: _kind, ...rest } = block;
+        return [{ ...rest, uri: toAcpResourceUri(block.uri) }];
+      }
       case "resource":
-        return [{ ...block }];
+        return [{
+          ...block,
+          resource: {
+            ...block.resource,
+            uri: toAcpResourceUri(block.resource.uri),
+          },
+        }];
       default:
         return [];
     }

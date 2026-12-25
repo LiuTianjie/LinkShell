@@ -57,7 +57,7 @@ import {
   type TurnTimelineRow,
 } from "@linkshell/client-core";
 import { RpcError, type AppErrorCode, type ContentBlock, type SessionSummary } from "@linkshell/wire";
-import { requestComposerFocus } from "@/bridge";
+import { openExternalUrl, requestComposerFocus } from "@/bridge";
 import {
   changeStat,
   composerDrafts,
@@ -68,9 +68,10 @@ import {
   useI18n,
   useT,
   type Connection,
+  type Locale,
 } from "@/core";
 import { useWindowVisible } from "@/core/window-visibility";
-import { DesktopIcon, SubagentGlyph } from "@/icons";
+import { DesktopIcon, SubagentGlyph, type DesktopIconName } from "@/icons";
 import {
   Badge,
   Button,
@@ -100,9 +101,11 @@ import {
   supportsCustomHighlights,
 } from "./session-search";
 import {
+  basenameOfPath,
   describeActionError,
   desktopTimelineItems,
   formatExactTimestamp,
+  formatFileTargetTooltip,
   formatTimelineClock,
   openFileInInspector,
   reportOnFailure,
@@ -1948,6 +1951,160 @@ const TimelineItemRow = memo(function TimelineItemRow({
  * User Turn
  * ============================================================================ */
 
+interface TurnFileAttachment {
+  label: string;
+  tooltip: string;
+  icon: DesktopIconName;
+  target?: { path: string; line?: number; endLine?: number };
+  externalUrl?: string;
+}
+
+function decodeAttachmentUriName(uri: string): string {
+  const stripped = uri.replace(/^attachment:/, "");
+  try {
+    return decodeURIComponent(stripped);
+  } catch {
+    return stripped;
+  }
+}
+
+function formatAudioAttachmentLabel(mimeType: string | undefined, locale: Locale): string {
+  const base = locale === "en" ? "Audio" : locale === "ja" ? "音声" : "音频";
+  const sub = mimeType?.split("/")[1]?.split(";")[0]?.trim();
+  if (!sub) return base;
+  const tag = sub.replace(/^mpeg$/i, "MP3").replace(/^x-/i, "").toUpperCase();
+  return `${base} · ${tag}`;
+}
+
+function extractTurnFileAttachments(
+  blocks: readonly ContentBlock[],
+  cwd: string | undefined,
+  locale: Locale,
+): TurnFileAttachment[] {
+  const out: TurnFileAttachment[] = [];
+  for (const block of blocks) {
+    if (block.type === "resource_link") {
+      if (block.kind !== "skill" && isImageResource(block.uri, block.mimeType)) {
+        continue;
+      }
+      if (block.kind !== "skill" && /^https?:\/\//i.test(block.uri)) {
+        out.push({
+          label: block.name?.trim() || block.uri,
+          tooltip: block.uri,
+          icon: "external-link",
+          externalUrl: block.uri,
+        });
+        continue;
+      }
+      const target =
+        block.kind !== "skill"
+          ? resolveFileHrefTarget(block.uri, cwd) ?? undefined
+          : undefined;
+      const fallbackName = target
+        ? basenameOfPath(target.path)
+        : basenameOfPath(block.uri);
+      const label = block.name?.trim() || fallbackName || block.uri;
+      const tooltip = target ? formatFileTargetTooltip(target, cwd) : block.uri;
+      const icon: DesktopIconName =
+        block.kind === "skill"
+          ? "sparkles"
+          : block.mimeType === "inode/directory"
+            ? "folder"
+            : "paperclip";
+      out.push({ label, tooltip, icon, target });
+    } else if (block.type === "resource") {
+      const uri = block.resource.uri;
+      const isVirtualAttachment = uri.startsWith("attachment:");
+      const target = isVirtualAttachment
+        ? undefined
+        : resolveFileHrefTarget(uri, cwd) ?? undefined;
+      const label = isVirtualAttachment
+        ? decodeAttachmentUriName(uri)
+        : target
+          ? basenameOfPath(target.path)
+          : basenameOfPath(uri);
+      const tooltip = target ? formatFileTargetTooltip(target, cwd) : label || uri;
+      out.push({
+        label: label || "attachment",
+        tooltip,
+        icon: block.resource.text !== undefined ? "file-text" : "paperclip",
+        target,
+      });
+    } else if (block.type === "audio") {
+      const label = formatAudioAttachmentLabel(block.mimeType, locale);
+      out.push({
+        label,
+        tooltip: block.mimeType || label,
+        icon: "volume-2",
+      });
+    }
+  }
+  return out;
+}
+
+function TurnAttachmentChips({
+  attachments,
+  className,
+  testId,
+  connection,
+  sessionId,
+}: {
+  attachments: readonly TurnFileAttachment[];
+  className: string;
+  testId: string;
+  connection: Connection;
+  sessionId: string;
+}) {
+  if (attachments.length === 0) return null;
+  return (
+    <div className={className} data-testid={testId}>
+      {attachments.map((entry, idx) =>
+        entry.target ? (
+          <button
+            key={`${entry.tooltip}:${idx}`}
+            type="button"
+            className="ls-turn-attachment-chip"
+            title={entry.tooltip}
+            onClick={() =>
+              openFileInInspector(
+                connection.computer.key,
+                sessionId,
+                entry.target!.path,
+                entry.target!.line,
+                entry.target!.endLine,
+              )
+            }
+          >
+            <DesktopIcon name={entry.icon} size="xs" />
+            <span className="ls-turn-attachment-chip__name">{entry.label}</span>
+          </button>
+        ) : entry.externalUrl ? (
+          <button
+            key={`${entry.tooltip}:${idx}`}
+            type="button"
+            className="ls-turn-attachment-chip"
+            title={entry.tooltip}
+            onClick={() => openExternalUrl(entry.externalUrl!)}
+          >
+            <DesktopIcon name={entry.icon} size="xs" />
+            <span className="ls-turn-attachment-chip__name">{entry.label}</span>
+          </button>
+        ) : (
+          <span
+            key={`${entry.tooltip}:${idx}`}
+            className="ls-turn-attachment-chip"
+            data-static="true"
+            title={entry.tooltip}
+          >
+            <DesktopIcon name={entry.icon} size="xs" />
+            <span className="ls-turn-attachment-chip__name">{entry.label}</span>
+          </span>
+        ),
+      )}
+    </div>
+  );
+}
+
 const UserTurnRow = memo(function UserTurnRow({
   item,
   online,
@@ -1991,8 +2148,17 @@ const UserTurnRow = memo(function UserTurnRow({
       }),
     [item.blocks],
   );
+  const fileBlocks = useMemo(
+    () => extractTurnFileAttachments(item.blocks, cwd, locale),
+    [cwd, item.blocks, locale],
+  );
 
-  if (parsedView.hidden && imageBlocks.length === 0 && !item.agentMessages?.length) {
+  if (
+    parsedView.hidden &&
+    imageBlocks.length === 0 &&
+    fileBlocks.length === 0 &&
+    !item.agentMessages?.length
+  ) {
     return null;
   }
 
@@ -2084,6 +2250,13 @@ const UserTurnRow = memo(function UserTurnRow({
           ))}
         </div>
       )}
+      <TurnAttachmentChips
+        attachments={fileBlocks}
+        className="ls-user-attachments"
+        testId="user-turn-attachments"
+        connection={connection}
+        sessionId={sessionId}
+      />
       {hasBubbleContent && (
         <div className="ls-turn-user-bubble">
           {item.agentMessages && item.agentMessages.length > 0 && (
@@ -2364,6 +2537,10 @@ const AgentTurnRow = memo(function AgentTurnRow({
       }),
     [item.attachments],
   );
+  const attachmentFiles = useMemo(
+    () => extractTurnFileAttachments(item.attachments ?? [], cwd, locale),
+    [cwd, item.attachments, locale],
+  );
 
   return (
     <div className="ls-turn-agent">
@@ -2394,6 +2571,14 @@ const AgentTurnRow = memo(function AgentTurnRow({
           ))}
         </div>
       )}
+
+      <TurnAttachmentChips
+        attachments={attachmentFiles}
+        className="ls-agent-attachments"
+        testId="agent-turn-attachments"
+        connection={connection}
+        sessionId={sessionId}
+      />
 
       {showQuestions && !item.streaming && item.questions && item.questions.length > 0 && (
         <AsyncQuestionsBar
@@ -2555,6 +2740,15 @@ function ToolCallRow({
       }),
     [item.content],
   );
+  const fileOutputs = useMemo(
+    () =>
+      extractTurnFileAttachments(
+        item.content.flatMap((c) => (c.type === "content" ? [c.content] : [])),
+        cwd,
+        locale,
+      ),
+    [cwd, item.content, locale],
+  );
   const totalStat = useMemo(
     () =>
       diffChanges.reduce(
@@ -2644,7 +2838,8 @@ function ToolCallRow({
       Boolean(output.trim()) ||
       Boolean(planMarkdown) ||
       diffChanges.length > 0 ||
-      imageOutputs.length > 0);
+      imageOutputs.length > 0 ||
+      fileOutputs.length > 0);
 
   const summaryContent: ReactNode = (
     <span className="ls-tool-row-summary" data-outcome={outcome}>
@@ -2791,6 +2986,14 @@ function ToolCallRow({
               onOpen={onOpenImage}
             />
           ))}
+
+          <TurnAttachmentChips
+            attachments={fileOutputs}
+            className="ls-tool-attachments"
+            testId="tool-call-attachments"
+            connection={connection}
+            sessionId={sessionId}
+          />
 
           {note && <div className="ls-tool-exit-note">{note}</div>}
         </div>

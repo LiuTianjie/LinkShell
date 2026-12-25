@@ -1076,6 +1076,73 @@
     margin-block-start: 8px;
   }
 
+  .ls-user-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    max-inline-size: min(82%, 620px);
+  }
+
+  .ls-agent-attachments,
+  .ls-tool-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 6px;
+    margin-block-start: 8px;
+  }
+
+  .ls-turn-attachment-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-inline-size: 280px;
+    min-block-size: 26px;
+    padding-inline: 9px;
+    padding-block: 3px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background: var(--ls-inset);
+    color: var(--ls-fg-2);
+    font: inherit;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    text-align: start;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  button.ls-turn-attachment-chip {
+    cursor: pointer;
+  }
+
+  button.ls-turn-attachment-chip:hover {
+    background: var(--ls-hover);
+    border-color: var(--ls-border-strong);
+    color: var(--ls-fg);
+  }
+
+  button.ls-turn-attachment-chip:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-turn-attachment-chip > svg {
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-turn-attachment-chip__name {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .ls-user-image-wrap {
     position: relative;
     display: inline-flex;

@@ -5,10 +5,12 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { ClipboardFileRegistry, extractClipboardFilePaths } from "./clipboard-files.js";
 import { CommandQueue, type PageCommand } from "./command-queue.js";
 import { DesktopError, desktopError, failureReply, type DesktopFailureReply } from "./errors.js";
 import type {
   DesktopBoot,
+  DesktopClipboardFile,
   DesktopInvokeHandlers,
   DesktopInvokeMethod,
   DesktopInvokeReply,
@@ -46,6 +48,7 @@ const management = new Management(runtime);
 const server = new WorkspaceServer(runtime);
 const settings = new SettingsStore(() => app.getPath("userData"));
 const keepAwake = new KeepAwake(powerSaveBlocker);
+const clipboardFiles = new ClipboardFileRegistry();
 
 let locale: MainLocale = "zh";
 const t = (key: MainKey, params?: Record<string, string | number>) => translateMain(locale, key, params);
@@ -1266,6 +1269,8 @@ const invokeHandlers: DesktopInvokeHandlers = {
     return { path };
   },
   copyImage: (params) => copyImageToClipboard(params),
+  readClipboardFiles: () => readOsClipboardFiles(),
+  readLocalFileBytes: (params) => clipboardFiles.readAuthorizedBytes(params.path),
   settings: () => settings.snapshot(),
   async setSetting(params) {
     const key = String(params.key ?? "");
@@ -1446,6 +1451,66 @@ async function copyImageToClipboard(params: Record<string, unknown>): Promise<{ 
     return { ok: true };
   }
   throw desktopError("imageCopyFailed", "无法复制图片");
+}
+
+const CONCEALED_CLIPBOARD_FORMATS = [
+  "ExcludeClipboardContentFromMonitorProcessing",
+  "org.nspasteboard.ConcealedType",
+];
+
+const osClipboardMime = (format: string) => `electron application/osclipboard;format="${format}"`;
+
+async function readOsClipboardFiles(): Promise<{ files: DesktopClipboardFile[] }> {
+  let item: Electron.ClipboardItem | undefined;
+  try {
+    item = (await clipboard.read())[0];
+  } catch {
+    item = undefined;
+  }
+  for (const format of CONCEALED_CLIPBOARD_FORMATS) {
+    if (await clipboard.has(osClipboardMime(format)).catch(() => false)) {
+      return { files: [] };
+    }
+  }
+  const legacy = clipboard as unknown as { readBuffer?: (fmt: string) => Buffer };
+  const paths = await extractClipboardFilePaths({
+    platform: process.platform,
+    async readFormat(format: string): Promise<Buffer | undefined> {
+      const mime = osClipboardMime(format);
+      try {
+        if (item && (await clipboard.has(mime).catch(() => false))) {
+          const blob = await item.getType(mime);
+          if (blob instanceof Blob) {
+            const buf = Buffer.from(await blob.arrayBuffer());
+            if (buf.length > 0) return buf;
+          }
+        }
+      } catch {
+        // Fall through to legacy `clipboard.readBuffer`.
+      }
+      if (typeof legacy.readBuffer === "function") {
+        try {
+          const buf = legacy.readBuffer(format);
+          if (buf && buf.length > 0) return buf;
+        } catch {
+          return undefined;
+        }
+      }
+      return undefined;
+    },
+    async readUriList(): Promise<string | undefined> {
+      try {
+        if (item && item.types.includes("text/uri-list")) {
+          const blob = await item.getType("text/uri-list");
+          if (blob instanceof Blob) return await blob.text();
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    },
+  });
+  return { files: clipboardFiles.inspectPaths(paths) };
 }
 
 async function openPath(params: Record<string, unknown>): Promise<{ ok: boolean }> {

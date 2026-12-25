@@ -963,4 +963,145 @@ describe("Antigravity sub-session leak prevention and Swarm / Teamwork / Boost /
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("forwards resource_link, resource, and audio attachments on Antigravity Desktop prompts instead of dropping them", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ls-agy-attach-"));
+    try {
+      const dataDir = join(root, ".gemini", "antigravity");
+      const convId = "30000000-0000-4000-8000-000000000001";
+      const logs = join(dataDir, "brain", convId, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(join(logs, "transcript.jsonl"), "");
+      mkdirSync(join(dataDir, "daemon"), { recursive: true });
+      writeFileSync(
+        join(dataDir, "daemon", "hub_55498.json"),
+        JSON.stringify({ pid: process.pid, httpPort: 55498, csrfToken: "attach-tok" }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(dataDir, "antigravity_state.pbtxt"),
+        "last_selected_agent_model: MODEL_PLACEHOLDER_M26\n",
+      );
+
+      const db = new DatabaseSync(join(dataDir, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          last_modified_time TEXT,
+          workspace_uris TEXT,
+          status TEXT,
+          parent_conversation_id TEXT,
+          killed INTEGER
+        );
+      `);
+      db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+        convId,
+        "Attachments Test",
+        "2026-12-25T12:00:00Z",
+        JSON.stringify([`file://${root}`]),
+        "CASCADE_RUN_STATUS_IDLE",
+        "",
+        0,
+      );
+      db.close();
+
+      const pdfPath = join(root, "design spec.pdf");
+      const pngPath = join(root, "shot.png");
+      const svgPath = join(root, "diagram.svg");
+      writeFileSync(pdfPath, "%PDF-1.7");
+      writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      writeFileSync(svgPath, "<svg/>");
+
+      const sentPayloads: Record<string, unknown>[] = [];
+      const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        const target = String(url);
+        if (target.endsWith("/GetStatus")) return Response.json({ ok: true });
+        if (target.endsWith("/SendUserCascadeMessage")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          sentPayloads.push(body);
+          return Response.json({ ok: true });
+        }
+        return Response.json({});
+      });
+
+      const echoed: unknown[] = [];
+      const driver = new AntigravityDriver({
+        hostVersion: "test",
+        env: { PATH: "", HOME: root, ANTIGRAVITY_APP_DATA_DIR: dataDir },
+      });
+      await driver.start({
+        sessionSeen() {},
+        update(_agent: string, _nativeId: string, update: unknown) {
+          echoed.push(update);
+        },
+        state() {
+          return { get: () => undefined, set: () => {}, delete: () => {} };
+        },
+        permission() {},
+        permissionResolved() {},
+        sessionInfo() {},
+      } as never);
+
+      try {
+        // 1. Mixed prompt: text + non-image resource_link + local image resource_link + inline text resource + audio
+        await driver.prompt(
+          convId,
+          [
+            { type: "text", text: "看看这些附件" },
+            { type: "resource_link", uri: pdfPath, name: "design spec.pdf", mimeType: "application/pdf" },
+            { type: "resource_link", uri: pngPath, name: "shot.png", mimeType: "image/png" },
+            { type: "resource_link", uri: svgPath, name: "diagram.svg", mimeType: "image/svg+xml" },
+            {
+              type: "resource",
+              resource: { uri: "attachment:notes.md", mimeType: "text/markdown", text: "# Memo\nImportant" },
+            },
+            { type: "audio", mimeType: "audio/mpeg", data: Buffer.from("ID3test").toString("base64") },
+          ],
+          { clientMessageId: "cm-attach-1" },
+        );
+
+        expect(sentPayloads).toHaveLength(1);
+        const firstPayload = sentPayloads[0]!;
+        const firstItems = firstPayload.items as Array<{ text?: string }>;
+        const firstText = firstItems.map((i) => i.text ?? "").join("");
+        expect(firstText).toContain("看看这些附件");
+        expect(firstText).toContain("[@design spec.pdf](file://");
+        expect(firstText).toContain("design%20spec.pdf)");
+        expect(firstText).toContain("[@diagram.svg](file://");
+        expect(firstText).toContain('<context ref="notes.md">\n# Memo\nImportant\n</context>');
+        expect(firstText).toMatch(/\[@audio_[^\]]+\.mp3\]\(file:\/\//);
+
+        const firstMedia = firstPayload.media as Array<{ mimeType: string; inlineData: string; uri?: string }>;
+        expect(firstMedia).toHaveLength(1);
+        expect(firstMedia[0]).toMatchObject({ mimeType: "image/png", uri: pngPath });
+
+        // Echo preserves the structured resource_link / resource / audio blocks for clients.
+        expect(
+          echoed.some(
+            (u) =>
+              (u as { sessionUpdate?: string; content?: { type?: string; name?: string } }).sessionUpdate ===
+                "user_message_chunk" &&
+              (u as { content?: { type?: string; name?: string } }).content?.type === "resource_link" &&
+              (u as { content?: { name?: string } }).content?.name === "design spec.pdf",
+          ),
+        ).toBe(true);
+
+        // 2. File-only prompt (no text) succeeds and sends the file reference.
+        await driver.prompt(
+          convId,
+          [{ type: "resource_link", uri: pdfPath, name: "design spec.pdf", mimeType: "application/pdf" }],
+          { clientMessageId: "cm-attach-2" },
+        );
+        expect(sentPayloads).toHaveLength(2);
+        const secondItems = sentPayloads[1]!.items as Array<{ text?: string }>;
+        expect(secondItems.map((i) => i.text ?? "").join("")).toContain("[@design spec.pdf](file://");
+      } finally {
+        await driver.stop();
+        request.mockRestore();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

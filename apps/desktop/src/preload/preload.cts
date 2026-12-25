@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type { DesktopBoot, DesktopInvokeReply, DesktopWsTicket } from "../../../desktop-ui/src/bridge/ipc-contract.js";
 
 // The page runs in its own isolated world (contextIsolation + sandbox).
@@ -72,6 +72,14 @@ contextBridge.exposeInMainWorld("linkshellDesktop", {
   },
   getHostWsTicket(): Promise<DesktopWsTicket> {
     return invokeMain<DesktopWsTicket>("wsTicket", {});
+  },
+  getPathForFile(file: unknown): string {
+    try {
+      if (!file || typeof file !== "object") return "";
+      return webUtils.getPathForFile(file as Parameters<typeof webUtils.getPathForFile>[0]) || "";
+    } catch {
+      return "";
+    }
   },
 });
 

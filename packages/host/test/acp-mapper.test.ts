@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeAcpUpdate, toConfigOptions, toHistory, withContext } from "../src/drivers/acp/mapper.js";
+import { normalizeAcpUpdate, toAcpPrompt, toConfigOptions, toHistory, withContext } from "../src/drivers/acp/mapper.js";
 
 describe("toConfigOptions", () => {
   it("lists a repeated value once (Copilot sends auto three times)", () => {
@@ -92,5 +92,82 @@ describe("history from a replay", () => {
       ["tool:t1+2", 1],
     ]);
     expect(unfinished).toEqual([{ sessionUpdate: "tool_call", toolCallId: "t2", title: "Still running", kind: "execute", status: "in_progress" }]);
+  });
+});
+
+describe("toAcpPrompt", () => {
+  it("normalizes local filesystem paths to RFC 3986 file:// URIs and strips internal resource_link kind", () => {
+    const mapped = toAcpPrompt([
+      { type: "text", text: "review these" },
+      {
+        type: "resource_link",
+        uri: "/Users/me/Desktop/my report.pdf",
+        name: "my report.pdf",
+        mimeType: "application/pdf",
+        kind: "file",
+      },
+      {
+        type: "resource_link",
+        uri: "C:\\Users\\me\\My Docs\\spec.docx",
+        name: "spec.docx",
+      },
+      {
+        type: "resource_link",
+        uri: "file:///already/encoded.txt",
+        name: "encoded.txt",
+      },
+      {
+        type: "resource",
+        resource: {
+          uri: "attachment:notes.md",
+          mimeType: "text/markdown",
+          text: "# Notes",
+        },
+      },
+      {
+        type: "resource",
+        resource: {
+          uri: "/Users/me/src/index.ts",
+          mimeType: "text/typescript",
+          text: "export {};",
+        },
+      },
+    ]);
+
+    expect(mapped).toEqual([
+      { type: "text", text: "review these" },
+      {
+        type: "resource_link",
+        uri: "file:///Users/me/Desktop/my%20report.pdf",
+        name: "my report.pdf",
+        mimeType: "application/pdf",
+      },
+      {
+        type: "resource_link",
+        uri: "file:///C:/Users/me/My%20Docs/spec.docx",
+        name: "spec.docx",
+      },
+      {
+        type: "resource_link",
+        uri: "file:///already/encoded.txt",
+        name: "encoded.txt",
+      },
+      {
+        type: "resource",
+        resource: {
+          uri: "attachment:notes.md",
+          mimeType: "text/markdown",
+          text: "# Notes",
+        },
+      },
+      {
+        type: "resource",
+        resource: {
+          uri: "file:///Users/me/src/index.ts",
+          mimeType: "text/typescript",
+          text: "export {};",
+        },
+      },
+    ]);
   });
 });

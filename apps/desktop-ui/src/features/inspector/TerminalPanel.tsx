@@ -13,7 +13,11 @@ import {
 } from "react";
 import { useStore } from "zustand";
 import {
+  getPathForDroppedFile,
+  isElectronRuntime,
   openExternalUrl,
+  readDesktopClipboardFiles,
+  type DesktopClipboardFile,
   type NativeContextMenuItem,
 } from "../../bridge/desktop-bridge";
 import {
@@ -255,14 +259,38 @@ export function TerminalStageHost({
     [uploadFiles],
   );
 
+  const pasteClipboardFiles = useCallback(
+    async (entries: readonly DesktopClipboardFile[]) => {
+      try {
+        const { skipped } = await controller.pasteClipboardFilesToActive(entries, cwd);
+        for (const name of skipped) {
+          await dialogs.alert(ti("uploadTooLarge", { name }));
+        }
+      } catch (err) {
+        showError(err);
+      }
+    },
+    [controller, cwd, dialogs, showError, ti],
+  );
+
   const handlePaste = useCallback(
     (event: ClipboardEvent<HTMLDivElement>) => {
       const files = Array.from(event.clipboardData?.files ?? []);
       if (files.length === 0) return;
       event.preventDefault();
+      if (isElectronRuntime() && files.every((file) => !getPathForDroppedFile(file))) {
+        void readDesktopClipboardFiles().then((osFiles) => {
+          if (osFiles.length > 0) {
+            void pasteClipboardFiles(osFiles);
+          } else {
+            void uploadFiles(files);
+          }
+        });
+        return;
+      }
       void uploadFiles(files);
     },
-    [uploadFiles],
+    [pasteClipboardFiles, uploadFiles],
   );
 
   // Keep stage visibility synced so background bells and non-zero exits mark inactive tabs.
@@ -348,13 +376,18 @@ export function TerminalStageHost({
   }, []);
 
   const handlePasteClipboard = useCallback(() => {
-    void navigator.clipboard
-      ?.readText()
-      .then((text) => {
-        if (text) void controller.pasteToActive(text);
-      })
-      .catch(() => undefined);
-  }, [controller]);
+    void (async () => {
+      if (isElectronRuntime()) {
+        const osFiles = await readDesktopClipboardFiles();
+        if (osFiles.length > 0) {
+          await pasteClipboardFiles(osFiles);
+          return;
+        }
+      }
+      const text = await navigator.clipboard?.readText().catch(() => "");
+      if (text) void controller.pasteToActive(text);
+    })();
+  }, [controller, pasteClipboardFiles]);
 
   const handleToggleDockPosition = useCallback(() => {
     if (onToggleDock) {

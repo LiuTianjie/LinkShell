@@ -2245,11 +2245,15 @@ export class AcpDriver implements AgentDriver {
     this.host?.queue(
       this.id,
       nativeId,
-      state.queue.map((entry) => ({
-        clientMessageId: entry.clientMessageId,
-        text: entry.content.map((block) => (block.type === "text" ? block.text : "")).join("").trim(),
-        images: entry.content.filter((block) => block.type === "image").length,
-      })),
+      state.queue.map((entry) => {
+        const attachments = entry.content.filter((block) => block.type !== "text").length;
+        return {
+          clientMessageId: entry.clientMessageId,
+          text: entry.content.map((block) => (block.type === "text" ? block.text : "")).join("").trim(),
+          images: entry.content.filter((block) => block.type === "image").length,
+          ...(attachments > 0 ? { attachments } : {}),
+        };
+      }),
     );
   }
 

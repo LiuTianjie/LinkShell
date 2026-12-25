@@ -1206,11 +1206,15 @@ export class ClaudeDriver extends AcpDriver {
     this.host?.queue(
       this.id,
       nativeId,
-      (this.waiting.get(nativeId) ?? []).map((entry) => ({
-        clientMessageId: entry.clientMessageId,
-        text: entry.content.map((block) => (block.type === "text" ? block.text : "")).join("").trim(),
-        images: entry.content.filter((block) => block.type === "image").length,
-      })),
+      (this.waiting.get(nativeId) ?? []).map((entry) => {
+        const attachments = entry.content.filter((block) => block.type !== "text").length;
+        return {
+          clientMessageId: entry.clientMessageId,
+          text: entry.content.map((block) => (block.type === "text" ? block.text : "")).join("").trim(),
+          images: entry.content.filter((block) => block.type === "image").length,
+          ...(attachments > 0 ? { attachments } : {}),
+        };
+      }),
     );
   }
 

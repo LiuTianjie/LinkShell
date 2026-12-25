@@ -28,6 +28,14 @@ export interface DesktopWindowMeta {
   documentEdited?: boolean;
 }
 
+export interface DesktopClipboardFile {
+  path: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  isDir: boolean;
+}
+
 export interface DesktopMenuBarAttentionItem {
   id: string;
   label: string;
@@ -251,6 +259,13 @@ export interface DesktopInvokeMap {
   copyCommandPath: { params: NoParams; result: { path: string } };
   /** The picture itself, or the point in the page it is drawn at. */
   copyImage: { params: { dataUrl: string } | { x: number; y: number }; result: { ok: true } };
+  /** Files currently placed on the OS clipboard (e.g. Finder / Explorer copy). */
+  readClipboardFiles: { params: NoParams; result: { files: DesktopClipboardFile[] } };
+  /** Reads bytes for a file previously authorized by `readClipboardFiles` (<= 20 MiB). */
+  readLocalFileBytes: {
+    params: { path: string };
+    result: { name: string; mimeType: string; size: number; base64: string };
+  };
   settings: { params: NoParams; result: DesktopWindowSettings };
   setSetting: { params: { key: DesktopSettingKey; value: unknown }; result: NoResult };
   checkUpdates: { params: NoParams; result: { started: boolean } };

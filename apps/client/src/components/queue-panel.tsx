@@ -58,7 +58,14 @@ function Row({
 }) {
   const [sending, setSending] = useState(false);
   const { pick } = useLocale();
-  const images = entry.images ? pick({ zh: `${entry.images} 张图片`, en: entry.images === 1 ? "1 image" : `${entry.images} images`, ja: `画像 ${entry.images} 枚` }) : "";
+  const totalAttachments = Math.max(entry.attachments ?? 0, entry.images ?? 0);
+  const nonImageAttachments = Math.max(0, totalAttachments - (entry.images ?? 0));
+  const attachmentLabel =
+    totalAttachments === 0
+      ? ""
+      : nonImageAttachments === 0
+        ? pick({ zh: `${entry.images} 张图片`, en: entry.images === 1 ? "1 image" : `${entry.images} images`, ja: `画像 ${entry.images} 枚` })
+        : pick({ zh: `${totalAttachments} 个附件`, en: totalAttachments === 1 ? "1 attachment" : `${totalAttachments} attachments`, ja: `添付 ${totalAttachments} 件` });
   const actions: MenuAction[] = [
     { id: "now", title: sendAction.label, subtitle: sendAction.detail, image: "arrow.up.circle", attributes: { disabled: sending } },
     { id: "edit", title: pick({ zh: "编辑", en: "Edit", ja: "編集" }), image: "pencil" },
@@ -89,13 +96,13 @@ function Row({
         disabled={disabled || entry.pending}
         onPress={() => { haptics.selection(); onEdit(); }}
         accessibilityRole="button"
-        accessibilityLabel={pick({ zh: `编辑待发送消息：${entry.text || images}`, en: `Edit queued message: ${entry.text || images}`, ja: `送信待ちのメッセージを編集：${entry.text || images}` })}
+        accessibilityLabel={pick({ zh: `编辑待发送消息：${entry.text || attachmentLabel}`, en: `Edit queued message: ${entry.text || attachmentLabel}`, ja: `送信待ちのメッセージを編集：${entry.text || attachmentLabel}` })}
         accessibilityState={{ disabled: disabled || !!entry.pending }}
         style={{ flex: 1, minHeight: 44, justifyContent: "center", paddingRight: 6 }}
       >
         <Text numberOfLines={2} style={[type.footnote, { color: entry.text && !entry.pending ? colors.label : colors.secondaryLabel }]}>
-          {entry.text || images}
-          {entry.text && images ? <Text style={{ color: colors.secondaryLabel }}> · {images}</Text> : null}
+          {entry.text || attachmentLabel}
+          {entry.text && attachmentLabel ? <Text style={{ color: colors.secondaryLabel }}> · {attachmentLabel}</Text> : null}
         </Text>
       </Pressable>
       {entry.pending ? (

@@ -11,12 +11,14 @@ import { TimelineView } from "./TimelineView";
 import { collectSessionSearchMatches } from "./session-search";
 import {
   desktopTimelineItems,
+  extractDroppedFiles,
   sessionKeyOf,
   sessionUiStore,
   useClientSelector,
   useSessionConnection,
   useSessionCopy,
   useSessionUi,
+  type DroppedFileItem,
 } from "./session-helpers";
 
 function dataTransferHasFiles(transfer: DataTransfer | null | undefined): boolean {
@@ -48,9 +50,9 @@ export function SessionWorkspace({
   const [systemNote, setSystemNote] = useState<string | undefined>();
   const [canvasDragging, setCanvasDragging] = useState(false);
   const dragDepthRef = useRef(0);
-  const attachDroppedFilesRef = useRef<((files: File[]) => void) | null>(null);
+  const attachDroppedFilesRef = useRef<((files: Array<File | DroppedFileItem>) => void) | null>(null);
 
-  const registerFileDrop = useCallback((handler: ((files: File[]) => void) | null) => {
+  const registerFileDrop = useCallback((handler: ((files: Array<File | DroppedFileItem>) => void) | null) => {
     attachDroppedFilesRef.current = handler;
   }, []);
 
@@ -206,7 +208,7 @@ export function SessionWorkspace({
     if (!dataTransferHasFiles(event.dataTransfer)) return;
     event.preventDefault();
     resetCanvasDrag();
-    const dropped = Array.from(event.dataTransfer?.files ?? []);
+    const dropped = extractDroppedFiles(event.dataTransfer);
     if (dropped.length > 0) {
       attachDroppedFilesRef.current?.(dropped);
     }

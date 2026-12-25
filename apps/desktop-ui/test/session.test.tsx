@@ -3660,4 +3660,289 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
       { type: "text", text: "Deploy to staging" },
     ]);
   });
+
+  it("attaches Finder-copied files on paste in Electron without calling fs.upload on local host and replaces Finder icon PNG", async () => {
+    const sessionId = "antigravity:finder-paste";
+    const rpcCall = vi.fn(async (method: string) => {
+      throw new Error(`unexpected rpc ${method}`);
+    });
+    const { spies } = createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: runningSession(sessionId, {
+            agent: "antigravity",
+            state: "idle",
+            cwd: "/repo",
+          }),
+        },
+        views: { [sessionId]: emptyView() },
+        ready: { [sessionId]: true },
+      },
+      rpcCall,
+    });
+
+    const invoke = vi.fn(async (method: string) => {
+      if (method === "readClipboardFiles") {
+        return {
+          files: [
+            {
+              path: "/Users/me/Desktop/design.pdf",
+              name: "design.pdf",
+              size: 1234,
+              mimeType: "application/pdf",
+              isDir: false,
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected desktop invoke ${method}`);
+    });
+    window.linkshellDesktop = {
+      shell: "electron",
+      platform: "darwin",
+      invoke: invoke as never,
+      postMessage: vi.fn(),
+      getPathForFile: () => "",
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+          </DialogProvider>,
+        );
+      });
+      await flushAsync();
+
+      const textarea = container.querySelector<HTMLTextAreaElement>(".ls-composer-box textarea")!;
+      expect(textarea).not.toBeNull();
+
+      // Case 1: macOS Finder copy leaves clipboardData.files empty and pastes bare filename text.
+      const pasteEvent = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(pasteEvent, "clipboardData", {
+        value: {
+          files: [],
+          getData: (type: string) => (type === "text/plain" ? "design.pdf" : ""),
+        },
+      });
+      await act(async () => {
+        textarea.dispatchEvent(pasteEvent);
+        // Simulate browser inserting the bare filename text into the textarea right after paste.
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+        setter?.call(textarea, "design.pdf");
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await flushAsync();
+
+      // Bare filename is stripped from textarea and replaced with an attachment pill.
+      expect(textarea.value).toBe("");
+      const pills = [...container.querySelectorAll<HTMLElement>(".ls-attachment-pill")];
+      expect(pills.map((p) => p.textContent?.trim())).toEqual(["design.pdf"]);
+
+      // Sending emits resource_link directly without calling fs.upload.
+      await act(async () => {
+        textarea.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+        );
+      });
+      await flushAsync();
+
+      expect(rpcCall).not.toHaveBeenCalled();
+      expect(spies.sendSpy).toHaveBeenCalledWith(
+        sessionId,
+        [
+          {
+            type: "resource_link",
+            uri: "/Users/me/Desktop/design.pdf",
+            name: "design.pdf",
+            mimeType: "application/pdf",
+          },
+        ],
+        expect.any(Object),
+      );
+
+      // Case 2: Finder puts a fake file-icon PNG in clipboardData.files (no disk path); real OS file wins.
+      spies.sendSpy.mockClear();
+      const fakeIcon = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "image.png", {
+        type: "image/png",
+      });
+      const iconPasteEvent = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(iconPasteEvent, "clipboardData", {
+        value: {
+          files: [fakeIcon],
+          getData: () => "",
+        },
+      });
+      await act(async () => {
+        textarea.dispatchEvent(iconPasteEvent);
+      });
+      await flushAsync();
+
+      const secondPills = [...container.querySelectorAll<HTMLElement>(".ls-attachment-pill")];
+      expect(secondPills.map((p) => p.textContent?.trim())).toEqual(["design.pdf"]);
+    } finally {
+      delete window.linkshellDesktop;
+    }
+  });
+
+  it("renders non-image file, resource, and audio attachments in UserTurnRow (including file-only turns) and opens links in Inspector", async () => {
+    const sessionId = "claude:turn-attachments";
+    const now = Date.now();
+    const view: SessionView = {
+      ...emptyView(),
+      items: [
+        {
+          kind: "user",
+          id: "u-file-only",
+          ts: now - 2000,
+          blocks: [
+            {
+              type: "resource_link",
+              uri: "/Users/me/Desktop/spec.pdf",
+              name: "spec.pdf",
+              mimeType: "application/pdf",
+            },
+            {
+              type: "resource",
+              resource: {
+                uri: "attachment:notes.md",
+                mimeType: "text/markdown",
+                text: "inline content",
+              },
+            },
+            {
+              type: "audio",
+              mimeType: "audio/mpeg",
+              data: "SUQz",
+            },
+          ],
+        },
+      ],
+    };
+
+    createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: runningSession(sessionId, {
+            agent: "claude",
+            state: "idle",
+            cwd: "/Users/me/project",
+          }),
+        },
+        views: { [sessionId]: view },
+        ready: { [sessionId]: true },
+      },
+    });
+
+    const openedEvents: Array<{ path: string }> = [];
+    const onOpenFile = (event: Event) => {
+      openedEvents.push((event as CustomEvent<{ path: string }>).detail);
+    };
+    window.addEventListener(INSPECTOR_OPEN_FILE_EVENT, onOpenFile);
+
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+          </DialogProvider>,
+        );
+      });
+      await flushAsync();
+
+      const strip = container.querySelector<HTMLElement>('[data-testid="user-turn-attachments"]');
+      expect(strip).not.toBeNull();
+      const chips = [...strip!.querySelectorAll<HTMLElement>(".ls-turn-attachment-chip")];
+      expect(chips).toHaveLength(3);
+      expect(chips[0]!.textContent?.trim()).toBe("spec.pdf");
+      expect(chips[1]!.textContent?.trim()).toBe("notes.md");
+      expect(chips[2]!.textContent?.trim()).toMatch(/MP3/);
+
+      await act(async () => {
+        (chips[0] as HTMLButtonElement).click();
+      });
+      await flushAsync();
+
+      expect(openedEvents).toEqual([
+        expect.objectContaining({ path: "/Users/me/Desktop/spec.pdf" }),
+      ]);
+    } finally {
+      window.removeEventListener(INSPECTOR_OPEN_FILE_EVENT, onOpenFile);
+    }
+  });
+
+  it("renders non-image resource_link outputs on ToolCallRow and displays non-empty labels for attachment-only queued messages", async () => {
+    const sessionId = "claude:tool-links-and-queue";
+    const now = Date.now();
+    const view: SessionView = {
+      ...emptyView(),
+      turnActive: true,
+      items: [
+        {
+          kind: "tool",
+          id: "tool-web-1",
+          title: "Web search",
+          toolKind: "search",
+          status: "completed",
+          content: [
+            {
+              type: "content",
+              content: {
+                type: "resource_link",
+                uri: "https://example.com/docs",
+                name: "ACP Prompt Spec",
+              },
+            },
+          ],
+          output: "",
+          ts: now - 1000,
+        },
+      ],
+    };
+
+    createMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: runningSession(sessionId, {
+            agent: "claude",
+            state: "running",
+            cwd: "/Users/me/project",
+            queue: [
+              { clientMessageId: "q-file-1", text: "", images: 0, attachments: 2 },
+            ],
+          }),
+        },
+        views: { [sessionId]: view },
+        ready: { [sessionId]: true },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+    await flushAsync();
+
+    // 1. Queued attachment-only entry is never blank.
+    const queueText = container.querySelector<HTMLElement>(".ls-composer-queue-text");
+    expect(queueText?.textContent?.trim()).toMatch(/2 个附件|2 attachments/);
+
+    // 2. ToolCallRow with only resource_link content is expandable and renders the link chip.
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-turn-item-id="tool-web-1"] button',
+    );
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger!.click();
+    });
+    await flushAsync();
+
+    const toolChips = container.querySelectorAll<HTMLElement>('[data-testid="tool-call-attachments"] .ls-turn-attachment-chip');
+    expect(toolChips).toHaveLength(1);
+    expect(toolChips[0]!.textContent?.trim()).toBe("ACP Prompt Spec");
+  });
 });
