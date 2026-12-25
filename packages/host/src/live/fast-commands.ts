@@ -115,8 +115,6 @@ const KNOWN_FAST_APPS: Readonly<Record<string, string>> = {
   finder: "Finder",
   访达: "Finder",
   mail: "Mail",
-  邮件: "Mail",
-  邮箱: "Mail",
   notes: "Notes",
   备忘录: "Notes",
   vscode: "Visual Studio Code",

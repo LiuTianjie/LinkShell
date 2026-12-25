@@ -45,7 +45,9 @@
         "test/real-agents/*.contract.ts",
         "vitest.real-agents.config.ts"
       ],
-      "project": ["src/**/*.ts", "scripts/**/*.{ts,mjs}", "test/**/*.{ts,mts,mjs}", "*.ts"]
+      "project": ["src/**/*.ts", "scripts/**/*.{ts,mjs}", "test/**/*.{ts,mts,mjs}", "*.ts"],
+      // The Dive benchmarks borrow apps/desktop's Electron to draw their pretend screens.
+      "ignoreDependencies": ["electron"]
     },
     "packages/gateway": {
       "entry": ["scripts/*.mjs", "test/**/*.test.ts"],

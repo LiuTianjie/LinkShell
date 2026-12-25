@@ -292,8 +292,11 @@ function openSocks5Tunnel(proxy: ProxyConfig, targetHost: string, targetPort: nu
  * Must subclass `https.Agent` (NOT `http.Agent`) so `ws` uses TLS upgrade semantics cleanly.
  */
 export class HttpsConnectAgent extends https.Agent {
-  constructor(private readonly proxy: ProxyConfig) {
-    super({ maxSockets: 4 });
+  constructor(
+    private readonly proxy: ProxyConfig,
+    keepAlive = false,
+  ) {
+    super({ maxSockets: 4, keepAlive });
   }
 
   override createConnection(
@@ -349,6 +352,21 @@ export interface ProxiedHttpsOptions {
   agent?: https.Agent;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
+  /** Reuse the connection (and the proxy tunnel) for the next request: for calls a click is waiting on. */
+  keepAlive?: boolean;
+}
+
+/** One per route, so a changed proxy gets its own connections. */
+const keepAliveAgents = new Map<string, https.Agent>();
+
+function keepAliveAgent(proxy: ProxyConfig | undefined): https.Agent {
+  const key = proxy ? `${proxy.protocol}://${proxy.username ?? ""}@${proxy.host}:${proxy.port}` : "direct";
+  let agent = keepAliveAgents.get(key);
+  if (!agent) {
+    agent = proxy ? new HttpsConnectAgent(proxy, true) : new https.Agent({ keepAlive: true, maxSockets: 4 });
+    keepAliveAgents.set(key, agent);
+  }
+  return agent;
 }
 
 /** Performs an HTTPS request honoring env / macOS system proxy via `HttpsConnectAgent`. */
@@ -363,6 +381,7 @@ export async function proxiedHttpsRequest(
     options.agent ??
     (await (async () => {
       const proxy = await resolveProxyForUrl(urlStr, options.env);
+      if (options.keepAlive) return keepAliveAgent(proxy);
       return proxy ? new HttpsConnectAgent(proxy) : undefined;
     })());
   const maxBytes = options.maxBytes ?? 512 * 1024;
@@ -405,7 +424,16 @@ export async function proxiedHttpsRequest(
       },
     );
     options.signal?.addEventListener("abort", onAbort, { once: true });
-    req.on("error", (err) => finish(err));
+    req.on("error", (err) => {
+      // The other end had already closed the idle connection we reused; nothing was processed.
+      if (options.keepAlive && req.reusedSocket && (err as NodeJS.ErrnoException).code === "ECONNRESET" && !settled) {
+        settled = true;
+        options.signal?.removeEventListener("abort", onAbort);
+        proxiedHttpsRequest(urlStr, options).then(resolve, reject);
+        return;
+      }
+      finish(err);
+    });
     req.on("timeout", () => {
       req.destroy();
       finish(new Error(`HTTPS request timed out (${timeoutMs}ms)`));
