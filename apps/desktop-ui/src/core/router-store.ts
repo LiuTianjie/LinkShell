@@ -12,6 +12,11 @@ import { engine } from "./engine";
 import { STORAGE_KEYS, readLocal, saveLocal, subscribeStorageReady } from "./storage";
 import { hasUnsavedWork } from "./unsaved-work";
 
+export const INSPECTOR_MIN_WIDTH = 280;
+export const INSPECTOR_DEFAULT_WIDTH = 400;
+export const INSPECTOR_MAX_WIDTH = 2400;
+export const WORKBENCH_MAIN_MIN_WIDTH = 320;
+
 export type InspectorTab =
   | "new-tab"
   | "changes"
@@ -501,9 +506,9 @@ export function createRouterStore(options: CreateRouterStoreOptions = {}) {
       sidebarWidth: clamp(readLocal<number>(STORAGE_KEYS.sidebarWidth, 256), 210, 420),
       inspectorOpen: false,
       inspectorWidth: clamp(
-        readLocal<number>(STORAGE_KEYS.inspectorWidth, 400),
-        280,
-        720,
+        readLocal<number>(STORAGE_KEYS.inspectorWidth, INSPECTOR_DEFAULT_WIDTH),
+        INSPECTOR_MIN_WIDTH,
+        INSPECTOR_MAX_WIDTH,
       ),
       inspectorTab: "new-tab",
       inspectorTabRequestSeq: 0,
@@ -671,7 +676,7 @@ export function createRouterStore(options: CreateRouterStoreOptions = {}) {
       },
 
       setInspectorWidth: (width) => {
-        const clamped = clamp(width, 280, 720);
+        const clamped = clamp(width, INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH);
         set({ inspectorWidth: clamped });
         saveLocal(STORAGE_KEYS.inspectorWidth, clamped);
       },
@@ -699,9 +704,9 @@ export function createRouterStore(options: CreateRouterStoreOptions = {}) {
             420,
           ),
           inspectorWidth: clamp(
-            readLocal<number>(STORAGE_KEYS.inspectorWidth, 400),
-            280,
-            720,
+            readLocal<number>(STORAGE_KEYS.inspectorWidth, INSPECTOR_DEFAULT_WIDTH),
+            INSPECTOR_MIN_WIDTH,
+            INSPECTOR_MAX_WIDTH,
           ),
           bottomDockHeight: clamp(
             readLocal<number>(STORAGE_KEYS.bottomDockHeight, 240),

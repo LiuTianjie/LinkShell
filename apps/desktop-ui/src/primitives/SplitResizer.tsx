@@ -8,6 +8,8 @@ interface SplitResizerProps {
   size: number;
   min: number;
   max: number;
+  /** Optional dynamic max resolver evaluated against the resolved `targetSelector` element. */
+  resolveMax?: (targetEl: HTMLElement | null) => number;
   defaultSize: number;
   /**
    * `"vertical"` separates left/right columns (`col-resize`);
@@ -36,6 +38,7 @@ export function SplitResizer({
   size,
   min,
   max,
+  resolveMax,
   defaultSize,
   orientation = "vertical",
   side = "end",
@@ -49,20 +52,27 @@ export function SplitResizer({
   const labels = usePrimitiveLabels();
   const directionMultiplier = side === "start" ? -1 : 1;
   const cancelDragRef = useRef<(() => void) | null>(null);
-  const clamp = (value: number): number =>
-    Math.min(max, Math.max(min, Math.round(value)));
+  const clampTo = (value: number, limitMax: number): number => {
+    const safeMax = Math.max(min, Math.round(limitMax));
+    return Math.min(safeMax, Math.max(min, Math.round(value)));
+  };
+  const clamp = (value: number): number => clampTo(value, max);
 
   const livePropsRef = useRef({
     min,
     max,
+    resolveMax,
     clamp,
+    clampTo,
     collapse,
     onResize,
   });
   livePropsRef.current = {
     min,
     max,
+    resolveMax,
     clamp,
+    clampTo,
     collapse,
     onResize,
   };
@@ -136,6 +146,8 @@ export function SplitResizer({
       }}
       onKeyDown={(event) => {
         if (event.metaKey || event.ctrlKey || event.altKey) return;
+        const targetEl = resolveTargetElement(event.currentTarget);
+        const effectiveMax = resolveMax ? resolveMax(targetEl) : max;
         if (event.key === "Home") {
           event.preventDefault();
           onResize(min);
@@ -143,7 +155,7 @@ export function SplitResizer({
         }
         if (event.key === "End") {
           event.preventDefault();
-          onResize(max);
+          onResize(Math.max(min, Math.round(effectiveMax)));
           return;
         }
 
@@ -153,13 +165,12 @@ export function SplitResizer({
 
         event.preventDefault();
         const step = (event.key === incKey ? 24 : -24) * directionMultiplier;
-        const current = measureCurrent(event.currentTarget);
+        const current = clampTo(measureCurrent(event.currentTarget), effectiveMax);
         if (collapse && step < 0 && current <= min) {
           collapse.onCollapse();
           return;
         }
-        const next = clamp(current + step);
-        const targetEl = resolveTargetElement(event.currentTarget);
+        const next = clampTo(current + step, effectiveMax);
         if (cssVariable && targetEl) {
           targetEl.style.setProperty(cssVariable, `${next}px`);
         }
@@ -173,9 +184,24 @@ export function SplitResizer({
         const handle = event.currentTarget;
         const startCoord =
           orientation === "vertical" ? event.clientX : event.clientY;
-        const startSize = clamp(measureCurrent(handle));
         const targetEl = resolveTargetElement(handle);
         const paneEl = resolvePaneElement(handle);
+        const getEffectiveMax = () => {
+          const { max: liveMax, resolveMax: liveResolveMax } = livePropsRef.current;
+          return liveResolveMax ? liveResolveMax(targetEl) : liveMax;
+        };
+        const measuredRaw = measureCurrent(handle);
+        const renderedPaneSize = (() => {
+          if (!paneEl) return 0;
+          const rect = paneEl.getBoundingClientRect();
+          return orientation === "vertical" ? rect.width : rect.height;
+        })();
+        const initialEffectiveMax = getEffectiveMax();
+        const effectiveInitial =
+          renderedPaneSize > 0 && measuredRaw > renderedPaneSize + 1
+            ? renderedPaneSize
+            : measuredRaw;
+        const startSize = clampTo(effectiveInitial, initialEffectiveMax);
 
         if (typeof handle.setPointerCapture === "function") {
           try {
@@ -210,7 +236,7 @@ export function SplitResizer({
 
           const {
             min: liveMin,
-            clamp: liveClamp,
+            clampTo: liveClampTo,
             collapse: liveCollapse,
           } = livePropsRef.current;
 
@@ -221,7 +247,9 @@ export function SplitResizer({
           isCollapsed = Boolean(
             liveCollapse && requested <= liveCollapse.threshold,
           );
-          const previewSize = isCollapsed ? liveMin : liveClamp(requested);
+          const previewSize = isCollapsed
+            ? liveMin
+            : liveClampTo(requested, getEffectiveMax());
           latest = previewSize;
           handle.dataset.collapseArmed = isCollapsed ? "true" : "false";
           if (paneEl) {
@@ -286,7 +314,7 @@ export function SplitResizer({
           }
 
           const {
-            clamp: liveClamp,
+            clampTo: liveClampTo,
             collapse: liveCollapse,
             onResize: liveOnResize,
           } = livePropsRef.current;
@@ -299,7 +327,7 @@ export function SplitResizer({
               liveOnResize(startSize);
               liveCollapse.onCollapse();
             } else {
-              const finalSize = liveClamp(latest);
+              const finalSize = liveClampTo(latest, getEffectiveMax());
               applyFrame(finalSize);
               liveOnResize(finalSize);
             }

@@ -1734,54 +1734,85 @@
     outline-offset: -2px;
   }
 
-  /* Markdown GFM Table (Unboxed editorial horizontal hairlines, zero outer card frame) */
+  /* Markdown GFM Table: restrained hairline container, tinted header, top-aligned cells,
+     and balanced column wrapping so 2–4 column tables fit cleanly inside the reading column
+     while 5+ column tables remain legible and horizontally scrollable. */
   .ls-md-table-wrap {
     margin-block: 6px 14px;
+    max-inline-size: 100%;
     overflow-x: auto;
-    border: 0;
-    border-radius: 0;
-    background: transparent;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+    border: var(--ls-hairline) solid var(--ls-border);
+    border-radius: var(--ls-radius-md);
+    background: var(--ls-plain);
   }
 
   .ls-md-table-wrap:focus-visible {
     outline: var(--ls-focus-outline);
     outline-offset: 2px;
-    border-radius: var(--ls-radius-xs);
   }
 
   .ls-md-table-wrap table {
     inline-size: 100%;
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0;
     font-size: var(--ls-text-sm);
-    line-height: var(--ls-leading-sm);
+    line-height: 1.58;
   }
 
   .ls-md-table-wrap th,
   .ls-md-table-wrap td {
-    padding: 8px 12px 8px 0;
+    padding: 9px 12px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    vertical-align: top;
     text-align: start;
+    overflow-wrap: break-word;
   }
 
-  .ls-md-table-wrap th:last-child,
-  .ls-md-table-wrap td:last-child {
-    padding-inline-end: 0;
-  }
-
-  .ls-md-table-wrap th {
-    background: transparent;
+  .ls-md-table-wrap thead th {
+    background: color-mix(in srgb, var(--ls-inset) 65%, var(--ls-plain));
     border-block-end: var(--ls-hairline) solid var(--ls-border);
     font-weight: 600;
     color: var(--ls-fg-2);
+    word-break: keep-all;
+  }
+
+  .ls-md-table-wrap :is(td, th) code,
+  .ls-md-table-wrap :is(td, th) a {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .ls-md-table-wrap :is(td, th) code {
+    padding: 1px 5px;
+    line-height: 1.45;
+  }
+
+  /* Keep non-numeric columns from collapsing to narrow CJK character slivers when a
+     sibling column holds multi-sentence prose or long inline code. */
+  .ls-md-table-wrap table:not(:has(tr > :nth-child(5))) td:not([data-numeric="true"]) {
+    min-inline-size: 96px;
+  }
+
+  .ls-md-table-wrap table:not(:has(tr > :nth-child(5))) td:first-child:not([data-numeric="true"]) {
+    min-inline-size: 112px;
+  }
+
+  /* Wide 5+ column tables keep readable column floors and scroll horizontally inside the wrapper. */
+  .ls-md-table-wrap table:has(tr > :nth-child(5)) :is(th, td) {
+    min-inline-size: 112px;
   }
 
   .ls-md-table-wrap td[data-numeric="true"] {
     text-align: end;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .ls-md-table-wrap tbody tr:hover td {
-    background: var(--ls-hover);
+    background: color-mix(in srgb, var(--ls-hover) 70%, transparent);
   }
 
   .ls-md-table-wrap tbody tr:last-child td {

@@ -984,4 +984,75 @@ describe("Modern Web Guidance Native Primitives Kit (Chromium 152)", () => {
     expect(cssText).toContain("::-webkit-search-cancel-button");
     expect(cssText).toContain("html[data-resizing]");
   });
+
+  it("SplitResizer honors dynamic resolveMax beyond 720px and starts drags from clamped rendered pane width", () => {
+    const onResize = vi.fn();
+    act(() => {
+      root.render(
+        <div
+          className="desktop-workbench"
+          style={{ "--inspector-w": "1200px" } as React.CSSProperties}
+        >
+          <div className="desktop-inspector">
+            <SplitResizer
+              label="Resize Inspector"
+              orientation="vertical"
+              side="start"
+              size={1200}
+              min={280}
+              max={1344}
+              resolveMax={() => 1344}
+              defaultSize={400}
+              cssVariable="--inspector-w"
+              targetSelector=".desktop-workbench"
+              paneSelector=".desktop-inspector"
+              onResize={onResize}
+            />
+          </div>
+        </div>,
+      );
+    });
+
+    const workbench = container.querySelector<HTMLElement>(".desktop-workbench")!;
+    const pane = container.querySelector<HTMLElement>(".desktop-inspector")!;
+    const sash = container.querySelector<HTMLElement>('[role="separator"]')!;
+
+    const makePointerEvent = (type: string, clientX: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, button: 0, clientX });
+      Object.defineProperty(ev, "pointerId", { value: 1 });
+      return ev;
+    };
+
+    // Dragging left from 900 -> 700 grows 1200 -> 1344 (capped by dynamic resolveMax, well past old 720px cap)
+    act(() => {
+      sash.dispatchEvent(makePointerEvent("pointerdown", 900));
+      sash.dispatchEvent(makePointerEvent("pointermove", 700));
+      sash.dispatchEvent(makePointerEvent("pointerup", 700));
+    });
+    expect(workbench.style.getPropertyValue("--inspector-w")).toBe("1344px");
+    expect(onResize).toHaveBeenLastCalledWith(1344);
+
+    // When CSS clamps the visible pane narrower (e.g. 600px on a shrunk window) than `--inspector-w` (1344px),
+    // dragging right by 40px shrinks immediately from 600 -> 560 instead of hitting a dead zone.
+    vi.spyOn(pane, "getBoundingClientRect").mockReturnValue({
+      width: 600,
+      height: 800,
+      top: 0,
+      left: 400,
+      right: 1000,
+      bottom: 800,
+      x: 400,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+    onResize.mockClear();
+
+    act(() => {
+      sash.dispatchEvent(makePointerEvent("pointerdown", 400));
+      sash.dispatchEvent(makePointerEvent("pointermove", 440));
+      sash.dispatchEvent(makePointerEvent("pointerup", 440));
+    });
+    expect(workbench.style.getPropertyValue("--inspector-w")).toBe("560px");
+    expect(onResize).toHaveBeenLastCalledWith(560);
+  });
 });

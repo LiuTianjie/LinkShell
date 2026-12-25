@@ -16,6 +16,7 @@ import renderMarkdown, { type Components, type Options as MarkdownOptions } from
 import remarkGfm from "remark-gfm";
 import { HostImageCache, normalizeMarkdownForDisplay, normalizeMathDelimiters } from "@linkshell/client-core";
 import { openExternalUrl } from "@/bridge/desktop-bridge";
+import { remarkSafeBreaks } from "@/core/remark-safe-breaks";
 import { repairSvgDataUri } from "@/core/svg-repair";
 import {
   engine,
@@ -54,7 +55,7 @@ function peekHostImage(cacheKey: string): string | undefined {
 }
 const DIRECT_IMAGE_URL = /^(?:data:image\/|https?:\/\/|blob:)/i;
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkSafeBreaks];
 
 /** A windowed timeline unmounts rows that scroll away and mounts them again on the way back;
  * parsing a long answer (GFM tables, KaTeX) again each time is a long frame while scrolling. A
@@ -267,12 +268,28 @@ function highlightTextNodes(node: ReactNode, query: string): ReactNode {
   return node;
 }
 
+function extractCellText(node: Node): string {
+  if (node.nodeType === 3 /* Node.TEXT_NODE */) {
+    return node.textContent ?? "";
+  }
+  if (node.nodeType === 1 /* Node.ELEMENT_NODE */) {
+    const el = node as Element;
+    if (el.tagName === "BR") return " ";
+    let out = "";
+    for (const child of Array.from(el.childNodes)) {
+      out += extractCellText(child);
+    }
+    return out;
+  }
+  return "";
+}
+
 function extractTableRows(table: HTMLTableElement): string[][] {
   const rows: string[][] = [];
   for (const tr of Array.from(table.querySelectorAll("tr"))) {
     const cells = Array.from(tr.children)
       .filter((cell) => cell.tagName === "TH" || cell.tagName === "TD")
-      .map((cell) => (cell.textContent ?? "").replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim());
+      .map((cell) => extractCellText(cell).replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim());
     if (cells.length > 0) rows.push(cells);
   }
   return rows;
@@ -349,7 +366,12 @@ export function MarkdownTable({ children }: { children: ReactNode }) {
           <span>{copiedMode === "md" ? labels.copied : labels.copyTableMarkdown}</span>
         </button>
       </div>
-      <div className="ls-md-table-wrap" tabIndex={0}>
+      <div
+        className="ls-md-table-wrap"
+        role="region"
+        aria-label={labels.tableRegion}
+        tabIndex={0}
+      >
         <table ref={tableRef}>{children}</table>
       </div>
     </div>

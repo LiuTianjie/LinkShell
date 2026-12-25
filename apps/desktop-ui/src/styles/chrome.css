@@ -250,7 +250,11 @@
   }
 
   .desktop-root[data-inspector-open="true"] .desktop-workbench {
-    --inspector-col: var(--inspector-w, 380px);
+    --inspector-col: clamp(
+      280px,
+      var(--inspector-w, 400px),
+      max(280px, calc(100% - var(--sidebar-col) - 320px))
+    );
   }
 
   /* Fullscreen Remote Screen Stage: collapse workbench chrome so stage fills (0, 0, 100vw, 100vh) */

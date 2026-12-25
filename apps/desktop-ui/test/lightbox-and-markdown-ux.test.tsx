@@ -172,6 +172,42 @@ describe("Pro-grade ImageLightboxDialog, Markdown table/code UX & session export
     );
   });
 
+  it("renders <br> inside Markdown tables as real line breaks without enabling raw HTML and separates copied cell lines", () => {
+    const md = [
+      "| 渠道 | 版本 / Tag | 说明 |",
+      "| --- | --- | --- |",
+      "| npm 包 | `@linkshell/mac@0.1.107`<br>`@linkshell/host@0.4.159`<br/>`linkshell-cli@0.10.168` | 保留 `<br>` 字面量 <script>alert(1)</script> |",
+    ].join("\n");
+
+    act(() => {
+      root.render(
+        <I18nProvider>
+          <MarkdownView text={md} />
+        </I18nProvider>,
+      );
+    });
+
+    const wrap = container.querySelector<HTMLElement>(".ls-md-table-wrap")!;
+    expect(wrap.getAttribute("role")).toBe("region");
+    expect(wrap.tabIndex).toBe(0);
+
+    const cells = Array.from(container.querySelectorAll<HTMLTableCellElement>("tbody td"));
+    expect(cells).toHaveLength(3);
+    expect(cells[1]!.querySelectorAll("br")).toHaveLength(2);
+    expect(cells[1]!.textContent).not.toContain("<br>");
+    // Inline code `<br>` stays literal, while raw <script> is never rendered as an element.
+    expect(cells[2]!.querySelector("code")?.textContent).toBe("<br>");
+    expect(container.querySelector("script")).toBeNull();
+
+    const table = container.querySelector<HTMLTableElement>("table")!;
+    expect(extractTableTsv(table)).toContain(
+      "@linkshell/mac@0.1.107 @linkshell/host@0.4.159 linkshell-cli@0.10.168",
+    );
+    expect(extractTableMarkdown(table)).toContain(
+      "@linkshell/mac@0.1.107 @linkshell/host@0.4.159 linkshell-cli@0.10.168",
+    );
+  });
+
   it("toggles word-wrap in CodeFence and formats sessions cleanly as Markdown", () => {
     act(() => {
       root.render(

@@ -35,6 +35,7 @@ interface PrimitiveLabels {
   previewImage: string;
   copyTable: string;
   copyTableMarkdown: string;
+  tableRegion: string;
   wrapLines: string;
   unwrapLines: string;
   select: string;
@@ -84,6 +85,7 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     previewImage: "放大查看",
     copyTable: "复制表格",
     copyTableMarkdown: "Markdown",
+    tableRegion: "数据表格",
     wrapLines: "自动换行",
     unwrapLines: "取消换行",
     select: "选择",
@@ -129,6 +131,7 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     previewImage: "Zoom preview",
     copyTable: "Copy table",
     copyTableMarkdown: "Markdown",
+    tableRegion: "Data table",
     wrapLines: "Wrap lines",
     unwrapLines: "Unwrap lines",
     select: "Select",
@@ -174,6 +177,7 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     previewImage: "拡大表示",
     copyTable: "表をコピー",
     copyTableMarkdown: "Markdown",
+    tableRegion: "データテーブル",
     wrapLines: "折り返し",
     unwrapLines: "折り返し解除",
     select: "選択",

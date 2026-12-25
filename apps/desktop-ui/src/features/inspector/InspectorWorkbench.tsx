@@ -25,7 +25,14 @@ import {
   useDesktopCommand,
 } from "../../bridge/shortcuts";
 import { appTabId } from "../../core/mcp-bridge";
-import { routerStore, type InspectorTab } from "../../core/router-store";
+import {
+  INSPECTOR_DEFAULT_WIDTH,
+  INSPECTOR_MAX_WIDTH,
+  INSPECTOR_MIN_WIDTH,
+  WORKBENCH_MAIN_MIN_WIDTH,
+  routerStore,
+  type InspectorTab,
+} from "../../core/router-store";
 import {
   MAX_TERMINAL_FONT_SIZE,
   MIN_TERMINAL_FONT_SIZE,
@@ -221,9 +228,59 @@ export function InspectorWorkbench({
   cwd: cwdProp,
 }: InspectorWorkbenchProps): JSX.Element {
   const inspectorWidth = useStore(routerStore, (s) => s.inspectorWidth);
+  const sidebarHidden = useStore(routerStore, (s) => s.sidebarHidden);
+  const sidebarWidth = useStore(routerStore, (s) => s.sidebarWidth);
   const routerTab = useStore(routerStore, (s) => s.inspectorTab);
   const routerTabSeq = useStore(routerStore, (s) => s.inspectorTabRequestSeq);
   const bottomDockOpen = useStore(routerStore, (s) => s.bottomDockOpen);
+  const asideRef = useRef<HTMLElement | null>(null);
+
+  const computeInspectorMaxWidth = useCallback(
+    (workbenchEl: HTMLElement | null): number => {
+      const measured =
+        workbenchEl?.getBoundingClientRect().width ||
+        workbenchEl?.clientWidth ||
+        0;
+      if (!Number.isFinite(measured) || measured <= 0) {
+        return INSPECTOR_MAX_WIDTH;
+      }
+      const { sidebarHidden: hidden, sidebarWidth: sw } =
+        routerStore.getState();
+      const activeSidebar = hidden ? 0 : sw;
+      return Math.min(
+        INSPECTOR_MAX_WIDTH,
+        Math.max(
+          INSPECTOR_MIN_WIDTH,
+          Math.floor(measured - activeSidebar - WORKBENCH_MAIN_MIN_WIDTH),
+        ),
+      );
+    },
+    [],
+  );
+
+  const [inspectorMaxWidth, setInspectorMaxWidth] = useState<number>(
+    INSPECTOR_MAX_WIDTH,
+  );
+
+  useEffect(() => {
+    const workbench =
+      asideRef.current?.closest<HTMLElement>(".desktop-workbench") ??
+      document.querySelector<HTMLElement>(".desktop-workbench");
+    const syncMax = () => {
+      setInspectorMaxWidth(computeInspectorMaxWidth(workbench));
+    };
+    syncMax();
+    if (!workbench || typeof ResizeObserver !== "function") {
+      if (typeof window !== "undefined") {
+        window.addEventListener("resize", syncMax);
+        return () => window.removeEventListener("resize", syncMax);
+      }
+      return undefined;
+    }
+    const observer = new ResizeObserver(syncMax);
+    observer.observe(workbench);
+    return () => observer.disconnect();
+  }, [computeInspectorMaxWidth, sidebarHidden, sidebarWidth]);
 
   const scopeTabs = useInspectorTabs(computerKey, sessionId);
   const hasClosedTabs = useHasClosedInspectorTabs(computerKey, sessionId);
@@ -993,6 +1050,7 @@ export function InspectorWorkbench({
 
   return (
     <aside
+      ref={asideRef}
       aria-label={ti("inspectorAria")}
       className="inspector-workbench"
       data-active-tab={activeTabItem.kind}
@@ -1003,9 +1061,10 @@ export function InspectorWorkbench({
         orientation="vertical"
         side="start"
         size={inspectorWidth}
-        min={280}
-        max={720}
-        defaultSize={400}
+        min={INSPECTOR_MIN_WIDTH}
+        max={inspectorMaxWidth}
+        resolveMax={computeInspectorMaxWidth}
+        defaultSize={INSPECTOR_DEFAULT_WIDTH}
         cssVariable="--inspector-w"
         targetSelector=".desktop-workbench"
         paneSelector=".desktop-inspector"

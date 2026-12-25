@@ -15,6 +15,7 @@ import {
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { remarkSafeBreaks } from "../../core/remark-safe-breaks";
 import {
   FileChangedWhileReadingError,
   appendFileChunk,
@@ -62,6 +63,8 @@ import {
   useHighlight,
 } from "../../core/markdown-shiki";
 import { useMathPlugins } from "../../core/markdown-math";
+
+const FILE_PREVIEW_REMARK_PLUGINS = [remarkGfm, remarkSafeBreaks];
 import {
   Badge,
   Button,
@@ -3079,7 +3082,7 @@ export function FileViewerTabPanel({
           <div ref={markdownBodyRef} className="inspector-markdown-body ls-markdown">
             {loadMoreBanner}
             <ReactMarkdown
-              remarkPlugins={previewMathPlugins ? previewMathPlugins.remarkPlugins : [remarkGfm]}
+              remarkPlugins={previewMathPlugins ? previewMathPlugins.remarkPlugins : FILE_PREVIEW_REMARK_PLUGINS}
               rehypePlugins={previewMathPlugins ? previewMathPlugins.rehypePlugins : undefined}
               skipHtml
               urlTransform={safeMarkdownUrlTransform}
