@@ -54,4 +54,19 @@ describe("matchModel", () => {
     expect(matchModel(given, "claude-fable-5.2")).toBe("claude-fable-5.2");
     expect(matchModel(given, "claude-fable-5-2")).toBe("claude-fable-5.2");
   });
+
+  it("matches transcript model ids against custom picker rows carrying context-window hints", () => {
+    const custom: SessionConfigOption = {
+      id: "model",
+      name: "Model",
+      category: "model",
+      current: "default",
+      values: [
+        { value: "default", name: "Default (recommended)", description: "claude-opus-5.5" },
+        { value: "claude-sonnet-5.6[1m]", name: "claude-sonnet-5.6[1m]", description: "Custom model" },
+      ],
+    };
+    expect(matchModel(custom, "claude-sonnet-5.6")).toBe("claude-sonnet-5.6[1m]");
+    expect(matchModel(custom, "claude-opus-5.5")).toBe("default");
+  });
 });

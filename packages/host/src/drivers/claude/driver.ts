@@ -2,10 +2,11 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { RpcError, questionReplies, type AsyncQuestion, type ContentBlock, type SessionConfigOption, type SessionState, type SessionUpdate } from "@linkshell/wire";
+import { RpcError, questionReplies, type AsyncQuestion, type ContentBlock, type MethodResult, type SessionConfigOption, type SessionState, type SessionUpdate } from "@linkshell/wire";
 import { trackChild } from "../../children.js";
 import { AcpDriver, inOrder } from "../acp/driver.js";
 import { AcpItemTracker, modelOption, toConfigOptions, toHistory, type SourcedConfigOption } from "../acp/mapper.js";
@@ -193,6 +194,49 @@ interface SideQuery extends AsyncIterable<unknown> {
 
 /** Taking a session over answers within this, under the device's 60 s, so it hears why. */
 const TAKEOVER_BUDGET_MS = 55_000;
+/** Short TTL for explicit model-picker refreshes when local Claude files haven't changed (picks up server-side model rollouts). */
+const CLAUDE_OPTIONS_TTL_MS = 15_000;
+/** TTL for desktop-session template refreshes when local Claude files haven't changed. */
+const CLAUDE_TEMPLATE_TTL_MS = 60_000;
+
+function fileStamp(path: string): string {
+  try {
+    const info = statSync(path);
+    return `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+  } catch {
+    return "-";
+  }
+}
+
+function claudeGlobalStatePath(configDir: string, env: NodeJS.ProcessEnv): string {
+  return env.CLAUDE_CONFIG_DIR ? join(configDir, ".claude.json") : join(dirname(configDir) || homedir(), ".claude.json");
+}
+
+function managedSettingsPath(): string {
+  if (process.platform === "darwin") return "/Library/Application Support/ClaudeCode/managed-settings.json";
+  if (process.platform === "win32") return join(process.env.ProgramData || "C:\\ProgramData", "ClaudeCode", "managed-settings.json");
+  return "/etc/claude-code/managed-settings.json";
+}
+
+function isExistingDir(path: string | undefined): path is string {
+  if (!path || !isAbsolute(path)) return false;
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function sameModelOption(a: readonly SourcedConfigOption[] | undefined, b: readonly SourcedConfigOption[] | undefined): boolean {
+  const ma = a?.find((option) => option.category === "model");
+  const mb = b?.find((option) => option.category === "model");
+  if (!ma || !mb) return ma === mb;
+  if (ma.values.length !== mb.values.length) return false;
+  return ma.values.every((entry, index) => {
+    const other = mb.values[index]!;
+    return entry.value === other.value && entry.name === other.name && entry.description === other.description;
+  });
+}
 
 /** Finds an executable on the given PATH (the adapter needs an absolute path). */
 export function resolveExecutable(name: string, env: NodeJS.ProcessEnv): string | undefined {
@@ -286,11 +330,16 @@ export class ClaudeDriver extends AcpDriver {
   private readonly activity = new Map<string, ClaudeActivity>();
   /**
    * The settings Claude offers (model, effort, permission mode…), as the
-   * adapter reported them for any session: what a desktop-driven session
-   * shows before the phone has it open over ACP.
+   * adapter reported them for a directory: invalidated whenever Claude's
+   * settings files, global state cache or CLI binary change.
    */
+  private readonly optionsCache = new Map<string, { options: SourcedConfigOption[]; fingerprint: string; at: number }>();
+  private readonly optionsLoading = new Map<string, Promise<SourcedConfigOption[] | undefined>>();
   private template?: SourcedConfigOption[];
-  private templateLoading?: Promise<SourcedConfigOption[] | undefined>;
+  /** Options fingerprint when each loaded remote session was opened, so idle sessions pick up settings/CLI changes. */
+  private readonly remoteConfigFingerprints = new Map<string, string>();
+  /** Unmatched observed model ids we already triggered a live options refresh for, per session. */
+  private readonly refreshedObservedModels = new Map<string, string>();
   /** Desktop-driven sessions: the model of the latest reply, from the transcript. */
   /** Per session: the settings its transcript shows it running with (what the Claude on the computer is set to). */
   private readonly observed = new Map<string, ObservedSettings>();
@@ -424,9 +473,23 @@ export class ClaudeDriver extends AcpDriver {
     this.activity.clear();
     this.tasks.clear();
     this.unwrittenSessions.clear();
+    this.optionsCache.clear();
+    this.optionsLoading.clear();
+    this.template = undefined;
+    this.remoteConfigFingerprints.clear();
+    this.refreshedObservedModels.clear();
     this.transcriptIndex.invalidate();
     await this.mcpApps.stop();
     await super.stop();
+  }
+
+  protected override async resetManagedConnectionForUpgrade(): Promise<void> {
+    this.optionsCache.clear();
+    this.optionsLoading.clear();
+    this.template = undefined;
+    this.remoteConfigFingerprints.clear();
+    this.refreshedObservedModels.clear();
+    await super.resetManagedConnectionForUpgrade();
   }
 
   /** A session id is the Claude Code one, which the desktop app's records name too. */
@@ -573,8 +636,13 @@ export class ClaudeDriver extends AcpDriver {
     // (Forced: the turn just replayed as under way cleared what the hub had.)
     await this.reportQuestions(nativeId, true);
     if (mode === "remote") {
-      this.emitConfig(nativeId, state);
-      for (const notice of state.pendingNotices?.splice(0) ?? []) this.emit(nativeId, notice);
+      const loadedFingerprint = this.remoteConfigFingerprints.get(nativeId);
+      if (loadedFingerprint && loadedFingerprint !== this.optionsFingerprint(this.probeDir(state.cwd))) {
+        await this.refreshStaleRemoteSession(nativeId);
+      } else {
+        this.emitConfig(nativeId, state);
+        for (const notice of state.pendingNotices?.splice(0) ?? []) this.emit(nativeId, notice);
+      }
     } else void this.loadTemplate(state.cwd).then(() => this.emitDesktopConfig(nativeId));
     return history;
   }
@@ -775,30 +843,174 @@ export class ClaudeDriver extends AcpDriver {
     this.host?.update(this.id, nativeId, { sessionUpdate: "ls_status", state, turnActive: state === "running" || state === "waiting" });
   }
 
+  private probeDir(cwd?: string): string {
+    const trimmed = cwd?.trim();
+    if (isExistingDir(trimmed)) return trimmed;
+    for (const candidate of [homedir(), process.cwd(), tmpdir()]) {
+      if (isExistingDir(candidate)) return candidate;
+    }
+    return trimmed || homedir();
+  }
+
+  private optionsFingerprint(cwd: string): string {
+    const env = this.options.env ?? process.env;
+    const cliPath = this.claudePath ?? "";
+    return [
+      cliPath,
+      this.current.version ?? "",
+      cliPath ? fileStamp(cliPath) : "-",
+      fileStamp(join(this.configDir, "settings.json")),
+      fileStamp(join(this.configDir, "settings.local.json")),
+      fileStamp(claudeGlobalStatePath(this.configDir, env)),
+      fileStamp(managedSettingsPath()),
+      fileStamp(join(cwd, ".claude", "settings.json")),
+      fileStamp(join(cwd, ".claude", "settings.local.json")),
+    ].join("|");
+  }
+
+  private templateFor(cwd: string): SourcedConfigOption[] | undefined {
+    return this.optionsCache.get(this.probeDir(cwd))?.options ?? this.template;
+  }
+
+  private recordFreshOptions(dir: string, fingerprint: string, options: SourcedConfigOption[]): void {
+    if (options.length === 0) return;
+    const copy = options.map((option) => ({ ...option }));
+    this.optionsCache.set(dir, { options: copy, fingerprint, at: Date.now() });
+    this.template = copy.map((option) => ({ ...option }));
+    this.rememberModels(copy, true);
+    for (const nativeId of this.tails.keys()) {
+      if (this.modes.get(nativeId) === "remote") continue;
+      const sessionCwd = this.sessions.get(nativeId)?.cwd;
+      if (!sessionCwd || this.probeDir(sessionCwd) === dir || !this.optionsCache.has(this.probeDir(sessionCwd))) {
+        this.emitDesktopConfig(nativeId);
+      }
+    }
+  }
+
   /**
-   * Claude's settings list without a session to ask: a throwaway session that
-   * never gets a message (Claude writes no transcript for it), closed at once.
+   * Reads Claude's live config options (models, effort, modes…) for `cwd`.
+   * Prefers the adapter's side-effect-free `session/options` probe (no MCP
+   * servers, no hooks, no transcript, no session); falls back to a throwaway
+   * `session/new` + `session/close` only when `allowSessionFallback` is set
+   * for older adapters that don't implement `session/options`.
    */
-  private loadTemplate(cwd: string): Promise<SourcedConfigOption[] | undefined> {
-    if (this.template) return Promise.resolve(this.template);
-    this.templateLoading ??= (async () => {
+  private probeOptions(
+    cwd?: string,
+    opts: { maxAgeMs?: number; allowSessionFallback?: boolean; checkInstall?: boolean } = {},
+  ): Promise<SourcedConfigOption[] | undefined> {
+    const dir = this.probeDir(cwd);
+    const fingerprint = this.optionsFingerprint(dir);
+    const cached = this.optionsCache.get(dir);
+    if (
+      cached &&
+      cached.fingerprint === fingerprint &&
+      (opts.maxAgeMs === undefined || Date.now() - cached.at < opts.maxAgeMs)
+    ) {
+      return Promise.resolve(cached.options);
+    }
+    const key = `${dir}\0${fingerprint}\0${opts.allowSessionFallback ? "1" : "0"}`;
+    const existing = this.optionsLoading.get(key);
+    if (existing) return existing;
+    const loading = (async (): Promise<SourcedConfigOption[] | undefined> => {
       try {
-        const response = await this.rpc<Record<string, unknown>>("session/new", { cwd, mcpServers: [], ...this.sessionMeta() });
-        const options = toConfigOptions(response);
-        this.rememberModels(options, true);
-        if (options.length > 0) this.template ??= options;
-        if (typeof response.sessionId === "string" && this.acpBehavior.detach === "protocol-close") {
-          void this.rpc("session/close", { sessionId: response.sessionId }).catch(() => {});
+        if (opts.checkInstall) {
+          const installCheck = this.maybeCheckInstallation(false, Math.min(this.installCheckIntervalMs, 10_000));
+          if (installCheck) await installCheck;
         }
-        return this.template;
+        if (this.adapterMissing || !this.current.installed) return undefined;
+        await this.ensureStarted();
+        const liveFingerprint = this.optionsFingerprint(dir);
+        let response: Record<string, unknown> | undefined;
+        if (this.supportsSessionOptions()) {
+          try {
+            response = await this.rpc<Record<string, unknown>>("session/options", { cwd: dir, ...this.sessionMeta() }, 30_000);
+          } catch (error) {
+            if (!this.notImplemented(this.connection, "options", error)) throw error;
+          }
+        }
+        if (!response) {
+          if (!opts.allowSessionFallback) return undefined;
+          response = await this.rpc<Record<string, unknown>>("session/new", { cwd: dir, mcpServers: [], ...this.sessionMeta() });
+          if (typeof response.sessionId === "string" && this.acpBehavior.detach === "protocol-close") {
+            void this.rpc("session/close", { sessionId: response.sessionId }).catch(() => {});
+          }
+        }
+        const options = toConfigOptions(response);
+        if (options.length > 0) {
+          this.recordFreshOptions(dir, liveFingerprint, options);
+          return this.optionsCache.get(dir)?.options ?? options;
+        }
+        return undefined;
       } catch (error) {
         this.host?.log(`[claude] couldn't read Claude's settings: ${error instanceof Error ? error.message : String(error)}`);
         return undefined;
-      } finally {
-        this.templateLoading = undefined;
       }
-    })();
-    return this.templateLoading;
+    })().finally(() => {
+      if (this.optionsLoading.get(key) === loading) this.optionsLoading.delete(key);
+    });
+    this.optionsLoading.set(key, loading);
+    return loading;
+  }
+
+  /**
+   * Claude's live model and config list: probes `session/options` whenever
+   * Claude's settings, global state cache or binary changed (or after a short
+   * TTL for server-side model rollouts), falling back to the persisted cache
+   * only on older adapters without `session/options`.
+   */
+  override async listModels(cwd?: string, model?: string): Promise<MethodResult<"agents.models">> {
+    const options = await this.probeOptions(cwd, {
+      maxAgeMs: CLAUDE_OPTIONS_TTL_MS,
+      allowSessionFallback: false,
+      checkInstall: !model,
+    });
+    const dir = this.probeDir(cwd);
+    const fingerprint = this.optionsFingerprint(dir);
+    for (const [nativeId, loadedFingerprint] of [...this.remoteConfigFingerprints]) {
+      const session = this.sessions.get(nativeId);
+      if (!session) continue;
+      if (cwd && this.probeDir(session.cwd) !== dir) continue;
+      const fingerprintChanged = loadedFingerprint !== fingerprint;
+      const modelsChanged = Boolean(options?.length && !sameModelOption(session.config, options));
+      if (fingerprintChanged || modelsChanged) {
+        await this.refreshStaleRemoteSession(nativeId);
+      }
+    }
+    if (options?.length) return this.configToAgentModels(options);
+    return super.listModels(cwd, model);
+  }
+
+  /**
+   * Claude's settings list without an open remote session: uses lightweight
+   * `session/options` when the adapter supports it, or a throwaway session
+   * closed at once on older adapters.
+   */
+  private loadTemplate(cwd: string, force = false): Promise<SourcedConfigOption[] | undefined> {
+    return this.probeOptions(cwd, {
+      maxAgeMs: force ? 0 : CLAUDE_TEMPLATE_TTL_MS,
+      allowSessionFallback: true,
+      checkInstall: force,
+    });
+  }
+
+  /**
+   * If a loaded remote session is completely idle and has a transcript on disk,
+   * release its stale ACP subprocess when Claude's settings/CLI changed so its
+   * picker updates immediately and the next message resumes with the new config.
+   */
+  private async refreshStaleRemoteSession(nativeId: string): Promise<boolean> {
+    if (this.modes.get(nativeId) !== "remote") return false;
+    if (this.takingOver.has(nativeId) || this.desktopResumes.has(nativeId) || this.routes.has(nativeId)) return false;
+    if (this.waiting.get(nativeId)?.length) return false;
+    const state = this.sessions.get(nativeId);
+    if (!state?.loaded || state.turnActive || state.inflight > 0) return false;
+    if (state.permissions.size > 0 || state.questions.size > 0 || state.queue.length > 0) return false;
+    if (!findTranscript(this.configDir, nativeId, state.cwd)) return false;
+    await this.leaveRemote(nativeId);
+    this.remoteConfigFingerprints.delete(nativeId);
+    await this.loadTemplate(state.cwd);
+    this.emitDesktopConfig(nativeId);
+    return true;
   }
 
   private pendingConfig(nativeId: string): Record<string, string> {
@@ -811,10 +1023,12 @@ export class ClaudeDriver extends AcpDriver {
 
   /** A desktop-driven session's settings: the template, its model, and choices waiting for the phone. */
   private emitDesktopConfig(nativeId: string): void {
-    if (!this.template || this.modes.get(nativeId) === "remote") return;
+    const cwd = this.sessions.get(nativeId)?.cwd ?? "";
+    const template = this.templateFor(cwd);
+    if (!template || this.modes.get(nativeId) === "remote") return;
     const pending = this.pendingConfig(nativeId);
     const observed = this.observed.get(nativeId) ?? {};
-    const options: SessionConfigOption[] = this.template.map(({ source: _source, ...option }) => {
+    const options: SessionConfigOption[] = template.map(({ source: _source, ...option }) => {
       const current = pending[option.id] ?? observedValue(option, observed);
       return { ...option, current: current !== undefined && option.values.some((value) => value.value === current) ? current : option.current };
     });
@@ -824,19 +1038,20 @@ export class ClaudeDriver extends AcpDriver {
   override async createSession(options: { cwd: string; model?: string }): Promise<DiscoveredSession> {
     // The model is set below: until the session is this host's, setConfig
     // would only keep the choice for later, as for a session the desktop has.
+    const dir = this.probeDir(options.cwd);
     const created = await super.createSession({ cwd: options.cwd });
     // A new session's settings are Claude's defaults: the freshest template.
     // (Not a resumed or changed one's: those are that session's own. A copy,
     // so changing this session's settings leaves the defaults alone.)
     const config = this.sessions.get(created.nativeId)?.config;
-    if (config?.length) this.template = config.map((option) => ({ ...option }));
+    const fingerprint = this.optionsFingerprint(dir);
+    if (config?.length) this.recordFreshOptions(dir, fingerprint, config);
+    this.remoteConfigFingerprints.set(created.nativeId, fingerprint);
     // Born on a device: this host is the writer from the start.
     this.unwrittenSessions.add(created.nativeId);
     this.modes.set(created.nativeId, "remote");
     this.beginTranscriptStream(created.nativeId);
     this.setWriter(created.nativeId, "remote");
-    // (Claude, like any ACP agent, names its models only to a session: listModels offers what the
-    // latest one was told, kept across restarts. Starting Claude just to ask costs a process and its MCP servers.)
     if (options.model) {
       await this.setConfig(created.nativeId, (config && modelOption(config)?.id) ?? "model", options.model).catch((error: unknown) => {
         // Still a usable session; the user should just know it isn't on the model they picked (shown on attach).
@@ -881,6 +1096,8 @@ export class ClaudeDriver extends AcpDriver {
     if (this.modes.get(nativeId) === "remote") this.modes.delete(nativeId);
     await super.detach(nativeId);
     this.unwrittenSessions.delete(nativeId);
+    this.remoteConfigFingerprints.delete(nativeId);
+    this.refreshedObservedModels.delete(nativeId);
     this.streamedTranscripts.delete(nativeId);
     this.maybeStopWatch();
   }
@@ -1102,13 +1319,26 @@ export class ClaudeDriver extends AcpDriver {
   }
 
   override async setConfig(nativeId: string, optionId: string, value: string): Promise<void> {
-    if (this.modes.get(nativeId) === "remote" && this.sessions.get(nativeId)?.loaded) {
+    const state = this.sessions.get(nativeId);
+    if (this.modes.get(nativeId) === "remote" && state?.loaded) {
+      const option = state.config.find((entry) => entry.id === optionId);
+      if (!option || !option.values.some((entry) => entry.value === value)) {
+        if (await this.refreshStaleRemoteSession(nativeId)) {
+          await this.setConfig(nativeId, optionId, value);
+          return;
+        }
+      }
       await super.setConfig(nativeId, optionId, value);
       return;
     }
     // The desktop has it (or nobody): choosing a model mustn't take the session
     // from the terminal. Remember it; it applies when the phone next drives.
-    const option = this.template?.find((entry) => entry.id === optionId);
+    const cwd = state?.cwd ?? "";
+    let option = this.templateFor(cwd)?.find((entry) => entry.id === optionId);
+    if (!option || !option.values.some((entry) => entry.value === value)) {
+      await this.loadTemplate(cwd, true);
+      option = this.templateFor(cwd)?.find((entry) => entry.id === optionId);
+    }
     if (!option || !option.values.some((entry) => entry.value === value)) throw RpcError.app("invalid_params", `未知设置：${optionId}=${value}`);
     if (option.category === "mode" && (await this.elsewhere(nativeId))?.working) {
       throw RpcError.app("not_supported", "这一轮由电脑上的另一个 Claude 窗口运行，无法从这里立即切换权限；请在那个窗口修改，或等本轮结束后再切换。");
@@ -1428,6 +1658,14 @@ export class ClaudeDriver extends AcpDriver {
     if (settings) {
       this.observed.set(nativeId, settings);
       this.emitDesktopConfig(nativeId);
+      if (settings.model && this.modes.get(nativeId) !== "remote") {
+        const cwd = this.sessions.get(nativeId)?.cwd ?? "";
+        const currentModel = this.templateFor(cwd)?.find((option) => option.category === "model");
+        if ((!currentModel || !matchModel(currentModel, settings.model)) && this.refreshedObservedModels.get(nativeId) !== settings.model) {
+          this.refreshedObservedModels.set(nativeId, settings.model);
+          void this.loadTemplate(cwd, true).then(() => this.emitDesktopConfig(nativeId));
+        }
+      }
     }
     if (
       this.modes.get(nativeId) !== "remote" &&
@@ -1541,6 +1779,7 @@ export class ClaudeDriver extends AcpDriver {
           });
         target.config = toConfigOptions(response);
         this.rememberModels(target.config, false);
+        this.remoteConfigFingerprints.set(nativeId, this.optionsFingerprint(this.probeDir(cwd)));
         target.loaded = true;
       }
       // The session keeps the settings it ran with on the computer, except where
@@ -1762,6 +2001,26 @@ export class ClaudeDriver extends AcpDriver {
       for (const nativeId of this.backgroundAgents.keys()) this.settleLostAgents(nativeId);
       for (const nativeId of [...this.waiting.keys()]) await this.sendWaiting(nativeId).catch(() => {});
       for (const nativeId of this.modes.keys()) await this.reconcileDesktopWriter(nativeId);
+      // Pick up settings.json / .claude.json / CLI changes for attached sessions automatically.
+      const staleDirs = new Set<string>();
+      for (const nativeId of this.tails.keys()) {
+        const session = this.sessions.get(nativeId);
+        if (!session) continue;
+        const dir = this.probeDir(session.cwd);
+        const fingerprint = this.optionsFingerprint(dir);
+        if (this.modes.get(nativeId) === "remote") {
+          const loadedFingerprint = this.remoteConfigFingerprints.get(nativeId);
+          if (loadedFingerprint && loadedFingerprint !== fingerprint) {
+            await this.refreshStaleRemoteSession(nativeId);
+          }
+        } else {
+          const cached = this.optionsCache.get(dir);
+          if (cached && cached.fingerprint !== fingerprint) staleDirs.add(dir);
+        }
+      }
+      for (const dir of staleDirs) {
+        void this.loadTemplate(dir);
+      }
     } finally {
       this.tickHolders = undefined;
       this.tickPsLines = undefined;
@@ -2195,11 +2454,17 @@ export function matchModel(option: SessionConfigOption, modelId: string): string
   // ANTHROPIC_DEFAULT_*_MODEL_NAME to the id): "fable" named "claude-fable-5.2".
   const named = option.values.find((value) => value.value !== "default" && value.name === modelId);
   if (named) return named.value;
+  // API replies omit context-window hints like "[1m]" / "-1m" that custom picker
+  // rows keep ("claude-sonnet-5.6" vs "claude-sonnet-5.6[1m]").
+  const stripHint = (id: string) => id.trim().toLowerCase().replace(/\[\d+m\]$/i, "").replace(/-\d+m$/i, "");
+  const bare = stripHint(modelId);
+  const byBare = option.values.find((value) => value.value !== "default" && (stripHint(value.value) === bare || stripHint(value.name) === bare));
+  if (byBare) return byBare.value;
   const parts = modelId.replace(/^claude-/, "").replace(/-\d{8}$/, "").split("-");
   const family = parts.shift();
   if (!family || parts.length === 0) return undefined;
   const name = `${family[0]!.toUpperCase()}${family.slice(1)} ${parts.join(".")}`;
-  const byDefault = option.values.find((value) => value.value === "default" && value.description === name);
+  const byDefault = option.values.find((value) => value.value === "default" && (value.description === name || stripHint(value.description ?? "") === bare));
   if (byDefault) return byDefault.value;
   return option.values.find((value) => value.name === name)?.value;
 }

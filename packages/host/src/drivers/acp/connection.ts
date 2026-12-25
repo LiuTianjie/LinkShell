@@ -59,7 +59,7 @@ export interface AcpAgentCapabilities {
   loadSession?: boolean;
   promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
   mcpCapabilities?: { http?: boolean; sse?: boolean; stdio?: boolean; acp?: boolean };
-  sessionCapabilities?: { list?: unknown; resume?: unknown; close?: unknown; fork?: unknown; delete?: unknown; additionalDirectories?: unknown };
+  sessionCapabilities?: { list?: unknown; resume?: unknown; close?: unknown; fork?: unknown; delete?: unknown; additionalDirectories?: unknown; options?: unknown };
   auth?: { logout?: unknown };
   providers?: unknown;
   nes?: unknown;
@@ -268,7 +268,7 @@ export class AcpConnection {
           loadSession: false,
           promptCapabilities: { image: supported(prompt.image), audio: supported(prompt.audio), embeddedContext: supported(prompt.embeddedContext) },
           mcpCapabilities: { http: supported(mcp.http), stdio: supported(mcp.stdio), acp: supported(mcp.acp), sse: false },
-          sessionCapabilities: supported(caps.session) ? { list: {}, resume: {}, close: {}, fork: session.fork, delete: session.delete, additionalDirectories: session.additionalDirectories } : {},
+          sessionCapabilities: supported(caps.session) ? { list: {}, resume: {}, close: {}, fork: session.fork, delete: session.delete, additionalDirectories: session.additionalDirectories, options: session.options } : {},
           auth: supported(caps.auth) ? object(caps.auth) : undefined, providers: caps.providers, nes: caps.nes, positionEncoding: typeof caps.positionEncoding === "string" ? caps.positionEncoding : undefined, _meta: object(caps._meta),
         },
         authMethods: (Array.isArray(raw.authMethods) ? raw.authMethods : []).map((entry) => { const method = object(entry); return { ...method, id: String(method.methodId), env: Array.isArray(method.env) ? Object.fromEntries(method.env.map((entry) => [object(entry).name, object(entry).value])) : undefined }; }),

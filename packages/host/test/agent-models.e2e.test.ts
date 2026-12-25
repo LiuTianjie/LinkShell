@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -61,13 +61,14 @@ const acpAgent = (home: string, env: Record<string, string> = {}) =>
     { env: { ...process.env, FAKE_ACP_STORE: join(home, "fake-acp-store.json"), ...env }, hostVersion: "test" },
   );
 
-const claude = (home: string) => {
+const claude = (home: string, extraEnv: Record<string, string> = {}, options: { holderCheckMs?: number } = {}) => {
   const configDir = join(home, "claude-config");
   return new ClaudeDriver({
-    env: { ...process.env, CLAUDE_CONFIG_DIR: configDir, FAKE_ACP_CLAUDE_DIR: configDir, FAKE_ACP_STORE: join(home, "fake-acp-store.json") },
+    env: { ...process.env, CLAUDE_CONFIG_DIR: configDir, FAKE_ACP_CLAUDE_DIR: configDir, FAKE_ACP_STORE: join(home, "fake-acp-store.json"), ...extraEnv },
     hostVersion: "test",
     claudeCommand: FAKE_CLAUDE,
     adapter: { command: FAKE_ACP, args: [] },
+    ...options,
   });
 };
 
@@ -200,5 +201,60 @@ describe("agents.models", () => {
     const opened = agentSessions(home);
     expect(await again.client.call("agents.models", { agent: "claude" })).toMatchObject(fakeModels);
     expect(agentSessions(home)).toBe(opened);
+  });
+
+  it("reads live Claude models via session/options before any session exists and refreshes immediately when settings.json changes", async () => {
+    const env = { FAKE_ACP_SESSION_OPTIONS: "1", FAKE_ACP_CLAUDE_SETTINGS_MODELS: "1" };
+    const { home, client } = await boot((_paths, home) => [claude(home, env, { holderCheckMs: 100 })]);
+    const configDir = join(home, "claude-config");
+    const workDir = join(home, "work");
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    // Before any session exists, session/options reports the current settings' models without opening a session.
+    const initial = await client.call("agents.models", { agent: "claude", cwd: workDir });
+    expect(initial.models.map((entry) => entry.name)).toEqual(["Default (recommended)", "Opus 5.5", "Sonnet 5.5"]);
+    expect(agentSessions(home)).toBe(0);
+
+    // Create a Claude session and write one turn so it has a transcript on disk (loaded remote session).
+    const events: SessionEvent[] = [];
+    client.on("session.event", (event) => events.push(event));
+    const { session } = await client.call("sessions.create", { agent: "claude", cwd: workDir });
+    await client.call("sessions.subscribe", { sessionId: session.id, fromSeq: 0 });
+    await client.call("sessions.prompt", { sessionId: session.id, clientMessageId: "m1", content: [{ type: "text", text: "hello" }] });
+    await waitFor(() =>
+      events.some((event) => event.sessionId === session.id && event.update.sessionUpdate === "ls_turn" && event.update.state === "ended"),
+    );
+
+    // Now the user updates ~/.claude/settings.json (e.g. via CC Switch) to enable Sonnet 5.6.
+    writeFileSync(
+      join(configDir, "settings.json"),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5.6[1m]",
+          ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: "claude-sonnet-5.6",
+          ANTHROPIC_MODEL: "claude-sonnet-5.6[1m]",
+        },
+      }),
+    );
+
+    // agents.models immediately picks up the new model without restarting the host or creating a session.
+    const sessionsBefore = agentSessions(home);
+    const updated = await client.call("agents.models", { agent: "claude", cwd: workDir });
+    expect(updated.models.some((entry) => entry.value === "claude-sonnet-5.6[1m]")).toBe(true);
+    expect(updated.models.find((entry) => entry.value === "sonnet")?.name).toBe("claude-sonnet-5.6");
+    expect(agentSessions(home)).toBe(sessionsBefore);
+
+    // The already-open idle session also gets refreshed ls_config and accepts switching to the newly available model.
+    await waitFor(() => {
+      const last = events.filter((event) => event.sessionId === session.id && event.update.sessionUpdate === "ls_config").at(-1)?.update;
+      return last?.sessionUpdate === "ls_config" &&
+        last.options.some((option) => option.id === "model" && option.values.some((entry) => entry.value === "claude-sonnet-5.6[1m]"));
+    });
+    await client.call("sessions.setConfig", { sessionId: session.id, optionId: "model", value: "claude-sonnet-5.6[1m]" });
+    await waitFor(() => {
+      const last = events.filter((event) => event.sessionId === session.id && event.update.sessionUpdate === "ls_config").at(-1)?.update;
+      return last?.sessionUpdate === "ls_config" && last.options.find((option) => option.id === "model")?.current === "claude-sonnet-5.6[1m]";
+    });
   });
 });

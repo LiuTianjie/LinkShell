@@ -20,6 +20,8 @@
 //   FAKE_ACP_META_USAGE=json      a prompt's token counts, answered in `_meta.usage`
 //   FAKE_ACP_OPEN_LOG=file        `_meta` of each request that opens a session
 //   FAKE_ACP_PERMISSION_LOG=file  the option each permission request was answered with
+//   FAKE_ACP_SESSION_OPTIONS=1    advertise `sessionCapabilities.options` and handle `session/options`
+//   FAKE_ACP_CLAUDE_SETTINGS_MODELS=1  derive model options from `FAKE_ACP_CLAUDE_DIR/settings.json` env vars
 // A session opened with `_meta.yoloMode: true` asks no permission (false: asks again).
 // Prompts: "UNKNOWN_KINDS" sends updates, notifications and a request nobody
 // knows; "MODE_UPDATE" says a mode change as a message; "XAI_UPDATES" sends
@@ -135,7 +137,35 @@ function requestClient(method, params, cancelAfter) {
   if (cancelAfter) setTimeout(() => send({ method: "$/cancel_request", params: { requestId: id } }), cancelAfter);
   return new Promise((resolve) => pendingClientRequests.set(id, resolve));
 }
+function dynamicModelOptions(resumed = false) {
+  if (resumed && process.env.FAKE_ACP_RESUMED_MODELS) return JSON.parse(process.env.FAKE_ACP_RESUMED_MODELS);
+  if (process.env.FAKE_ACP_CLAUDE_SETTINGS_MODELS === "1" && claudeDir) {
+    const settingsPath = join(claudeDir, "settings.json");
+    let env = {};
+    if (existsSync(settingsPath)) {
+      try {
+        env = JSON.parse(readFileSync(settingsPath, "utf8")).env ?? {};
+      } catch {}
+    }
+    const sonnetName = env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME || "Sonnet 5.5";
+    const options = [
+      { value: "default", name: "Default (recommended)", description: "Opus 5.5" },
+      { value: "opus", name: "Opus 5.5" },
+      { value: "sonnet", name: sonnetName },
+    ];
+    if (env.ANTHROPIC_MODEL && !options.some((entry) => entry.value === env.ANTHROPIC_MODEL)) {
+      options.push({ value: env.ANTHROPIC_MODEL, name: env.ANTHROPIC_MODEL });
+    }
+    return options;
+  }
+  return [
+    { value: "fast", name: "Fast" },
+    { value: "smart", name: "Smart" },
+  ];
+}
 function config(session, resumed = false) {
+  const options = dynamicModelOptions(resumed);
+  const currentValue = options.some((entry) => entry.value === session.model) ? session.model : options[0].value;
   return {
     modes: {
       currentModeId: session.mode,
@@ -147,13 +177,8 @@ function config(session, resumed = false) {
         name: "Model",
         category: "model",
         type: "select",
-        currentValue: session.model,
-        options: resumed && process.env.FAKE_ACP_RESUMED_MODELS
-          ? JSON.parse(process.env.FAKE_ACP_RESUMED_MODELS)
-          : [
-              { value: "fast", name: "Fast" },
-              { value: "smart", name: "Smart" },
-            ],
+        currentValue,
+        options,
       },
     ],
   };
@@ -317,7 +342,14 @@ const handlers = {
     agentCapabilities: {
       loadSession: process.env.FAKE_ACP_RESUME_ONLY !== "1",
       promptCapabilities: { image: true, embeddedContext: true },
-      sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {}, ...(process.env.FAKE_ACP_FORK === "1" ? { fork: {} } : {}) },
+      sessionCapabilities: {
+        list: {},
+        resume: {},
+        close: {},
+        delete: {},
+        ...(process.env.FAKE_ACP_FORK === "1" ? { fork: {} } : {}),
+        ...(process.env.FAKE_ACP_SESSION_OPTIONS === "1" ? { options: {} } : {}),
+      },
       _meta: steering ? { claudeCode: { promptQueueing: true } } : {},
     },
     agentInfo: { name: "fake-acp", version: "1.2.3" },
@@ -336,6 +368,13 @@ const handlers = {
     if (process.env.FAKE_ACP_SIGNED_OUT === "1") throw { code: -32000, message: "Authentication required" };
     authenticated = true;
     return {};
+  },
+  "session/options": (params) => {
+    if (process.env.FAKE_ACP_SESSION_OPTIONS !== "1") throw { code: -32601, message: "Method not found: session/options" };
+    if (typeof params.cwd !== "string") throw { code: -32602, message: "Invalid params: cwd is required" };
+    const options = dynamicModelOptions(false);
+    const defaultModel = process.env.FAKE_ACP_CLAUDE_SETTINGS_MODELS === "1" ? options.at(-1)?.value ?? "default" : "fast";
+    return config({ mode: modeIds[0], model: defaultModel });
   },
   "session/new": (params) => {
     requireOpenArgs(params);

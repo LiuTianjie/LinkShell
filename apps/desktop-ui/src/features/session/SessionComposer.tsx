@@ -1336,6 +1336,16 @@ export const SessionComposer = memo(function SessionComposer({
                     option={option}
                     locale={locale}
                     disabled={!online || option.values.length <= 1}
+                    onOpen={
+                      option.category === "model" && online
+                        ? () => {
+                            void connection.store
+                              .getState()
+                              .agentModels(session.agent, session.cwd)
+                              .catch(() => {});
+                          }
+                        : undefined
+                    }
                     onSelect={(val) => void handleSetConfig(option, val)}
                   />
                 ))}
@@ -1420,12 +1430,14 @@ function SessionConfigChipMenu({
   option,
   locale,
   disabled,
+  onOpen,
   onSelect,
 }: {
   agent: string;
   option: SessionConfigOption;
   locale: Locale;
   disabled: boolean;
+  onOpen?: () => void;
   onSelect: (value: string) => void;
 }) {
   const displayLabel = configOptionDisplayLabel(option, locale);
@@ -1435,6 +1447,9 @@ function SessionConfigChipMenu({
     <Menu
       className="composer-chip-menu"
       placement="top-start"
+      onOpenChange={(open) => {
+        if (open) onOpen?.();
+      }}
       trigger={
         <button
           type="button"

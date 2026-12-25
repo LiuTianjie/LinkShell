@@ -60,7 +60,7 @@ import {
 } from "./mapper.js";
 
 /** What an agent can declare and then not have: each is one method. */
-type AcpSessionCapability = "load" | "resume" | "list" | "fork" | "delete";
+type AcpSessionCapability = "load" | "resume" | "list" | "fork" | "delete" | "options";
 type AcpAuthMethod = NonNullable<AcpInitializeResult["authMethods"]>[number];
 const METHOD_NOT_FOUND = -32601;
 
@@ -226,12 +226,12 @@ export class AcpDriver implements AgentDriver {
     if (!gone?.size) return init;
     const caps = init.agentCapabilities ?? {};
     const session = { ...caps.sessionCapabilities };
-    for (const name of ["resume", "list", "fork", "delete"] as const) if (gone.has(name)) delete session[name];
+    for (const name of ["resume", "list", "fork", "delete", "options"] as const) if (gone.has(name)) delete session[name];
     return { ...init, agentCapabilities: { ...caps, loadSession: gone.has("load") ? false : caps.loadSession, sessionCapabilities: session } };
   }
 
   /** True when `error` is the agent not having `capability`'s method at all: noted, so it is not asked again on this connection. */
-  private notImplemented(connection: AcpConnection | undefined, capability: AcpSessionCapability, error: unknown): boolean {
+  protected notImplemented(connection: AcpConnection | undefined, capability: AcpSessionCapability, error: unknown): boolean {
     if (!connection || !(error instanceof RpcError) || error.code !== METHOD_NOT_FOUND) return false;
     const gone = this.unimplemented.get(connection) ?? new Set<AcpSessionCapability>();
     if (!gone.has(capability)) this.host?.log(`[${this.id}] declares ${capability === "load" ? "loadSession" : `sessionCapabilities.${capability}`} but answers Method not found: treated as not declared until it restarts`);
@@ -289,7 +289,7 @@ export class AcpDriver implements AgentDriver {
   private pendingUpgrade?: { version: string; launch?: AcpLaunchCandidate; realPath?: string; signature?: string };
   private installCheckInFlight?: Promise<boolean>;
   private upgrading?: Promise<void>;
-  private readonly installCheckIntervalMs = 30_000;
+  protected readonly installCheckIntervalMs = 30_000;
   private readonly adapter?: AcpAgentAdapter;
   private readonly unmappedTally = new AcpUnmapped((message) => { this.host?.log(`[${this.id}] ${message}`); });
   /** What each connection's agent declared and then answered Method not found for. */
@@ -836,6 +836,32 @@ export class AcpDriver implements AgentDriver {
     return this.adapter?.sessionMeta?.(nativeId) ?? {};
   }
 
+  protected supportsSessionOptions(): boolean {
+    if (!this.connection?.alive) return false;
+    const options = this.declared(this.connection).agentCapabilities?.sessionCapabilities?.options;
+    return options !== undefined && options !== null && options !== false;
+  }
+
+  protected configToAgentModels(config: SessionConfigOption[]): MethodResult<"agents.models"> {
+    this.noteCapabilities(config);
+    const option = modelOption(config);
+    const rest = config
+      .filter((entry) => entry.category === "mode" || entry.category === "effort")
+      .map(({ id, name, description, type, category, current, values }) => ({ id, name, description, type, category, current, values }));
+    const offered = this.adapter?.offeredConfig?.(rest);
+    const initialConfig = offered?.length ? offered : rest;
+    return {
+      models: option?.values.map(({ value, name, description, group }) => ({
+        value,
+        name,
+        ...(description ? { description } : {}),
+        ...(group ? { group } : {}),
+      })) ?? [],
+      ...(option?.current ? { current: option.current } : {}),
+      ...(initialConfig.length ? { config: initialConfig } : {}),
+    };
+  }
+
   /**
    * ACP agents tell their models only to a session, so a new one is offered
    * the list the latest session opened here was given, kept for the agent
@@ -844,7 +870,7 @@ export class AcpDriver implements AgentDriver {
    * an agent that hasn't had a session here has none to offer, unless it is
    * running and named its settings at `initialize` (its adapter reads them).
    */
-  async listModels(): Promise<MethodResult<"agents.models">> {
+  async listModels(_cwd?: string, _model?: string): Promise<MethodResult<"agents.models">> {
     const known = this.knownModels() ?? this.initialModels();
     if (!known) return { models: [] };
     const config = this.adapter?.offeredConfig?.(known.config ?? []);
