@@ -1,0 +1,44 @@
+name: Signed Mac 0.10.167 window acceptance
+on:
+  push:
+    branches: [qa/0.10.167-signed-mac]
+permissions:
+  contents: read
+jobs:
+  signed-window:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and authenticate final signed arm64 candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir -p "$RUNNER_TEMP/ls167/arm64" "$RUNNER_TEMP/ls167/mount" "$RUNNER_TEMP/ls167/qa"
+          cd "$RUNNER_TEMP/ls167"
+          gh release download desktop-v0.10.167 --repo "$GITHUB_REPOSITORY" -p LinkShell-0.10.167-arm64.dmg
+          echo '4641c32502d1a7222da40b576fd471d5f176a8997fff126ebd31e21cce83371a  LinkShell-0.10.167-arm64.dmg' | shasum -a 256 -c -
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mount" LinkShell-0.10.167-arm64.dmg
+          ditto mount/LinkShell.app arm64/LinkShell.app
+          hdiutil detach "$PWD/mount"
+          codesign --verify --deep --strict arm64/LinkShell.app
+          codesign -dv --verbose=4 arm64/LinkShell.app 2>&1 | grep -F TeamIdentifier=L95PYLFT86
+          xcrun stapler validate arm64/LinkShell.app
+      - name: Verify helper, ten reopens, Cmd-W, same GUI and running Host
+        run: |
+          set -euo pipefail
+          q="$RUNNER_TEMP/ls167/qa"
+          swiftc .github/qa-167/gui-target.swift -o "$q/gui-probe"
+          echo "$RUNNER_TEMP/ls167" > "$q/outbase"
+          python3 .github/qa-167/gui-smoke.py "$q"
+          test -f "$q/gui-verified"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: signed-window-evidence
+          path: |
+            ${{ runner.temp }}/ls167/qa/*.png
+            ${{ runner.temp }}/ls167/qa/gui-log.json
+          retention-days: 3
