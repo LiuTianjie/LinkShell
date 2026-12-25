@@ -8,10 +8,14 @@ import {
   type JSX,
 } from "react";
 import {
-  toBase64,
-  type AgentInfo,
-  type DirectoryEntry,
+  UPLOAD_TIMEOUT_MS,
+  uploadAttachmentBase64,
+} from "@linkshell/client-core";
+import type {
+  AgentInfo,
+  DirectoryEntry,
 } from "@linkshell/wire";
+import { fileToBase64 } from "../../core/attachments";
 import type { NativeContextMenuItem } from "../../bridge/desktop-bridge";
 import type { Connection } from "../../core/connections";
 import {
@@ -42,10 +46,12 @@ import {
   closeOpenTabsForDeletedPath,
   findDirtyFileTabsForPath,
   isSameOrDescendantPath,
+  peekPendingFilesFolder,
   rebaseRenamedPath,
   retargetOpenTabsAfterRename,
   takeFileSearchFocus,
   takePendingFilesFolder,
+  type PendingFilesFolderRequest,
 } from "./inspector-tabs-store";
 import {
   canOpenOnThisComputer,
@@ -129,11 +135,14 @@ export function FilesPanel({
   const { t, ti, revealLabel } = useInspectorI18n(targetPlatform);
   const dialogs = useDialogs();
 
+  const ownerKey = connection?.computer.key ?? "default";
   const [showHidden, setShowHidden] = useState<boolean>(() =>
     readLocal<boolean>(STORAGE_KEYS.hiddenFilesShown, false),
   );
 
-  const [currentDir, setCurrentDir] = useState<string>(cwd ?? "");
+  const [currentDir, setCurrentDir] = useState<string>(
+    () => peekPendingFilesFolder(ownerKey) ?? cwd ?? "",
+  );
   const [parentDir, setParentDir] = useState<string | undefined>(undefined);
   const [entries, setEntries] = useState<DirectoryEntry[]>([]);
   const [dirTruncated, setDirTruncated] = useState(false);
@@ -146,7 +155,6 @@ export function FilesPanel({
   const [activeFilePath, setActiveFilePath] = useState<string | undefined>(
     undefined,
   );
-  const ownerKey = connection?.computer.key ?? "default";
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
@@ -237,9 +245,31 @@ export function FilesPanel({
       return;
     }
     if (!connection || !online) return;
+    // A pending folder-navigation request is consumed immediately by the effect below.
+    if (peekPendingFilesFolder(ownerKey)) return;
     void loadDirectory(currentDir || cwd || "");
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Reload when host comes online, root cwd changes, or hidden toggle changes.
   }, [connection, online, cwd, showHidden]);
+
+  const applyFolderRequest = useCallback(
+    (request: PendingFilesFolderRequest) => {
+      setSearchQuery("");
+      setSearchHits(null);
+      const preloaded = request.initialListing;
+      if (preloaded && preloaded.hidden === showHidden) {
+        dirLoadSeqRef.current += 1;
+        setCurrentDir(preloaded.path || request.path);
+        setParentDir(preloaded.parent);
+        setEntries(Array.isArray(preloaded.entries) ? preloaded.entries : []);
+        setDirTruncated(Boolean(preloaded.truncated));
+        setDirError(null);
+        setDirLoading(false);
+        return;
+      }
+      void loadDirectory(request.path);
+    },
+    [loadDirectory, showHidden],
+  );
 
   // Saving, renaming, or deleting from the viewer changes directory listings.
   useEffect(() => {
@@ -257,27 +287,29 @@ export function FilesPanel({
     };
   }, [connection, online, currentDir, cwd, loadDirectory]);
 
-  // Navigate directly to a directory when a file viewer breadcrumb segment is clicked.
+  // Navigate directly to a directory when a file viewer breadcrumb segment or folder link is opened.
   useEffect(() => {
     if (!connection || !online) return undefined;
     const applyPending = () => {
-      const target = takePendingFilesFolder(ownerKey);
-      if (!target) return;
-      setSearchQuery("");
-      setSearchHits(null);
-      void loadDirectory(target);
+      const request = takePendingFilesFolder(ownerKey);
+      if (!request) return;
+      applyFolderRequest(request);
     };
     applyPending();
     const onNavigateFolder = (event: Event) => {
       const detail = (
-        event as CustomEvent<{ computerKey?: string; path?: string }>
+        event as CustomEvent<
+          { computerKey?: string } & Partial<PendingFilesFolderRequest>
+        >
       ).detail;
       if (detail?.computerKey && detail.computerKey !== ownerKey) return;
-      const target = takePendingFilesFolder(ownerKey) ?? detail?.path;
-      if (!target) return;
-      setSearchQuery("");
-      setSearchHits(null);
-      void loadDirectory(target);
+      const request =
+        takePendingFilesFolder(ownerKey) ??
+        (detail?.path
+          ? { path: detail.path, initialListing: detail.initialListing }
+          : undefined);
+      if (!request) return;
+      applyFolderRequest(request);
     };
     window.addEventListener(INSPECTOR_NAVIGATE_FOLDER_EVENT, onNavigateFolder);
     return () => {
@@ -286,7 +318,7 @@ export function FilesPanel({
         onNavigateFolder,
       );
     };
-  }, [connection, loadDirectory, online, ownerKey]);
+  }, [applyFolderRequest, connection, online, ownerKey]);
 
   useEffect(() => {
     if (
@@ -418,11 +450,13 @@ export function FilesPanel({
           continue;
         }
         try {
-          const bytes = new Uint8Array(await file.arrayBuffer());
-          await connection.link.call("fs.upload", {
+          await uploadAttachmentBase64({
             dir,
             name: file.name,
-            data: toBase64(bytes),
+            base64: await fileToBase64(file),
+            callUpload: (params, timeoutMs) =>
+              connection.link.call("fs.upload", params, timeoutMs),
+            timeoutMs: UPLOAD_TIMEOUT_MS,
           });
           uploadedCount += 1;
         } catch (err) {

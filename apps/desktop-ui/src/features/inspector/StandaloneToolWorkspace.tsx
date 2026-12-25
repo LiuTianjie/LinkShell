@@ -380,8 +380,12 @@ export function StandaloneToolWorkspace({
   const [selectedFileSpec, setSelectedFileSpec] = useState<string | undefined>(
     routeFileSpec && routeFileSpec.includes("#L") ? routeFileSpec : undefined,
   );
+  const [standaloneDir, setStandaloneDir] = useState<string | undefined>(
+    undefined,
+  );
 
   useEffect(() => {
+    setStandaloneDir(undefined);
     if (!routeFileSpec) {
       setSelectedFileSpec(undefined);
       return;
@@ -391,7 +395,7 @@ export function StandaloneToolWorkspace({
     } else {
       setSelectedFileSpec(undefined);
     }
-  }, [routeFileSpec]);
+  }, [computerKey, routeFileSpec]);
 
   const openTerminalStandalone = useCallback(() => {
     routerStore.getState().navigate({ kind: "terminals", computerKey });
@@ -427,6 +431,10 @@ export function StandaloneToolWorkspace({
                 agents={agents}
                 filePath={parseFileSpec(selectedFileSpec).path}
                 lineSpec={selectedFileSpec}
+                onOpenFolder={(dirPath) => {
+                  setSelectedFileSpec(undefined);
+                  setStandaloneDir(dirPath);
+                }}
                 onOpenTerminalAt={openTerminalStandalone}
                 onBack={() => setSelectedFileSpec(undefined)}
               />
@@ -435,9 +443,10 @@ export function StandaloneToolWorkspace({
                 connection={connection}
                 online={online}
                 cwd={
-                  routeFileSpec && !routeFileSpec.includes("#L")
+                  standaloneDir ??
+                  (routeFileSpec && !routeFileSpec.includes("#L")
                     ? routeFileSpec
-                    : machine?.home
+                    : machine?.home)
                 }
                 agents={agents}
                 onOpenFile={(spec) => setSelectedFileSpec(spec)}

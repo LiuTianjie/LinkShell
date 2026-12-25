@@ -12,13 +12,14 @@ import type {
   HostStreams,
   SessionView,
 } from "@linkshell/client-core";
-import type {
-  DirectoryEntry,
-  GitDiffFile,
-  McpApp,
-  PortInfo,
-  SessionSummary,
-  TerminalInfo,
+import {
+  RpcError,
+  type DirectoryEntry,
+  type GitDiffFile,
+  type McpApp,
+  type PortInfo,
+  type SessionSummary,
+  type TerminalInfo,
 } from "@linkshell/wire";
 import {
   GO_TO_LINE_EVENT,
@@ -1024,7 +1025,8 @@ describe("Stage 2 Inspector IDE Polish & Quote Loop", () => {
     expect(container.querySelector('[data-testid="files-dropzone-overlay"]')).toBeNull();
     expect(rig.callSpy).toHaveBeenCalledWith(
       "fs.upload",
-      expect.objectContaining({ dir: "/Users/dev/project/src", name: "notes.txt" }),
+      expect.objectContaining({ dir: "/Users/dev/project/src", name: "notes.txt", data: "aGVsbG8=" }),
+      180_000,
     );
     expect(toastStore.getState().toasts.at(-1)?.message).toContain("1");
   });
@@ -1411,5 +1413,139 @@ describe("Stage 2 Inspector IDE Polish & Quote Loop", () => {
         delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
       }
     }
+  });
+
+  it("opens directory links directly in FilesPanel instead of showing a not-a-file error", async () => {
+    const cuotixiaDir = "/Volumes/m4-external/Projects/product-dev/cuotixia-fe";
+    const tifenxiaDir = "/Volumes/m4-external/Projects/product-dev/tifenxia-fe";
+    const specialPath = "/dev/fake-fifo";
+    const dirMap: Record<string, DirectoryEntry[]> = {
+      [cuotixiaDir]: [
+        { name: "src", path: `${cuotixiaDir}/src`, file: false },
+        { name: "package.json", path: `${cuotixiaDir}/package.json`, file: true, size: 512 },
+      ],
+      [tifenxiaDir]: [
+        { name: "README.md", path: `${tifenxiaDir}/README.md`, file: true, size: 1024 },
+      ],
+    };
+
+    const rig = createRig({
+      cwd: "/Users/dev/project",
+      dirEntries: dirMap,
+    });
+    const baseCall = rig.callSpy.getMockImplementation()!;
+    rig.callSpy.mockImplementation(
+      async (method: string, params: Record<string, unknown> = {}) => {
+        if (method === "fs.read") {
+          const requested = String(params.path ?? "");
+          if (requested in dirMap || requested === specialPath) {
+            throw RpcError.app("invalid_params", `这不是文件：${requested}`);
+          }
+        }
+        if (method === "fs.list") {
+          const requested = String(params.path ?? "");
+          if (requested === specialPath) {
+            throw RpcError.app("not_found", `找不到文件夹：${requested}`);
+          }
+        }
+        return baseCall(method, params);
+      },
+    );
+
+    // 1. Opening a folder link when no Files tab exists replaces the temporary file tab in-place
+    openFileTabInInspector("comp-local", "sess-1", cuotixiaDir);
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DialogProvider>
+            <InspectorWorkbench
+              computerKey="comp-local"
+              sessionId="sess-1"
+              cwd="/Users/dev/project"
+            />
+          </DialogProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushAsync();
+    await flushAsync();
+
+    const scopeAfterFirst = getInspectorScopeTabs("comp-local", "sess-1");
+    expect(scopeAfterFirst.activeId).toBe("files");
+    expect(scopeAfterFirst.tabs.map((t) => t.id)).toEqual(["files"]);
+    expect(reopenLastClosedInspectorTab("comp-local", "sess-1")).toBe(false);
+    expect(container.querySelector(".ls-files-header__title")?.textContent).toBe("cuotixia-fe");
+    expect(container.textContent).toContain("package.json");
+    expect(container.textContent).toContain("src");
+    expect(container.textContent).not.toContain("这不是文件");
+    // Preloaded listing avoids scanning the directory twice
+    const cuotixiaListCalls = rig.callSpy.mock.calls.filter(
+      ([m, p]) => m === "fs.list" && (p as { path?: string })?.path === cuotixiaDir,
+    );
+    expect(cuotixiaListCalls).toHaveLength(1);
+
+    // 2. Opening a second folder link while Files tab already exists reuses Files tab cleanly
+    await act(async () => {
+      openFileTabInInspector("comp-local", "sess-1", tifenxiaDir);
+    });
+    await flushAsync();
+    await flushAsync();
+
+    const scopeAfterSecond = getInspectorScopeTabs("comp-local", "sess-1");
+    expect(scopeAfterSecond.activeId).toBe("files");
+    expect(scopeAfterSecond.tabs.map((t) => t.id)).toEqual(["files"]);
+    expect(container.querySelector(".ls-files-header__title")?.textContent).toBe("tifenxia-fe");
+    expect(container.textContent).toContain("README.md");
+    const tifenxiaListCalls = rig.callSpy.mock.calls.filter(
+      ([m, p]) => m === "fs.list" && (p as { path?: string })?.path === tifenxiaDir,
+    );
+    expect(tifenxiaListCalls).toHaveLength(1);
+
+    // 3. Non-file, non-directory path still surfaces the original error without redirecting
+    await act(async () => {
+      openFileTabInInspector("comp-local", "sess-1", specialPath);
+    });
+    await flushAsync();
+    await flushAsync();
+
+    const scopeAfterSpecial = getInspectorScopeTabs("comp-local", "sess-1");
+    expect(scopeAfterSpecial.activeId).toBe(`file:${specialPath}`);
+    expect(container.textContent).toContain(`这不是文件：${specialPath}`);
+
+    // 4. Switching away before a folder link finishes resolving cleans up without stealing focus
+    let releaseRead!: () => void;
+    const delayedDir = "/Volumes/m4-external/Projects/product-dev/delayed-dir";
+    dirMap[delayedDir] = [
+      { name: "index.ts", path: `${delayedDir}/index.ts`, file: true, size: 42 },
+    ];
+    rig.callSpy.mockImplementation(
+      async (method: string, params: Record<string, unknown> = {}) => {
+        if (method === "fs.read" && params.path === delayedDir) {
+          await new Promise<void>((resolvePromise) => {
+            releaseRead = resolvePromise;
+          });
+          throw RpcError.app("invalid_params", `这不是文件：${delayedDir}`);
+        }
+        return baseCall(method, params);
+      },
+    );
+
+    await act(async () => {
+      openFileTabInInspector("comp-local", "sess-1", delayedDir);
+    });
+    await act(async () => {
+      openInspectorTab("comp-local", "sess-1", { id: "changes", kind: "changes" });
+    });
+    await act(async () => {
+      releaseRead();
+    });
+    await flushAsync();
+    await flushAsync();
+
+    const scopeAfterBackground = getInspectorScopeTabs("comp-local", "sess-1");
+    expect(scopeAfterBackground.activeId).toBe("changes");
+    expect(scopeAfterBackground.tabs.some((t) => t.id === `file:${delayedDir}`)).toBe(false);
+    // Existing Files tab was not hijacked while user was looking at Changes
+    expect(container.querySelector(".ls-files-header__title")?.textContent).toBe("tifenxia-fe");
   });
 });

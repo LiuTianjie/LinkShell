@@ -55,6 +55,7 @@ import { draftKeyFor } from "../../core/composer-draft";
 import type { Connection } from "../../core/connections";
 import { useCodeFontPreferences } from "../../core/code-font";
 import { engine } from "../../core/engine";
+import { STORAGE_KEYS, readLocal } from "../../core/storage";
 import {
   HighlightedCodeBlock,
   grammarForPath,
@@ -785,6 +786,13 @@ function useConnectionMachine(connection?: Connection) {
   );
 }
 
+function isPotentialDirectoryReadError(err: unknown): boolean {
+  if (extractRpcErrorCode(err).appCode === "invalid_params") return true;
+  const message =
+    err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return /\bEISDIR\b|这不是文件|not a file|is a directory/i.test(message);
+}
+
 interface FileViewerTabPanelProps {
   computerKey?: string;
   sessionId?: string;
@@ -800,6 +808,7 @@ interface FileViewerTabPanelProps {
   lineSpec?: string;
   /** Changes when the file is asked for again: re-read it unless there is an unsaved edit. */
   reloadNonce?: number;
+  onOpenFolder?: (folderPath: string) => void;
   onOpenTerminalAt?: (dir: string) => void;
   onBack?: () => void;
 }
@@ -816,6 +825,7 @@ export function FileViewerTabPanel({
   filePath,
   lineSpec,
   reloadNonce,
+  onOpenFolder,
   onOpenTerminalAt,
   onBack,
 }: FileViewerTabPanelProps): JSX.Element {
@@ -944,6 +954,8 @@ export function FileViewerTabPanel({
   const initialEditorScrollTopRef = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
+  const onOpenFolderRef = useRef(onOpenFolder);
+  onOpenFolderRef.current = onOpenFolder;
   const readSeqRef = useRef(0);
   const scrollRafRef = useRef(0);
   const liveScrollTopRef = useRef(0);
@@ -1135,6 +1147,43 @@ export function FileViewerTabPanel({
       })
       .catch(async (err: unknown) => {
         if (seq !== readSeqRef.current) return;
+        // An agent links to a folder as readily as to a file: show the folder contents instead of an error.
+        if (isPotentialDirectoryReadError(err)) {
+          const showHidden = readLocal<boolean>(
+            STORAGE_KEYS.hiddenFilesShown,
+            false,
+          );
+          const listing = await connection.link
+            .call("fs.list", {
+              path: effectivePath,
+              files: true,
+              hidden: showHidden,
+            })
+            .catch(() => null);
+          if (seq !== readSeqRef.current) return;
+          if (listing) {
+            const targetDir = listing.path || effectivePath;
+            setLoadedFile(null);
+            setFileLoading(false);
+            if (onOpenFolderRef.current) {
+              onOpenFolderRef.current(targetDir);
+            } else {
+              openFolderInInspectorFiles(draftOwner, sessionId, targetDir, {
+                replaceTabId: draftTabId,
+                initialListing: {
+                  path: targetDir,
+                  parent: listing.parent,
+                  entries: Array.isArray(listing.entries)
+                    ? listing.entries
+                    : [],
+                  truncated: Boolean(listing.truncated),
+                  hidden: showHidden,
+                },
+              });
+            }
+            return;
+          }
+        }
         setLoadedFile(null);
         setFileLoading(false);
         setFileError(
@@ -1178,6 +1227,9 @@ export function FileViewerTabPanel({
           // The original error is what the user needs to see.
         }
       });
+    return () => {
+      readSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Reload only when connection, online, target path or an explicit reload changes.
   }, [connection, online, effectivePath, cwd, reloadTick]);
 
@@ -2407,6 +2459,17 @@ export function FileViewerTabPanel({
       </div>
     ) : null;
 
+  const navigateBreadcrumbFolder = useCallback(
+    (folderPath: string) => {
+      if (onOpenFolder) {
+        onOpenFolder(folderPath);
+      } else {
+        openFolderInInspectorFiles(draftOwner, sessionId, folderPath);
+      }
+    },
+    [draftOwner, onOpenFolder, sessionId],
+  );
+
   return (
     <div
       ref={panelRef}
@@ -2450,11 +2513,7 @@ export function FileViewerTabPanel({
                     name: collapsedBreadcrumbLabel,
                   })}
                   onClick={() =>
-                    openFolderInInspectorFiles(
-                      draftOwner,
-                      sessionId,
-                      collapsedBreadcrumbTarget.fullPath,
-                    )
+                    navigateBreadcrumbFolder(collapsedBreadcrumbTarget.fullPath)
                   }
                 >
                   …
@@ -2473,13 +2532,7 @@ export function FileViewerTabPanel({
                   type="button"
                   className="ls-file-breadcrumb-seg ls-file-tab-header__dir"
                   title={ti("openFolderInFiles", { name: segment.label })}
-                  onClick={() =>
-                    openFolderInInspectorFiles(
-                      draftOwner,
-                      sessionId,
-                      segment.fullPath,
-                    )
-                  }
+                  onClick={() => navigateBreadcrumbFolder(segment.fullPath)}
                 >
                   {segment.label}
                 </button>

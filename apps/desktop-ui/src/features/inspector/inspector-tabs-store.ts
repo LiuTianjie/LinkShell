@@ -1,5 +1,6 @@
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import type { DirectoryEntry } from "@linkshell/wire";
 import { readOpenPortTabs, saveOpenPortTabs } from "../../core/port-tabs";
 import { routerStore, type InspectorTab } from "../../core/router-store";
 import { registerUnsavedWork } from "../../core/unsaved-work";
@@ -574,8 +575,23 @@ export function openInspectorGoToFile(): boolean {
   return true;
 }
 
+export interface PendingFilesFolderListing {
+  path: string;
+  parent?: string;
+  entries: DirectoryEntry[];
+  truncated?: boolean;
+  hidden: boolean;
+}
+
+export interface PendingFilesFolderRequest {
+  path: string;
+  initialListing?: PendingFilesFolderListing;
+}
+
 let fileSearchFocusPending = false;
-let pendingFilesFolder: { computerKey: string; path: string } | undefined;
+let pendingFilesFolder:
+  | (PendingFilesFolderRequest & { computerKey: string })
+  | undefined;
 
 /** The Files panel calls this once its search field exists; true when ⌘P is waiting for it. */
 export function takeFileSearchFocus(): boolean {
@@ -584,40 +600,136 @@ export function takeFileSearchFocus(): boolean {
   return pending;
 }
 
+/** Reads the pending folder target without consuming it (safe in render/useState initializers). */
+export function peekPendingFilesFolder(computerKey: string): string | undefined {
+  const owner = computerKey || "default";
+  if (!pendingFilesFolder || pendingFilesFolder.computerKey !== owner) {
+    return undefined;
+  }
+  return pendingFilesFolder.path;
+}
+
 /** Switches to the Files tab and directs `FilesPanel` to open `folderPath`. */
 export function openFolderInInspectorFiles(
   computerKey: string,
   sessionId: string | undefined,
   folderPath: string,
+  options?: {
+    replaceTabId?: string;
+    openPanel?: boolean;
+    initialListing?: PendingFilesFolderListing;
+  },
 ): void {
   const trimmed = folderPath.trim();
   if (!trimmed) return;
   const owner = computerKey || "default";
-  pendingFilesFolder = { computerKey: owner, path: trimmed };
-  openInspectorTab(
-    computerKey,
-    sessionId,
-    { id: "files", kind: "files" },
-    { openPanel: true },
-  );
-  if (typeof window !== "undefined") {
+  const request: PendingFilesFolderRequest = {
+    path: trimmed,
+    ...(options?.initialListing
+      ? { initialListing: options.initialListing }
+      : {}),
+  };
+
+  const replaceTabId = options?.replaceTabId;
+  let activateFiles = true;
+  let shouldNavigate = true;
+
+  if (replaceTabId && replaceTabId !== "files") {
+    const key = inspectorScopeKey(computerKey, sessionId);
+    const before =
+      inspectorTabsStore.getState().byScope[key] ?? DEFAULT_SCOPE_TABS;
+    const hasReplaceTarget = before.tabs.some((t) => t.id === replaceTabId);
+    const hasFiles = before.tabs.some((t) => t.id === "files");
+    // If the user switched away while a folder link was probing as a file,
+    // drop the temporary tab without stealing focus or hijacking an open Files tab.
+    if (hasReplaceTarget && before.activeId !== replaceTabId) {
+      activateFiles = false;
+      shouldNavigate = !hasFiles;
+    }
+    if (shouldNavigate) {
+      pendingFilesFolder = { computerKey: owner, ...request };
+    }
+    inspectorTabsStore.setState((state) => {
+      const current = state.byScope[key] ?? DEFAULT_SCOPE_TABS;
+      const filesTab: InspectorTabItem = { id: "files", kind: "files" };
+      const currentHasFiles = current.tabs.some((t) => t.id === "files");
+      let nextTabs: InspectorTabItem[];
+      if (currentHasFiles) {
+        nextTabs = current.tabs.filter((t) => t.id !== replaceTabId);
+      } else {
+        const replaceIdx = current.tabs.findIndex((t) => t.id === replaceTabId);
+        if (replaceIdx >= 0) {
+          nextTabs = current.tabs.map((t, idx) =>
+            idx === replaceIdx ? filesTab : t,
+          );
+        } else {
+          nextTabs =
+            current.tabs.length === 1 && current.tabs[0]?.id === "new-tab"
+              ? [filesTab]
+              : [...current.tabs, filesTab];
+        }
+      }
+      const nextDrafts = { ...state.drafts };
+      delete nextDrafts[draftKey(key, replaceTabId)];
+      const nextActiveId = activateFiles
+        ? "files"
+        : (nextTabs.find((t) => t.id === current.activeId)?.id ??
+          nextTabs[0]?.id ??
+          "files");
+      return {
+        drafts: nextDrafts,
+        byScope: {
+          ...state.byScope,
+          [key]: {
+            tabs: nextTabs,
+            activeId: nextActiveId,
+          },
+        },
+      };
+    });
+    if (activateFiles) {
+      if (options?.openPanel !== false) {
+        const router = routerStore.getState();
+        if (!router.inspectorOpen || router.inspectorTab !== "files") {
+          routerStore.setState({ inspectorOpen: true, inspectorTab: "files" });
+        }
+      } else if (routerStore.getState().inspectorTab !== "files") {
+        routerStore.setState({ inspectorTab: "files" });
+      }
+    }
+  } else {
+    pendingFilesFolder = { computerKey: owner, ...request };
+    openInspectorTab(
+      computerKey,
+      sessionId,
+      { id: "files", kind: "files" },
+      { openPanel: options?.openPanel ?? true },
+    );
+  }
+
+  if (shouldNavigate && typeof window !== "undefined") {
     window.dispatchEvent(
       new CustomEvent(INSPECTOR_NAVIGATE_FOLDER_EVENT, {
-        detail: { computerKey: owner, path: trimmed },
+        detail: { computerKey: owner, ...request },
       }),
     );
   }
 }
 
 /** Consumes a pending folder-navigation request when `FilesPanel` mounts or hears the event. */
-export function takePendingFilesFolder(computerKey: string): string | undefined {
+export function takePendingFilesFolder(
+  computerKey: string,
+): PendingFilesFolderRequest | undefined {
   const owner = computerKey || "default";
   if (!pendingFilesFolder || pendingFilesFolder.computerKey !== owner) {
     return undefined;
   }
-  const path = pendingFilesFolder.path;
+  const { path, initialListing } = pendingFilesFolder;
   pendingFilesFolder = undefined;
-  return path;
+  return {
+    path,
+    ...(initialListing ? { initialListing } : {}),
+  };
 }
 
 export function openSubagentInInspector(
