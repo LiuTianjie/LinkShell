@@ -5,20 +5,38 @@ on:
 permissions:
   contents: read
 jobs:
+  fetch-private-draft:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # GitHub restricts reading unpublished releases to push-capable tokens.
+    steps:
+      - name: Read immutable candidate from the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download desktop-v0.10.167 --repo "$GITHUB_REPOSITORY" -p LinkShell-0.10.167-arm64.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-arm64-candidate
+          path: LinkShell-0.10.167-arm64.dmg
+          retention-days: 1
   signed-window:
+    needs: fetch-private-draft
     runs-on: macos-15
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch and authenticate final signed arm64 candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-arm64-candidate
+          path: ${{ runner.temp }}/ls167
+      - name: Authenticate final signed arm64 candidate
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           mkdir -p "$RUNNER_TEMP/ls167/arm64" "$RUNNER_TEMP/ls167/mount" "$RUNNER_TEMP/ls167/qa"
           cd "$RUNNER_TEMP/ls167"
-          gh release download desktop-v0.10.167 --repo "$GITHUB_REPOSITORY" -p LinkShell-0.10.167-arm64.dmg
           echo '4641c32502d1a7222da40b576fd471d5f176a8997fff126ebd31e21cce83371a  LinkShell-0.10.167-arm64.dmg' | shasum -a 256 -c -
           hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mount" LinkShell-0.10.167-arm64.dmg
           ditto mount/LinkShell.app arm64/LinkShell.app
