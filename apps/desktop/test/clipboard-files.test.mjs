@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
@@ -25,13 +25,14 @@ test("extractClipboardFilePaths reads macOS NSFilenamesPboardType and falls back
   });
   assert.deepEqual(fromPlist, ["/tmp/a.pdf", "/tmp/my dir"]);
 
-  const fileUrl = `${pathToFileURL("/tmp/single file.pdf").href}\0`;
+  const sampleUrlPath = resolve("/tmp/single file.pdf");
+  const fileUrl = `${pathToFileURL(sampleUrlPath).href}\0`;
   const fromUrl = await extractClipboardFilePaths({
     platform: "darwin",
     readFormat: async (fmt) => (fmt === "public.file-url" ? Buffer.from(fileUrl, "utf8") : undefined),
     readUriList: async () => undefined,
   });
-  assert.deepEqual(fromUrl, ["/tmp/single file.pdf"]);
+  assert.deepEqual(fromUrl, [sampleUrlPath]);
 });
 
 test("extractClipboardFilePaths reads Windows CF_HDROP, FileNameW, and Linux text/uri-list", async () => {
@@ -51,14 +52,16 @@ test("extractClipboardFilePaths reads Windows CF_HDROP, FileNameW, and Linux tex
   });
   assert.deepEqual(fromWide, ["C:\\Users\\me\\single.txt"]);
 
-  const uriList = `# comment\n${pathToFileURL("/tmp/linux.pdf").href}\n`;
+  const linuxPdfPath = resolve("/tmp/linux.pdf");
+  const uriList = `# comment\n${pathToFileURL(linuxPdfPath).href}\n`;
   const fromUri = await extractClipboardFilePaths({
     platform: "linux",
     readFormat: async () => undefined,
     readUriList: async () => uriList,
   });
-  assert.deepEqual(fromUri, ["/tmp/linux.pdf"]);
-  assert.deepEqual(parseClipboardFileUrls(`${pathToFileURL("/tmp/x.txt").href}\0\nnot-a-url`), ["/tmp/x.txt"]);
+  assert.deepEqual(fromUri, [linuxPdfPath]);
+  const xTxtPath = resolve("/tmp/x.txt");
+  assert.deepEqual(parseClipboardFileUrls(`${pathToFileURL(xTxtPath).href}\0\nnot-a-url`), [xTxtPath]);
 });
 
 test("ClipboardFileRegistry inspects existing files/folders and gates readAuthorizedBytes strictly", () => {
