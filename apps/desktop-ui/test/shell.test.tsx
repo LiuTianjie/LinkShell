@@ -888,10 +888,10 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     // 2. WorkspaceSurfaceTabs is NOT rendered on session or new-session routes
     expect(host.querySelector(".desktop-surface-tabs")).toBeNull();
 
-    // 3. Sidebar Active + By Project UX overhaul:
+    // 3. Sidebar Active + By Project UX:
     //    - Zero duplicate search IconButton in .sidebar-section__header
     //    - Active section (`section[data-section="active"]`) ONLY pins waiting + running (never idle, even 1s old)
-    //    - Active sessions are EXCLUDED from By Project below (zero duplicate rows!)
+    //    - By Project (`按项目`) below keeps EVERY session & project intact (active sessions also stay in their project!)
     //    - By Project (`按项目`) session rows are single-line (no .tree-session__sub repeating project monogram)
     expect(
       host.querySelector('.sidebar-section__header [aria-label="搜索与命令"]'),
@@ -908,13 +908,14 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(
       host.querySelector('[data-pinned-session-id="sess-idle-1"]'),
     ).toBeNull();
-    // Strictly one row per session across the entire sidebar (no duplicate active rows in project tree)
+    // Active sessions appear in BOTH the top Active shortcut strip AND their project below;
+    // idle sessions appear only in their project below.
     expect(
       host.querySelectorAll('.desktop-sidebar [data-row-session-id="sess-wait-1"]'),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
     expect(
       host.querySelectorAll('.desktop-sidebar [data-row-session-id="sess-run-1"]'),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
     expect(
       host.querySelectorAll('.desktop-sidebar [data-row-session-id="sess-idle-1"]'),
     ).toHaveLength(1);
@@ -923,8 +924,11 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       "按项目",
     );
     expect(
+      projectsSection?.querySelector('[data-session-id="sess-wait-1"]'),
+    ).not.toBeNull();
+    expect(
       projectsSection?.querySelector('[data-session-id="sess-run-1"]'),
-    ).toBeNull();
+    ).not.toBeNull();
     const projectRow = projectsSection?.querySelector(
       '.tree-session[data-session-id="sess-idle-1"]',
     ) as HTMLElement;
@@ -1334,7 +1338,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     ]);
 
     // Win Workstation consolidates shard paths into 1 "teachvideo" project without redundant "· Win Workstation" suffix
-    // and excludes active win-s1 (promoted to Active) so only idle win-s2 renders in the project tree
+    // and keeps BOTH waiting win-s1 and idle win-s2 inside its project tree (Active above never strips project entries)
     const winBlock = host.querySelector(
       `.tree-computer[data-computer-key="${winWorkstation.key}"]`,
     ) as HTMLElement;
@@ -1344,13 +1348,13 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(winProjectNames).toEqual(["teachvideo"]);
     expect(
       winBlock.querySelectorAll(".tree-session[data-session-id]").length,
-    ).toBe(1);
+    ).toBe(2);
     expect(
       winBlock.querySelector('.tree-session[data-session-id="win-s2"]'),
     ).not.toBeNull();
     expect(
       winBlock.querySelector('.tree-session[data-session-id="win-s1"]'),
-    ).toBeNull();
+    ).not.toBeNull();
 
     // 成都-mini shows syncing state while sessionsLoaded is false
     const chengduBlock = host.querySelector(
@@ -1431,7 +1435,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(updatedChengduBlock.querySelector(".tree-computer__sync")).toBeNull();
     expect(
       updatedChengduBlock.querySelector(".tree-computer__count")?.textContent,
-    ).toBe("1");
+    ).toBe("2");
     expect(
       updatedChengduBlock.querySelector(".tree-project__name")?.textContent,
     ).toBe("mini-agent");
@@ -1444,7 +1448,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       updatedChengduBlock.querySelector(
         '.tree-session[data-session-id="chengdu-s1"]',
       ),
-    ).toBeNull();
+    ).not.toBeNull();
     expect(
       host.querySelector('[data-pinned-session-id="chengdu-s1"]'),
     ).not.toBeNull();

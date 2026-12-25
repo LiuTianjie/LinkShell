@@ -1184,14 +1184,6 @@ export function Sidebar({
     return tree.active.map((session) => ({ computerKey: activeComputerKey, session }));
   }, [isAllScope, allTrees, tree.active, activeComputerKey]);
 
-  const activeSessionKeys = useMemo(() => {
-    const keys = new Set<string>();
-    for (const entry of activeEntries) {
-      keys.add(`${entry.computerKey}\n${entry.session.id}`);
-    }
-    return keys;
-  }, [activeEntries]);
-
   const crossComputerWaiting = useMemo(() => {
     if (!isAllScope) return null;
     let count = 0;
@@ -1205,51 +1197,20 @@ export function Sidebar({
     return compKeys.size > 1 ? { computers: compKeys.size, count } : null;
   }, [isAllScope, activeEntries]);
 
-  // Exclude sessions already promoted to Active so no session renders twice in two styles.
-  const visibleGroups = useMemo(() => {
-    const groups: DesktopProjectGroup[] = [];
-    for (const group of tree.groups) {
-      const remaining = group.sessions.filter(
-        (session) => !activeSessionKeys.has(`${activeComputerKey}\n${session.id}`),
-      );
-      if (remaining.length > 0) {
-        groups.push(
-          remaining.length === group.sessions.length
-            ? group
-            : { ...group, sessions: remaining, sessionCount: remaining.length },
-        );
-      }
-    }
-    return groups;
-  }, [tree.groups, activeSessionKeys, activeComputerKey]);
+  // Keep the full By Project and Recent lists intact: the Active section above is a live
+  // shortcut strip and must never remove sessions or hide projects from the directory below.
+  const visibleGroups = tree.groups;
 
   const visibleAllComputers = useMemo(() => {
     if (!allTrees) return [];
-    const result: ComputerSessionTree[] = [];
-    for (const compTree of allTrees.computers) {
-      const filteredGroups: DesktopProjectGroup[] = [];
-      for (const group of compTree.groups) {
-        const remaining = group.sessions.filter(
-          (session) => !activeSessionKeys.has(`${compTree.key}\n${session.id}`),
-        );
-        if (remaining.length > 0) {
-          filteredGroups.push(
-            remaining.length === group.sessions.length
-              ? group
-              : { ...group, sessions: remaining, sessionCount: remaining.length },
-          );
-        }
-      }
-      if (compTree.syncing || filteredGroups.length > 0) {
-        result.push({ ...compTree, groups: filteredGroups });
-      }
-    }
-    return result;
-  }, [allTrees, activeSessionKeys]);
+    return allTrees.computers.filter(
+      (compTree) => compTree.syncing || compTree.groups.length > 0,
+    );
+  }, [allTrees]);
 
   const visibleRecentEntries = useMemo(() => {
     if (sortMode !== "recent") return [];
-    const entries = isAllScope
+    return isAllScope
       ? sortComputerSessionsByRecentActivity(computerSessionInputs, {
           pinnedSessionKeys: pinnedKeySet,
         })
@@ -1257,9 +1218,6 @@ export function Sidebar({
           homeDir: machineHome,
           pinnedSessionIds: activePinnedIds,
         });
-    return entries.filter(
-      (entry) => !activeSessionKeys.has(`${entry.computerKey}\n${entry.session.id}`),
-    );
   }, [
     sortMode,
     isAllScope,
@@ -1268,7 +1226,6 @@ export function Sidebar({
     projectsList,
     sessions,
     machineHome,
-    activeSessionKeys,
     pinnedKeySet,
     activePinnedIds,
   ]);

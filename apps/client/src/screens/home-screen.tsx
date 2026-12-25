@@ -270,10 +270,8 @@ function buildItems(
           items.push({ type: "row", key: `pin-${session.id}`, session, position: positionOf(index, pinned.length), showProject: true }),
         );
       }
-      const groupedSessions = live.filter(
-        (s) => !needsAttention(s) && s.state !== "error" && !pinnedSet.has(s.id),
-      );
-      const groups = buildHomeProjectGroups(groupedSessions, terminals, pinnedSet);
+      // Keep the full By Project tree intact regardless of top Attention / Failed / Pinned shortcuts.
+      const groups = buildHomeProjectGroups(live, terminals, pinnedSet);
       for (const group of groups) {
         const collapsed = Boolean(foldedGroups[group.key]);
         items.push({
