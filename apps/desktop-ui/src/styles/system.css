@@ -526,6 +526,8 @@
   .ls-system-path {
     display: inline-flex;
     max-inline-size: min(360px, 100%);
+    min-inline-size: 0;
+    overflow: clip;
     padding: 2px 7px;
     border-radius: var(--ls-radius-xs);
     background-color: var(--ls-inset);
@@ -544,8 +546,12 @@
   }
 
   .ls-system-path__tail {
-    white-space: nowrap;
     flex-shrink: 0;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* Inline Expandable Editor (flat indented guide, zero box-in-box!) */

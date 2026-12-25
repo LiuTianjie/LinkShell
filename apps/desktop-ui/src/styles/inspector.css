@@ -1518,8 +1518,6 @@
     flex: 0 1 auto;
     min-inline-size: 0;
     overflow: clip;
-    text-overflow: ellipsis;
-    white-space: nowrap;
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
     color: var(--ls-fg);
@@ -1529,17 +1527,26 @@
     display: inline-flex;
     align-items: center;
     min-inline-size: 0;
+    max-inline-size: 100%;
     overflow: clip;
   }
 
   .ls-file-breadcrumb-item {
     display: inline-flex;
     align-items: center;
+    flex: 0 1 auto;
     min-inline-size: 0;
-    flex-shrink: 1;
+    overflow: clip;
+  }
+
+  .ls-file-breadcrumb-item--ellipsis {
+    flex-shrink: 0;
   }
 
   .ls-file-breadcrumb-seg {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
     padding: 1px 3px;
     border: 0;
     border-radius: var(--ls-radius-xs);
@@ -1581,9 +1588,18 @@
   }
 
   .ls-file-tab-header__base {
+    flex: 0 0 auto;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: var(--ls-fg);
     font-weight: 600;
-    flex-shrink: 0;
+  }
+
+  .ls-file-breadcrumb-item + .ls-file-tab-header__base {
+    padding-inline-start: 3px;
   }
 
   /* Floating Code Selection → Composer Quote Action */

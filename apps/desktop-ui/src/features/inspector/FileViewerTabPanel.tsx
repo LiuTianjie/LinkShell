@@ -117,6 +117,99 @@ interface FileBreadcrumbSegment {
   fullPath: string;
 }
 
+export interface FileBreadcrumbLayout {
+  /** First segment index rendered directly (`segments.length` hides all explicit directory segments). */
+  firstVisibleIndex: number;
+  /** Whether a clickable `…/` segment represents collapsed leading folders `0..firstVisibleIndex - 1`. */
+  showEllipsis: boolean;
+}
+
+const MIN_TRUNCATED_BREADCRUMB_SEG_PX = 44;
+const BREADCRUMB_SEG_PADDING_X_PX = 6;
+const BREADCRUMB_SEP_PADDING_X_PX = 2;
+const BREADCRUMB_BASE_GAP_PX = 3;
+const BREADCRUMB_MEASURE_SAFETY_PX = 2;
+
+let breadcrumbMeasureCanvas: HTMLCanvasElement | null = null;
+
+function measureBreadcrumbTextWidth(text: string, font: string): number | null {
+  if (typeof document === "undefined") return null;
+  try {
+    if (!breadcrumbMeasureCanvas || breadcrumbMeasureCanvas.ownerDocument !== document) {
+      breadcrumbMeasureCanvas = document.createElement("canvas");
+    }
+    const ctx = breadcrumbMeasureCanvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.font = font;
+    return ctx.measureText(text).width;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Chooses which trailing ancestor breadcrumb segments fit cleanly alongside the basename
+ * without squeezing folders into lone `/` separators or starving a long filename.
+ */
+export function computeFileBreadcrumbLayout(
+  segmentWidths: readonly number[],
+  basenameWidth: number,
+  availableWidth: number,
+  ellipsisWidth: number,
+): FileBreadcrumbLayout {
+  const count = segmentWidths.length;
+  if (count === 0) {
+    return { firstVisibleIndex: 0, showEllipsis: false };
+  }
+  if (!Number.isFinite(availableWidth)) {
+    return { firstVisibleIndex: 0, showEllipsis: false };
+  }
+  if (availableWidth <= 0) {
+    return { firstVisibleIndex: count, showEllipsis: false };
+  }
+
+  const totalDirs = segmentWidths.reduce((sum, w) => sum + w, 0);
+  if (totalDirs + basenameWidth <= availableWidth) {
+    return { firstVisibleIndex: 0, showEllipsis: false };
+  }
+
+  const dirBudget = availableWidth - basenameWidth;
+  if (dirBudget < ellipsisWidth) {
+    // Filename alone fills (or nearly fills) the bar: hide parent folders so filename gets full width.
+    return { firstVisibleIndex: count, showEllipsis: false };
+  }
+
+  // Collapse leading folders 0..k-1 into `…/` while keeping trailing folders k..count-1 intact.
+  let trailingSum = 0;
+  let bestStart = count;
+  for (let i = count - 1; i >= 1; i -= 1) {
+    trailingSum += segmentWidths[i]!;
+    if (ellipsisWidth + trailingSum <= dirBudget) {
+      bestStart = i;
+    } else {
+      break;
+    }
+  }
+  if (bestStart < count) {
+    return { firstVisibleIndex: bestStart, showEllipsis: true };
+  }
+
+  // Even the single immediate parent exceeds full width: allow it to truncate only while legible.
+  const lastWidth = segmentWidths[count - 1]!;
+  const minReadableLast = Math.min(lastWidth, MIN_TRUNCATED_BREADCRUMB_SEG_PX);
+  if (count === 1) {
+    if (dirBudget >= minReadableLast) {
+      return { firstVisibleIndex: 0, showEllipsis: false };
+    }
+    return { firstVisibleIndex: 1, showEllipsis: true };
+  }
+
+  if (dirBudget >= ellipsisWidth + minReadableLast) {
+    return { firstVisibleIndex: count - 1, showEllipsis: true };
+  }
+  return { firstVisibleIndex: count, showEllipsis: true };
+}
+
 /** Splits a file's parent directory display path into clickable ancestor folder segments. */
 export function buildFileBreadcrumbSegments(
   activePath: string,
@@ -728,7 +821,8 @@ export function FileViewerTabPanel({
 }: FileViewerTabPanelProps): JSX.Element {
   const targetPlatform = useConnectionTargetPlatform(connection);
   const { locale, t, ti, revealLabel, resolvedPlatform } = useInspectorI18n(targetPlatform);
-  const { lineHeightPx: sourceLineHeightPx } = useCodeFontPreferences();
+  const { lineHeightPx: sourceLineHeightPx, fontFamily: codeFontFamily } =
+    useCodeFontPreferences();
   const machine = useConnectionMachine(connection);
   const canManageFiles = hasHostFeature(machine, "fileManage");
   const canSearchProjectFiles = hasHostFeature(machine, "projectFiles");
@@ -1473,6 +1567,154 @@ export function FileViewerTabPanel({
     () => buildFileBreadcrumbSegments(activePath, displayParentDir),
     [activePath, displayParentDir],
   );
+  const headerLeftRef = useRef<HTMLDivElement | null>(null);
+  const breadcrumbsRef = useRef<HTMLElement | null>(null);
+  const [breadcrumbLayout, setBreadcrumbLayout] = useState<FileBreadcrumbLayout>({
+    firstVisibleIndex: 0,
+    showEllipsis: false,
+  });
+
+  useLayoutEffect(() => {
+    if (breadcrumbSegments.length === 0) {
+      setBreadcrumbLayout((prev) =>
+        prev.firstVisibleIndex === 0 && !prev.showEllipsis
+          ? prev
+          : { firstVisibleIndex: 0, showEllipsis: false },
+      );
+      return undefined;
+    }
+    const leftEl = headerLeftRef.current;
+    const navEl = breadcrumbsRef.current;
+    if (!leftEl || !navEl || typeof window === "undefined") return undefined;
+
+    const recompute = () => {
+      const leftWidth = leftEl.clientWidth;
+      if (leftWidth <= 0) {
+        setBreadcrumbLayout((prev) =>
+          prev.firstVisibleIndex === 0 && !prev.showEllipsis
+            ? prev
+            : { firstVisibleIndex: 0, showEllipsis: false },
+        );
+        return;
+      }
+
+      const leftStyle = window.getComputedStyle(leftEl);
+      const navStyle = window.getComputedStyle(navEl);
+      const gap = Number.parseFloat(leftStyle.columnGap || leftStyle.gap) || 0;
+      let fixedWidth = 0;
+      let childCount = 0;
+      for (const child of Array.from(leftEl.children)) {
+        if (!(child instanceof HTMLElement)) continue;
+        childCount += 1;
+        if (child === navEl) continue;
+        fixedWidth += child.getBoundingClientRect().width;
+      }
+      const totalGaps = Math.max(0, childCount - 1) * gap;
+      const availableNavWidth = Math.max(0, leftWidth - fixedWidth - totalGaps);
+
+      const fontSize = navStyle.fontSize || "12px";
+      const fontFamily = navStyle.fontFamily || "monospace";
+      const dirFont = `400 ${fontSize} ${fontFamily}`;
+      const baseFont = `600 ${fontSize} ${fontFamily}`;
+
+      const sepGlyphWidth = measureBreadcrumbTextWidth("/", dirFont);
+      const baseGlyphWidth = measureBreadcrumbTextWidth(displayBasename, baseFont);
+      const ellipsisGlyphWidth = measureBreadcrumbTextWidth("…", dirFont);
+      if (
+        sepGlyphWidth === null ||
+        baseGlyphWidth === null ||
+        ellipsisGlyphWidth === null
+      ) {
+        return;
+      }
+
+      const sepWidth = Math.ceil(sepGlyphWidth) + BREADCRUMB_SEP_PADDING_X_PX;
+      const segWidths: number[] = [];
+      for (const seg of breadcrumbSegments) {
+        const w = measureBreadcrumbTextWidth(seg.label, dirFont);
+        if (w === null) return;
+        segWidths.push(
+          Math.ceil(w) +
+            BREADCRUMB_SEG_PADDING_X_PX +
+            sepWidth +
+            BREADCRUMB_MEASURE_SAFETY_PX,
+        );
+      }
+      const ellipsisWidth =
+        Math.ceil(ellipsisGlyphWidth) +
+        BREADCRUMB_SEG_PADDING_X_PX +
+        sepWidth +
+        BREADCRUMB_MEASURE_SAFETY_PX;
+      const basenameWidth =
+        Math.ceil(baseGlyphWidth) +
+        BREADCRUMB_BASE_GAP_PX +
+        BREADCRUMB_MEASURE_SAFETY_PX;
+
+      const next = computeFileBreadcrumbLayout(
+        segWidths,
+        basenameWidth,
+        availableNavWidth,
+        ellipsisWidth,
+      );
+      setBreadcrumbLayout((prev) =>
+        prev.firstVisibleIndex === next.firstVisibleIndex &&
+        prev.showEllipsis === next.showEllipsis
+          ? prev
+          : next,
+      );
+    };
+
+    recompute();
+
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(recompute);
+      observer.observe(leftEl);
+    }
+
+    let cancelled = false;
+    const fontSet = typeof document !== "undefined" ? document.fonts : undefined;
+    const onFontsDone = () => {
+      if (!cancelled) recompute();
+    };
+    void fontSet?.ready?.then(onFontsDone);
+    fontSet?.addEventListener?.("loadingdone", onFontsDone);
+
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+      fontSet?.removeEventListener?.("loadingdone", onFontsDone);
+    };
+  }, [
+    active,
+    breadcrumbSegments,
+    codeFontFamily,
+    displayBasename,
+    downloadPercent,
+    highlightRange,
+    isDirty,
+    loadedFile?.size,
+    locale,
+    onBack,
+    savedNotice,
+  ]);
+
+  const clampedFirstBreadcrumbIdx = Math.min(
+    breadcrumbLayout.firstVisibleIndex,
+    breadcrumbSegments.length,
+  );
+  const collapsedBreadcrumbSegments =
+    breadcrumbLayout.showEllipsis && clampedFirstBreadcrumbIdx > 0
+      ? breadcrumbSegments.slice(0, clampedFirstBreadcrumbIdx)
+      : [];
+  const collapsedBreadcrumbTarget =
+    collapsedBreadcrumbSegments[collapsedBreadcrumbSegments.length - 1];
+  const collapsedBreadcrumbLabel = collapsedBreadcrumbSegments
+    .map((segment) => segment.label)
+    .join("/");
+  const visibleBreadcrumbSegments = breadcrumbSegments.slice(
+    clampedFirstBreadcrumbIdx,
+  );
 
   const handleCopyActivePath = useCallback(() => {
     void navigator.clipboard?.writeText(activePath).catch(() => undefined);
@@ -2173,7 +2415,7 @@ export function FileViewerTabPanel({
       onKeyDown={handlePanelKeyDown}
     >
       <div className="ls-file-tab-header inspector-subbar">
-        <div className="ls-file-tab-header__left">
+        <div ref={headerLeftRef} className="ls-file-tab-header__left">
           {onBack ? (
             <IconButton
               icon="arrow-left"
@@ -2191,11 +2433,38 @@ export function FileViewerTabPanel({
           ) : null}
           <FileExtBadge path={activePath} />
           <nav
+            ref={breadcrumbsRef}
             aria-label={ti("fileBreadcrumbsLabel")}
             className="ls-file-tab-header__path ls-file-breadcrumbs"
             title={activePath}
           >
-            {breadcrumbSegments.map((segment) => (
+            {collapsedBreadcrumbTarget ? (
+              <span className="ls-file-breadcrumb-item ls-file-breadcrumb-item--ellipsis">
+                <button
+                  type="button"
+                  className="ls-file-breadcrumb-seg ls-file-tab-header__dir"
+                  aria-label={ti("openFolderInFiles", {
+                    name: collapsedBreadcrumbLabel,
+                  })}
+                  title={ti("openFolderInFiles", {
+                    name: collapsedBreadcrumbLabel,
+                  })}
+                  onClick={() =>
+                    openFolderInInspectorFiles(
+                      draftOwner,
+                      sessionId,
+                      collapsedBreadcrumbTarget.fullPath,
+                    )
+                  }
+                >
+                  …
+                </button>
+                <span className="ls-file-breadcrumb-sep" aria-hidden="true">
+                  /
+                </span>
+              </span>
+            ) : null}
+            {visibleBreadcrumbSegments.map((segment) => (
               <span
                 key={segment.fullPath}
                 className="ls-file-breadcrumb-item"

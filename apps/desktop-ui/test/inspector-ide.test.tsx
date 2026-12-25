@@ -45,6 +45,7 @@ import {
 import {
   applyEditorIndent,
   buildFileBreadcrumbSegments,
+  computeFileBreadcrumbLayout,
   formatCodeQuoteSource,
 } from "../src/features/inspector/FileViewerTabPanel";
 import { computeDisambiguatedFileTabLabels } from "../src/features/inspector/InspectorWorkbench";
@@ -1219,5 +1220,196 @@ describe("Stage 2 Inspector IDE Polish & Quote Loop", () => {
     const promptText = String(rig.sendSpy.mock.calls[0]?.[1]?.[0]?.text);
     expect(promptText).toContain("ReferenceError: foo is not defined");
     expect(promptText).toContain("TypeError: Failed to fetch");
+  });
+
+  it("prevents file header breadcrumb overlap and collapses parent folders cleanly across widths", async () => {
+    // 1. Pure layout solver: single parent dir + long filename (e.g. 20261223/player_archetype_...md)
+    expect(computeFileBreadcrumbLayout([70], 330, 240, 24)).toEqual({
+      firstVisibleIndex: 1,
+      showEllipsis: false,
+    });
+    expect(computeFileBreadcrumbLayout([70], 140, 220, 24)).toEqual({
+      firstVisibleIndex: 0,
+      showEllipsis: false,
+    });
+    expect(computeFileBreadcrumbLayout([70], 140, 200, 24)).toEqual({
+      firstVisibleIndex: 0,
+      showEllipsis: false,
+    });
+    expect(computeFileBreadcrumbLayout([70], 140, 175, 24)).toEqual({
+      firstVisibleIndex: 1,
+      showEllipsis: true,
+    });
+    expect(computeFileBreadcrumbLayout([70], 140, 155, 24)).toEqual({
+      firstVisibleIndex: 1,
+      showEllipsis: false,
+    });
+
+    // 2. Deep path: drops leading segments first, keeps immediate parent legible, never leaves lone `/`
+    const deep = [43, 86, 36, 72, 79]; // apps / desktop-ui / src / features / inspector
+    expect(computeFileBreadcrumbLayout(deep, 160, 480, 24)).toEqual({
+      firstVisibleIndex: 0,
+      showEllipsis: false,
+    });
+    expect(computeFileBreadcrumbLayout(deep, 160, 400, 24)).toEqual({
+      firstVisibleIndex: 2,
+      showEllipsis: true,
+    });
+    expect(computeFileBreadcrumbLayout(deep, 160, 270, 24)).toEqual({
+      firstVisibleIndex: 4,
+      showEllipsis: true,
+    });
+    expect(computeFileBreadcrumbLayout(deep, 160, 235, 24)).toEqual({
+      firstVisibleIndex: 4,
+      showEllipsis: true,
+    });
+    expect(computeFileBreadcrumbLayout(deep, 160, 210, 24)).toEqual({
+      firstVisibleIndex: 5,
+      showEllipsis: true,
+    });
+    expect(computeFileBreadcrumbLayout(deep, 160, 175, 24)).toEqual({
+      firstVisibleIndex: 5,
+      showEllipsis: false,
+    });
+    expect(computeFileBreadcrumbLayout(deep, 160, 0, 24)).toEqual({
+      firstVisibleIndex: 5,
+      showEllipsis: false,
+    });
+    expect(computeFileBreadcrumbLayout([], 160, 100, 24)).toEqual({
+      firstVisibleIndex: 0,
+      showEllipsis: false,
+    });
+
+    // 3. CSS invariants: folder items clip overflow and both segments & basename ellipsize cleanly
+    const inspectorCss = readFileSync(
+      resolve(__dirname, "..", "src", "styles", "inspector.css"),
+      "utf8",
+    );
+    expect(inspectorCss).toMatch(
+      /\.ls-file-breadcrumb-item\s*\{[^}]*min-inline-size:\s*0;[^}]*overflow:\s*clip;/,
+    );
+    expect(inspectorCss).toMatch(
+      /\.ls-file-breadcrumb-seg\s*\{[^}]*min-inline-size:\s*0;[^}]*overflow:\s*clip;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/,
+    );
+    expect(inspectorCss).toMatch(
+      /\.ls-file-tab-header__base\s*\{[^}]*max-inline-size:\s*100%;[^}]*min-inline-size:\s*0;[^}]*overflow:\s*clip;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/,
+    );
+
+    // 4. DOM collapsing: deep path shows clickable `…/` that navigates to deepest collapsed folder
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    const origClientWidth = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "clientWidth",
+    );
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      font: "",
+      measureText: (text: string) => ({ width: text.length * 7.2 }),
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).classList.contains("ls-file-tab-header__left")
+          ? 240
+          : 0;
+      },
+    });
+
+    try {
+      const rig = createRig({
+        fileContents: {
+          "/Users/dev/project/apps/desktop-ui/src/features/inspector/index.ts": {
+            kind: "text",
+            text: "export const ok = true;\n",
+            size: 24,
+          },
+          "/Users/dev/project/20261223/player_archetype_eu_overlap_and_war_report.md": {
+            kind: "text",
+            text: "# Report\n",
+            size: 18_739,
+          },
+        },
+        dirEntries: {
+          "/Users/dev/project/apps/desktop-ui/src/features": [
+            {
+              name: "inspector",
+              path: "/Users/dev/project/apps/desktop-ui/src/features/inspector",
+              file: false,
+            },
+          ],
+        },
+      });
+      openFileTabInInspector(
+        "comp-local",
+        "sess-1",
+        "/Users/dev/project/20261223/player_archetype_eu_overlap_and_war_report.md",
+      );
+
+      await act(async () => {
+        root.render(
+          <I18nProvider>
+            <DialogProvider>
+              <InspectorWorkbench
+                computerKey="comp-local"
+                sessionId="sess-1"
+                cwd="/Users/dev/project"
+              />
+            </DialogProvider>
+          </I18nProvider>,
+        );
+      });
+      await flushAsync();
+      await flushAsync();
+
+      // Long filename fills the 240px left header: parent dir `20261223` hides cleanly so filename gets full width
+      expect(
+        container.querySelectorAll<HTMLButtonElement>(".ls-file-breadcrumb-seg"),
+      ).toHaveLength(0);
+      expect(
+        container.querySelector(".ls-file-tab-header__base")?.textContent,
+      ).toBe("player_archetype_eu_overlap_and_war_report.md");
+
+      // Deep path with short filename collapses leading dirs into clickable `…/` + immediate parent `inspector`
+      await act(async () => {
+        openFileTabInInspector(
+          "comp-local",
+          "sess-1",
+          "/Users/dev/project/apps/desktop-ui/src/features/inspector/index.ts",
+        );
+      });
+      await flushAsync();
+      await flushAsync();
+
+      const indexPanel = container.querySelector<HTMLElement>(
+        '[data-testid="file-tab-panel:/Users/dev/project/apps/desktop-ui/src/features/inspector/index.ts"]',
+      )!;
+      expect(indexPanel).not.toBeNull();
+      const segButtons = Array.from(
+        indexPanel.querySelectorAll<HTMLButtonElement>(".ls-file-breadcrumb-seg"),
+      );
+      expect(segButtons.map((b) => b.textContent)).toEqual(["…", "inspector"]);
+      expect(
+        indexPanel.querySelector(".ls-file-tab-header__base")?.textContent,
+      ).toBe("index.ts");
+
+      // Clicking `…` opens the deepest collapsed ancestor (`features`) in FilesPanel
+      await act(async () => {
+        segButtons[0]!.click();
+      });
+      await flushAsync();
+      expect(getInspectorScopeTabs("comp-local", "sess-1").activeId).toBe("files");
+      expect(rig.callSpy).toHaveBeenCalledWith(
+        "fs.list",
+        expect.objectContaining({
+          path: "/Users/dev/project/apps/desktop-ui/src/features",
+        }),
+      );
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+      if (origClientWidth) {
+        Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth);
+      } else {
+        delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      }
+    }
   });
 });
