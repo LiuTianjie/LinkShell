@@ -25,7 +25,7 @@ import {
   type ManagePage,
 } from "../../core";
 import { DesktopIcon } from "../../icons";
-import { Badge, Button, Field, IconButton, Input, StatusDot } from "../../primitives";
+import { Badge, Button, Field, IconButton, Input } from "../../primitives";
 import { connectionStatusPresentation } from "../shell/shell-helpers";
 import { ReferralSummaryCard, SignInForm } from "./SignInForm";
 import { useSystemI18n } from "./system-i18n";
@@ -282,7 +282,7 @@ export function SystemOverviewPage({
               ) : signedIn ? (
                 <Button
                   size="sm"
-                  variant="ghost"
+                  variant="secondary"
                   disabled={state.busy}
                   onClick={() => onRequestConfirm({ kind: "logout" })}
                 >
@@ -341,6 +341,7 @@ export function SystemOverviewPage({
               <div className="ls-system-row">
                 <div className="ls-system-row__copy">
                   <span className="ls-system-row__title">
+                    <DesktopIcon name="linkshell-mark" size="sm" />
                     {ts("overview.membershipRow")}
                   </span>
                   <span className="ls-system-row__detail">
@@ -360,7 +361,7 @@ export function SystemOverviewPage({
                 </div>
                 <div className="ls-system-row__controls">
                   {membership.kind === "pro" ? (
-                    <Badge tone="ok" dot="ok">
+                    <Badge tone="neutral" className="ls-system-tier-badge">
                       {membershipTierLabel(membership.tier, {
                         locale,
                       })}
@@ -373,7 +374,7 @@ export function SystemOverviewPage({
                   <IconButton
                     icon={state.checkingMembership ? "spinner" : "refresh"}
                     size="icon-sm"
-                    variant="ghost"
+                    variant="secondary"
                     label={tCore("desktop.membership.refresh")}
                     disabled={state.busy || state.checkingMembership}
                     onClick={refreshAccount}
@@ -421,14 +422,14 @@ export function SystemOverviewPage({
               ) : null}
             </>
           ) : null}
-        </div>
 
-        {signedIn && snapshot?.account?.userId ? (
-          <ReferralSummaryCard
-            userId={snapshot.account.userId}
-            disabled={state.busy}
-          />
-        ) : null}
+          {signedIn && snapshot?.account?.userId ? (
+            <ReferralSummaryCard
+              userId={snapshot.account.userId}
+              disabled={state.busy}
+            />
+          ) : null}
+        </div>
 
         {state.accountMessage ? (
           <p className="ls-system-note" role="status">
@@ -478,7 +479,7 @@ export function SystemOverviewPage({
                   {ts("modal.startService")}
                 </Button>
               ) : (
-                <>
+                <div className="ls-system-btn-group">
                   <Button
                     size="sm"
                     variant="secondary"
@@ -495,7 +496,7 @@ export function SystemOverviewPage({
                   >
                     {ts("modal.stopService")}
                   </Button>
-                </>
+                </div>
               )}
             </div>
           </div>
@@ -725,13 +726,12 @@ export function SystemOverviewPage({
             {recentActivity.map((event) => (
               <div
                 key={`${event.at}:${tm(event.text)}`}
-                className="ls-system-row"
+                className="ls-system-row ls-system-row--compact"
               >
                 <div className="ls-system-row__copy">
                   <span className="ls-system-row__detail">{tm(event.text)}</span>
                 </div>
                 <div className="ls-system-row__controls">
-                  <StatusDot tone="neutral" />
                   <time
                     className="ls-system-value"
                     dateTime={new Date(event.at).toISOString()}
@@ -746,7 +746,7 @@ export function SystemOverviewPage({
             ))}
             <button
               type="button"
-              className="ls-system-row"
+              className="ls-system-row ls-system-row--compact"
               onClick={() => onNavigate("log")}
             >
               <span className="ls-system-row__title">

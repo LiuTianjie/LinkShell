@@ -74,7 +74,8 @@ export function SystemDevicesPage({
                     </Badge>
                     <Button
                       size="sm"
-                      variant="danger-ghost"
+                      variant="secondary"
+                      className="ls-system-btn-danger"
                       loading={revoking}
                       disabled={state.busy || Boolean(state.revokingDeviceId)}
                       onClick={() =>

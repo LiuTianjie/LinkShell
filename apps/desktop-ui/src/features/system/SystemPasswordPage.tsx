@@ -76,7 +76,7 @@ export function SystemPasswordPage({
               </Badge>
               {!editing ? (
                 enabled ? (
-                  <>
+                  <div className="ls-system-btn-group">
                     <Button
                       size="sm"
                       variant="secondary"
@@ -98,7 +98,7 @@ export function SystemPasswordPage({
                     >
                       {ts("password.removeBtn")}
                     </Button>
-                  </>
+                  </div>
                 ) : (
                   <Button
                     size="sm"

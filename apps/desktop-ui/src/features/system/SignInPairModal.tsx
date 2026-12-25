@@ -728,7 +728,7 @@ function SignedInWorkspacePanel({
           </div>
           <div className="ls-system-row__controls">
             {membership?.plan === "pro" ? (
-              <Badge tone="ok" dot="ok">
+              <Badge tone="neutral" className="ls-system-tier-badge">
                 Pro
               </Badge>
             ) : membership?.plan === "free" ? (
@@ -738,7 +738,7 @@ function SignedInWorkspacePanel({
             ) : null}
             <Button
               size="sm"
-              variant="ghost"
+              variant="secondary"
               disabled={busy}
               onClick={onSignOut}
             >

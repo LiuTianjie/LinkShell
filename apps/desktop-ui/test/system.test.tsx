@@ -1040,8 +1040,81 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
     expect(css).toContain("var(--ls-danger)");
     expect(css).not.toMatch(/#(?:1a7f37|3fb950|cf222e|f85149)\b/i);
     expect(css).toContain(".ls-system-modal-shell");
+    expect(css).toContain(".ls-system-btn-group");
+    expect(css).toContain(".ls-system-tier-badge");
+    expect(css).toContain(".ls-referral-code-group");
     expect(css).toContain(".ls-qr-chip");
     expect(css).toContain(".ls-signin-pair-panel-frame");
+  });
+
+  it("renders restrained grouped Overview cards with neutral Pro badge, joined service action group, and integrated referral code control", async () => {
+    const realFetch = globalThis.fetch;
+    const prevCap = sessionStorage.getItem("linkshell.desktop.capability");
+    sessionStorage.setItem("linkshell.desktop.capability", "test-cap-token");
+    vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
+      if (String(input).startsWith("/desktop/referral")) {
+        return new Response(
+          JSON.stringify({
+            code: "2BU5GB9D",
+            invited: 0,
+            rewarded: 0,
+            earnedDays: 0,
+            shareUrl: "https://itool.tech/r/2BU5GB9D",
+          }),
+          { status: 200 },
+        );
+      }
+      return realFetch(input, init);
+    });
+    try {
+      currentSnapshot = makeBaseSnapshot({
+        status: "running",
+        account: {
+          state: "signed-in",
+          userId: "user-pro",
+          email: "pro@example.com",
+          plan: "pro",
+          tier: "yearly",
+          planExpiresAt: new Date(Date.UTC(2027, 10, 5)).toISOString(),
+        },
+      });
+      managementStore.setState({
+        snapshot: currentSnapshot,
+      });
+      act(() => {
+        routerStore.getState().openSystemModal("overview");
+        root.render(
+          <I18nProvider>
+            <SystemHostModal />
+          </I18nProvider>,
+        );
+      });
+      await flushAsync(6);
+
+      // Pro tier badge follows visual-system.md: neutral fill + label ink, never colored green with a dot
+      const tierBadge = container.querySelector<HTMLElement>(".ls-system-tier-badge");
+      expect(tierBadge).not.toBeNull();
+      expect(tierBadge?.dataset.tone).toBe("neutral");
+      expect(tierBadge?.querySelector(".ls-status-dot")).toBeNull();
+
+      // Referral strip lives cleanly inside the Account card with joined code + copy control
+      const referralCard = container.querySelector<HTMLElement>(".ls-system-card > .ls-referral-card");
+      expect(referralCard).not.toBeNull();
+      expect(referralCard?.querySelector(".ls-referral-code-group__code")?.textContent).toBe("2BU5GB9D");
+      expect(referralCard?.querySelector(".ls-referral-code-group__copy button")).not.toBeNull();
+
+      // Host service actions share a single joined hairline button group
+      const serviceBtnGroup = container.querySelector<HTMLElement>(".ls-system-btn-group");
+      expect(serviceBtnGroup).not.toBeNull();
+      const groupLabels = Array.from(serviceBtnGroup!.querySelectorAll("button")).map((b) =>
+        b.textContent?.trim(),
+      );
+      expect(groupLabels).toEqual(["重启服务", "停止服务"]);
+    } finally {
+      vi.stubGlobal("fetch", realFetch);
+      if (prevCap === null) sessionStorage.removeItem("linkshell.desktop.capability");
+      else sessionStorage.setItem("linkshell.desktop.capability", prevCap);
+    }
   });
 
   it("satisfies Windows E2E selector & platform parity (.management-back, .modal-window-drag-strip, 更新 -> 立即检查 / 下载并更新 App…, and Explorer labels without Finder)", async () => {

@@ -9,7 +9,7 @@ import type { ReferralSummary } from "@linkshell/client-core";
 import { openExternalUrl } from "../../bridge/desktop-bridge";
 import { fetchDesktopReferralSummary, type SignInMethod } from "../../core";
 import { DesktopIcon } from "../../icons";
-import { Badge, Button, CopyButton, Field, IconButton, Input } from "../../primitives";
+import { Button, CopyButton, Field, IconButton, Input } from "../../primitives";
 import { isImeComposing } from "../../primitives/utils";
 import { useSystemI18n } from "./system-i18n";
 
@@ -421,17 +421,14 @@ export function ReferralSummaryCard({
 
   return (
     <div className="ls-referral-card">
-      <div className="ls-referral-card__top">
+      <div className="ls-referral-card__copy">
         <span className="ls-referral-card__title">
           <DesktopIcon name="sparkles" size="sm" />
           {tCore("desktop.membership.referralTitle")}
         </span>
-        <Badge tone="neutral">{summary.code}</Badge>
-      </div>
-      <p className="ls-referral-card__desc">
-        {tCore("desktop.membership.referralDesc")}
-      </p>
-      <div className="ls-referral-card__bottom">
+        <p className="ls-referral-card__desc">
+          {tCore("desktop.membership.referralDesc")}
+        </p>
         <span className="ls-referral-card__stats">
           {tCore("desktop.membership.referralStats", {
             invited: summary.invited,
@@ -439,13 +436,19 @@ export function ReferralSummaryCard({
             days: summary.earnedDays,
           })}
         </span>
-        <CopyButton
-          value={summary.shareUrl}
-          label={tCore("desktop.membership.copyInviteLink")}
-          copiedLabel={tCore("common.copied")}
-          disabled={disabled}
-          showText
-        />
+      </div>
+      <div className="ls-referral-card__controls">
+        <div className="ls-referral-code-group">
+          <code className="ls-referral-code-group__code">{summary.code}</code>
+          <CopyButton
+            className="ls-referral-code-group__copy"
+            value={summary.shareUrl}
+            label={tCore("desktop.membership.copyInviteLink")}
+            copiedLabel={tCore("common.copied")}
+            disabled={disabled}
+            showText
+          />
+        </div>
       </div>
     </div>
   );
