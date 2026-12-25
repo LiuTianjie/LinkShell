@@ -3,7 +3,7 @@ R=pathlib.Path(sys.argv[1]);
 import fcntl
 lockfile=(R/'gui-test.lock').open('a');fcntl.flock(lockfile,fcntl.LOCK_EX)
 if (R/'gui-verified').exists():sys.exit(0)
-app=pathlib.Path((R/'outbase').read_text().strip())/'arm64/LinkShell.app'; home=R/'gui-qa-home';home.mkdir(exist_ok=True);(home/'config.json').write_text('{"gateway":"off","hostMode":"app"}');env=dict(os.environ,LINKSHELL_HOME=str(home),LINKSHELL_GATEWAY='off',LINKSHELL_QA_PROFILE=str(R/'gui-qa-profile')); probe=str(R/'gui-probe');events=[];gui=None;conn=None
+app=pathlib.Path((R/'outbase').read_text().strip())/'arm64/LinkShell.app'; home=pathlib.Path.home()/'.linkshell';assert os.environ.get('GITHUB_ACTIONS')=='true' and not home.exists(),'requires a pristine disposable CI user'; home.mkdir(mode=0o700);(home/'config.json').write_text('{"gateway":"off","hostMode":"app"}');env=dict(os.environ); probe=str(R/'gui-probe');events=[];gui=None;conn=None
 state=lambda:json.loads(subprocess.check_output([probe,str(app)]));
 def wait(fn,why,secs=30):
  end=time.monotonic()+secs
@@ -11,9 +11,11 @@ def wait(fn,why,secs=30):
   rows=state(); result=fn(rows)
   if result:return result
   time.sleep(.3)
+ for x in rows: subprocess.run(['ps','-ww','-p',str(x['pid']),'-o','pid=,comm=,args='],check=False)
  raise Exception(why+': '+str(rows))
 def launch(new=False,extra=None):
- subprocess.run(['open',*(['-n'] if new else []),'-a',str(app),'--env','LINKSHELL_HOME='+str(home),'--env','LINKSHELL_QA_PROFILE='+env['LINKSHELL_QA_PROFILE'],'--args','--home',str(home),*(extra or ['--dashboard','--user-data-dir='+env['LINKSHELL_QA_PROFILE']])],check=True,timeout=15,env=env)
+ # On this disposable Mac, use Finder's actual production home and profile for every reopen.
+ subprocess.run(['open',*(['-n'] if new else []),'-a',str(app),*(['--args',*extra] if extra else [])],check=True,timeout=15,env=env)
 def regular(rows):return [x for x in rows if x['policy']==0]
 def visible(rows):
  v=regular(rows);return v[0] if len(v)==1 and v[0]['windows'] else None
