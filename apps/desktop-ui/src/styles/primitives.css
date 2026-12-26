@@ -1843,6 +1843,7 @@
     inline-size: 100%;
     min-inline-size: 0;
     block-size: var(--ls-ctrl-md);
+    min-block-size: var(--ls-ctrl-md);
     padding-inline: 9px;
     border-radius: var(--ls-radius-sm);
     border: var(--ls-hairline) solid var(--ls-border);
@@ -1856,6 +1857,7 @@
 
   .ls-input[data-size="sm"] {
     block-size: var(--ls-ctrl-sm);
+    min-block-size: var(--ls-ctrl-sm);
     padding-inline: 8px;
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
@@ -1863,6 +1865,7 @@
 
   .ls-input[data-size="lg"] {
     block-size: var(--ls-ctrl-lg);
+    min-block-size: var(--ls-ctrl-lg);
     padding-inline: 11px;
     border-radius: var(--ls-radius-sm);
   }
@@ -1914,6 +1917,7 @@
     inline-size: 100%;
     min-inline-size: 0;
     block-size: var(--ls-ctrl-md);
+    min-block-size: var(--ls-ctrl-md);
     padding-inline: 9px;
     border-radius: var(--ls-radius-sm);
     border: var(--ls-hairline) solid var(--ls-border);
@@ -1925,12 +1929,14 @@
 
   .ls-input-wrap[data-size="sm"] {
     block-size: var(--ls-ctrl-sm);
+    min-block-size: var(--ls-ctrl-sm);
     padding-inline: 8px;
     gap: 5px;
   }
 
   .ls-input-wrap[data-size="lg"] {
     block-size: var(--ls-ctrl-lg);
+    min-block-size: var(--ls-ctrl-lg);
     padding-inline: 11px;
     gap: 7px;
     border-radius: var(--ls-radius-sm);
@@ -1956,6 +1962,7 @@
     inline-size: auto;
     min-inline-size: 0;
     block-size: 100%;
+    min-block-size: 0;
     padding: 0;
     border: 0;
     border-radius: 0;

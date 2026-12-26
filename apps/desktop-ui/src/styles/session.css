@@ -166,6 +166,7 @@
   }
 
   .ls-dir-path-bar {
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -182,10 +183,15 @@
   }
 
   .ls-dir-places {
+    flex-shrink: 0;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
+  }
+
+  .ls-dir-browser > :is(.ls-input, .ls-input-wrap) {
+    flex-shrink: 0;
   }
 
   .ls-dir-place {
@@ -221,8 +227,8 @@
   }
 
   .ls-dir-list {
-    flex: 1 1 auto;
-    min-block-size: 200px;
+    flex: 1 1 0;
+    min-block-size: 160px;
     overflow-y: auto;
     border: 1px solid var(--ls-border);
     border-radius: var(--ls-radius-md);
@@ -234,6 +240,7 @@
   }
 
   .ls-dir-entry {
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     gap: 8px;
