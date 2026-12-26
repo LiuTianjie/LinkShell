@@ -4254,8 +4254,26 @@
     color: var(--ls-fg-2);
   }
 
-  .ls-composer-box--banner > .ls-btn {
+  .ls-composer-box--banner > .ls-btn,
+  .ls-composer-banner__actions {
     flex-shrink: 0;
+  }
+
+  .ls-composer-banner__actions {
+    display: flex;
+    align-items: center;
+    gap: var(--ls-space-2);
+  }
+
+  .ls-composer-upload-bar {
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
+    padding: 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: var(--ls-text-sm);
   }
 
   .ls-composer-review-bar {

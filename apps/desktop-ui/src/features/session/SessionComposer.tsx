@@ -267,9 +267,26 @@ export const SessionComposer = memo(function SessionComposer({
 
   const hasStatusPills = pill.running > 0 || Boolean(turnMode);
 
-  const queueItems = useMemo(
+  const [uploadingEntries, setUploadingEntries] = useState<
+    Array<QueueEntry & { willQueue: boolean }>
+  >([]);
+
+  const baseQueueItems = useMemo(
     () => shownQueue(session.queue, queueing),
     [queueing, session.queue],
+  );
+  const queueItems = useMemo(() => {
+    const preQueued = uploadingEntries.filter((entry) => entry.willQueue);
+    if (preQueued.length === 0) return baseQueueItems;
+    const known = new Set(baseQueueItems.map((entry) => entry.clientMessageId));
+    return [
+      ...baseQueueItems,
+      ...preQueued.filter((entry) => !known.has(entry.clientMessageId)),
+    ];
+  }, [baseQueueItems, uploadingEntries]);
+  const directUploads = useMemo(
+    () => uploadingEntries.filter((entry) => !entry.willQueue),
+    [uploadingEntries],
   );
 
   const reviews = useDiffReviews(reviewKey);
@@ -288,7 +305,7 @@ export const SessionComposer = memo(function SessionComposer({
   const { quotes, removeQuote, setQuotes, clearQuotes } = useComposerQuotes(draftKey);
 
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
-  const [sending, setSending] = useState(false);
+  const [sendingReview, setSendingReview] = useState(false);
   const [watchingErrorSeq, setWatchingErrorSeq] = useState(false);
   const [hasReviewPending, setHasReviewPending] = useState(false);
   const watchFullView = Boolean(pendingSubmission || hasReviewPending);
@@ -319,6 +336,12 @@ export const SessionComposer = memo(function SessionComposer({
 
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
+  const quotesRef = useRef(quotes);
+  quotesRef.current = quotes;
+  const pastedBlocksRef = useRef(pastedBlocks);
+  pastedBlocksRef.current = pastedBlocks;
+  const inFlightAttachmentsRef = useRef(new Set<ComposerAttachment>());
+  const sendChainRef = useRef<Promise<unknown>>(Promise.resolve());
   // A send can resolve after this composer is gone (the person switched sessions).
   const aliveRef = useRef(true);
   // The same attachment is uploaded once even when the send is retried.
@@ -347,9 +370,14 @@ export const SessionComposer = memo(function SessionComposer({
 
   useEffect(() => {
     aliveRef.current = true;
+    const inFlight = inFlightAttachmentsRef.current;
     return () => {
       aliveRef.current = false;
       revokeAttachmentPreviews(attachmentsRef.current);
+      if (inFlight.size > 0) {
+        revokeAttachmentPreviews([...inFlight]);
+        inFlight.clear();
+      }
     };
   }, []);
 
@@ -507,6 +535,7 @@ export const SessionComposer = memo(function SessionComposer({
   const multiClientDesktop = (agentInfo?.tier === "multi_client" || (!agentInfo?.tier && session.agent === "codex")) && desktopDriven;
   const externalLocked = multiClientDesktop && (isRunning || hasHostFeature(machine, "externalLockObservation"));
   const [forking, setForking] = useState(false);
+  const [rechecking, setRechecking] = useState(false);
 
   // Register full-canvas drag-and-drop file attachment bridge from SessionWorkspace.
   const ingestExternalFiles = useCallback(
@@ -847,15 +876,25 @@ export const SessionComposer = memo(function SessionComposer({
     }
   };
 
-  /** Resolves true once the host has the message; failures are told in the composer itself. */
+  /**
+   * Immediately clears the composer on submit so typing stays instant and never duplicates
+   * against the queue bar while images upload or RPC is in flight. If delivery fails later
+   * and the composer is still empty, the unsent draft & attachments are restored safely.
+   */
   const submitMessage = async (options?: { steerNow?: boolean; overrideText?: string }): Promise<boolean> => {
-    if (sending) return false;
+    const useOverride = options?.overrideText !== undefined;
+    if (useOverride && sendingReview) return false;
     clearSendError();
 
     let effectiveText = options?.overrideText ?? text;
     let immediateCommand = false;
 
-    if (options?.overrideText === undefined) {
+    if (
+      !useOverride &&
+      attachments.length === 0 &&
+      pastedBlocks.length === 0 &&
+      effectiveText.trimStart().startsWith("/")
+    ) {
       try {
         const slashStep = await handleLocalSlashCommand();
         if (slashStep.handled) return slashStep.ok;
@@ -869,11 +908,10 @@ export const SessionComposer = memo(function SessionComposer({
       }
     }
 
-    const useOverride = options?.overrideText !== undefined;
     const rawDraftText = text;
-    const currentQuotes = useOverride ? [] : quotes;
-    const currentAttachments = useOverride ? [] : attachments;
-    const currentPasted = useOverride ? [] : pastedBlocks;
+    const currentQuotes = useOverride ? [] : [...quotes];
+    const currentAttachments = useOverride ? [] : [...attachments];
+    const currentPasted = useOverride ? [] : [...pastedBlocks];
 
     if (
       !effectiveText.trim() &&
@@ -893,8 +931,111 @@ export const SessionComposer = memo(function SessionComposer({
 
     const composedText =
       currentQuotes.length > 0 ? composeTextWithQuotes(currentQuotes, effectiveText) : effectiveText;
+    const sendNow = Boolean(options?.steerNow || immediateCommand);
+    const liveSession = current.sessions[session.id] ?? session;
+    const willQueue =
+      !sendNow &&
+      (liveSession.state === "running" ||
+        liveSession.state === "waiting" ||
+        (liveSession.queue?.length ?? 0) > 0 ||
+        queueItems.length > 0);
 
-    setSending(true);
+    // U1 Retry Idempotency: keep prior pending submission reference before clearing the composer.
+    const priorPending = useOverride
+      ? reviewPendingSubmissionRef.current?.submission
+      : composerPendingSubmissions.getState().read(draftKey);
+    const provisionalId = crypto.randomUUID();
+    const baselineView = current.views[session.id] ?? emptyView(session.id);
+    const baselineLastSeq = baselineView.lastSeq;
+    const baselineTailItemId = lastConfirmedItemId(baselineView);
+
+    const removeUploadingEntry = (id: string) => {
+      if (!aliveRef.current) return;
+      setUploadingEntries((prev) =>
+        prev.some((entry) => entry.clientMessageId === id)
+          ? prev.filter((entry) => entry.clientMessageId !== id)
+          : prev,
+      );
+    };
+
+    const releaseAttachments = (items: readonly ComposerAttachment[], revoke: boolean) => {
+      for (const item of items) inFlightAttachmentsRef.current.delete(item);
+      if (revoke && items.length > 0) revokeAttachmentPreviews(items);
+    };
+
+    const restoreDraftIfEmpty = (
+      snapshot: {
+        clientMessageId: string;
+        fingerprint: string;
+        rawDraftText: string;
+        quotes: readonly ComposerQuoteItem[];
+        pastedBlocks: readonly PastedTextBlock[];
+        attachments: readonly ComposerAttachment[];
+        baselineLastSeq: number;
+        baselineTailItemId?: string;
+      },
+      submission?: PendingSubmission,
+    ): boolean => {
+      const currentDraftText = composerDrafts.getState().read(draftKey);
+      const isEmpty =
+        !currentDraftText &&
+        quotesRef.current.length === 0 &&
+        pastedBlocksRef.current.length === 0 &&
+        attachmentsRef.current.length === 0;
+      if (!isEmpty) {
+        releaseAttachments(snapshot.attachments, true);
+        return false;
+      }
+      composerDrafts.getState().update(draftKey, snapshot.rawDraftText);
+      if (aliveRef.current) {
+        if (snapshot.quotes.length > 0) setQuotes([...snapshot.quotes]);
+        if (snapshot.pastedBlocks.length > 0) setPastedBlocks([...snapshot.pastedBlocks]);
+        if (snapshot.attachments.length > 0) {
+          releaseAttachments(snapshot.attachments, false);
+          setAttachments([...snapshot.attachments]);
+        }
+      } else {
+        releaseAttachments(snapshot.attachments, true);
+      }
+      submittedDraftRef.current = snapshot;
+      if (submission) setPendingSubmission(submission);
+      return true;
+    };
+
+    if (useOverride) {
+      setSendingReview(true);
+    } else {
+      // Clear composer synchronously on submit so the user gets instant send feedback
+      // and never sees the same message in both the queue bar and the input box.
+      for (const item of currentAttachments) inFlightAttachmentsRef.current.add(item);
+      clearSubmitted(rawDraftText);
+      clearPendingSubmission();
+      if (currentQuotes.length > 0) {
+        setQuotes((prev) => prev.filter((item) => !currentQuotes.includes(item)));
+      }
+      if (currentPasted.length > 0) {
+        setPastedBlocks((prev) => prev.filter((item) => !currentPasted.includes(item)));
+      }
+      if (currentAttachments.length > 0) {
+        setAttachments((prev) => prev.filter((item) => !currentAttachments.includes(item)));
+      }
+      if (currentAttachments.length > 0 || willQueue) {
+        const imageCount = currentAttachments.filter((a) => a.mimeType.startsWith("image/")).length;
+        setUploadingEntries((prev) => [
+          ...prev,
+          {
+            clientMessageId: provisionalId,
+            text: composedText.trim(),
+            images: imageCount,
+            ...(currentAttachments.length > 0 ? { attachments: currentAttachments.length } : {}),
+            pending: true,
+            willQueue,
+          },
+        ]);
+      }
+    }
+
+    let resolvedClientMessageId: string = provisionalId;
     try {
       const blocks = await buildPromptContentBlocks({
         text: composedText,
@@ -908,20 +1049,19 @@ export const SessionComposer = memo(function SessionComposer({
         locale,
       });
 
-      if (blocks.length === 0) return false;
+      if (blocks.length === 0) {
+        removeUploadingEntry(provisionalId);
+        releaseAttachments(currentAttachments, true);
+        return false;
+      }
 
-      // U1 Retry Idempotency: unedited retry reuses the same `clientMessageId`; substantive edit mints a fresh ID.
-      const priorPending = useOverride
-        ? reviewPendingSubmissionRef.current?.submission
-        : composerPendingSubmissions.getState().read(draftKey);
       const { submission } = resolveSubmissionId(
         priorPending,
         blocks,
-        () => crypto.randomUUID(),
+        () => provisionalId,
       );
-      const baselineView = connection.store.getState().views[session.id] ?? emptyView(session.id);
-      const baselineLastSeq = baselineView.lastSeq;
-      const baselineTailItemId = lastConfirmedItemId(baselineView);
+      resolvedClientMessageId = submission.clientMessageId;
+
       const draftSnapshot = useOverride
         ? undefined
         : {
@@ -947,16 +1087,30 @@ export const SessionComposer = memo(function SessionComposer({
       }
 
       sessionUiStore.getState().requestFollow(sessionKey);
-      const sendNow = Boolean(options?.steerNow || immediateCommand);
-      const delivery = await connection.store.getState().send(session.id, blocks, {
-        now: sendNow,
-        ...(session.agent === "codex" && isRunning && sendNow ? { steer: true } : {}),
-        clientMessageId: submission.clientMessageId,
+
+      // Serialize store.send dispatch so rapid back-to-back submissions preserve order.
+      const prevDispatch = sendChainRef.current;
+      let releaseChain!: () => void;
+      sendChainRef.current = new Promise<void>((resolve) => {
+        releaseChain = resolve;
       });
+      await prevDispatch.catch(() => {});
+
+      let sendPromise: Promise<Awaited<ReturnType<typeof current.send>>>;
+      try {
+        removeUploadingEntry(provisionalId);
+        sendPromise = connection.store.getState().send(session.id, blocks, {
+          now: sendNow,
+          ...(session.agent === "codex" && isRunning && sendNow ? { steer: true } : {}),
+          clientMessageId: submission.clientMessageId,
+        });
+      } finally {
+        releaseChain();
+      }
+
+      const delivery = await sendPromise;
 
       if (delivery === "failed") {
-        // Keep the draft for editing. The failed message and its retry/discard actions
-        // belong to its original turn, not to the next submission from this composer.
         const failedState = connection.store.getState();
         const failedView = failedState.views[session.id];
         const failedSession = failedState.sessions[session.id];
@@ -972,17 +1126,21 @@ export const SessionComposer = memo(function SessionComposer({
         );
         if (alreadyConfirmed) {
           removeConfirmedFailure(submission.clientMessageId);
+          releaseAttachments(currentAttachments, true);
           if (useOverride) {
             reviewPendingSubmissionRef.current = undefined;
             setHasReviewPending(false);
-          } else if (
-            draftSnapshot &&
-            submittedDraftRef.current?.clientMessageId === submission.clientMessageId
-          ) {
-            clearSubmittedDraftSnapshot(draftSnapshot);
+          } else {
+            if (submittedDraftRef.current?.clientMessageId === submission.clientMessageId) {
+              submittedDraftRef.current = undefined;
+            }
+            clearPendingSubmission();
           }
           clearSendErrorForSubmission(submission.clientMessageId);
           return true;
+        }
+        if (draftSnapshot) {
+          restoreDraftIfEmpty(draftSnapshot, submission);
         }
         const localId = `local-${submission.clientMessageId}`;
         const failedIdx = failedView?.index?.[localId];
@@ -1015,30 +1173,42 @@ export const SessionComposer = memo(function SessionComposer({
         return false;
       }
 
+      releaseAttachments(currentAttachments, true);
       if (useOverride) {
         reviewPendingSubmissionRef.current = undefined;
         setHasReviewPending(false);
-      } else if (
-        draftSnapshot &&
-        submittedDraftRef.current?.clientMessageId === submission.clientMessageId
-      ) {
-        clearSubmittedDraftSnapshot(draftSnapshot);
       } else {
+        if (submittedDraftRef.current?.clientMessageId === submission.clientMessageId) {
+          submittedDraftRef.current = undefined;
+        }
         clearPendingSubmission();
       }
       return true;
     } catch (error) {
+      removeUploadingEntry(provisionalId);
+      if (!useOverride) {
+        restoreDraftIfEmpty({
+          clientMessageId: resolvedClientMessageId,
+          fingerprint: "",
+          rawDraftText,
+          quotes: currentQuotes,
+          pastedBlocks: currentPasted,
+          attachments: currentAttachments,
+          baselineLastSeq,
+          baselineTailItemId,
+        });
+      }
       if (aliveRef.current) {
         setSendError(describeActionError(error, copy.sendFailedKept, locale), { source: error });
       }
       return false;
     } finally {
-      if (aliveRef.current) setSending(false);
+      if (useOverride && aliveRef.current) setSendingReview(false);
     }
   };
 
   const handleSubmitReviews = async () => {
-    if (reviews.length === 0 || sending) return;
+    if (reviews.length === 0 || sendingReview) return;
     const prompt = formatDiffReviewPrompt(reviews);
     if (!prompt) return;
     if (await submitMessage({ overrideText: prompt })) {
@@ -1084,6 +1254,18 @@ export const SessionComposer = memo(function SessionComposer({
     }
   };
 
+  const handleRecheckLock = async () => {
+    if (rechecking || !online) return;
+    setRechecking(true);
+    try {
+      await connection.store.getState().takeover(session.id);
+    } catch (error) {
+      reportDesktopError(describeActionError(error, copy.actionFailed, locale));
+    } finally {
+      if (aliveRef.current) setRechecking(false);
+    }
+  };
+
   const handleMoveQueuedUp = async (index: number) => {
     if (index <= 0) return;
     const ids = queueItems.map((item) => item.clientMessageId);
@@ -1119,7 +1301,7 @@ export const SessionComposer = memo(function SessionComposer({
                 variant="primary"
                 size="sm"
                 leadingIcon="send-to-agent"
-                disabled={sending}
+                disabled={sendingReview}
                 onClick={() => void handleSubmitReviews()}
               >
                 {t("desktop.composer.send")}
@@ -1250,6 +1432,20 @@ export const SessionComposer = memo(function SessionComposer({
           </div>
         )}
 
+        {/* Optimistic attachment upload progress bar for immediate (non-queued) sends */}
+        {directUploads.length > 0 && (
+          <div className="ls-composer-upload-bar" data-testid="composer-upload-bar">
+            {directUploads.map((entry) => (
+              <div key={entry.clientMessageId} className="ls-composer-queue-row">
+                <DesktopIcon name="spinner" size="xs" />
+                <span className="ls-composer-queue-text">
+                  {copy.uploadingPromptLabel} · {formatQueuedEntrySummary(entry, locale)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Handoff takeover banner (Claude terminal) or truthful read-only lock banner (external Codex desktop app) */}
         {handoffDriven || externalLocked ? (
           <div className="ls-composer-box ls-composer-box--banner">
@@ -1261,14 +1457,24 @@ export const SessionComposer = memo(function SessionComposer({
                 : copy.desktopDrivenBanner}
             </span>
             {externalLocked ? (
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={!online || forking}
-                onClick={() => void handleForkAndContinue()}
-              >
-                {copy.forkAndContinue}
-              </Button>
+              <div className="ls-composer-banner__actions">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={!online || rechecking || forking}
+                  onClick={() => void handleRecheckLock()}
+                >
+                  {copy.recheckUnlock}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!online || forking}
+                  onClick={() => void handleForkAndContinue()}
+                >
+                  {copy.forkAndContinue}
+                </Button>
+              </div>
             ) : (
               <Button
                 variant="primary"
@@ -1391,7 +1597,6 @@ export const SessionComposer = memo(function SessionComposer({
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={sending}
                       onClick={() => void submitMessage({ steerNow: true })}
                     >
                       {canSteer ? t("desktop.composer.steer") : copy.interruptSendLabel}
@@ -1407,14 +1612,10 @@ export const SessionComposer = memo(function SessionComposer({
                     type="button"
                     className="ls-composer-send-btn"
                     aria-label={isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")}
-                    disabled={sending || !hasSendablePayload}
+                    disabled={!hasSendablePayload}
                     onClick={() => void submitMessage()}
                   >
-                    {sending ? (
-                      <DesktopIcon name="spinner" size="sm" />
-                    ) : (
-                      <DesktopIcon name="arrow-up" size="sm" />
-                    )}
+                    <DesktopIcon name="arrow-up" size="sm" />
                   </button>
                 </Tooltip>
               </>

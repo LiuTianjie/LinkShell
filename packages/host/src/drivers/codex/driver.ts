@@ -872,13 +872,21 @@ export class CodexDriver implements AgentDriver {
    * changes again, so a dead holder's session stops showing as working within one listing.
    */
   private async settleOrphanedTurns(threadIds: string[]): Promise<void> {
-    const running = threadIds.filter((id) => !this.attached.has(id) && !this.observed.has(id) && this.attention.get(id)?.value?.running);
-    if (running.length === 0) return;
-    const unheld = await unheldThreads(this.codexHome(), running, this.options.openFiles);
+    const candidates = threadIds.filter(
+      (id) =>
+        !this.attached.has(id) &&
+        !this.observed.has(id) &&
+        (Boolean(this.attention.get(id)?.value?.running) || this.host?.sessionDriver?.(this.id, id) === "desktop"),
+    );
+    if (candidates.length === 0) return;
+    const unheld = await unheldThreads(this.codexHome(), candidates, this.options.openFiles);
     for (const id of unheld) {
       const attention = this.attention.get(id);
       // (Kept with the file's stamp: read again only once something writes to it.)
       if (attention?.value?.running) attention.value = { running: false, questions: [] };
+      if (!this.attached.has(id) && !this.observed.has(id) && this.host?.sessionDriver?.(this.id, id) === "desktop") {
+        this.reportHeld(id, false);
+      }
     }
   }
 
@@ -1426,20 +1434,29 @@ export class CodexDriver implements AgentDriver {
   }
 
   /**
-   * A thread read from disk that shows a turn under way and has gone quiet: if no process holds it
-   * any more (it died mid-turn), the turn is over. Looked at every 30 s at most, so the session
-   * stops showing as working within about that, without being joined.
+   * A thread read from disk that shows a turn under way or an external desktop lock: if no process
+   * holds the lock file any more, settle the running turn and clear the stale desktop lock.
+   * Looked at every 30 s at most, so the session recovers promptly without being joined while unwatched.
    */
   private checkWriter(threadId: string, watch: Observed): void {
-    if (!watch.running || Date.now() - (watch.writerCheckedAt ?? 0) < 30_000) return;
+    const staleHeld = !watch.running && this.host?.sessionDriver?.(this.id, threadId) === "desktop";
+    if ((!watch.running && !staleHeld) || Date.now() - (watch.writerCheckedAt ?? 0) < 30_000) return;
     watch.writerCheckedAt = Date.now();
     void unheldThreads(this.codexHome(), [threadId], this.options.openFiles).then((unheld) => {
-      if (!unheld.has(threadId) || this.observed.get(threadId) !== watch || !watch.running) return;
-      watch.running = false;
-      watch.cutOff = watch.turnId;
-      watch.turnId = undefined;
-      this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: "idle" });
-      if (this.isNews(`questions:${threadId}`, [])) this.host?.update(this.id, threadId, { sessionUpdate: "ls_async_questions", questions: [] });
+      if (!unheld.has(threadId) || this.observed.get(threadId) !== watch) return;
+      if (watch.running) {
+        watch.running = false;
+        watch.cutOff = watch.turnId;
+        watch.turnId = undefined;
+        this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: "idle" });
+        if (this.isNews(`questions:${threadId}`, [])) this.host?.update(this.id, threadId, { sessionUpdate: "ls_async_questions", questions: [] });
+      }
+      if (!this.watching.has(threadId)) {
+        this.stopObserving(threadId);
+        this.reportHeld(threadId, false);
+        this.host?.detached(this.id, threadId);
+        return;
+      }
       this.considerRelease(threadId);
     });
   }
@@ -1571,6 +1588,34 @@ export class CodexDriver implements AgentDriver {
     );
     await this.rpcFor(nativeId, "thread/queue/delete", { threadId: nativeId, queuedSubmissionId: entry.submissionId }).catch(() => {});
     await this.send(nativeId, entry.input, entry.clientMessageId, true);
+  }
+
+  /**
+   * Re-probes whether an external ChatGPT / Codex desktop app has released its writer lock
+   * for this thread and immediately promotes the session back to full control if free.
+   */
+  async takeover(nativeId: string): Promise<void> {
+    if (this.observed.has(nativeId)) {
+      await this.takeUp(nativeId);
+    } else if (!this.attached.has(nativeId)) {
+      await this.attach(nativeId);
+    }
+    if (this.observed.has(nativeId)) {
+      const unheld = await unheldThreads(this.codexHome(), [nativeId], this.options.openFiles);
+      if (unheld.has(nativeId)) {
+        await this.takeUp(nativeId);
+      }
+    }
+    if (this.observed.has(nativeId)) {
+      const watch = this.observed.get(nativeId);
+      throw RpcError.app(
+        "busy",
+        watch?.running
+          ? HELD_RUNNING_SEND
+          : "此会话仍被电脑上的 ChatGPT / Codex 桌面端进程占用写锁（回合结束后桌面端后台仍可能缓存该会话）。请在该桌面端关闭或退出后点「重新检测」，或点击「分叉并继续」立即发送。",
+      );
+    }
+    this.reportHeld(nativeId, false);
   }
 
   /** Says, when it becomes so and when it is over, that the session is exclusively locked elsewhere. */

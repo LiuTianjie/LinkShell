@@ -419,6 +419,33 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
     await phone.client.call("sessions.unsubscribe", { sessionId: id });
     await waitFor(() => !existsSync(join(disk, "desk-thread.lock")));
   });
+
+  it("supports manual sessions.takeover recheck: reports busy while locked and promotes immediately once unlocked", async () => {
+    const desk2 = deskCodex(disk, "desk-recheck-thread", "/desk/recheck");
+    desk2.hold();
+    desk2.startTurn("inspect lock");
+    desk2.add({ type: "agentMessage", id: "a-rc-1", text: "Done." });
+    desk2.endTurn();
+
+    await host.hub.refreshDiscovery();
+    const recheckId = "codex:desk-recheck-thread";
+    await phone.client.call("sessions.subscribe", { sessionId: recheckId, fromSeq: 0 });
+    expect(host.hub.getSession(recheckId).driver).toBe("desktop");
+
+    // Still locked by the external desktop app -> manual recheck reports busy truthfully.
+    await expect(phone.client.call("sessions.takeover", { sessionId: recheckId })).rejects.toMatchObject({
+      appCode: "busy",
+    });
+
+    // External desktop releases lock -> manual recheck immediately promotes to driver="none".
+    desk2.letGo();
+    const result = await phone.client.call("sessions.takeover", { sessionId: recheckId });
+    expect(result.driver).toBe("none");
+    expect(host.hub.getSession(recheckId).driver).toBe("none");
+
+    await phone.client.call("sessions.unsubscribe", { sessionId: recheckId });
+    await waitFor(() => !existsSync(join(disk, "desk-recheck-thread.lock")));
+  });
 });
 
 describe("a Codex thread the host loaded itself", () => {

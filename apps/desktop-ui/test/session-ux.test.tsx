@@ -1122,4 +1122,220 @@ describe("session conversation & composer UX redesign", () => {
     // POSIX path must NOT be parsed into a slash command token
     expect(userTurns[2]!.querySelector('[data-testid="user-turn-slash-tag"]')).toBeNull();
   });
+
+  it("exposes a Recheck button alongside Fork & Continue on Codex external-lock banner", async () => {
+    const sessionId = "codex:locked-recheck-1";
+    const takeoverSpy = vi.fn(async () => {});
+    const forkSpy = vi.fn(async () => ({
+      id: "codex:forked-1",
+      agent: "codex",
+      nativeId: "forked-1",
+      cwd: "/repo",
+      state: "idle" as const,
+      pendingPermissions: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      lastSeq: 0,
+      archived: false,
+    }));
+    const lockedSession: SessionSummary = {
+      id: sessionId,
+      agent: "codex",
+      nativeId: "locked-recheck-1",
+      cwd: "/repo",
+      state: "idle",
+      driver: "desktop",
+      pendingPermissions: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      lastSeq: 1,
+      archived: false,
+    };
+    const { connection } = makeMockConnection({
+      state: {
+        machine: {
+          machineId: "local-m4",
+          hostname: "M4",
+          platform: "darwin",
+          hostVersion: "0.10.171",
+          protocol: 5,
+          capabilities: { externalLockObservation: true },
+          agents: [
+            {
+              id: "codex",
+              label: "Codex",
+              tier: "multi_client",
+              installed: true,
+              capabilities: { fork: true },
+            },
+          ],
+        },
+        sessions: { [sessionId]: lockedSession },
+        ready: { [sessionId]: true },
+        views: { [sessionId]: { ...emptyView(sessionId), driver: "desktop" } },
+      },
+      actions: {
+        takeover: takeoverSpy as unknown as ClientActions["takeover"],
+        forkSession: forkSpy as unknown as ClientActions["forkSession"],
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionComposer
+            computerKey={DESKTOP_LOCAL}
+            connection={connection}
+            session={lockedSession}
+            view={connection.store.getState().views[sessionId]!}
+          />
+        </DialogProvider>,
+      );
+    });
+
+    const recheckBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.includes("重新检测") || b.textContent?.includes("Recheck"),
+    );
+    expect(recheckBtn).toBeDefined();
+    await act(async () => {
+      recheckBtn!.click();
+    });
+    expect(takeoverSpy).toHaveBeenCalledWith(sessionId);
+  });
+
+  it("clears composer text and image attachments immediately on Enter while upload is in flight without duplicating in queue bar", async () => {
+    const sessionId = "codex:instant-img-send";
+    const draftKey = draftKeyFor(DESKTOP_LOCAL, sessionId);
+    let resolveUpload!: (value: { path: string; size: number }) => void;
+    const uploadPromise = new Promise<{ path: string; size: number }>((resolve) => {
+      resolveUpload = resolve;
+    });
+
+    const runningSession: SessionSummary = {
+      id: sessionId,
+      agent: "codex",
+      nativeId: "instant-img-send",
+      cwd: "/repo",
+      state: "running",
+      pendingPermissions: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      lastSeq: 1,
+      archived: false,
+    };
+
+    let resolveSend!: (value: "queued") => void;
+    const sendPromise = new Promise<"queued">((resolve) => {
+      resolveSend = resolve;
+    });
+    const sendSpy = vi.fn(() => sendPromise);
+    const { connection } = makeMockConnection({
+      state: {
+        machine: {
+          machineId: "local-m4",
+          hostname: "M4",
+          platform: "darwin",
+          hostVersion: "0.10.171",
+          protocol: 5,
+          agents: [
+            {
+              id: "codex",
+              label: "Codex",
+              tier: "multi_client",
+              installed: true,
+              capabilities: { images: false, steer: true },
+            },
+          ],
+        },
+        sessions: { [sessionId]: runningSession },
+        ready: { [sessionId]: true },
+        views: { [sessionId]: { ...emptyView(sessionId), state: "running", turnActive: true } },
+      },
+      actions: {
+        send: sendSpy as unknown as ClientActions["send"],
+      },
+    });
+    const origCall = connection.link.call;
+    connection.link.call = vi.fn(async (method: string, params: unknown) => {
+      if (method === "fs.upload") return uploadPromise;
+      return origCall(method as never, params as never);
+    }) as typeof connection.link.call;
+
+    const prevCreateObjectUrl = URL.createObjectURL;
+    const prevRevokeObjectUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-img");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <SessionComposer
+              computerKey={DESKTOP_LOCAL}
+              connection={connection}
+              session={runningSession}
+              view={connection.store.getState().views[sessionId]!}
+            />
+          </DialogProvider>,
+        );
+      });
+
+      // Attach a PNG image via file input
+      const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+      expect(fileInput).not.toBeNull();
+      const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+      const pngFile = new File([pngBytes], "screenshot.png", { type: "image/png" });
+      Object.defineProperty(pngFile, "arrayBuffer", {
+        value: async () => pngBytes.buffer.slice(0),
+        configurable: true,
+      });
+      await act(async () => {
+        Object.defineProperty(fileInput, "files", { value: [pngFile], configurable: true });
+        fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      act(() => {
+        composerDrafts.getState().update(draftKey, "帮我看下这张截图");
+      });
+
+      const textarea = container.querySelector<HTMLTextAreaElement>(".ls-composer-textarea")!;
+      expect(textarea.value).toBe("帮我看下这张截图");
+      expect(container.querySelectorAll(".ls-composer-attachments .ls-composer-attachment-chip").length + container.querySelectorAll(".ls-composer-attachments img").length).toBeGreaterThan(0);
+
+      // Press Enter while fs.upload is still pending: composer MUST clear immediately!
+      await act(async () => {
+        textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        await Promise.resolve();
+      });
+
+      // Composer is immediately cleared — never duplicated alongside the queue bar
+      expect(composerDrafts.getState().read(draftKey)).toBe("");
+      expect(textarea.value).toBe("");
+      expect(container.querySelector(".ls-composer-attachments")).toBeNull();
+      // Queue bar immediately shows the pending item once
+      const queueRows = container.querySelectorAll(".ls-composer-queue-row");
+      expect(queueRows).toHaveLength(1);
+      expect(queueRows[0]!.textContent).toContain("帮我看下这张截图");
+
+      // Resolve upload -> store.send is called while composer remains empty
+      await act(async () => {
+        resolveUpload({ path: "/repo/.linkshell/uploads/screenshot.png", size: pngBytes.length });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(composerDrafts.getState().read(draftKey)).toBe("");
+
+      // Resolve send RPC cleanly
+      await act(async () => {
+        resolveSend("queued");
+        await Promise.resolve();
+      });
+      expect(composerDrafts.getState().read(draftKey)).toBe("");
+    } finally {
+      URL.createObjectURL = prevCreateObjectUrl;
+      URL.revokeObjectURL = prevRevokeObjectUrl;
+    }
+  });
 });
