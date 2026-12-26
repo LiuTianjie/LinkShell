@@ -13,11 +13,13 @@ import {
 import type { MethodResult, SessionSummary } from "@linkshell/wire";
 import {
   DESKTOP_LOCAL,
+  composerAttachments,
   composerDrafts,
   composerPastedDrafts,
   composerPendingSubmissions,
   draftKeyFor,
   engine,
+  newSessionDraftMeta,
   setComposerSendKey,
   type Computer,
   type Connection,
@@ -177,8 +179,10 @@ describe("session conversation & composer UX redesign", () => {
     composerQuotes.getState().clear(defaultDraftKey);
     composerDrafts.getState().resetCache();
     composerPastedDrafts.getState().resetCache();
+    composerAttachments.getState().resetCache();
     composerPendingSubmissions.getState().resetCache();
     composerQuotes.getState().resetCache();
+    newSessionDraftMeta.getState().resetCache();
     sessionUiStore.setState({ byKey: {} });
     setComposerSendKey("enter");
     clearToasts();
@@ -1333,6 +1337,110 @@ describe("session conversation & composer UX redesign", () => {
         await Promise.resolve();
       });
       expect(composerDrafts.getState().read(draftKey)).toBe("");
+    } finally {
+      URL.createObjectURL = prevCreateObjectUrl;
+      URL.revokeObjectURL = prevRevokeObjectUrl;
+    }
+  });
+
+  it("preserves NewSessionWorkspace text, pasted/attached images, selected directory, and worktree toggle across unmounts", async () => {
+    makeMockConnection({
+      state: {
+        machine: {
+          machineId: "local-m4",
+          hostname: "M4",
+          platform: "darwin",
+          home: "/Users/dev",
+          hostVersion: "0.10.171",
+          protocol: 5,
+          agents: [
+            {
+              id: "codex",
+              label: "Codex",
+              tier: "multi_client",
+              installed: true,
+              capabilities: { images: true },
+            },
+          ],
+        },
+      },
+    });
+
+    const prevCreateObjectUrl = URL.createObjectURL;
+    const prevRevokeObjectUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:persist-img-1");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <NewSessionWorkspace computerKey={DESKTOP_LOCAL} />
+          </DialogProvider>,
+        );
+      });
+
+      const draftKey = draftKeyFor(DESKTOP_LOCAL, "new");
+      const textarea = container.querySelector<HTMLTextAreaElement>(".ls-composer-textarea")!;
+      act(() => {
+        composerDrafts.getState().update(draftKey, "帮我重构这个模块并附带截图");
+      });
+
+      const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+      const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+      const pngFile = new File([pngBytes], "ui-bug.png", { type: "image/png" });
+      await act(async () => {
+        Object.defineProperty(fileInput, "files", { value: [pngFile], configurable: true });
+        fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Pick a recent project folder & toggle Worktree on
+      const recentBtn = [...container.querySelectorAll<HTMLButtonElement>(".ls-start-recent-chip")].find(
+        (b) => b.textContent?.includes("bidai-expo"),
+      );
+      expect(recentBtn).toBeDefined();
+      await act(async () => {
+        recentBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const worktreeBtn = container.querySelector<HTMLButtonElement>(".ls-start-worktree-chip");
+      expect(worktreeBtn).not.toBeNull();
+      await act(async () => {
+        worktreeBtn!.click();
+      });
+      expect(worktreeBtn!.getAttribute("aria-pressed")).toBe("true");
+      expect(textarea.value).toBe("帮我重构这个模块并附带截图");
+      expect(container.querySelectorAll(".ls-composer-attachments img")).toHaveLength(1);
+
+      // Navigate away (unmount NewSessionWorkspace completely)
+      await act(async () => {
+        root.render(<div />);
+      });
+      // Preview URL MUST NOT be revoked while retained in composerAttachments store
+      expect(URL.revokeObjectURL).not.toHaveBeenCalledWith("blob:persist-img-1");
+
+      // Navigate back to NewSessionWorkspace
+      await act(async () => {
+        root.render(
+          <DialogProvider>
+            <NewSessionWorkspace computerKey={DESKTOP_LOCAL} />
+          </DialogProvider>,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const restoredTextarea = container.querySelector<HTMLTextAreaElement>(".ls-composer-textarea")!;
+      expect(restoredTextarea.value).toBe("帮我重构这个模块并附带截图");
+      expect(container.querySelectorAll(".ls-composer-attachments img")).toHaveLength(1);
+      expect(container.querySelector(".ls-start-context-name")?.textContent).toBe("bidai-expo");
+      expect(
+        container.querySelector<HTMLButtonElement>(".ls-start-worktree-chip")?.getAttribute("aria-pressed"),
+      ).toBe("true");
     } finally {
       URL.createObjectURL = prevCreateObjectUrl;
       URL.revokeObjectURL = prevRevokeObjectUrl;

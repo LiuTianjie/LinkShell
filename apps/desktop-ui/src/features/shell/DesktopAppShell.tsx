@@ -469,7 +469,6 @@ export function DesktopAppShell({
   const sessionsLoaded = useConnectionStore(activeConnection, (s) => s.sessionsLoaded);
   const restoredRoute = useRouter((s) => s.restoredRoute);
 
-  const [newSessionNonce, setNewSessionNonce] = useState(0);
   const [windowFocused, setWindowFocused] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [nativeScreenActive, setNativeScreenActive] = useState(false);
@@ -484,7 +483,6 @@ export function DesktopAppShell({
 
   const handleRequestNewSession = useCallback(
     (computerKey?: string, cwd?: string) => {
-      setNewSessionNonce((n) => n + 1);
       openNewSession(computerKey ?? activeComputerKey, cwd);
     },
     [activeComputerKey, openNewSession],
@@ -1076,7 +1074,7 @@ export function DesktopAppShell({
       if (renderNewSessionWorkspace) {
         return (
           <div
-            key={`${targetComputer}:${activeRoute.cwd ?? ""}:${newSessionNonce}`}
+            key={targetComputer}
             className="shell-new-session-host"
           >
             {renderNewSessionWorkspace({

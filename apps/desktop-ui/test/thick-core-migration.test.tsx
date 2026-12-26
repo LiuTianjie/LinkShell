@@ -317,6 +317,7 @@ describe("Deliverable 2, 3 & 4: Composer U1 idempotency, attachments, queued res
     setDesktopLocalePreference("zh");
     resetDesktopStorageForTests();
     composerDraft.composerDrafts.setState({ byKey: {} });
+    composerDraft.composerAttachments.getState().resetCache();
     composerDraft.composerPendingSubmissions.setState({ byKey: {} });
     container = document.createElement("div");
     document.body.appendChild(container);

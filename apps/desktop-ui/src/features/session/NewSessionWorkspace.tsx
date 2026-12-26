@@ -7,6 +7,7 @@ import {
 import type { AgentInfo, GitInfo, ProjectSummary } from "@linkshell/wire";
 import { DESKTOP_LOCAL } from "@/bridge";
 import {
+  composerAttachments,
   composerDrafts,
   composerPastedDrafts,
   composerPendingSubmissions,
@@ -16,6 +17,7 @@ import {
   formatOptionValueName,
   isLocalHostUnavailable,
   modelToCreate,
+  newSessionDraftMeta,
   reportDesktopError,
   routerStore,
   sessionPreferences,
@@ -24,6 +26,7 @@ import {
   useComposerSendKey,
   useI18n,
   useLocalHostState,
+  useNewSessionDraftMeta,
 } from "@/core";
 import { AgentMark, DesktopIcon } from "@/icons";
 import {
@@ -60,7 +63,6 @@ import {
   useSessionConnection,
   useSessionCopy,
   useTransientActionError,
-  type ComposerAttachment,
   type UploadCall,
 } from "./session-helpers";
 
@@ -144,23 +146,53 @@ export function NewSessionWorkspace({
     sessionPreferences.remember(machine?.machineId, nextAgentId);
   };
 
-  const [explicitCwd, setExplicitCwd] = useState<string | undefined>(initialCwd);
+  const { meta: draftMeta, updateMeta: updateDraftMeta } = useNewSessionDraftMeta(computerKey);
+  const [localOverrideCwd, setLocalOverrideCwd] = useState<string | undefined>(undefined);
+  const lastInitialCwdRef = useRef<string | undefined>(initialCwd);
   useEffect(() => {
     if (initialCwd !== undefined) {
-      setExplicitCwd(initialCwd);
+      lastInitialCwdRef.current = initialCwd;
+      setLocalOverrideCwd(undefined);
+      const prev = newSessionDraftMeta.getState().read(computerKey);
+      updateDraftMeta({
+        cwd: initialCwd,
+        ...(initialCwd !== prev.cwd ? { worktree: false } : {}),
+      });
     }
-  }, [initialCwd]);
+  }, [computerKey, initialCwd, updateDraftMeta]);
+
+  const setExplicitCwd = useCallback(
+    (nextCwd: string) => {
+      setLocalOverrideCwd(nextCwd);
+      const prev = newSessionDraftMeta.getState().read(computerKey);
+      updateDraftMeta({
+        cwd: nextCwd,
+        worktree: nextCwd === prev.cwd ? prev.worktree : false,
+      });
+    },
+    [computerKey, updateDraftMeta],
+  );
+
+  const explicitCwd =
+    localOverrideCwd ??
+    (initialCwd !== undefined && lastInitialCwdRef.current === initialCwd
+      ? initialCwd
+      : draftMeta.cwd);
 
   const cwd = explicitCwd ?? machine?.home ?? projects[0]?.cwd ?? "";
 
-  const [worktree, setWorktree] = useState(false);
+  const worktree = Boolean(draftMeta.worktree);
+  const setWorktree = useCallback(
+    (change: boolean | ((prev: boolean) => boolean)) => {
+      const prev = Boolean(newSessionDraftMeta.getState().read(computerKey).worktree);
+      const next = typeof change === "function" ? change(prev) : change;
+      updateDraftMeta({ worktree: next });
+    },
+    [computerKey, updateDraftMeta],
+  );
   const [dirDialogOpen, setDirDialogOpen] = useState(false);
   const [showUnavailableAgents, setShowUnavailableAgents] = useState(false);
   const [gitInfo, setGitInfo] = useState<GitInfo | undefined>();
-
-  useEffect(() => {
-    setWorktree(false);
-  }, [cwd]);
 
   useEffect(() => {
     const trimmed = cwd.trim();
@@ -252,7 +284,7 @@ export function NewSessionWorkspace({
     if (next) updateConfigOption(modeOption.id, next.value);
   }, [modeOption, updateConfigOption]);
 
-  // Composer draft & attachments
+  // Composer draft & attachments (persisted across route switches per computer)
   const draftKey = draftKeyFor(computerKey, "new");
   const {
     text,
@@ -260,10 +292,11 @@ export function NewSessionWorkspace({
     clearSubmitted,
     pastedBlocks,
     setPastedBlocks,
+    attachments,
+    setAttachments,
     setPendingSubmission,
     clearPendingSubmission,
   } = useComposerDraft(draftKey);
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [creating, setCreating] = useState(false);
   const {
     error: createError,
@@ -275,8 +308,6 @@ export function NewSessionWorkspace({
     resetKey: computerKey,
   });
 
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
   const aliveRef = useRef(true);
   const uploadCacheRef = useRef(new Map<string, string>());
   const createRequestRef = useRef<{ signature: string; requestId: string } | undefined>(undefined);
@@ -284,7 +315,6 @@ export function NewSessionWorkspace({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
-      revokeAttachmentPreviews(attachmentsRef.current);
     };
   }, []);
 
@@ -327,6 +357,9 @@ export function NewSessionWorkspace({
       if (slash.kind === "execute" && slash.action === "clear_draft") {
         clearSubmitted(text);
         clearPendingSubmission();
+        setPastedBlocks([]);
+        revokeAttachmentPreviews(attachments);
+        setAttachments([]);
         return;
       }
       if (slash.kind === "passthrough") {
@@ -346,15 +379,16 @@ export function NewSessionWorkspace({
     const capabilities = selectedAgent?.capabilities;
     const callUpload: UploadCall = (params, timeoutMs) =>
       connection.link.call("fs.upload", params, timeoutMs);
-    const clearComposer = () => {
+    const clearComposer = (options?: { preserveAttachmentPreviews?: boolean }) => {
       clearPendingSubmission();
       createRequestRef.current = undefined;
       clearSubmitted(submittedText);
       setPastedBlocks([]);
-      revokeAttachmentPreviews(currentAttachments);
-      if (aliveRef.current) {
-        setAttachments([]);
+      if (!options?.preserveAttachmentPreviews) {
+        revokeAttachmentPreviews(currentAttachments);
       }
+      setAttachments([]);
+      updateDraftMeta({ worktree: false });
     };
 
     const resolveCreateRequestId = (signature: string): string => {
@@ -423,7 +457,10 @@ export function NewSessionWorkspace({
           if (currentPasted.length > 0) {
             composerPastedDrafts.getState().update(targetDraftKey, currentPasted);
           }
-          clearComposer();
+          if (currentAttachments.length > 0) {
+            composerAttachments.getState().update(targetDraftKey, currentAttachments);
+          }
+          clearComposer({ preserveAttachmentPreviews: currentAttachments.length > 0 });
           reportDesktopError(
             new Error(
               copy.firstMessageNotSent(describeActionError(error, copy.actionFailed, locale)),

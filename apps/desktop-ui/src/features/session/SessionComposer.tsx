@@ -298,13 +298,14 @@ export const SessionComposer = memo(function SessionComposer({
     clearSubmitted,
     pastedBlocks,
     setPastedBlocks,
+    attachments,
+    setAttachments,
     pendingSubmission,
     setPendingSubmission,
     clearPendingSubmission,
   } = useComposerDraft(draftKey);
   const { quotes, removeQuote, setQuotes, clearQuotes } = useComposerQuotes(draftKey);
 
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [sendingReview, setSendingReview] = useState(false);
   const [watchingErrorSeq, setWatchingErrorSeq] = useState(false);
   const [hasReviewPending, setHasReviewPending] = useState(false);
@@ -373,7 +374,8 @@ export const SessionComposer = memo(function SessionComposer({
     const inFlight = inFlightAttachmentsRef.current;
     return () => {
       aliveRef.current = false;
-      revokeAttachmentPreviews(attachmentsRef.current);
+      // Keep draft attachments in `composerAttachments` alive across route switches;
+      // only clean up detached previews that were already in flight when unmounting.
       if (inFlight.size > 0) {
         revokeAttachmentPreviews([...inFlight]);
         inFlight.clear();
@@ -408,7 +410,7 @@ export const SessionComposer = memo(function SessionComposer({
         }
       }
     },
-    [clearPendingSubmission, clearSubmitted, draftKey, setPastedBlocks, setQuotes],
+    [clearPendingSubmission, clearSubmitted, draftKey, setAttachments, setPastedBlocks, setQuotes],
   );
 
   // A legacy host can echo the same submission under a different id. Remove only the
@@ -564,7 +566,7 @@ export const SessionComposer = memo(function SessionComposer({
         clearSendError();
       }
     },
-    [clearSendError, computerKey, externalLocked, handoffDriven, locale],
+    [clearSendError, computerKey, externalLocked, handoffDriven, locale, setAttachments],
   );
 
   useEffect(() => {

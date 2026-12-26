@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import type { PendingSubmission } from "@linkshell/client-core";
+import type { ComposerAttachment } from "./attachments";
 import { getDesktopLocale, translateDesktop } from "./i18n";
 import { STORAGE_KEYS, readLocal, saveLocal, subscribeStorageReady } from "./storage";
 
@@ -222,8 +223,90 @@ export const composerPendingSubmissions = createStore<{
 subscribeStorageReady(() => {
   composerDrafts.getState().resetCache();
   composerPastedDrafts.getState().resetCache();
+  composerAttachments.getState().resetCache();
   composerPendingSubmissions.getState().resetCache();
+  newSessionDraftMeta.getState().resetCache();
 });
+
+const EMPTY_ATTACHMENTS: ComposerAttachment[] = [];
+
+type AttachmentsChange =
+  | ComposerAttachment[]
+  | ((current: ComposerAttachment[]) => ComposerAttachment[]);
+
+/**
+ * In-memory per-draft attachment store so pasted screenshots, images, and files
+ * survive switching to other sessions/pages and returning (both New Session and existing sessions).
+ * Preview object URLs stay valid while retained here and are revoked explicitly on remove/clear/send.
+ */
+export const composerAttachments = createStore<{
+  entries: Record<string, ComposerAttachment[]>;
+  read: (key: string) => ComposerAttachment[];
+  update: (key: string, change: AttachmentsChange) => void;
+  clear: (key: string) => void;
+  resetCache: () => void;
+}>((set, get) => ({
+  entries: {},
+  read: (key) => get().entries[key] ?? EMPTY_ATTACHMENTS,
+  update: (key, change) => {
+    const current = get().read(key);
+    const next = typeof change === "function" ? change(current) : change;
+    if (next === current) return;
+    set((state) => {
+      const entries = { ...state.entries };
+      if (next.length > 0) entries[key] = next;
+      else delete entries[key];
+      return { entries };
+    });
+  },
+  clear: (key) => get().update(key, EMPTY_ATTACHMENTS),
+  resetCache: () => set({ entries: {} }),
+}));
+
+export interface NewSessionDraftMeta {
+  cwd?: string;
+  worktree?: boolean;
+}
+
+const EMPTY_NEW_SESSION_META: NewSessionDraftMeta = {};
+
+/**
+ * Remembers the user's chosen directory and Worktree toggle on NewSessionWorkspace
+ * per computer across route switches so navigating away and returning does not reset them.
+ */
+export const newSessionDraftMeta = createStore<{
+  entries: Record<string, NewSessionDraftMeta>;
+  read: (computerKey: string) => NewSessionDraftMeta;
+  update: (computerKey: string, patch: NewSessionDraftMeta) => void;
+  clear: (computerKey: string) => void;
+  resetCache: () => void;
+}>((set, get) => ({
+  entries: {},
+  read: (computerKey) => get().entries[computerKey] ?? EMPTY_NEW_SESSION_META,
+  update: (computerKey, patch) => {
+    const current = get().read(computerKey);
+    const next: NewSessionDraftMeta = { ...current, ...patch };
+    if (next.cwd === current.cwd && next.worktree === current.worktree) return;
+    set((state) => ({ entries: { ...state.entries, [computerKey]: next } }));
+  },
+  clear: (computerKey) =>
+    set((state) => {
+      if (!(computerKey in state.entries)) return state;
+      const entries = { ...state.entries };
+      delete entries[computerKey];
+      return { entries };
+    }),
+  resetCache: () => set({ entries: {} }),
+}));
+
+export function useNewSessionDraftMeta(computerKey: string) {
+  const meta = useStore(newSessionDraftMeta, (state) => state.read(computerKey));
+  const updateMeta = useCallback(
+    (patch: NewSessionDraftMeta) => newSessionDraftMeta.getState().update(computerKey, patch),
+    [computerKey],
+  );
+  return { meta, updateMeta };
+}
 
 export function useComposerDraft(key: string) {
   const text = useStore(composerDrafts, (state) => state.read(key));
@@ -245,6 +328,15 @@ export function useComposerDraft(key: string) {
     () => composerPastedDrafts.getState().clear(key),
     [key],
   );
+  const attachments = useStore(composerAttachments, (state) => state.read(key));
+  const setAttachments = useCallback(
+    (change: AttachmentsChange) => composerAttachments.getState().update(key, change),
+    [key],
+  );
+  const clearAttachments = useCallback(
+    () => composerAttachments.getState().clear(key),
+    [key],
+  );
   const pendingSubmission = useStore(composerPendingSubmissions, (state) => state.read(key));
   const setPendingSubmission = useCallback(
     (submission: PendingSubmission | undefined) =>
@@ -263,6 +355,9 @@ export function useComposerDraft(key: string) {
     pastedBlocks,
     setPastedBlocks,
     clearPastedBlocks,
+    attachments,
+    setAttachments,
+    clearAttachments,
     pendingSubmission,
     setPendingSubmission,
     clearPendingSubmission,
