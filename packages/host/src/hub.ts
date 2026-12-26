@@ -66,6 +66,7 @@ import {
   computeStandingBefore,
   computeSummaryPatch,
   isActivity,
+  isWorkflowActive,
   mergedArchive,
   promptLabel,
   subagentRunning,
@@ -886,7 +887,7 @@ export class SessionHub {
       return { ...base, queue: rows.map((row) => toQueuedSummary(row.clientMessageId, row.content)) };
     }
     const tasks = this.tasksOf(summary.id, live);
-    const subagents = live.attached ? this.subagentsOf(summary.id, live) : undefined;
+    const subagents = live.attached || live.subagents ? this.subagentsOf(summary.id, live) : undefined;
     return applyLiveSummaryDecorations(this.withWorktree(summary), live, tasks, subagents);
   }
 
@@ -1412,12 +1413,27 @@ export class SessionHub {
     if (!live.subagents) {
       live.subagents = new Map();
       for (const event of this.store.subagentCalls(sessionId)) {
-        const { toolCallId } = event.update as { toolCallId: string };
+        const call = event.update as Extract<SessionUpdate, { sessionUpdate: "tool_call" }>;
+        const { toolCallId } = call;
+        const detailEvent = this.store.toolDetail(sessionId, toolCallId);
+        const latest = detailEvent?.update as Extract<SessionUpdate, { sessionUpdate: "tool_call_update" }> | undefined;
+        const detail =
+          latest?.detail?.type === "subagent"
+            ? latest.detail
+            : call.detail?.type === "subagent"
+              ? call.detail
+              : undefined;
         const state = this.store.toolState(sessionId, toolCallId);
+        const workflow =
+          detail?.workflow && !detail.workflow.state && state.status === "failed"
+            ? { ...detail.workflow, state: "failed" as const, endedAt: state.ts }
+            : detail?.workflow;
         live.subagents.set(toolCallId, {
           callDone: state.status === "completed" || state.status === "failed",
           turnActive: state.turnActive,
           lastChildTs: state.lastChildTs,
+          ...(detail?.state !== undefined ? { detailState: detail.state } : {}),
+          ...(workflow !== undefined ? { workflowActive: isWorkflowActive(workflow) } : {}),
         });
       }
     }
@@ -1425,8 +1441,13 @@ export class SessionHub {
   }
 
   /** Keeps the sub-agent tally current; true when it changed. */
-  private trackSubagent(live: LiveSession, update: SessionUpdate): boolean {
-    return trackSubagentUpdate(live.subagents, update);
+  private trackSubagent(sessionId: string, live: LiveSession, update: SessionUpdate): boolean {
+    const relevant =
+      (update.sessionUpdate === "tool_call" && update.detail?.type === "subagent") ||
+      update.sessionUpdate === "tool_call_update" ||
+      Boolean((update as { parentToolCallId?: string }).parentToolCallId);
+    const known = live.subagents ?? (relevant ? this.subagentsOf(sessionId, live) : undefined);
+    return trackSubagentUpdate(known, update);
   }
 
   /** A sub-agent's conversation: its call, then what happened under it. */
@@ -2362,7 +2383,7 @@ export class SessionHub {
   private applyToSummary(sessionId: string, live: LiveSession, update: SessionUpdate, ts?: number): void {
     const before = this.store.getSession(sessionId);
     if (!before) return;
-    let activityChanged = this.trackSubagent(live, update) && !live.importing;
+    let activityChanged = this.trackSubagent(sessionId, live, update) && !live.importing;
     const questions = this.questionsOf(sessionId);
     const nextQuestions = updateAsyncQuestions(questions, update);
     if (questions !== nextQuestions && JSON.stringify(questions) !== JSON.stringify(nextQuestions)) {

@@ -156,7 +156,7 @@ export function SideChatTabPanel({
         <div className="ls-sidechat-panel__body inspector-panel-scroll">
           <div className="ls-sidechat-empty">
             <span className="ls-sidechat-empty__badge">
-              <DesktopIcon name="sparkles" size="sm" />
+              <DesktopIcon name="quote" size="sm" />
             </span>
             <strong className="ls-sidechat-empty__title">
               {ti("sideUnsupportedTitle", { agent: agentLabel || "Agent" })}
@@ -211,7 +211,7 @@ export function SideChatTabPanel({
         ) : (
           <div className="ls-sidechat-empty">
             <span className="ls-sidechat-empty__badge">
-              <DesktopIcon name="sparkles" size="sm" />
+              <DesktopIcon name="quote" size="sm" />
             </span>
             <strong className="ls-sidechat-empty__title">
               {ti("sideEmptyTitle")}
@@ -232,7 +232,6 @@ export function SideChatTabPanel({
                     }
                   }}
                 >
-                  <DesktopIcon name="sparkles" size="xs" />
                   <span>{prompt}</span>
                 </button>
               ))}

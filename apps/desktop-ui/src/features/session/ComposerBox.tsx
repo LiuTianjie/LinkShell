@@ -109,7 +109,40 @@ export function parseLeadingSlashTag(
   };
 }
 
-function slashTagIcon(name: string): DesktopIconName {
+export function isModeSlashCommand(name: string): boolean {
+  return MODE_SLASH_COMMANDS.has(name.toLowerCase());
+}
+
+export interface SentSlashCommand {
+  name: string;
+  rest: string;
+  isMode: boolean;
+}
+
+const FILE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|css|scss|html|xml|yml|yaml|toml|py|go|rs|sh|zsh|bash|swift|kt|java|c|cpp|h|hpp|png|jpe?g|gif|webp|svg|pdf|txt|log)$/i;
+
+/**
+ * Extracts a leading slash command from a sent user message in chat history so it renders
+ * with the exact same visual command token as ComposerBox (for every agent and command),
+ * while refusing POSIX/URL paths such as `/Users/dev/app.ts` or `/api/v1`.
+ */
+export function parseSentSlashCommand(value: string): SentSlashCommand | null {
+  const normalized = value.replace(/^\s*／/, "/").trimStart();
+  const match = /^\/([a-zA-Z][a-zA-Z0-9_.:-]*)(?:[ \t]+([\s\S]*)|\r?\n([\s\S]*)|$)$/.exec(
+    normalized,
+  );
+  if (!match) return null;
+  const name = match[1]!;
+  if (FILE_EXT_RE.test(name)) return null;
+  const rest = match[2] ?? match[3] ?? "";
+  return {
+    name,
+    rest,
+    isMode: isModeSlashCommand(name),
+  };
+}
+
+export function slashTagIcon(name: string): DesktopIconName {
   switch (name.toLowerCase()) {
     case "swarm":
     case "teamwork":

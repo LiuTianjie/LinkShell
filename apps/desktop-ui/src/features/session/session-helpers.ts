@@ -570,6 +570,7 @@ export interface SessionCopy {
   recentProjects: string;
   noAgentsInstalled: string;
   agentUnavailable: string;
+  worktreeChipLabel: string;
   worktreeHintClean: string;
   worktreeHintDirty: string;
   loadingModels: string;
@@ -774,6 +775,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     recentProjects: "最近项目",
     noAgentsInstalled: "当前电脑尚未检测到可用的编码智能体（Claude Code / Codex / ACP）。",
     agentUnavailable: "未安装或未登录",
+    worktreeChipLabel: "Worktree",
     worktreeHintClean: "将在独立 Git Worktree 分支中隔离运行，不改动当前工作区。",
     worktreeHintDirty: "注意：新 Worktree 从最近一次提交检出，不包含当前未提交修改。",
     loadingModels: "加载模型",
@@ -974,6 +976,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     recentProjects: "Recent Projects",
     noAgentsInstalled: "No coding agents detected on this computer yet (Claude Code / Codex / ACP).",
     agentUnavailable: "Unavailable",
+    worktreeChipLabel: "Worktree",
     worktreeHintClean: "Runs in an isolated Git worktree branch without touching your working tree.",
     worktreeHintDirty: "Note: New worktrees check out HEAD and omit uncommitted local changes.",
     loadingModels: "Loading models",
@@ -1174,6 +1177,7 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     recentProjects: "最近のプロジェクト",
     noAgentsInstalled: "利用可能なエージェント（Claude Code / Codex / ACP）が見つかりません。",
     agentUnavailable: "未インストール",
+    worktreeChipLabel: "Worktree",
     worktreeHintClean: "独立した Git Worktree ブランチで実行し、現在の作業ツリーを汚しません。",
     worktreeHintDirty: "注意：新しい Worktree は最新コミットから作成され、未コミットの変更は含まれません。",
     loadingModels: "モデル読込中",

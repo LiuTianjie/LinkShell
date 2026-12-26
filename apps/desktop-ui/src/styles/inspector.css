@@ -3131,13 +3131,14 @@
   }
 
   .ls-subagent-panel__task {
-    padding: 8px 10px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-bg);
+    padding: 0 0 10px;
+    border: 0;
+    border-block-end: var(--ls-divider);
+    border-radius: 0;
+    background-color: transparent;
     color: var(--ls-fg-2);
     font-size: var(--ls-text-sm);
-    line-height: 1.5;
+    line-height: 1.55;
     flex-shrink: 0;
   }
 
@@ -3198,19 +3199,21 @@
 
   .ls-subagent-turn--user {
     align-self: stretch;
-    padding: 8px 12px;
-    border-radius: var(--ls-radius-md);
+    padding: 9px 12px;
+    border-radius: var(--ls-radius-xl);
     background-color: var(--ls-user-bubble);
-    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    border: var(--ls-hairline) solid transparent;
     color: var(--ls-fg);
-    font-size: var(--ls-text-sm);
-    line-height: 1.5;
+    font-family: var(--font-prose);
+    font-size: var(--ls-text-base);
+    line-height: 1.6;
   }
 
   .ls-subagent-turn--agent {
     color: var(--ls-fg);
+    font-family: var(--font-prose);
     font-size: var(--ls-text-base);
-    line-height: 1.6;
+    line-height: 1.65;
   }
 
   .ls-subagent-thought {
@@ -3220,10 +3223,11 @@
   }
 
   .ls-subagent-tool {
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-bg);
-    overflow: clip;
+    border-radius: 0;
+    border: 0;
+    border-block-end: var(--ls-divider);
+    background-color: transparent;
+    overflow: visible;
   }
 
   .ls-subagent-log-title {
@@ -3347,13 +3351,14 @@
   }
 
   .ls-sidechat-msg__user {
-    padding: 8px 12px;
-    border-radius: var(--ls-radius-md);
+    padding: 9px 12px;
+    border-radius: var(--ls-radius-xl);
     background-color: var(--ls-user-bubble);
-    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    border: var(--ls-hairline) solid transparent;
     color: var(--ls-fg);
-    font-size: var(--ls-text-sm);
-    line-height: 1.5;
+    font-family: var(--font-prose);
+    font-size: var(--ls-text-base);
+    line-height: 1.6;
     white-space: pre-wrap;
     word-break: break-word;
   }
@@ -3465,7 +3470,7 @@
     box-sizing: border-box;
     margin: 0 12px 12px;
     padding: 10px 12px 8px;
-    border-radius: var(--ls-radius-xl);
+    border-radius: var(--ls-radius-composer);
     background-color: var(--ls-composer-surface);
     border: var(--ls-hairline) solid var(--ls-border);
     box-shadow: var(--ls-shadow-composer);
@@ -3531,11 +3536,11 @@
   }
 
   .ls-sidechat-send-btn {
-    inline-size: 28px;
-    min-inline-size: 28px;
-    block-size: 28px;
+    inline-size: var(--ls-ctrl-sm);
+    min-inline-size: var(--ls-ctrl-sm);
+    block-size: var(--ls-ctrl-sm);
     padding: 0;
-    border-radius: var(--ls-radius-sm);
+    border-radius: 999px;
     border: 0;
     display: inline-flex;
     align-items: center;
@@ -3641,7 +3646,7 @@
   }
 
   .ls-swarm-live-pill[data-live="true"] {
-    color: var(--ls-ok);
+    color: var(--ls-running);
   }
 
   .ls-swarm-views {
@@ -3702,74 +3707,33 @@
   }
 
   .ls-swarm-body {
-    padding: 12px;
-    gap: 14px;
+    padding: 12px 14px 20px;
+    gap: 16px;
   }
 
-  /* Deterministic warm muted member avatars */
+  /* Unboxed member icon slot — consistent with Sidebar & Timeline subagent glyphs (zero pastel boxes) */
   .ls-swarm-avatar {
     position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    inline-size: 30px;
-    block-size: 30px;
-    border-radius: var(--ls-radius-sm);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-inset);
+    inline-size: 22px;
+    block-size: 22px;
+    border: 0;
+    border-radius: 0;
+    background-color: transparent;
     color: var(--ls-fg-2);
     flex-shrink: 0;
   }
 
   .ls-swarm-avatar[data-size="sm"] {
-    inline-size: 24px;
-    block-size: 24px;
-    border-radius: var(--ls-radius-xs);
+    inline-size: 18px;
+    block-size: 18px;
+    margin-block-start: 1px;
   }
 
   .ls-swarm-avatar[data-dimmed="true"] {
-    opacity: 0.55;
-  }
-
-  .ls-swarm-avatar[data-tone="0"] {
-    background-color: var(--ls-accent-soft);
-    border-color: color-mix(in oklab, var(--ls-accent) 26%, transparent);
-    color: var(--ls-accent);
-  }
-
-  .ls-swarm-avatar[data-tone="1"] {
-    background-color: var(--ls-ok-soft);
-    border-color: color-mix(in oklab, var(--ls-ok) 22%, transparent);
-  }
-
-  .ls-swarm-avatar[data-tone="2"] {
-    background-color: var(--ls-waiting-soft);
-    border-color: color-mix(in oklab, var(--ls-waiting) 24%, transparent);
-  }
-
-  .ls-swarm-avatar[data-tone="3"] {
-    background-color: color-mix(in oklab, var(--code-token-function) 12%, var(--ls-card));
-    border-color: color-mix(in oklab, var(--code-token-function) 24%, transparent);
-  }
-
-  .ls-swarm-avatar[data-tone="4"] {
-    background-color: color-mix(in oklab, var(--code-token-keyword) 11%, var(--ls-card));
-    border-color: color-mix(in oklab, var(--code-token-keyword) 22%, transparent);
-  }
-
-  .ls-swarm-avatar[data-tone="5"] {
-    background-color: color-mix(in oklab, var(--code-token-parameter) 11%, var(--ls-card));
-    border-color: color-mix(in oklab, var(--code-token-parameter) 22%, transparent);
-  }
-
-  .ls-swarm-avatar[data-tone="6"] {
-    background-color: color-mix(in oklab, var(--code-token-constant) 11%, var(--ls-card));
-    border-color: color-mix(in oklab, var(--code-token-constant) 22%, transparent);
-  }
-
-  .ls-swarm-avatar[data-tone="7"] {
-    background-color: var(--ls-fill);
-    border-color: var(--ls-border);
+    opacity: 0.45;
   }
 
   .ls-swarm-avatar__dot {
@@ -3779,18 +3743,19 @@
     display: inline-flex;
     padding: 1px;
     border-radius: 999px;
-    background-color: var(--ls-card);
+    background-color: var(--ls-plain);
   }
 
-  /* Overview: Goal Banner & Progress */
+  /* Overview: Flat hairline Goal section & Progress (zero nested box) */
   .ls-swarm-goal-card {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 12px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    padding: 0 0 14px;
+    border: 0;
+    border-block-end: var(--ls-divider);
+    border-radius: 0;
+    background-color: transparent;
   }
 
   .ls-swarm-goal-card__head {
@@ -3891,28 +3856,30 @@
   }
 
   .ls-swarm-threads-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-    gap: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
   }
 
   .ls-swarm-thread-card {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    gap: 6px;
+    padding: 10px 0;
+    border: 0;
+    border-block-end: var(--ls-divider);
+    border-radius: 0;
+    background-color: transparent;
     min-inline-size: 0;
   }
 
-  .ls-swarm-thread-card[data-status="complete"] {
-    border-color: color-mix(in oklab, var(--ls-ok) 32%, var(--ls-border));
+  .ls-swarm-thread-card:last-child {
+    border-block-end: 0;
   }
 
+  .ls-swarm-thread-card[data-status="complete"],
   .ls-swarm-thread-card[data-status="active"] {
-    border-color: color-mix(in oklab, var(--ls-accent) 32%, var(--ls-border));
+    border-color: var(--ls-border-subtle);
   }
 
   .ls-swarm-thread-card__head {
@@ -3964,11 +3931,11 @@
     align-items: center;
     gap: 5px;
     max-inline-size: 100%;
-    block-size: 24px;
-    padding-inline: 7px;
+    block-size: 22px;
+    padding-inline: 6px;
     border-radius: var(--ls-radius-xs);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-bg);
+    border: var(--ls-hairline) solid transparent;
+    background-color: var(--ls-fill);
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
@@ -3976,13 +3943,11 @@
     cursor: pointer;
     transition:
       background-color var(--ls-dur-fast) var(--ls-ease-out),
-      border-color var(--ls-dur-fast) var(--ls-ease-out),
       color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-swarm-member-pill:hover {
     background-color: var(--ls-hover);
-    border-color: var(--ls-border-strong);
     color: var(--ls-fg);
   }
 
@@ -4101,9 +4066,9 @@
   .ls-swarm-toolbar {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    gap: 6px;
+    padding: 8px 14px;
+    border-block-end: var(--ls-divider);
     background-color: var(--ls-plain);
     flex-shrink: 0;
   }
@@ -4122,15 +4087,18 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    block-size: 30px;
+    block-size: var(--ls-ctrl-md);
     padding-inline: 8px 4px;
     border-radius: var(--ls-radius-sm);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
-    transition: border-color var(--ls-dur-fast) var(--ls-ease-out);
+    border: var(--ls-hairline) solid transparent;
+    background-color: var(--ls-fill);
+    transition:
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-swarm-search:focus-within {
+    background-color: var(--ls-card);
     border-color: var(--ls-border-strong);
     box-shadow: var(--ls-input-focus-ring);
   }
@@ -4170,10 +4138,10 @@
   .ls-swarm-tag-pill {
     display: inline-flex;
     align-items: center;
-    block-size: 22px;
+    block-size: var(--ls-ctrl-xs);
     padding-inline: 8px;
-    border-radius: var(--ls-radius-xs);
-    border: var(--ls-hairline) solid var(--ls-border);
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid transparent;
     background-color: transparent;
     color: var(--ls-fg-3);
     font-family: var(--font-sans);
@@ -4182,8 +4150,7 @@
     cursor: pointer;
     transition:
       background-color var(--ls-dur-fast) var(--ls-ease-out),
-      color var(--ls-dur-fast) var(--ls-ease-out),
-      border-color var(--ls-dur-fast) var(--ls-ease-out);
+      color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-swarm-tag-pill:hover {
@@ -4193,32 +4160,29 @@
 
   .ls-swarm-tag-pill[aria-pressed="true"] {
     background-color: var(--ls-selection);
-    border-color: var(--ls-border-strong);
     color: var(--ls-fg);
   }
 
-  /* Board Post Cards */
+  /* Flat Hairline Board Feed (zero box-in-box cards) */
   .ls-swarm-post-list {
-    padding: 10px 12px 18px;
-    gap: 10px;
+    padding: 0 0 20px;
+    gap: 0;
   }
 
   .ls-swarm-post {
     display: flex;
     align-items: flex-start;
     gap: 10px;
-    padding: 10px 12px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
-    transition:
-      border-color var(--ls-dur-base) var(--ls-ease-out),
-      background-color var(--ls-dur-base) var(--ls-ease-out);
+    padding: 12px 14px;
+    border: 0;
+    border-block-end: var(--ls-divider);
+    border-radius: 0;
+    background-color: transparent;
+    transition: background-color var(--ls-dur-base) var(--ls-ease-out);
   }
 
   .ls-swarm-post[data-highlighted="true"] {
-    border-color: var(--ls-accent);
-    background-color: color-mix(in oklab, var(--ls-accent-soft) 55%, var(--ls-card));
+    background-color: color-mix(in oklab, var(--ls-accent-soft) 55%, transparent);
   }
 
   .ls-swarm-post__main {
@@ -4310,10 +4274,16 @@
   }
 
   .ls-swarm-post__body {
+    font-family: var(--font-prose);
     font-size: var(--ls-text-base);
-    line-height: var(--ls-leading-base);
+    line-height: 1.62;
     color: var(--ls-fg);
     min-inline-size: 0;
+  }
+
+  .ls-swarm-post__body .ls-markdown {
+    font-size: var(--ls-text-base);
+    line-height: 1.62;
   }
 
   .ls-swarm-post__body[data-collapsed="true"] {
@@ -4433,25 +4403,26 @@
     color: var(--ls-fg-3);
   }
 
-  /* Members View */
+  /* Members View — Flat Hairline Rows */
   .ls-swarm-members__scroll {
-    padding: 10px 12px 18px;
+    padding: 10px 0 20px;
     gap: 14px;
   }
 
   .ls-swarm-member-group {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 0;
   }
 
   .ls-swarm-member-group__head {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    padding: 0 14px 6px;
     font-size: var(--ls-text-xs);
     font-weight: 600;
-    letter-spacing: 0.04em;
+    letter-spacing: var(--ls-tracking-caps);
     text-transform: uppercase;
     color: var(--ls-fg-3);
   }
@@ -4459,7 +4430,7 @@
   .ls-swarm-member-group__list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 0;
   }
 
   .ls-swarm-member-card {
@@ -4467,22 +4438,20 @@
     align-items: flex-start;
     gap: 10px;
     inline-size: 100%;
-    padding: 10px 12px;
-    border-radius: var(--ls-radius-md);
-    border: var(--ls-hairline) solid var(--ls-border);
-    background-color: var(--ls-card);
+    padding: 10px 14px;
+    border: 0;
+    border-block-end: var(--ls-divider);
+    border-radius: 0;
+    background-color: transparent;
     color: var(--ls-fg);
     font-family: var(--font-sans);
     text-align: start;
     cursor: pointer;
-    transition:
-      background-color var(--ls-dur-fast) var(--ls-ease-out),
-      border-color var(--ls-dur-fast) var(--ls-ease-out);
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-swarm-member-card:hover {
     background-color: var(--ls-hover);
-    border-color: var(--ls-border-strong);
   }
 
   .ls-swarm-member-card[data-dimmed="true"] {
@@ -4741,7 +4710,7 @@
   }
 
   .ls-swarm-live-snap[data-following="true"] {
-    color: var(--ls-ok);
+    color: var(--ls-running);
   }
 
   .ls-swarm-scrubber__controls {

@@ -1386,4 +1386,57 @@ describe("SessionHub discovery refresh", () => {
       secondStore.close();
     }
   });
+
+  it("tracks running subagents/swarm via detail.state even after spawn call completes and announces updates", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "linkshell-hub-swarm-"));
+    const store = new HostStore(join(dir, "state.db"));
+    const driver = new FakeDriver("acp");
+    const hub = new SessionHub(store, [driver], () => {});
+    const summaries: SessionSummary[] = [];
+    hub.onSummary((summary) => summaries.push(summary));
+
+    try {
+      await hub.start({ discoveryIntervalMs: 0 });
+      const created = await hub.createSession({ agent: "acp", cwd: dir });
+      const sid = created.id;
+      const nid = created.nativeId;
+
+      // Spawn call completes immediately (like Antigravity `swarm(action="add")` or background agent),
+      // while the worker reports `detail.state = "running"`.
+      driver.emit(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "swarm-w1",
+          title: "math-markdown",
+          kind: "other",
+          status: "completed",
+          detail: { type: "subagent", action: "spawn", name: "math-markdown", state: "running" },
+        },
+        undefined,
+        nid,
+      );
+
+      expect(hub.getSession(sid).subagents).toEqual({ total: 1, running: 1 });
+      expect(summaries.at(-1)?.subagents).toEqual({ total: 1, running: 1 });
+
+      // Worker finishes -> detail.state transitions to "completed", tally drops to 0 and announces.
+      driver.emit(
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "swarm-w1",
+          status: "completed",
+          detail: { type: "subagent", action: "spawn", name: "math-markdown", state: "completed" },
+        },
+        undefined,
+        nid,
+      );
+
+      expect(hub.getSession(sid).subagents).toEqual({ total: 1, running: 0 });
+      expect(summaries.at(-1)?.subagents).toEqual({ total: 1, running: 0 });
+    } finally {
+      await hub.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

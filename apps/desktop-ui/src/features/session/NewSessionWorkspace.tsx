@@ -76,6 +76,24 @@ function isUsableAgent(entry: AgentInfo): boolean {
   );
 }
 
+/**
+ * Splits a shortened display path (e.g. `~/claude-remote` or `/Volumes/m4/Projects/foo`)
+ * into a shrinkable muted parent prefix and an always-readable leaf folder name while
+ * keeping concatenated `textContent` identical to the original shortened path.
+ */
+function splitDisplayPath(displayPath: string): { parent: string; name: string } {
+  const trimmed = displayPath.replace(/[\\/]+$/, "");
+  if (!trimmed) return { parent: "", name: displayPath };
+  const lastSep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (lastSep < 0 || lastSep === trimmed.length - 1) {
+    return { parent: "", name: displayPath };
+  }
+  return {
+    parent: displayPath.slice(0, lastSep + 1),
+    name: displayPath.slice(lastSep + 1),
+  };
+}
+
 interface NewSessionWorkspaceProps {
   computerKey: string;
   initialCwd?: string;
@@ -493,6 +511,12 @@ export function NewSessionWorkspace({
     [copy.agentUnavailable],
   );
 
+  const displayPath = shortenHomePath(cwd, machine?.home);
+  const pathParts = useMemo(
+    () => (displayPath ? splitDisplayPath(displayPath) : { parent: "", name: copy.selectDirectory }),
+    [copy.selectDirectory, displayPath],
+  );
+
   if (!connection && computerKey === DESKTOP_LOCAL && isLocalHostUnavailable(mgmt)) {
     return (
       <div className="ls-new-session ls-new-session--placeholder">
@@ -505,16 +529,184 @@ export function NewSessionWorkspace({
     <div className="ls-new-session ls-start">
       <ErrorBoundary resetKeys={[computerKey, cwd]}>
       <div className="ls-start-stage">
-        <header className="ls-start-hero">
-          <span className="ls-start-mark" aria-hidden="true">
-            {agentId ? (
-              <AgentMark agent={agentId} size={28} />
-            ) : (
-              <DesktopIcon name="linkshell-mark" size="lg" />
-            )}
-          </span>
-          <h1 className="ls-start-heading">{copy.newSessionHeading}</h1>
-        </header>
+        <div className="ls-start-header">
+          <header className="ls-start-hero">
+            <span className="ls-start-mark" aria-hidden="true">
+              {agentId ? (
+                <AgentMark agent={agentId} size={30} />
+              ) : (
+                <DesktopIcon name="linkshell-mark" size="lg" />
+              )}
+            </span>
+            <h1 className="ls-start-heading">{copy.newSessionHeading}</h1>
+          </header>
+
+          {/* Centered Agent Selector — cleanly separated from composer and workspace target */}
+          {machine && machine.agents.length > 0 ? (
+            <div className="ls-start-agent-bar">
+              {usableAgents.length > 0 && usableAgents.length <= 5 ? (
+                <div
+                  className="ls-start-agent-strip"
+                  role="radiogroup"
+                  aria-label={t("desktop.composer.agent")}
+                  onKeyDown={(event) => {
+                    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+                    const idx = usableAgents.findIndex((a) => a.id === agentId);
+                    if (idx < 0) return;
+                    event.preventDefault();
+                    const delta = event.key === "ArrowRight" ? 1 : -1;
+                    const next = usableAgents[(idx + delta + usableAgents.length) % usableAgents.length];
+                    if (next) {
+                      selectAgent(next.id);
+                      const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                      buttons[(idx + delta + usableAgents.length) % usableAgents.length]?.focus();
+                    }
+                  }}
+                >
+                  <span
+                    className="ls-start-agent-strip__indicator"
+                    aria-hidden="true"
+                  />
+                  {usableAgents.map((entry) => {
+                    const isSelected = entry.id === agentId;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        role="radio"
+                        tabIndex={isSelected ? 0 : -1}
+                        aria-checked={isSelected}
+                        className="ls-start-agent-pill"
+                        data-selected={isSelected ? "true" : undefined}
+                        onClick={() => selectAgent(entry.id)}
+                      >
+                        <AgentMark agent={entry.id} size={14} />
+                        <span>{entry.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : usableAgents.length > 5 ? (
+                <Menu
+                  className="ls-start-agent-menu"
+                  placement="bottom-start"
+                  label={t("desktop.composer.agent")}
+                  onOpenChange={(nextOpen) => {
+                    if (!nextOpen) setShowUnavailableAgents(false);
+                  }}
+                  trigger={
+                    <button
+                      type="button"
+                      className="ls-start-agent-trigger"
+                      aria-label={t("desktop.composer.agent")}
+                      disabled={creating}
+                    >
+                      {agentId ? <AgentMark agent={agentId} size={14} /> : null}
+                      <span>{selectedAgent?.label ?? t("desktop.composer.agent")}</span>
+                      <DesktopIcon name="chevron-down" size="xs" />
+                    </button>
+                  }
+                >
+                  <MenuLabel>{t("desktop.composer.agent")}</MenuLabel>
+                  <MenuRadioGroup value={agentId} onValueChange={selectAgent}>
+                    {usableAgents.map((entry) => (
+                      <MenuRadioItem
+                        key={entry.id}
+                        value={entry.id}
+                        icon={<AgentMark agent={entry.id} size={14} />}
+                      >
+                        <span className="ls-start-agent-option">
+                          <span>{entry.label}</span>
+                          {entry.version ? (
+                            <small className="ls-start-agent-option__meta">
+                              {entry.version}
+                            </small>
+                          ) : null}
+                        </span>
+                      </MenuRadioItem>
+                    ))}
+                  </MenuRadioGroup>
+                  {unavailableAgents.length > 0 ? (
+                    <>
+                      <MenuSeparator />
+                      <MenuItem
+                        keepOpen
+                        icon={showUnavailableAgents ? "chevron-down" : "chevron-right"}
+                        onSelect={() => setShowUnavailableAgents((prev) => !prev)}
+                      >
+                        {t("desktop.composer.moreAgents", {
+                          count: unavailableAgents.length,
+                        })}
+                      </MenuItem>
+                      {showUnavailableAgents
+                        ? unavailableAgents.map((entry) => (
+                            <MenuItem
+                              key={entry.id}
+                              disabled
+                              icon={<AgentMark agent={entry.id} size={14} />}
+                            >
+                              <span className="ls-start-agent-option">
+                                <span>{entry.label}</span>
+                                <small className="ls-start-agent-option__meta">
+                                  {unavailableReason(entry)}
+                                </small>
+                              </span>
+                            </MenuItem>
+                          ))
+                        : null}
+                    </>
+                  ) : null}
+                </Menu>
+              ) : (
+                <span className="ls-start-note">{copy.noAgentsInstalled}</span>
+              )}
+
+              {usableAgents.length <= 5 && unavailableAgents.length > 0 ? (
+                <Menu
+                  className="ls-start-agent-menu"
+                  placement="bottom-end"
+                  label={t("desktop.composer.unavailableAgentsLabel")}
+                  trigger={
+                    <button
+                      type="button"
+                      className="ls-start-more-agents"
+                      aria-label={t("desktop.composer.moreAgents", {
+                        count: unavailableAgents.length,
+                      })}
+                      title={t("desktop.composer.moreAgents", {
+                        count: unavailableAgents.length,
+                      })}
+                    >
+                      <span className="tabular-nums">+{unavailableAgents.length}</span>
+                      <DesktopIcon name="chevron-down" size={11} />
+                    </button>
+                  }
+                >
+                  <MenuLabel>{t("desktop.composer.unavailableAgentsLabel")}</MenuLabel>
+                  {unavailableAgents.map((entry) => (
+                    <MenuItem
+                      key={entry.id}
+                      disabled
+                      icon={<AgentMark agent={entry.id} size={14} />}
+                    >
+                      <span className="ls-start-agent-option">
+                        <span>{entry.label}</span>
+                        <small className="ls-start-agent-option__meta">
+                          {unavailableReason(entry)}
+                        </small>
+                      </span>
+                    </MenuItem>
+                  ))}
+                </Menu>
+              ) : null}
+            </div>
+          ) : (
+            <div className="ls-start-note">
+              {!online ? <DesktopIcon name="spinner" size="xs" /> : null}
+              <span>{online ? copy.noAgentsInstalled : copy.connectingComputer}</span>
+            </div>
+          )}
+        </div>
 
         {/* Pre-session ACP auth / elicitation cards */}
         {connection &&
@@ -528,7 +720,7 @@ export function NewSessionWorkspace({
             />
           ))}
 
-        {/* Unified Launch Surface: Agent + Workspace Folder docked cleanly at top of Composer */}
+        {/* Pure Composer Surface — clean writing area & bottom controls, zero header clutter */}
         <ComposerBox
           value={text}
           onChange={(next) => {
@@ -573,203 +765,6 @@ export function NewSessionWorkspace({
           onSubmit={() => void handleStartSession()}
           onCycleMode={modeOption ? handleCycleMode : undefined}
           autoFocus
-          headerSlot={
-            <div className="ls-start-context-header">
-              {/* Left: Agent selector (preserves .ls-start-agent-pill / .ls-start-agent-trigger / .ls-start-more-agents) */}
-              {machine && machine.agents.length > 0 ? (
-                <div className="ls-start-agent-bar">
-                  {usableAgents.length > 0 && usableAgents.length <= 5 ? (
-                    <div
-                      className="ls-start-agent-strip"
-                      role="radiogroup"
-                      aria-label={t("desktop.composer.agent")}
-                    >
-                      <span
-                        className="ls-start-agent-strip__indicator"
-                        aria-hidden="true"
-                      />
-                      {usableAgents.map((entry) => {
-                        const isSelected = entry.id === agentId;
-                        return (
-                          <button
-                            key={entry.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={isSelected}
-                            className="ls-start-agent-pill"
-                            data-selected={isSelected ? "true" : undefined}
-                            onClick={() => selectAgent(entry.id)}
-                          >
-                            <AgentMark agent={entry.id} size={14} />
-                            <span>{entry.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : usableAgents.length > 5 ? (
-                    <Menu
-                      className="ls-start-agent-menu"
-                      placement="bottom-start"
-                      label={t("desktop.composer.agent")}
-                      onOpenChange={(nextOpen) => {
-                        if (!nextOpen) setShowUnavailableAgents(false);
-                      }}
-                      trigger={
-                        <button
-                          type="button"
-                          className="ls-start-agent-trigger"
-                          aria-label={t("desktop.composer.agent")}
-                          disabled={creating}
-                        >
-                          {agentId ? <AgentMark agent={agentId} size={14} /> : null}
-                          <span>{selectedAgent?.label ?? t("desktop.composer.agent")}</span>
-                          <DesktopIcon name="chevron-down" size="xs" />
-                        </button>
-                      }
-                    >
-                      <MenuLabel>{t("desktop.composer.agent")}</MenuLabel>
-                      <MenuRadioGroup value={agentId} onValueChange={selectAgent}>
-                        {usableAgents.map((entry) => (
-                          <MenuRadioItem
-                            key={entry.id}
-                            value={entry.id}
-                            icon={<AgentMark agent={entry.id} size={14} />}
-                          >
-                            <span className="ls-start-agent-option">
-                              <span>{entry.label}</span>
-                              {entry.version ? (
-                                <small className="ls-start-agent-option__meta">
-                                  {entry.version}
-                                </small>
-                              ) : null}
-                            </span>
-                          </MenuRadioItem>
-                        ))}
-                      </MenuRadioGroup>
-                      {unavailableAgents.length > 0 ? (
-                        <>
-                          <MenuSeparator />
-                          <MenuItem
-                            keepOpen
-                            icon={showUnavailableAgents ? "chevron-down" : "chevron-right"}
-                            onSelect={() => setShowUnavailableAgents((prev) => !prev)}
-                          >
-                            {t("desktop.composer.moreAgents", {
-                              count: unavailableAgents.length,
-                            })}
-                          </MenuItem>
-                          {showUnavailableAgents
-                            ? unavailableAgents.map((entry) => (
-                                <MenuItem
-                                  key={entry.id}
-                                  disabled
-                                  icon={<AgentMark agent={entry.id} size={14} />}
-                                >
-                                  <span className="ls-start-agent-option">
-                                    <span>{entry.label}</span>
-                                    <small className="ls-start-agent-option__meta">
-                                      {unavailableReason(entry)}
-                                    </small>
-                                  </span>
-                                </MenuItem>
-                              ))
-                            : null}
-                        </>
-                      ) : null}
-                    </Menu>
-                  ) : (
-                    <span className="ls-start-note">{copy.noAgentsInstalled}</span>
-                  )}
-
-                  {usableAgents.length <= 5 && unavailableAgents.length > 0 ? (
-                    <Menu
-                      className="ls-start-agent-menu"
-                      placement="bottom-start"
-                      label={t("desktop.composer.unavailableAgentsLabel")}
-                      trigger={
-                        <button
-                          type="button"
-                          className="ls-start-more-agents"
-                          aria-label={t("desktop.composer.moreAgents", {
-                            count: unavailableAgents.length,
-                          })}
-                        >
-                          <span>
-                            {t("desktop.composer.moreAgents", {
-                              count: unavailableAgents.length,
-                            })}
-                          </span>
-                          <DesktopIcon name="chevron-down" size="xs" />
-                        </button>
-                      }
-                    >
-                      <MenuLabel>{t("desktop.composer.unavailableAgentsLabel")}</MenuLabel>
-                      {unavailableAgents.map((entry) => (
-                        <MenuItem
-                          key={entry.id}
-                          disabled
-                          icon={<AgentMark agent={entry.id} size={14} />}
-                        >
-                          <span className="ls-start-agent-option">
-                            <span>{entry.label}</span>
-                            <small className="ls-start-agent-option__meta">
-                              {unavailableReason(entry)}
-                            </small>
-                          </span>
-                        </MenuItem>
-                      ))}
-                    </Menu>
-                  ) : null}
-                </div>
-              ) : (
-                <div className="ls-start-note">
-                  {!online ? <DesktopIcon name="spinner" size="xs" /> : null}
-                  <span>{online ? copy.noAgentsInstalled : copy.connectingComputer}</span>
-                </div>
-              )}
-
-              {/* Right: Workspace Directory, Git Branch & Worktree Toggle */}
-              <div className="ls-start-context-bar">
-                <button
-                  type="button"
-                  className="ls-start-context-chip"
-                  aria-label={copy.workspaceFolderLabel}
-                  onClick={() => setDirDialogOpen(true)}
-                  title={cwd}
-                >
-                  <DesktopIcon name="folder-open" size="xs" />
-                  <span className="ls-start-context-path">
-                    {shortenHomePath(cwd, machine?.home) || copy.selectDirectory}
-                  </span>
-                  <DesktopIcon name="chevron-down" size="xs" />
-                </button>
-
-                {gitInfo ? (
-                  <>
-                    <span className="ls-start-branch" title={gitInfo.root}>
-                      <DesktopIcon name="git-branch" size="xs" />
-                      <span>{gitInfo.branch ?? gitInfo.head ?? "HEAD"}</span>
-                    </span>
-
-                    <Tooltip
-                      content={gitInfo.dirty ? copy.worktreeHintDirty : copy.worktreeHintClean}
-                    >
-                      <button
-                        type="button"
-                        className="ls-start-context-chip"
-                        data-active={worktree ? "true" : undefined}
-                        aria-pressed={worktree}
-                        onClick={() => setWorktree((v) => !v)}
-                      >
-                        <DesktopIcon name="worktree" size="xs" />
-                        <span>{t("desktop.composer.startInWorktree")}</span>
-                      </button>
-                    </Tooltip>
-                  </>
-                ) : null}
-              </div>
-            </div>
-          }
           leftControls={
             <>
               {/* Mandatory E2E Model Picker:
@@ -924,30 +919,86 @@ export function NewSessionWorkspace({
           }
         />
 
-        {/* Whisper-quiet Recent Projects Quick Picks */}
-        {recentProjects.length > 0 ? (
-          <div className="ls-start-recent" aria-label={copy.recentProjects}>
-            <span className="ls-start-recent-label">{copy.recentProjects}</span>
-            <div className="ls-start-recent-list">
-              {recentProjects.map((proj) => {
-                const active = proj.cwd === cwd;
-                return (
+        {/* Structured Workspace Target Bar + Connected Recent Projects Shelf */}
+        <div className="ls-start-workspace-footer">
+          <div className="ls-start-context-bar">
+            <button
+              type="button"
+              className="ls-start-context-chip ls-start-folder-chip"
+              aria-label={copy.workspaceFolderLabel}
+              onClick={() => setDirDialogOpen(true)}
+              title={cwd}
+            >
+              <DesktopIcon name="folder-open" size="xs" />
+              <span className="ls-start-context-path">
+                {pathParts.parent ? (
+                  <span className="ls-start-context-dir">{pathParts.parent}</span>
+                ) : null}
+                <span className="ls-start-context-name">{pathParts.name}</span>
+              </span>
+              <DesktopIcon name="chevron-down" size={11} className="ls-start-chevron" />
+            </button>
+
+            {gitInfo ? (
+              <div className="ls-start-git-group">
+                <span className="ls-start-branch" title={gitInfo.root}>
+                  <DesktopIcon name="git-branch" size="xs" />
+                  <span>{gitInfo.branch ?? gitInfo.head ?? "HEAD"}</span>
+                </span>
+
+                <Tooltip
+                  content={`${t("desktop.composer.startInWorktree")} · ${gitInfo.dirty ? copy.worktreeHintDirty : copy.worktreeHintClean}`}
+                >
                   <button
-                    key={proj.cwd}
                     type="button"
-                    className="ls-start-recent-chip"
-                    data-active={active ? "true" : undefined}
-                    onClick={() => setExplicitCwd(proj.cwd)}
-                    title={proj.cwd}
+                    className="ls-start-context-chip ls-start-worktree-chip"
+                    data-active={worktree ? "true" : undefined}
+                    aria-pressed={worktree}
+                    aria-label={t("desktop.composer.startInWorktree")}
+                    onClick={() => setWorktree((v) => !v)}
                   >
-                    <DesktopIcon name="folder" size="xs" />
-                    <span>{proj.name || basenameOfPath(proj.cwd)}</span>
+                    <DesktopIcon name="worktree" size="xs" />
+                    <span>{copy.worktreeChipLabel}</span>
                   </button>
-                );
-              })}
-            </div>
+                </Tooltip>
+              </div>
+            ) : null}
           </div>
-        ) : null}
+
+          {gitInfo && worktree ? (
+            <p
+              className="ls-start-worktree-hint"
+              data-dirty={gitInfo.dirty ? "true" : undefined}
+              role="note"
+            >
+              {gitInfo.dirty ? copy.worktreeHintDirty : copy.worktreeHintClean}
+            </p>
+          ) : null}
+
+          {recentProjects.length > 0 ? (
+            <div className="ls-start-recent" aria-label={copy.recentProjects}>
+              <span className="ls-start-recent-label">{copy.recentProjects}</span>
+              <div className="ls-start-recent-list">
+                {recentProjects.map((proj) => {
+                  const active = proj.cwd === cwd;
+                  return (
+                    <button
+                      key={proj.cwd}
+                      type="button"
+                      className="ls-start-recent-chip"
+                      data-active={active ? "true" : undefined}
+                      onClick={() => setExplicitCwd(proj.cwd)}
+                      title={proj.cwd}
+                    >
+                      <DesktopIcon name="folder" size="xs" />
+                      <span>{proj.name || basenameOfPath(proj.cwd)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </div>
 
         {listedModels?.error && (
           <div className="ls-composer-send-error" role="alert">

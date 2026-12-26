@@ -1,5 +1,5 @@
 import { createStore } from "zustand/vanilla";
-import { projectLocation, sessionDisplayState, sessionNeedsAttention as coreNeedsAttention, sessionStateLabel, t as coreT, userMessageText, type ProjectGroup } from "@linkshell/client-core";
+import { projectLocation, sessionDisplayState, sessionHasActiveWork, sessionNeedsAttention as coreNeedsAttention, sessionStateLabel, t as coreT, userMessageText, type ProjectGroup } from "@linkshell/client-core";
 import type { ProjectSummary, SessionSummary } from "@linkshell/wire";
 import { getDesktopLocale, type Locale } from "./i18n";
 import { DESKTOP_LOCAL, STORAGE_KEYS, readLocal, saveLocal, subscribeStorageReady } from "./storage";
@@ -62,7 +62,7 @@ const RUNNING_SORT_BUCKET_MS = 60_000;
 
 function sessionSortTimestamp(session: SessionSummary): number {
   const raw = session.updatedAt ?? session.createdAt;
-  return session.state === "running"
+  return sessionHasActiveWork(session)
     ? Math.floor(raw / RUNNING_SORT_BUCKET_MS) * RUNNING_SORT_BUCKET_MS
     : raw;
 }

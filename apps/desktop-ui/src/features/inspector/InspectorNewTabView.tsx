@@ -629,7 +629,7 @@ export function InspectorNewTabView({
                 <span className="ls-newtab__tool-label">{ti("tabSwarm")}</span>
               </span>
               <span className="ls-newtab__swarm-meta">
-                {swarmSnapshot.live ? <StatusDot tone="ok" size="sm" /> : null}
+                {swarmSnapshot.live ? <StatusDot tone="running" size="sm" /> : null}
                 {countActiveSwarmMembers(swarmSnapshot) > 0 ? (
                   <Badge variant="count" tone="neutral">
                     {countActiveSwarmMembers(swarmSnapshot)}

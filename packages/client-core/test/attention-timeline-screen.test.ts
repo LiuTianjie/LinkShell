@@ -14,6 +14,8 @@ import {
   normalizeLegacyScreenError,
   parseNativeScreenFailure,
   permissionOutcomeOf,
+  sessionDisplayState,
+  sessionHasActiveWork,
 } from "../src/index.js";
 
 let seq = 0;
@@ -116,6 +118,53 @@ describe("attention state transitions (U2)", () => {
     expect(attentionEvents(pRun, attentionPhases(subIdle), subIdle)).toEqual([]);
     expect(attentionEvents(pRun, attentionPhases(subWaiting), subWaiting)).toEqual([
       { sessionId: "sub1", kind: "waiting" },
+    ]);
+  });
+
+  it("treats idle sessions with running subagents/swarm or background tasks as running across display and attention phases", () => {
+    const swarmWorking = makeSession({
+      id: "s-swarm",
+      state: "idle",
+      subagents: { total: 5, running: 3 },
+    });
+    const taskRunning = makeSession({
+      id: "s-task",
+      state: "idle",
+      tasks: { total: 2, running: 1 },
+    });
+    const offlineWithSub = makeSession({
+      id: "s-off",
+      state: "offline",
+      subagents: { total: 1, running: 1 },
+    });
+    const doneAll = makeSession({
+      id: "s-swarm",
+      state: "idle",
+      subagents: { total: 5, running: 0 },
+      tasks: { total: 2, running: 0 },
+    });
+
+    expect(sessionHasActiveWork(swarmWorking)).toBe(true);
+    expect(sessionDisplayState(swarmWorking)).toBe("running");
+    expect(attentionPhase(swarmWorking)).toBe("running");
+
+    expect(sessionHasActiveWork(taskRunning)).toBe(true);
+    expect(sessionDisplayState(taskRunning)).toBe("running");
+    expect(attentionPhase(taskRunning)).toBe("running");
+
+    // Offline sessions must never be promoted to running
+    expect(sessionHasActiveWork(offlineWithSub)).toBe(false);
+    expect(sessionDisplayState(offlineWithSub)).toBe("offline");
+    expect(attentionPhase(offlineWithSub)).toBe("offline");
+
+    // Transitioning from coordinator turn running -> idle while Swarm workers still run must NOT emit finished
+    const before = attentionPhases({ "s-swarm": makeSession({ id: "s-swarm", state: "running" }) });
+    const mid = attentionPhases({ "s-swarm": swarmWorking });
+    expect(attentionEvents(before, mid, { "s-swarm": swarmWorking })).toEqual([]);
+    // Only once Swarm workers finish does it emit finished
+    const after = attentionPhases({ "s-swarm": doneAll });
+    expect(attentionEvents(mid, after, { "s-swarm": doneAll })).toEqual([
+      { sessionId: "s-swarm", kind: "finished" },
     ]);
   });
 });

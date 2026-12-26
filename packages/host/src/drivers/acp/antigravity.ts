@@ -1470,7 +1470,7 @@ export interface TranscriptParseState {
   tasks?: Record<string, BackgroundTask>;
 }
 
-const BACKGROUND_STARTED = /^Tool is running as a background task with task id: (\S+)\s*\nTask Description: ([\s\S]*?)(?:\nTask logs are available at:|$)/;
+const BACKGROUND_STARTED = /^Tool is running as a background task with task id: (\S+)(?:\s*\nTask Description: ([\s\S]*?))?(?:\nTask logs are available at:|$)/;
 const BACKGROUND_ENDED = /content=Task id "([^"]+)" (finished|was canceled) with result:\n?([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/;
 const BACKGROUND_RESTART = /All your (?:subagents and )?background tasks have been stopped due to server restart/;
 
@@ -1482,13 +1482,14 @@ function backgroundTaskStarted(call: TranscriptToolCall, toolCallId: string, ste
   if (step.status !== "RUNNING" || call.name !== "run_command") return undefined;
   const match = BACKGROUND_STARTED.exec(text);
   if (!match) return undefined;
-  const command = match[2]!.trim();
+  const args = parseToolArgs(call.args);
+  const command = (match[2] ?? str(args.CommandLine) ?? "").trim();
   const startedAt = Date.parse(step.created_at ?? "");
   const task: BackgroundTask = {
     id: match[1]!,
     kind: "shell",
     toolCallId,
-    title: str(parseToolArgs(call.args).toolSummary)?.trim() || command.split("\n")[0]!.slice(0, 120) || "Background command",
+    title: str(args.toolSummary)?.trim() || command.split("\n")[0]!.slice(0, 120) || "Background command",
     ...(command ? { command: command.slice(0, 2000) } : {}),
     state: "running",
     startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),

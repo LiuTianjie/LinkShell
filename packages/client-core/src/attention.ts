@@ -21,8 +21,20 @@ export function sessionNeedsAttention(session: SessionSummary): boolean {
   );
 }
 
+/**
+ * True when the session itself is running a turn, OR when it is idle between turns while
+ * its Swarm workers, sub-agents, workflows, or background tasks are still actively running.
+ * Offline, unknown, and error sessions are never promoted to running.
+ */
+export function sessionHasActiveWork(session: SessionSummary): boolean {
+  if (session.state === "running") return true;
+  if (session.state !== "idle") return false;
+  return (session.subagents?.running ?? 0) > 0 || (session.tasks?.running ?? 0) > 0;
+}
+
 export function attentionPhase(session: SessionSummary): AttentionPhase {
   if (sessionNeedsAttention(session)) return "waiting";
+  if (sessionHasActiveWork(session)) return "running";
   switch (session.state) {
     case "running":
       return "running";
@@ -100,7 +112,7 @@ export function sessionDisplayState(session: SessionSummary, options: { reachabl
     case "unknown":
       return "offline";
     case "idle":
-      return "idle";
+      return sessionHasActiveWork(session) ? "running" : "idle";
   }
 }
 

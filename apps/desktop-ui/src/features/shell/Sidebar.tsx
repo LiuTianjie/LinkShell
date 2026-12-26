@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { useStore } from "zustand";
+import { sessionHasActiveWork } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
 import {
   DESKTOP_LOCAL,
@@ -377,7 +378,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
       {
         id: "delete",
         label: t("desktop.menu.deletePermanent"),
-        enabled: online && session.state !== "running",
+        enabled: online && !sessionHasActiveWork(session),
       },
     ];
     const chosen = await showNativeContextMenu(items, at);
@@ -465,7 +466,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
       <MenuItem
         icon="trash"
         destructive
-        disabled={!online || session.state === "running"}
+        disabled={!online || sessionHasActiveWork(session)}
         onSelect={() => run(handleDelete)}
       >
         {t("desktop.menu.deletePermanent")}
@@ -480,7 +481,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
       event.stopPropagation();
       startInlineRename();
     } else if ((event.key === "Delete" || event.key === "Backspace") && online) {
-      if (session.state === "running") return;
+      if (sessionHasActiveWork(session)) return;
       event.preventDefault();
       run(handleDelete);
     }

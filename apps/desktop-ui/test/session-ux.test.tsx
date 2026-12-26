@@ -31,6 +31,7 @@ import {
   sessionKeyOf,
   sessionUiStore,
 } from "../src/features/session";
+import { parseSentSlashCommand } from "../src/features/session/ComposerBox";
 import { SessionComposer } from "../src/features/session/SessionComposer";
 import {
   composeTextWithQuotes,
@@ -296,7 +297,7 @@ describe("session conversation & composer UX redesign", () => {
     expect(container.querySelectorAll(".ls-composer-quote-card")).toHaveLength(1);
   });
 
-  it("unifies Agent and Workspace Folder inside the composer header on NewSessionWorkspace with recent picks below", async () => {
+  it("separates Agent switcher above a pure composer with workspace folder and recent projects cleanly aligned below", async () => {
     makeMockConnection();
 
     await act(async () => {
@@ -314,26 +315,39 @@ describe("session conversation & composer UX redesign", () => {
 
     const composerBox = container.querySelector(".ls-composer-box");
     expect(composerBox).not.toBeNull();
+    // Pure composer surface: no cluttered top context header inside the composer card.
+    expect(composerBox!.querySelector(".ls-composer-header")).toBeNull();
 
-    const header = composerBox!.querySelector(".ls-composer-header .ls-start-context-header");
-    expect(header).not.toBeNull();
-    // Both agent selector and workspace folder live inside the unified top context header.
-    expect(header!.querySelectorAll(".ls-start-agent-pill")).toHaveLength(2);
-    expect(header!.querySelector(".ls-start-context-bar .ls-start-context-path")?.textContent).toBe(
-      "~/claude-remote",
-    );
+    // Agent switcher lives in the centered header above the composer.
+    const headerCluster = container.querySelector(".ls-start-header");
+    expect(headerCluster).not.toBeNull();
+    expect(headerCluster!.querySelectorAll(".ls-start-agent-pill")).toHaveLength(2);
+    expect(composerBox!.contains(headerCluster)).toBe(false);
 
-    // Recent projects sit cleanly outside/below the composer box and switch the active folder on click.
-    const recent = container.querySelector(".ls-start-recent");
+    // Workspace folder bar + recent projects sit cleanly below the composer box.
+    const workspaceFooter = container.querySelector(".ls-start-workspace-footer");
+    expect(workspaceFooter).not.toBeNull();
+    expect(composerBox!.contains(workspaceFooter)).toBe(false);
+    expect(
+      workspaceFooter!.querySelector(".ls-start-context-bar .ls-start-context-path")?.textContent,
+    ).toBe("~/claude-remote");
+    expect(
+      workspaceFooter!.querySelector(".ls-start-context-name")?.textContent,
+    ).toBe("claude-remote");
+
+    const recent = workspaceFooter!.querySelector(".ls-start-recent");
     expect(recent).not.toBeNull();
-    expect(composerBox!.contains(recent)).toBe(false);
-
     const recentChips = [...recent!.querySelectorAll<HTMLButtonElement>(".ls-start-recent-chip")];
     expect(recentChips).toHaveLength(2);
     await act(async () => {
       recentChips[1]!.click();
     });
-    expect(header!.querySelector(".ls-start-context-path")?.textContent).toBe("~/bidai-expo");
+    expect(workspaceFooter!.querySelector(".ls-start-context-path")?.textContent).toBe(
+      "~/bidai-expo",
+    );
+    expect(workspaceFooter!.querySelector(".ls-start-context-name")?.textContent).toBe(
+      "bidai-expo",
+    );
 
     // E2E invariant: Start button stays enabled when prompt is empty.
     const startBtn = container.querySelector<HTMLButtonElement>('button[aria-label="开始会话"]')!;
@@ -1006,5 +1020,106 @@ describe("session conversation & composer UX redesign", () => {
     const secondTurn = userTurns[1]!;
     expect(secondTurn.querySelector(".ls-user-images")).not.toBeNull();
     expect(secondTurn.querySelector(".ls-turn-user-bubble")).toBeNull();
+  });
+
+  it("renders sent slash commands in user bubbles with the same command token style as ComposerBox while ignoring file paths", async () => {
+    expect(parseSentSlashCommand("/swarm 开始抽模块")).toEqual({
+      name: "swarm",
+      rest: "开始抽模块",
+      isMode: true,
+    });
+    expect(parseSentSlashCommand("/review PR #42")).toEqual({
+      name: "review",
+      rest: "PR #42",
+      isMode: false,
+    });
+    expect(parseSentSlashCommand("/compact")).toEqual({
+      name: "compact",
+      rest: "",
+      isMode: false,
+    });
+    expect(parseSentSlashCommand("/Users/dev/app.ts check this")).toBeNull();
+    expect(parseSentSlashCommand("/api/v1/healthz")).toBeNull();
+
+    const sessionId = "codex:slash-parity-1";
+    const { connection } = makeMockConnection({
+      state: {
+        sessions: {
+          [sessionId]: {
+            id: sessionId,
+            agent: "codex",
+            nativeId: "slash-parity-1",
+            cwd: "/Users/dev/claude-remote",
+            title: "Slash token parity",
+            state: "idle",
+            createdAt: 1000,
+            updatedAt: 2000,
+            lastSeq: 3,
+            pendingPermissions: 0,
+            archived: false,
+          },
+        },
+        ready: { [sessionId]: true },
+        views: {
+          [sessionId]: {
+            ...emptyView(sessionId),
+            items: [
+              {
+                kind: "user",
+                id: "u-swarm",
+                ts: 1100,
+                blocks: [{ type: "text", text: "/swarm 我觉得可以开始抽模块" }],
+              },
+              {
+                kind: "user",
+                id: "u-review",
+                ts: 1200,
+                blocks: [{ type: "text", text: "/review 请检查这段 diff" }],
+              },
+              {
+                kind: "user",
+                id: "u-path",
+                ts: 1300,
+                blocks: [{ type: "text", text: "/Users/dev/app.ts 这里报错了" }],
+              },
+            ],
+          },
+        },
+      },
+    });
+    engine.state.setState({
+      connection,
+      computers: [connection.computer],
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionWorkspace computerKey={DESKTOP_LOCAL} sessionId={sessionId} />
+        </DialogProvider>,
+      );
+    });
+
+    const userTurns = container.querySelectorAll<HTMLElement>(".ls-turn-user");
+    expect(userTurns).toHaveLength(3);
+
+    const swarmTag = userTurns[0]!.querySelector<HTMLElement>('[data-testid="user-turn-slash-tag"]');
+    expect(swarmTag).not.toBeNull();
+    expect(swarmTag!.dataset.mode).toBe("true");
+    expect(swarmTag!.textContent?.trim()).toBe("swarm");
+    expect(userTurns[0]!.querySelector(".ls-markdown")?.textContent?.trim()).toBe(
+      "我觉得可以开始抽模块",
+    );
+
+    const reviewTag = userTurns[1]!.querySelector<HTMLElement>('[data-testid="user-turn-slash-tag"]');
+    expect(reviewTag).not.toBeNull();
+    expect(reviewTag!.dataset.mode).toBeUndefined();
+    expect(reviewTag!.textContent?.trim()).toBe("/review");
+    expect(userTurns[1]!.querySelector(".ls-markdown")?.textContent?.trim()).toBe(
+      "请检查这段 diff",
+    );
+
+    // POSIX path must NOT be parsed into a slash command token
+    expect(userTurns[2]!.querySelector('[data-testid="user-turn-slash-tag"]')).toBeNull();
   });
 });

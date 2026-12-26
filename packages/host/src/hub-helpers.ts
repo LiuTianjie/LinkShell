@@ -10,6 +10,7 @@ import {
   type SessionSummary,
   type SessionUpdate,
   type SubagentInfo,
+  type WorkflowAgentState,
 } from "@linkshell/wire";
 import { type HostStore, type SessionPatch } from "./store.js";
 import { outputRange } from "./task-output.js";
@@ -179,14 +180,38 @@ export interface SubagentState {
   turnActive?: boolean;
   /** When the sub-agent last did anything. */
   lastChildTs?: number;
+  /** Latest explicit state from `detail.state` (Swarm workers, ACP v2 subagents, Codex). */
+  detailState?: WorkflowAgentState;
+  /** Latest active flag from `detail.workflow` (Claude / Antigravity workflows). */
+  workflowActive?: boolean;
+}
+
+export function isWorkflowActive(workflow: SubagentInfo["workflow"]): boolean | undefined {
+  if (!workflow) return undefined;
+  if (workflow.state) {
+    return (
+      workflow.state === "running" ||
+      workflow.state === "paused" ||
+      workflow.agents?.some((agent) => agent.state === "running" || agent.state === "paused") === true
+    );
+  }
+  return workflow.agents?.some((agent) => agent.state === "running" || agent.state === "paused");
 }
 
 /**
- * Whether a sub-agent is working. Its call says so while it is open; an agent
- * that outlives its call (it reports turns of its own) counts while it keeps
- * doing things — a turn left open by an agent that was killed doesn't run forever.
+ * Whether a sub-agent is working. Explicit workflow / agent state wins when reported
+ * (Swarm workers, ACP v2 subagents, Claude workflows); otherwise its call says so while
+ * open, and a sub-agent that outlives its call counts while it keeps reporting turns.
  */
 export function subagentRunning(state: SubagentState, now = Date.now()): boolean {
+  if (state.workflowActive !== undefined) return state.workflowActive;
+  if (state.detailState !== undefined) {
+    return (
+      state.detailState === "running" ||
+      state.detailState === "paused" ||
+      state.detailState === "pending"
+    );
+  }
   if (!state.callDone) return state.turnActive ?? true;
   return state.turnActive === true && now - (state.lastChildTs ?? 0) < 15 * 60_000;
 }
@@ -322,18 +347,44 @@ export function textOf(content: ContentBlock[]): string {
 export function trackSubagentUpdate(known: Map<string, SubagentState> | undefined, update: SessionUpdate): boolean {
   if (!known) return false;
   if (update.sessionUpdate === "tool_call" && update.detail?.type === "subagent" && (update.detail.action ?? "spawn") === "spawn") {
-    if (known.has(update.toolCallId)) return false;
-    known.set(update.toolCallId, { callDone: update.status === "completed" || update.status === "failed" });
-    return true;
+    const existing = known.get(update.toolCallId);
+    const next: SubagentState = {
+      callDone: update.status === "completed" || update.status === "failed",
+      ...(existing?.turnActive !== undefined ? { turnActive: existing.turnActive } : {}),
+      ...(existing?.lastChildTs !== undefined ? { lastChildTs: existing.lastChildTs } : {}),
+      ...(update.detail.state !== undefined ? { detailState: update.detail.state } : {}),
+      ...(update.detail.workflow !== undefined ? { workflowActive: isWorkflowActive(update.detail.workflow) } : {}),
+    };
+    const was = existing ? subagentRunning(existing) : false;
+    known.set(update.toolCallId, next);
+    return !existing || subagentRunning(next) !== was;
   }
   if (update.sessionUpdate === "tool_call_update") {
     const state = known.get(update.toolCallId);
-    if (!state || update.status === undefined) return false;
-    const done = update.status === "completed" || update.status === "failed";
-    if (state.callDone === done) return false;
-    // A corrected launch or a teammate's next turn can reopen the same call.
-    state.callDone = done;
-    return true;
+    if (!state) return false;
+    const was = subagentRunning(state);
+    let touched = false;
+    if (update.status !== undefined) {
+      const done = update.status === "completed" || update.status === "failed";
+      if (state.callDone !== done) {
+        state.callDone = done;
+        touched = true;
+      }
+    }
+    if (update.detail?.type === "subagent") {
+      if (update.detail.state !== undefined && state.detailState !== update.detail.state) {
+        state.detailState = update.detail.state;
+        touched = true;
+      }
+      if (update.detail.workflow !== undefined) {
+        const wfActive = isWorkflowActive(update.detail.workflow);
+        if (state.workflowActive !== wfActive) {
+          state.workflowActive = wfActive;
+          touched = true;
+        }
+      }
+    }
+    return touched && subagentRunning(state) !== was;
   }
   const parent = (update as { parentToolCallId?: string }).parentToolCallId;
   const state = parent ? known.get(parent) : undefined;

@@ -195,7 +195,7 @@ function SwarmSidecarPill({
     >
       <DesktopIcon name="swarm-hive" size="xs" />
       <span>{children}</span>
-      {isLive ? <StatusDot tone="ok" size="sm" /> : null}
+      {isLive ? <StatusDot tone="running" size="sm" /> : null}
       <DesktopIcon name="chevron-right" size="xs" className="ls-sidecar-pill__chevron" />
     </button>
   );

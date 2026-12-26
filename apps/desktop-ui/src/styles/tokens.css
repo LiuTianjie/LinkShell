@@ -187,12 +187,16 @@
     --ls-radius-xl: 12px;
     --ls-radius-composer: 14px;
 
-    --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text",
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Inter",
       "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+    /* Editorial reading stack for conversation prose: shares the native SF Pro + PingFang SC
+       optical pair on macOS and Inter Variable + system CJK on Windows/Linux. */
+    --font-prose: var(--font-sans);
     --ls-default-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "SF Mono",
       Menlo, Monaco, "Cascadia Mono", Consolas, "Liberation Mono", "DejaVu Sans Mono",
       "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", monospace;
     --font-mono: var(--ls-custom-font-mono, var(--ls-default-font-mono));
+    --font-mono-inline: "SF Mono", ui-monospace, var(--font-mono);
     --ls-code-font-size: 13px;
     --ls-code-line-height: 20px;
 
@@ -210,6 +214,26 @@
     --ls-leading-xl: 26px;
     --ls-text-2xl: 24px;
     --ls-leading-2xl: 32px;
+
+    /* Canonical Spacing Scale, Flat Hairline Dividers & Reading Tokens */
+    --ls-space-1: 4px;
+    --ls-space-2: 8px;
+    --ls-space-3: 12px;
+    --ls-space-4: 16px;
+    --ls-space-5: 20px;
+    --ls-space-6: 24px;
+    --ls-space-8: 32px;
+    --ls-divider: var(--ls-hairline) solid var(--ls-border-subtle);
+
+    --ls-prose-size: var(--ls-text-md);
+    --ls-prose-leading: 1.7;
+    --ls-prose-measure: 720px;
+    --ls-prose-gutter: 28px;
+    --ls-tracking-body: 0;
+    --ls-tracking-heading: -0.015em;
+    --ls-tracking-caps: 0.03em;
+    --ls-inline-code-bg: var(--ls-fill);
+    --ls-inline-code-pad: 1.5px 5px;
 
     /* Semantic surface/text aliases for cross-module ergonomics */
     --ls-surface-1: var(--ls-plain);
@@ -291,8 +315,20 @@
     font-size: var(--ls-text-base);
     line-height: var(--ls-leading-base);
     font-weight: 400;
-    -webkit-font-smoothing: antialiased;
+    -webkit-font-smoothing: auto;
     text-rendering: optimizeLegibility;
+  }
+
+  /* Antialiased rendering keeps light-on-dark glyphs crisp without blooming, while light surfaces
+     keep native macOS stroke weight so CJK text stays full and legible across sidebar and chat. */
+  :root[data-theme="dark"] body {
+    -webkit-font-smoothing: antialiased;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) body {
+      -webkit-font-smoothing: antialiased;
+    }
   }
 
   /* Brand terracotta text selection aligned with xterm light/dark selectionBackground */

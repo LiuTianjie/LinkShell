@@ -1,6 +1,7 @@
 import {
   formatActionError,
   isFeatureUnsupportedError,
+  sessionHasActiveWork,
   type ClientActions,
   type FormatActionErrorOptions,
 } from "@linkshell/client-core";
@@ -214,7 +215,7 @@ function buildSessionMenuItems(options: {
     {
       id: "delete",
       label: translateDesktop(locale, "desktop.menu.deletePermanent"),
-      enabled: online && session.state !== "running",
+      enabled: online && !sessionHasActiveWork(session),
     },
   ];
 }

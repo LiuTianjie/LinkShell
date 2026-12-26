@@ -53,7 +53,6 @@ import {
   formatMemberWorkspace,
   formatSwarmPostTime,
   generateSwarmGraphSvg,
-  swarmMemberToneIndex,
   type DerivedSwarmAtSeq,
   type SwarmGraphMode,
   type SwarmMemberAtSeq,
@@ -95,9 +94,7 @@ function statusDotToneForMember(state: SwarmMember["state"]): StatusDotTone {
     case "working":
       return "running";
     case "waiting":
-      return "ok";
     case "stopped":
-      return "waiting";
     case "killed":
       return "neutral";
   }
@@ -166,18 +163,16 @@ function SwarmMemberAvatar({
   dimmed?: boolean;
   size?: "sm" | "md";
 }): JSX.Element {
-  const toneIndex = swarmMemberToneIndex(name);
-  const glyphSize = size === "sm" ? 14 : 18;
+  const glyphSize = size === "sm" ? 15 : 18;
   return (
     <span
       className="ls-swarm-avatar"
-      data-tone={toneIndex}
       data-size={size}
       data-dimmed={dimmed ? "true" : undefined}
       aria-hidden="true"
     >
       {role === "coordinator" || name === "coordinator" ? (
-        <DesktopIcon name="sparkles" size={size === "sm" ? "xs" : "sm"} />
+        <DesktopIcon name="swarm-hive" size={size === "sm" ? "sm" : "md"} />
       ) : (
         <SubagentGlyph
           seed={[sessionId ?? "swarm", name]}
@@ -837,7 +832,7 @@ export function SwarmPanel({
               data-testid="swarm-live-pill"
             >
               <StatusDot
-                tone={snapshot.live ? "ok" : "neutral"}
+                tone={snapshot.live ? "running" : "neutral"}
                 size="sm"
               />
               <span>{snapshot.live ? ti("swarmLive") : ti("swarmDone")}</span>
@@ -1664,7 +1659,7 @@ export function SwarmPanel({
                 }}
               >
                 <StatusDot
-                  tone={followLive && snapshot.live ? "ok" : "neutral"}
+                  tone={followLive && snapshot.live ? "running" : "neutral"}
                   size="sm"
                 />
                 <span>{snapshot.live ? ti("swarmLive") : ti("swarmDone")}</span>

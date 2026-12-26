@@ -84,6 +84,7 @@ import {
   Tooltip,
 } from "@/primitives";
 import { ApprovalCard, AsyncQuestionsBar } from "./ApprovalQuestionCards";
+import { parseSentSlashCommand, slashTagIcon } from "./ComposerBox";
 import { composerQuotes } from "./composer-quotes";
 import { DiffBlock, DiffStatBadge } from "./DiffBlock";
 import { CopyImageButton, ImageLightboxDialog } from "./ImageLightboxDialog";
@@ -2223,6 +2224,11 @@ const UserTurnRow = memo(function UserTurnRow({
       ? formatTimelineClock(item.ts, Date.now(), locale, copy.yesterdayLabel)
       : "";
 
+  const sentSlash = parsedView.text ? parseSentSlashCommand(parsedView.text) : null;
+  const slashStartsPlain =
+    Boolean(sentSlash?.rest) &&
+    !/^\s*(?:#{1,6}\s|>|```|~~~|[-*+]\s|\d+\.\s|\|)/.test(sentSlash!.rest);
+
   const hasBubbleContent = Boolean(
     (item.agentMessages && item.agentMessages.length > 0) ||
       (replies && replies.length > 0) ||
@@ -2280,7 +2286,40 @@ const UserTurnRow = memo(function UserTurnRow({
               ))}
             </div>
           ) : (
-            parsedView.text && (
+            parsedView.text &&
+            (sentSlash ? (
+              <div
+                className="ls-turn-user-cmd-flow"
+                data-inline={slashStartsPlain ? "true" : undefined}
+              >
+                <span
+                  className="ls-composer-cmd-token ls-user-cmd-token"
+                  data-command={sentSlash.name}
+                  data-mode={sentSlash.isMode ? "true" : undefined}
+                  data-testid="user-turn-slash-tag"
+                >
+                  <DesktopIcon
+                    name={slashTagIcon(sentSlash.name)}
+                    size={13}
+                    className="ls-composer-cmd-token__icon"
+                  />
+                  <span className="ls-composer-cmd-token__name">
+                    {sentSlash.isMode ? sentSlash.name : `/${sentSlash.name}`}
+                  </span>
+                </span>
+                {sentSlash.rest ? (
+                  <MarkdownView
+                    text={sentSlash.rest}
+                    computerKey={connection.computer.key}
+                    connection={connection}
+                    sessionId={sessionId}
+                    cwd={cwd}
+                    searchQuery={searchQuery}
+                    onOpenImage={onOpenImage}
+                  />
+                ) : null}
+              </div>
+            ) : (
               <MarkdownView
                 text={parsedView.text}
                 computerKey={connection.computer.key}
@@ -2290,7 +2329,7 @@ const UserTurnRow = memo(function UserTurnRow({
                 searchQuery={searchQuery}
                 onOpenImage={onOpenImage}
               />
-            )
+            ))
           )}
         </div>
       )}
