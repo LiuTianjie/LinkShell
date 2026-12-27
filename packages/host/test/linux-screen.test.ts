@@ -470,7 +470,7 @@ describe("ScreenShare.access integration on Linux", () => {
           control: true,
           missingCapture: [],
           missingInput: [],
-          captureTools: { ffmpeg: false, ffmpegX11Grab: false, ffmpegLibx264: false, wfRecorder: true, gstLaunch: false, gstPipewire: false, gstVaapiH264: false, gstX264: false, gstJpeg: false, xrandr: false, xdpyinfo: false, wlrRandr: true },
+          captureTools: { ffmpeg: false, ffmpegX11Grab: false, ffmpegLibx264: false, wfRecorder: true, gstLaunch: false, gstPipewire: false, gstNvencH264: false, gstVaapiH264: false, gstX264: false, gstJpeg: false, xrandr: false, xdpyinfo: false, wlrRandr: true },
           inputTools: { xdotool: false, ydotool: false, ydotoolSocket: false, dotool: true, wtype: false },
         })),
       };
@@ -502,7 +502,7 @@ describe("ScreenShare.access integration on Linux", () => {
           missingCapture: [],
           missingInput: [],
           problem: HEADLESS_LINUX_PROBLEM,
-          captureTools: { ffmpeg: false, ffmpegX11Grab: false, ffmpegLibx264: false, wfRecorder: false, gstLaunch: false, gstPipewire: false, gstVaapiH264: false, gstX264: false, gstJpeg: false, xrandr: false, xdpyinfo: false, wlrRandr: false },
+          captureTools: { ffmpeg: false, ffmpegX11Grab: false, ffmpegLibx264: false, wfRecorder: false, gstLaunch: false, gstPipewire: false, gstNvencH264: false, gstVaapiH264: false, gstX264: false, gstJpeg: false, xrandr: false, xdpyinfo: false, wlrRandr: false },
           inputTools: { xdotool: false, ydotool: false, ydotoolSocket: false, dotool: false, wtype: false },
         })),
       };
@@ -525,5 +525,24 @@ describe("Wayland capture size", () => {
       display: { index: 0, screen: 0, name: "screen", w: 1920, h: 1080 },
     });
     expect(args).toContain("video/x-raw,format=I420,width=854,height=480,pixel-aspect-ratio=1/1,framerate=8/1");
+  });
+});
+
+describe("NVENC backend", () => {
+  const probe = (nvencWorks: boolean) => probeLinuxScreen({
+    env: { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" },
+    runCommand: async (command: string, args: string[]) => {
+      if (command === "which" && args[0] !== "gst-launch-1.0") throw new Error("not installed");
+      if (command === "gst-launch-1.0" && args.includes("nvh264enc") && !nvencWorks) throw new Error("no device");
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  it("is preferred when a test encode succeeds", async () => {
+    expect((await probe(true)).captureBackend).toBe("wayland-gst-nvenc");
+  });
+
+  it("is skipped when the card refuses to encode", async () => {
+    expect((await probe(false)).captureBackend).not.toBe("wayland-gst-nvenc");
   });
 });
