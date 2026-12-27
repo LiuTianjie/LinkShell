@@ -4,6 +4,7 @@ import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { type InputEvent, type InputListener, type StreamProfile } from "./input.js";
 import { fallbackProfile } from "./screen-session.js";
+import { fallbackSize } from "./screen-session.js";
 
 const runExecFile = promisify(execFile);
 
@@ -555,31 +556,46 @@ function buildWaylandFfmpegTranscodeArgs(profile: StreamProfile): string[] {
   ];
 }
 
+/**
+ * Capping only the width keeps the source height and squeezes the picture (the decoder ignores the
+ * pixel aspect ratio videoscale adds), so ask for the exact size whenever the display's is known.
+ */
+function waylandSizeCaps(profile: StreamProfile, display?: LinuxDisplayInfo): string {
+  if (!display?.w || !display.h) return `width=[16,${Math.max(16, profile.width)}]`;
+  const { width, height } = fallbackSize(display, profile);
+  return `width=${width},height=${height},pixel-aspect-ratio=1/1`;
+}
+
 /** Builds `gst-launch-1.0` PipeWire capture pipeline args for Wayland (`vaapi`, `x264`, or `mjpeg`). */
 export function buildWaylandGstArgs(
   encoder: "vaapi" | "x264" | "mjpeg",
   profile: StreamProfile,
   level = 0,
-  options: { pipewireNode?: string } = {},
+  options: { pipewireNode?: string; display?: LinuxDisplayInfo } = {},
 ): string[] {
   const kbps = Math.max(200, Math.round(profile.bitrate / 1000));
-  const widthCap = Math.max(16, profile.width);
   const node = options.pipewireNode?.trim();
+  const size = waylandSizeCaps(profile, options.display);
   const common = [
     "-q",
     "pipewiresrc",
     ...(node ? [`path=${node}`] : []),
     "do-timestamp=true",
+    // Compositors send frames only on damage, at a variable rate: repeat the last one on a
+    // still screen, and let videorate meet the fixed rate the encoders' caps ask for.
+    "keepalive-time=100",
     "!",
     "videoconvert",
     "!",
     "videoscale",
     "!",
+    "videorate",
+    "!",
   ];
   if (encoder === "vaapi") {
     return [
       ...common,
-      `video/x-raw,format=NV12,width=[16,${widthCap}],framerate=${profile.fps}/1`,
+      `video/x-raw,format=NV12,${size},framerate=${profile.fps}/1`,
       // Emit Annex-B Access Unit Delimiters (NAL type 9) for AccessUnitSplitter and disable B-frames for low latency.
       "!", "vaapih264enc", "rate-control=cbr", `bitrate=${kbps}`, `keyframe-period=${profile.fps}`, "max-bframes=0", "aud=true",
       "!", "h264parse", "config-interval=1",
@@ -590,7 +606,7 @@ export function buildWaylandGstArgs(
   if (encoder === "x264") {
     return [
       ...common,
-      `video/x-raw,format=I420,width=[16,${widthCap}],framerate=${profile.fps}/1`,
+      `video/x-raw,format=I420,${size},framerate=${profile.fps}/1`,
       "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast", `bitrate=${kbps}`, `key-int-max=${profile.fps}`, "bframes=0", "aud=true",
       "!", "video/x-h264,stream-format=byte-stream,alignment=au",
       "!", "fdsink", "fd=1",
@@ -599,7 +615,7 @@ export function buildWaylandGstArgs(
   const quality = Math.max(40, Math.min(85, 80 - level * 8));
   return [
     ...common,
-    "videorate", "!", `video/x-raw,width=[16,${widthCap}],framerate=${profile.fps}/1`,
+    `video/x-raw,${size},framerate=${profile.fps}/1`,
     "!", "jpegenc", `quality=${quality}`,
     "!", "fdsink", "fd=1",
   ];
@@ -691,19 +707,18 @@ export function buildLinuxCapturePlan(
       };
     case "wayland-gst-vaapi": {
       const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
-      return { backend: "wayland-gst-vaapi", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("vaapi", profile, level, { pipewireNode }) };
+      return { backend: "wayland-gst-vaapi", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("vaapi", profile, level, { pipewireNode, display }) };
     }
     case "wayland-gst-x264": {
       const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
-      return { backend: "wayland-gst-x264", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("x264", profile, level, { pipewireNode }) };
+      return { backend: "wayland-gst-x264", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("x264", profile, level, { pipewireNode, display }) };
     }
     case "wayland-gst-mjpeg": {
       const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
-      return { backend: "wayland-gst-mjpeg", format: "jpeg", command: "gst-launch-1.0", args: buildWaylandGstArgs("mjpeg", profile, level, { pipewireNode }) };
+      return { backend: "wayland-gst-mjpeg", format: "jpeg", command: "gst-launch-1.0", args: buildWaylandGstArgs("mjpeg", profile, level, { pipewireNode, display }) };
     }
     case "wayland-ffmpeg-mjpeg": {
       const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
-      const widthCap = Math.max(16, profile.width);
       return {
         backend: "wayland-ffmpeg-mjpeg",
         format: "jpeg",
@@ -711,7 +726,7 @@ export function buildLinuxCapturePlan(
         args: [
           "-q", "pipewiresrc", ...(pipewireNode ? [`path=${pipewireNode}`] : []), "do-timestamp=true",
           "!", "videoconvert", "!", "videoscale", "!", "videorate",
-          "!", `video/x-raw,format=I420,width=[16,${widthCap}],framerate=${profile.fps}/1`,
+          "!", `video/x-raw,format=I420,${waylandSizeCaps(profile, display)},framerate=${profile.fps}/1`,
           "!", "y4menc", "!", "fdsink", "fd=1",
         ],
         pipeTo: { command: "ffmpeg", args: buildWaylandFfmpegMjpegArgs(profile, "pipe:0", "yuv4mpegpipe") },

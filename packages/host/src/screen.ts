@@ -9,6 +9,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { RpcError, type RelayIceServer, type ScreenMicStatus, type ScreenPrivacyState, type TurnCredentials } from "@linkshell/wire";
 import { closeInputApp, inputApp, InputControl, macAppSupported, NO_APP, videoSignal, type ControlState, type NativeVideoOffer, type ScreenMatch, type StreamProfile, type VideoConfigured, type VideoSignal } from "./input.js";
 import { buildLinuxCapturePlan, buildX11CaptureArgs, JpegFrameSplitter, listLinuxDisplays, probeLinuxScreen, spawnLinuxCapture } from "./linux-screen.js";
+import { needsMutterScreenCast, openMutterScreenCast } from "./linux-mutter.js";
 import { LADDER, Pacer, RELAY_LEVEL, rung } from "./screen-pacer.js";
 import { SCREEN_IDLE, SCREEN_TAKEN, viewerPage } from "./screen-viewer.js";
 import { screenMeasurementLog } from "./screen-metrics.js";
@@ -707,7 +708,13 @@ export class ScreenShare {
       const displays = diag.displayServer !== "headless" ? await listLinuxDisplays() : [];
       if (!wanted()) return undefined;
       const targetDisplay = displays.find((d) => d.screen === screen || d.index === screen) ?? displays[0];
-      const plan = buildLinuxCapturePlan(diag, level, profile, targetDisplay);
+      const cast = needsMutterScreenCast(diag.captureBackend) ? await openMutterScreenCast() : undefined;
+      if (!wanted()) {
+        cast?.close();
+        return undefined;
+      }
+      const env = cast ? { ...process.env, LINKSHELL_PIPEWIRE_NODE: cast.node } : process.env;
+      const plan = buildLinuxCapturePlan(diag, level, profile, targetDisplay, env);
       if (!diag.recording && !plan) {
         on.exit(diag.problem || "屏幕捕获组件未安装");
         leave();
@@ -715,6 +722,7 @@ export class ScreenShare {
       }
       if (plan) {
         const spawned = spawnLinuxCapture(plan);
+        if (cast) spawned.primary.once("close", () => cast.close());
         format = plan.format;
         primary = spawned.primary;
         output = spawned.output;

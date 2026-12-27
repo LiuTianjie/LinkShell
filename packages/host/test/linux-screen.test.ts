@@ -518,3 +518,12 @@ describe("ScreenShare.access integration on Linux", () => {
     });
   });
 });
+
+describe("Wayland capture size", () => {
+  it("keeps the display's aspect ratio under a width cap", () => {
+    const args = buildWaylandGstArgs("x264", { width: 854, fps: 8, bitrate: 260_000, ceiling: 400_000 }, 0, {
+      display: { index: 0, screen: 0, name: "screen", w: 1920, h: 1080 },
+    });
+    expect(args).toContain("video/x-raw,format=I420,width=854,height=480,pixel-aspect-ratio=1/1,framerate=8/1");
+  });
+});
