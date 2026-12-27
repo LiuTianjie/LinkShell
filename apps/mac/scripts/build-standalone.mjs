@@ -19,7 +19,20 @@ if (!['arm64', 'x64'].includes(arch)) throw new Error('Choose --arch arm64 or --
 const machineArch = arch === 'x64' ? 'x86_64' : 'arm64';
 const feedURL = config.feedURL.replace('{arch}', arch);
 const out = resolve(option('--out', join(root, 'artifacts/mac', arch)));
-const run = (command, args, extra = {}) => execFileSync(command, args, { stdio: 'inherit', ...extra });
+const run = (command, args, extra = {}) => {
+  const isCodesignTs = command === '/usr/bin/codesign' && args.includes('--timestamp');
+  const maxAttempts = isCodesignTs ? 6 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return execFileSync(command, args, { stdio: 'inherit', ...extra });
+    } catch (err) {
+      if (attempt >= maxAttempts) throw err;
+      const delayMs = attempt * 1500;
+      console.warn(`[build-standalone] codesign --timestamp failed (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms...`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+    }
+  }
+};
 const capture = (command, args) => execFileSync(command, args, { encoding: 'utf8' }).trim();
 const notary = notaryAuth();
 const identity = process.env.LINKSHELL_SIGN_IDENTITY || /"(Developer ID Application: [^"]+)"/.exec(capture('security', ['find-identity', '-v', '-p', 'codesigning', ...signingKeychain()]))?.[1];

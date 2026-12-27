@@ -33,7 +33,20 @@ const BUNDLE_ID = "com.bd.linkshell.host";
 const NAME = "LinkShell";
 const LOCAL_NETWORK_USAGE = "LinkShell 需要访问本地网络，以发现局域网内的电脑并建立超低延迟的直连远程桌面与终端通道。";
 const BONJOUR_SERVICES = ["_linkshell._tcp"];
-const run = (command, args, options = {}) => execFileSync(command, args, { stdio: "inherit", ...options });
+const run = (command, args, options = {}) => {
+  const isCodesignTs = command === "/usr/bin/codesign" && args.includes("--timestamp");
+  const maxAttempts = isCodesignTs ? 6 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return execFileSync(command, args, { stdio: "inherit", ...options });
+    } catch (err) {
+      if (attempt >= maxAttempts) throw err;
+      const delayMs = attempt * 1500;
+      console.warn(`[package] codesign --timestamp failed (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms...`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+    }
+  }
+};
 const capture = (command, args) => execFileSync(command, args, { encoding: "utf8" }).trim();
 const plist = (file) => ({
   set(key, type, value) {
