@@ -160,6 +160,12 @@ const PATH_STANDBY_FRESH_RTT_US: u64 = 5_000_000;
 const PATH_SUSTAINED_SLOW_US: u64 = 3_000_000;
 const PATH_STALE_FAILOVER_US: u64 = 2_500_000;
 const PATH_ALIVE_WINDOW_US: u64 = 4_500_000;
+/// Disconnect after 15 seconds of complete silence across all paths (active-path emergency probes
+/// still start at 1.2s and warm standby failover still happens at 2.5s, while brief 6-12s Wi-Fi
+/// roams / cellular handoffs / NAT rebinds recover seamlessly instead of dropping the session).
+const TRANSPORT_SILENCE_DISCONNECT_US: u64 = 15_000_000;
+const MEDIA_CONVERGE_MIN_SHARDS: u8 = 4;
+const MEDIA_CONVERGE_ACTIVE_QUIET_US: u64 = 250_000;
 
 #[inline]
 fn format_socket_addr(addr: SocketAddr) -> String {
@@ -752,6 +758,53 @@ impl PathTable {
         }
     }
 
+    /// Converges Receiver's active path onto the verified path actively carrying Sender's
+    /// `PKT_VIDEO_SHARD` stream so `PKT_FEEDBACK` & `PKT_KEEPALIVE` stay symmetric and never
+    /// stall congestion control (`delivered=0kbps`) after a Sender failover or path switch.
+    pub fn follow_media_path(&mut self, key: PathKey, now_us: u64) -> Option<PathKey> {
+        let idx = self.upsert_idx(key, now_us)?;
+        let norm_key = self.entries[idx].key();
+        self.entries[idx].last_rx_us = now_us.max(1);
+        self.entries[idx].is_predicted = false;
+        if self.active == Some(norm_key) {
+            return None;
+        }
+        self.active = Some(norm_key);
+        self.active_switched_us = now_us;
+        self.active
+    }
+
+    /// Returns true if an active Tier 2 Direct WAN path `cur` should switch to another Tier 2
+    /// candidate `cand` (e.g., 440ms proxy exit -> 34ms domestic ISP direct).
+    /// Prevents idle 9-byte standby probes (e.g., 46ms IPv4) from hijacking a healthy loaded
+    /// active video path (e.g., 55-65ms IPv6) on small queuing/loss differences.
+    #[inline]
+    fn tier2_should_switch_to_tier2(cur: &PathEntry, cand: &PathEntry, now_us: u64) -> bool {
+        if cand.last_rtt_us == 0
+            || now_us.saturating_sub(cand.last_rtt_us) >= PATH_STANDBY_FRESH_RTT_US
+        {
+            return false;
+        }
+        let Some(cand_rtt) = cand.measured_rtt_us() else {
+            return false;
+        };
+        let Some(cur_rtt) = cur.measured_rtt_us() else {
+            return true;
+        };
+        let structural_better = cur.min_rtt_us.is_finite()
+            && cand.min_rtt_us.is_finite()
+            && cur.min_rtt_us > cand.min_rtt_us * 1.5 + 30_000.0
+            && cur_rtt > cand_rtt * 1.5 + 30_000.0;
+        let sustained_degraded = cur.consecutive_high_rtt >= 6
+            && cur.slow_since_us > 0
+            && now_us.saturating_sub(cur.slow_since_us) >= PATH_SUSTAINED_SLOW_US
+            && cur_rtt > cand_rtt * 1.5 + 30_000.0;
+        let severe_loss_gap = cur.loss_ewma >= 0.15
+            && cand.loss_ewma < 0.05
+            && cand_rtt <= cur_rtt * 1.35 + 30_000.0;
+        structural_better || sustained_degraded || severe_loss_gap
+    }
+
     /// Returns true if Tier 2 Direct WAN candidate `t2` is freshly measured and healthy enough
     /// to promote over an already-verified Tier 3 Tailscale path `t3` (blocks overseas Clash/Surge
     /// proxy-STUN exits like 440ms from hijacking a 37ms Tailscale path while letting 34ms domestic
@@ -901,11 +954,11 @@ impl PathTable {
 
         let cur_tier = cur.tier();
         let since_switch_us = now_us.saturating_sub(self.active_switched_us);
-        if since_switch_us >= 15_000_000 {
-            self.switch_backoff_level = 0;
-        }
         let effective_hold_us =
             (PATH_HOLD_US << (self.switch_backoff_level.min(3) as u32)).min(PATH_HOLD_MAX_US);
+        if since_switch_us >= effective_hold_us.saturating_mul(2).max(30_000_000) {
+            self.switch_backoff_level = 0;
+        }
         let hold_elapsed = since_switch_us >= effective_hold_us;
 
         // 1. Healthy RFC1918/local/same-/64 IPv6 LAN (Tier 0) beats non-Tier-0 paths immediately,
@@ -987,13 +1040,13 @@ impl PathTable {
             }
         }
         if cur_tier == 2 && hold_elapsed {
-            // 4a. First prefer a faster verified Tier 2 candidate (e.g. 34ms domestic ISP
-            //     replacing a 440ms proxy exit) with >= 5ms hysteresis.
+            // 4a. Only switch to another fresh Tier 2 candidate when it is structurally much faster
+            //     (e.g. 34ms domestic ISP replacing a 440ms proxy exit), or when the active path is
+            //     sustained-degraded / severely lossy — never let idle dual-stack probes hijack a
+            //     healthy loaded WAN video path on 5ms queuing jitter.
             if let Some(i2) = best_t2_measured {
                 let e2 = &self.entries[i2];
-                if e2.key() != cur_key
-                    && (cur.srtt_us <= 0.0 || (cur.score_us() - e2.score_us()) >= PATH_HYSTERESIS_US)
-                {
+                if e2.key() != cur_key && Self::tier2_should_switch_to_tier2(cur, e2, now_us) {
                     let k2 = e2.key();
                     self.active = Some(k2);
                     self.active_switched_us = now_us;
@@ -1374,6 +1427,8 @@ struct SharedState {
     last_shard_send_us: u64,
     last_shard_recv_us: u64,
     has_fresh_shard_sample: bool,
+    last_active_video_shard_us: u64,
+    off_path_video_shards: Option<(PathKey, u8, u64)>,
     last_feedback_tx_us: u64,
     recv_acked_bytes: u64,
     recv_rate_bps: f64,
@@ -1530,6 +1585,8 @@ impl SharedState {
                 self.has_fresh_shard_sample = false;
                 self.last_shard_send_us = 0;
                 self.last_shard_recv_us = 0;
+                self.last_active_video_shard_us = 0;
+                self.off_path_video_shards = None;
                 if let Some(entry) = self.paths.active_entry().cloned() {
                     let relayed = entry.is_relayed();
                     let priv_lan = entry.is_private_lan && !relayed;
@@ -3169,6 +3226,8 @@ impl TransportEngine {
             last_shard_send_us: 0,
             last_shard_recv_us: 0,
             has_fresh_shard_sample: false,
+            last_active_video_shard_us: 0,
+            off_path_video_shards: None,
             last_feedback_tx_us: 0,
             recv_acked_bytes: 0,
             recv_rate_bps: 0.0,
@@ -4657,21 +4716,58 @@ fn io_loop(
                                         }
                                         PKT_VIDEO_SHARD => {
                                             if let Some(shard) = VideoShard::decode(&plain_buf) {
-                                                if s.paths.active_key() == Some(rx_key)
-                                                    && shard.send_us >= s.last_shard_send_us
+                                                if s.role == Role::Receiver
+                                                    && s.state == TransportState::Connected
+                                                    && s.paths.active_key() != Some(rx_key)
                                                 {
-                                                    if s.last_shard_recv_us > 0
-                                                        && !s.reassembler.needs_recovery()
+                                                    let next_count = match s.off_path_video_shards {
+                                                        Some((k, cnt, last_send))
+                                                            if k == rx_key
+                                                                && shard.send_us >= last_send =>
+                                                        {
+                                                            cnt.saturating_add(1)
+                                                        }
+                                                        _ => 1,
+                                                    };
+                                                    s.off_path_video_shards =
+                                                        Some((rx_key, next_count, shard.send_us));
+                                                    let active_media_quiet = s
+                                                        .last_active_video_shard_us
+                                                        == 0
+                                                        || now_us.saturating_sub(
+                                                            s.last_active_video_shard_us,
+                                                        ) >= MEDIA_CONVERGE_ACTIVE_QUIET_US;
+                                                    if next_count >= MEDIA_CONVERGE_MIN_SHARDS
+                                                        && active_media_quiet
                                                     {
-                                                        let gap =
-                                                            now_us.saturating_sub(s.last_shard_recv_us);
-                                                        if (60_000..=420_000).contains(&gap) {
-                                                            s.record_rx_jitter(now_us, gap);
+                                                        let prev_a = s.paths.active_key();
+                                                        let sw = s
+                                                            .paths
+                                                            .follow_media_path(rx_key, now_us);
+                                                        if let Some(ev) =
+                                                            s.apply_path_switch(prev_a, sw, now_us)
+                                                        {
+                                                            state_event = Some(ev);
                                                         }
                                                     }
-                                                    s.last_shard_send_us = shard.send_us;
-                                                    s.last_shard_recv_us = now_us;
-                                                    s.has_fresh_shard_sample = true;
+                                                }
+                                                if s.paths.active_key() == Some(rx_key) {
+                                                    s.last_active_video_shard_us = now_us.max(1);
+                                                    s.off_path_video_shards = None;
+                                                    if shard.send_us >= s.last_shard_send_us {
+                                                        if s.last_shard_recv_us > 0
+                                                            && !s.reassembler.needs_recovery()
+                                                        {
+                                                            let gap = now_us
+                                                                .saturating_sub(s.last_shard_recv_us);
+                                                            if (60_000..=420_000).contains(&gap) {
+                                                                s.record_rx_jitter(now_us, gap);
+                                                            }
+                                                        }
+                                                        s.last_shard_send_us = shard.send_us;
+                                                        s.last_shard_recv_us = now_us;
+                                                        s.has_fresh_shard_sample = true;
+                                                    }
                                                 }
                                                 s.recv_acked_bytes += payload_slice.len() as u64;
                                                 if let Some(frame) =
@@ -5222,10 +5318,31 @@ fn io_loop(
             }
 
             if s.state == TransportState::Connected {
-                // Disconnect check after 6 seconds of complete silence.
-                if s.last_rx_us > 0 && now_us.saturating_sub(s.last_rx_us) > 6_000_000 {
+                // Disconnect check after 15 seconds of complete silence across all paths.
+                if s.last_rx_us > 0
+                    && now_us.saturating_sub(s.last_rx_us) > TRANSPORT_SILENCE_DISCONNECT_US
+                {
                     loop_state_event = s.transition_state(TransportState::Disconnected);
                 } else {
+                    // Tick-driven stale-path failover: if the active path has been silent >= 2.5s
+                    // while a warm standby path (e.g. IPv6 / IPv4 / Tailscale / TURN) is already
+                    // fresh/alive, fail over immediately without waiting for another RX packet.
+                    let active_stale = s
+                        .paths
+                        .active_entry()
+                        .map(|e| {
+                            e.last_rx_us > 0
+                                && now_us.saturating_sub(e.last_rx_us) >= PATH_STALE_FAILOVER_US
+                        })
+                        .unwrap_or(false);
+                    if active_stale {
+                        let prev_a = s.paths.active_key();
+                        let sw = s.paths.select_best_key(now_us);
+                        if let Some(ev) = s.apply_path_switch(prev_a, sw, now_us) {
+                            loop_state_event = Some(ev);
+                        }
+                    }
+
                     // Keepalive ping on active path immediately when unmeasured (`last_keepalive_tx_us == 0`)
                     // and every 500 ms thereafter.
                     if s.last_keepalive_tx_us == 0
@@ -11882,5 +11999,112 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, INPUT_KIND_LIVE_BARGE_IN);
         assert_eq!(got[0].payload, vec![LIVE_BARGE_IN_EMERGENCY_STOP]);
+    }
+
+    #[test]
+    fn dual_stack_wan_ipv6_and_ipv4_zero_ping_pong_and_stale_failover_works() {
+        let wan_v6 = PathKey {
+            addr: "[240e:476:ffe8:168:d0b4:73c8:4d84:5143]:52884"
+                .parse()
+                .unwrap(),
+            via_turn: false,
+        };
+        let wan_v4 = PathKey {
+            addr: "182.143.145.227:12603".parse().unwrap(),
+            via_turn: false,
+        };
+
+        // 1. Loaded active IPv6 (46-65ms RTT + 2-4% real video loss) must NEVER be hijacked
+        //    by idle 9-byte IPv4 keepalive probes (46ms RTT, 0% loss) over 60 seconds!
+        let mut pt = PathTable::default();
+        pt.add_candidate_ex(wan_v6.addr, false, false, false);
+        pt.add_candidate_ex(wan_v4.addr, false, false, false);
+        assert_eq!(pt.on_rtt_key(wan_v6, 46_000, 100_000), Some(wan_v6));
+        assert_eq!(pt.active_key(), Some(wan_v6));
+
+        let mut switches = 0u32;
+        for step in 1..=60u64 {
+            let t = 100_000 + step * 1_000_000;
+            // Loaded video traffic on IPv6 experiences 10-20ms queuing jitter + mild 3% loss.
+            let loaded_rtt = 52_000 + (step % 4) * 4_500;
+            pt.update_active_loss(0.03);
+            if pt.on_rtt_key(wan_v6, loaded_rtt, t).is_some() {
+                switches += 1;
+            }
+            // Idle IPv4 standby probe arrives every 3s with clean 46ms RTT and 0% loss.
+            if step % 3 == 0 && pt.on_rtt_key(wan_v4, 46_000, t + 50_000).is_some() {
+                switches += 1;
+            }
+        }
+        assert_eq!(
+            switches, 0,
+            "idle dual-stack IPv4 probe must NOT hijack healthy loaded IPv6 WAN path"
+        );
+        assert_eq!(pt.active_key(), Some(wan_v6));
+
+        // 2. If IPv6 suffers severe >=15% loss while IPv4 is clean (<5% loss), switch cleanly.
+        let t_loss = 65_000_000;
+        for _ in 0..8 {
+            pt.update_active_loss(0.25);
+        }
+        assert_eq!(pt.on_rx_key(wan_v6, t_loss), None);
+        assert_eq!(
+            pt.on_rtt_key(wan_v4, 47_000, t_loss + 100_000),
+            Some(wan_v4),
+            "severe >=15% active WAN loss should switch to clean standby WAN path"
+        );
+        assert_eq!(pt.active_key(), Some(wan_v4));
+
+        // 3. If active IPv4 goes silent >= 2.5s while IPv6 already has a fresh/alive timestamp,
+        //    tick-driven `select_best_key` fails over immediately without waiting for another RX.
+        let t_v6_warm = t_loss + 1_500_000;
+        assert_eq!(pt.on_rtt_key(wan_v6, 46_000, t_v6_warm), None);
+        let t_v4_stale = t_loss + 2_700_000; // IPv4 silent for 2.6s (>= 2.5s), IPv6 warm (1.2s ago)
+        assert_eq!(
+            pt.select_best_key(t_v4_stale),
+            Some(wan_v6),
+            "tick-driven select_best_key must fail over from stale active path to warm standby"
+        );
+        assert_eq!(pt.active_key(), Some(wan_v6));
+    }
+
+    #[test]
+    fn switch_backoff_reaches_level_3_without_premature_15s_reset_and_follow_media_converges() {
+        let wan_a = PathKey {
+            addr: "[240e:476:ffe8:168::1]:50000".parse().unwrap(),
+            via_turn: false,
+        };
+        let wan_b = PathKey {
+            addr: "182.143.145.227:50000".parse().unwrap(),
+            via_turn: false,
+        };
+
+        let mut pt = PathTable::default();
+        assert_eq!(pt.on_rtt_key(wan_a, 440_000, 100_000), Some(wan_a));
+        // Force backoff level 3 (`3s << 3 = 24s` hold) via structural switches.
+        pt.switch_backoff_level = 3;
+        pt.active_switched_us = 100_000;
+
+        // At t = 16.1s (since_switch = 16s > old buggy 15s reset, but < 24s hold):
+        // must NOT reset backoff or switch prematurely!
+        assert_eq!(pt.on_rtt_key(wan_a, 440_000, 16_000_000), None);
+        assert_eq!(
+            pt.on_rtt_key(wan_b, 34_000, 16_100_000),
+            None,
+            "level-3 24s hold must NOT prematurely reset at 15s"
+        );
+        assert_eq!(pt.active_key(), Some(wan_a));
+
+        // After full 24s hold (t = 24.3s), structural 440ms -> 34ms switch succeeds.
+        assert_eq!(pt.on_rtt_key(wan_a, 440_000, 24_000_000), None);
+        assert_eq!(pt.on_rtt_key(wan_b, 34_000, 24_300_000), Some(wan_b));
+        assert_eq!(pt.active_key(), Some(wan_b));
+
+        // Receiver `follow_media_path` immediately converges onto Sender's live media path
+        // without waiting for hold or incrementing switch backoff.
+        let level_before = pt.switch_backoff_level;
+        assert_eq!(pt.follow_media_path(wan_a, 24_500_000), Some(wan_a));
+        assert_eq!(pt.active_key(), Some(wan_a));
+        assert_eq!(pt.switch_backoff_level, level_before);
     }
 }
