@@ -199,7 +199,26 @@ describe("linux-screen detection, probing, and capture builders", () => {
     expect(wfPlan?.command).toBe("wf-recorder");
     expect(wfPlan?.pipeTo?.command).toBe("ffmpeg");
 
-    // 2. gst-launch-1.0 pipewiresrc + vaapih264enc + ydotool
+    // 2. gst-launch-1.0 pipewiresrc + vah264enc (modern VA) preferred over legacy vaapih264enc
+    const modernVa = await probeLinuxScreen({
+      env: { WAYLAND_DISPLAY: "wayland-0", YDOTOOL_SOCKET: "/tmp/.ydotool_socket" },
+      runCommand: mockRunner(new Set(["gst-launch-1.0", "ydotool"]), {
+        gstPlugins: new Set(["pipewiresrc", "vah264enc", "vaapih264enc", "x264enc"]),
+      }),
+      fileExists: (p) => p === "/tmp/.ydotool_socket",
+    });
+    expect(modernVa).toMatchObject({
+      captureBackend: "wayland-gst-va",
+      captureFormat: "h264",
+      inputBackend: "ydotool",
+      recording: true,
+      control: true,
+    });
+    const modernVaArgs = buildWaylandGstArgs("va", { width: 1920, fps: 60, bitrate: 6_000_000, ceiling: 8_000_000 }, 0, { pipewireNode: "42" });
+    expect(modernVaArgs).toContain("vah264enc");
+    expect(modernVaArgs).toContain("config-interval=-1");
+
+    // 2b. gst-launch-1.0 pipewiresrc + vaapih264enc + ydotool (legacy VA-API fallback)
     const vaapi = await probeLinuxScreen({
       env: { WAYLAND_DISPLAY: "wayland-0", YDOTOOL_SOCKET: "/tmp/.ydotool_socket" },
       runCommand: mockRunner(new Set(["gst-launch-1.0", "ydotool"]), {
@@ -470,7 +489,7 @@ describe("ScreenShare.access integration on Linux", () => {
           control: true,
           missingCapture: [],
           missingInput: [],
-          captureTools: { ffmpeg: false, ffmpegX11Grab: false, ffmpegLibx264: false, wfRecorder: true, gstLaunch: false, gstPipewire: false, gstVaapiH264: false, gstX264: false, gstJpeg: false, xrandr: false, xdpyinfo: false, wlrRandr: true },
+          captureTools: { ffmpeg: false, ffmpegX11Grab: false, ffmpegLibx264: false, wfRecorder: true, gstLaunch: false, gstPipewire: false, gstNvencH264: false, gstVaH264: false, gstVaapiH264: false, gstX264: false, gstJpeg: false, xrandr: false, xdpyinfo: false, wlrRandr: true },
           inputTools: { xdotool: false, ydotool: false, ydotoolSocket: false, dotool: true, wtype: false },
         })),
       };
@@ -502,7 +521,7 @@ describe("ScreenShare.access integration on Linux", () => {
           missingCapture: [],
           missingInput: [],
           problem: HEADLESS_LINUX_PROBLEM,
-          captureTools: { ffmpeg: false, ffmpegX11Grab: false, ffmpegLibx264: false, wfRecorder: false, gstLaunch: false, gstPipewire: false, gstVaapiH264: false, gstX264: false, gstJpeg: false, xrandr: false, xdpyinfo: false, wlrRandr: false },
+          captureTools: { ffmpeg: false, ffmpegX11Grab: false, ffmpegLibx264: false, wfRecorder: false, gstLaunch: false, gstPipewire: false, gstNvencH264: false, gstVaH264: false, gstVaapiH264: false, gstX264: false, gstJpeg: false, xrandr: false, xdpyinfo: false, wlrRandr: false },
           inputTools: { xdotool: false, ydotool: false, ydotoolSocket: false, dotool: false, wtype: false },
         })),
       };
@@ -516,5 +535,33 @@ describe("ScreenShare.access integration on Linux", () => {
       control: false,
       problem: HEADLESS_LINUX_PROBLEM,
     });
+  });
+});
+
+describe("Wayland capture size", () => {
+  it("keeps the display's aspect ratio under a width cap", () => {
+    const args = buildWaylandGstArgs("x264", { width: 854, fps: 8, bitrate: 260_000, ceiling: 400_000 }, 0, {
+      display: { index: 0, screen: 0, name: "screen", w: 1920, h: 1080 },
+    });
+    expect(args).toContain("video/x-raw,format=I420,width=854,height=480,pixel-aspect-ratio=1/1,framerate=8/1");
+  });
+});
+
+describe("NVENC backend", () => {
+  const probe = (nvencWorks: boolean) => probeLinuxScreen({
+    env: { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" },
+    runCommand: async (command: string, args: string[]) => {
+      if (command === "which" && args[0] !== "gst-launch-1.0") throw new Error("not installed");
+      if (command === "gst-launch-1.0" && args.includes("nvh264enc") && !nvencWorks) throw new Error("no device");
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  it("is preferred when a test encode succeeds", async () => {
+    expect((await probe(true)).captureBackend).toBe("wayland-gst-nvenc");
+  });
+
+  it("is skipped when the card refuses to encode", async () => {
+    expect((await probe(false)).captureBackend).not.toBe("wayland-gst-nvenc");
   });
 });

@@ -1,0 +1,66 @@
+name: Linux native media engine
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/linux/**"
+      - "packages/transport-rs/**"
+      - "packages/host/src/linux*"
+      - "packages/host/src/screen*"
+      - "packages/host/src/windows-video.ts"
+      - ".github/workflows/linux.yml"
+  pull_request:
+    paths:
+      - "apps/linux/**"
+      - "packages/transport-rs/**"
+      - "packages/host/src/linux*"
+      - "packages/host/src/screen*"
+      - "packages/host/src/windows-video.ts"
+      - ".github/workflows/linux.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux-screen:
+    name: linkshell-screen (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runs_on: ubuntu-latest
+          - arch: arm64
+            runs_on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit & loopback tests
+        run: cargo test --release --all-targets --manifest-path apps/linux/screen/Cargo.toml
+      - name: Build release binary & loopback receiver
+        run: cargo build --release --manifest-path apps/linux/screen/Cargo.toml --bin linkshell-screen --example receiver
+      - name: Install Xvfb & runtime shared libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libx11-6 libxext6 libxdamage1 libxfixes3 libxrandr2 libxtst6 libx264-dev python3
+      - name: Verify live Xvfb + libx264 native UDP & framed stream E2E
+        run: |
+          Xvfb :99 -screen 0 1280x720x24 +extension RANDR +extension DAMAGE +extension XFIXES +extension XTEST -ac >/tmp/xvfb.log 2>&1 &
+          XVFB_PID=$!
+          trap "kill $XVFB_PID 2>/dev/null || true" EXIT
+          sleep 1
+          DISPLAY=:99 XDG_SESSION_TYPE=x11 python3 apps/linux/screen/scripts/xvfb-e2e.py \
+            apps/linux/screen/target/release/linkshell-screen \
+            apps/linux/screen/target/release/examples/receiver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linkshell-screen-linux-${{ matrix.arch }}
+          path: apps/linux/screen/target/release/linkshell-screen

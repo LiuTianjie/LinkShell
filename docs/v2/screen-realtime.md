@@ -220,7 +220,7 @@ Mac / Linux 的 H.264 字节流回退在 WebCodecs 不可用时会提示升级�
 | 主机 | 采集与编码 | 控制 |
 |---|---|---|
 | Apple silicon / Intel Mac，macOS 13+ | 主路径与回退均由 LinkShell.app 完成，无需 ffmpeg | 录屏权限 + 辅助功能权限 |
-| Linux | X11 通过 FFmpeg。兼容 Wayland 会话可通过 `wf-recorder` 或 GStreamer 等工具采集。输出为 H.264 或 JPEG 兼容流 | X11 可使用 `xdotool`。Wayland 根据已安装工具与桌面能力使用 `dotool`、`ydotool` 或 `wtype`。控制范围由输入后端决定 |
+| Linux | 首选原生单进程媒体引擎 `apps/linux/screen`（`linkshell-screen --engine`，零编译期 SDK 依赖，运行期 `dlopen`）：Wayland 经纯 Rust `zbus` 走标准 XDG Desktop Portal（`ScreenCast` + `RemoteDesktop`，带 `restore_token` 复用）或 Mutter D-Bus 接入 PipeWire `DMA-BUF` + `SPA_META_VideoDamage` + `SPA_META_Cursor`；X11 走 `MIT-SHM` + `XDamage` + `XFixes` 光标与形状 + `XRandR`。进程内编码按 NVENC（CUDA/EGL DMA-BUF 零拷贝、H.264/HEVC、YUV 4:4:4、2-slot 硬件 LTR、无限 GOP、即时 IDR 与零重启码率调节）→ VA-API（`DRM_PRIME_2` DMA-BUF + GPU VPP）→ 进程内 `libx264` 优先级自动选择，并原生支持 PipeWire 桌面音频回环；同时驱动移动端 `linkshell-transport` 自研 Rust UDP 直连（含 TURN）与零延迟 length-framed Unix Socket 流供浏览器 WebRTC（`werift`）及兼容路径使用。未安装原生引擎时回退到 GStreamer（`nvh264enc` / `vah264enc` / `vaapih264enc` / `x264enc`）、`wf-recorder` 或 FFmpeg | 原生引擎在独立输入线程直接注入：Wayland Portal `RemoteDesktop` → X11 `XTest` → `/dev/uinput`，完整支持物理键 `keydown`/`keyup`（`keys: true`）与中键，无需每次事件 fork 子进程。原生引擎不可用或受限时平滑回退至 Host 输入后端（`xdotool` / `dotool` / `ydotool` / `wtype`） |
 | Windows 10 1809+ / Windows 11，x64 或 ARM64 | WGC/DXGI → Media Foundation H.264/HEVC → 原生 WebRTC，失败时可回退 JPEG / Canvas | 常规交互桌面通过 DataChannel 与 SendInput 控制。可选系统控制服务支持锁屏、UAC 和高权限窗口 |
 
 Mac 安装包采用 Universal Binary：主程序与 WebRTC 同时包含 `arm64` 和 `x86_64`，npm 接受 `arm64` / `x64`，macOS 自动选择本机架构。Intel 与 Apple silicon 使用相同的视频直连及中转回退路径；低延迟编码不可用时回退标准 H.264 编码器，不因此强制中转。Intel 的采集、硬件编码、输入控制与端到端性能仍需真机验收；x86_64 编译和 Rosetta 测试不替代这一步。

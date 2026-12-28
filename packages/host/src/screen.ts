@@ -9,12 +9,15 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { RpcError, type RelayIceServer, type ScreenMicStatus, type ScreenPrivacyState, type TurnCredentials } from "@linkshell/wire";
 import { closeInputApp, inputApp, InputControl, macAppSupported, NO_APP, videoSignal, type ControlState, type NativeVideoOffer, type ScreenMatch, type StreamProfile, type VideoConfigured, type VideoSignal } from "./input.js";
 import { buildLinuxCapturePlan, buildX11CaptureArgs, JpegFrameSplitter, listLinuxDisplays, probeLinuxScreen, spawnLinuxCapture } from "./linux-screen.js";
+import { needsMutterScreenCast, openMutterScreenCast } from "./linux-mutter.js";
 import { LADDER, Pacer, RELAY_LEVEL, rung } from "./screen-pacer.js";
 import { SCREEN_IDLE, SCREEN_TAKEN, viewerPage } from "./screen-viewer.js";
 import { screenMeasurementLog } from "./screen-metrics.js";
 import { captureWindows, configureWindowsCapture, WINDOWS_SHARING_DISABLED_MESSAGE, WindowsFrameSplitter, windowsDisplays, windowsHelper, windowsProfile, windowsScreenSharingEnabled } from "./windows-screen.js";
 import { closeWindowsMediaEngine, windowsMediaEngine } from "./windows-media.js";
-import { WindowsVideoSession, windowsMedia, type ScreenVideoSession } from "./windows-video.js";
+import { WindowsVideoSession, windowsMedia, type ScreenVideoSession, type WindowsVideoDeps } from "./windows-video.js";
+import { prepareLinuxVideo } from "./linux-video.js";
+import { LinuxNativeEngine, linuxScreenHelper, type NativeVideoEngine } from "./linux-native.js";
 import { fallbackProfile, fallbackSize, SCREEN_RETAIN_MS, screenConfiguration, screenIdleMs, type ScreenConfiguration } from "./screen-session.js";
 
 // Viewing the computer's screen from the phone. The host serves a small
@@ -509,6 +512,15 @@ export class ScreenShare {
       return displays.map(({ screen, name, w, h }) => ({ index: screen, screen, name: name || `屏幕 ${screen + 1}`, w, h }));
     }
     if (process.platform !== "linux") throw RpcError.app("not_supported", "这台电脑的系统暂不支持查看屏幕");
+    const native = this.linuxNativeEngine();
+    if (native) {
+      try {
+        const list = await native.displays();
+        if (list.length > 0) return list.map(({ screen, name, w, h }) => ({ index: screen, screen, name, w, h }));
+      } catch (error) {
+        this.log(`[screen] native Linux display list fell back: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     const diag = await probeLinuxScreen();
     if (!diag.recording) throw RpcError.app("not_supported", diag.problem || "查看屏幕需要电脑上装有 ffmpeg 或 Wayland 录屏组件");
     return listLinuxDisplays();
@@ -609,6 +621,23 @@ export class ScreenShare {
       }
     }
     if (process.platform === "linux") {
+      const native = this.linuxNativeEngine();
+      if (native) {
+        try {
+          const status = await native.status();
+          if (status.recording) {
+            return {
+              supported: true,
+              ffmpeg: true,
+              recording: true,
+              control: status.trusted,
+              app: status.inputBackend || status.app,
+            };
+          }
+        } catch {
+          // Fall through to legacy CLI diagnostics below.
+        }
+      }
       const diag = await probeLinuxScreen();
       return {
         supported: diag.displayServer !== "headless",
@@ -702,12 +731,64 @@ export class ScreenShare {
       children = [primary];
       stopCapture = (force) => endCapture(primary, force);
     } else {
+      const linuxEngine = this.linuxNativeEngine();
+      if (linuxEngine) {
+        const status = await linuxEngine.status().catch(() => undefined);
+        if (!wanted()) return undefined;
+        if (status?.video) {
+          try {
+            let size: number | undefined;
+            const stream = await linuxEngine.openStream(
+              { screen, width: profile.width, fps: profile.fps, bitrate: profile.bitrate, profile: "main", audio: false },
+              {
+                frame: (unit, key, generation) => {
+                  if (ended || !wanted()) return;
+                  if (size !== undefined && generation !== size) on.resized?.();
+                  size = generation;
+                  on.frame(unit, key, "h264");
+                },
+                exit: (error) => {
+                  leave();
+                  if (ended || !wanted()) return;
+                  if (error) this.log(`[screen] native Linux capture ended: ${error}`);
+                  on.exit(error ? "屏幕捕获失败" : undefined);
+                },
+              },
+            );
+            const ready = stream.ready.then(({ width, height, fps }) => ({ width, height, maxFps: fps }));
+            void ready.catch(() => {});
+            return {
+              on,
+              gone,
+              ready,
+              end: () => {
+                ended = true;
+                stream.end();
+                leave();
+              },
+              change: (next, requested) => {
+                const nextProfile = requested ?? rung(next);
+                stream.set({ width: nextProfile.width, fps: nextProfile.fps, bitrate: nextProfile.bitrate });
+              },
+              key: () => stream.key(),
+            };
+          } catch (error) {
+            this.log(`[screen] native Linux compatibility stream fell back: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
       const diag = await probeLinuxScreen();
       if (!wanted()) return undefined;
       const displays = diag.displayServer !== "headless" ? await listLinuxDisplays() : [];
       if (!wanted()) return undefined;
       const targetDisplay = displays.find((d) => d.screen === screen || d.index === screen) ?? displays[0];
-      const plan = buildLinuxCapturePlan(diag, level, profile, targetDisplay);
+      const cast = needsMutterScreenCast(diag.captureBackend) ? await openMutterScreenCast() : undefined;
+      if (!wanted()) {
+        cast?.close();
+        return undefined;
+      }
+      const env = cast ? { ...process.env, LINKSHELL_PIPEWIRE_NODE: cast.node } : process.env;
+      const plan = buildLinuxCapturePlan(diag, level, profile, targetDisplay, env);
       if (!diag.recording && !plan) {
         on.exit(diag.problem || "屏幕捕获组件未安装");
         leave();
@@ -715,6 +796,7 @@ export class ScreenShare {
       }
       if (plan) {
         const spawned = spawnLinuxCapture(plan);
+        if (cast) spawned.primary.once("close", () => cast.close());
         format = plan.format;
         primary = spawned.primary;
         output = spawned.output;
@@ -799,6 +881,15 @@ export class ScreenShare {
     return mine;
   }
 
+  private linuxNative?: LinuxNativeEngine;
+
+  private linuxNativeEngine(): LinuxNativeEngine | undefined {
+    const helper = linuxScreenHelper();
+    if (!helper) return undefined;
+    this.linuxNative ??= new LinuxNativeEngine(helper, this.log);
+    return this.linuxNative;
+  }
+
   /**
    * Offers a direct Rust UDP screen session (`native.open` / `native.offer` / `native.answer`)
    * when both viewer (`?transport=native`) and helper (`status.nativeTransport === true`) support it.
@@ -828,12 +919,14 @@ export class ScreenShare {
       ...(viewer.audio ? { audio: true } : {}),
     };
 
-    if (process.platform === "win32") {
-      if (!windowsScreenSharingEnabled()) {
+    const linuxEngine = process.platform === "linux" ? this.linuxNativeEngine() : undefined;
+    if (process.platform === "win32" || linuxEngine) {
+      if (!linuxEngine && !windowsScreenSharingEnabled()) {
         viewer.refuse(WINDOWS_SHARING_DISABLED_MESSAGE);
         return "refused";
       }
-      const nativeEngine = windowsMediaEngine(this.log);
+      const nativeEngine: NativeVideoEngine | undefined = linuxEngine ?? windowsMediaEngine(this.log);
+      const system = linuxEngine ? "Linux" : "Windows";
       if (!nativeEngine || typeof nativeEngine.offerNativeVideo !== "function") return undefined;
       const status = await nativeEngine.status().catch(() => undefined);
       if (!status?.video || !status.nativeTransport) return undefined;
@@ -849,7 +942,7 @@ export class ScreenShare {
         await captureReleased(holder);
       }
       if (viewer.closed()) return "refused";
-      const id = `win-native-${randomBytes(6).toString("hex")}`;
+      const id = `${linuxEngine ? "linux" : "win"}-native-${randomBytes(6).toString("hex")}`;
       const mine = {
         id,
         taken: () => {
@@ -885,13 +978,13 @@ export class ScreenShare {
           if (this.video !== mine) return;
           const kind = String(message.t);
           if (kind === "gone") {
-            this.log("[screen] Windows native UDP transport ended: LinkShell.Media exited");
+            this.log(`[screen] ${system} native UDP transport ended: ${linuxEngine ? "its sender exited" : "LinkShell.Media exited"}`);
             viewer.lost();
           } else if (kind === "native.state") {
             const st = String(message.state ?? "");
             if (st === "connected") {
               everConnected = true;
-              this.log("[screen] Windows native Rust UDP screen transport connected");
+              this.log(`[screen] ${system} native Rust UDP screen transport connected`);
             }
             if (st === "failed" && !everConnected) {
               viewer.nativeOff?.();
@@ -931,6 +1024,8 @@ export class ScreenShare {
         });
       } catch (error) {
         if (this.video === mine) this.video = undefined;
+        // A Linux capture the transport cannot take (JPEG, two processes) leaves the viewer its video track.
+        if (linuxEngine) { this.log(`[screen] Linux native UDP transport unavailable: ${String(error)}`); return undefined; }
         throw error;
       }
       if (viewer.closed() || this.video !== mine) {
@@ -947,6 +1042,8 @@ export class ScreenShare {
         signal: (message) => nativeEngine.signal(id, message),
         setAudio: (enabled) => nativeEngine.setNativeAudio(id, enabled),
         watchControl: (listener) => {
+          // Use the Linux native engine's own Portal/XTest/uinput backend when active, falling back to Host InputControl only when backend is "host".
+          if (linuxEngine) return linuxEngine.watchControl(id, screen, listener);
           listener({ available: true, trusted: true, app: "LinkShell" });
           return () => {};
         },
@@ -1234,51 +1331,113 @@ export class ScreenShare {
       }
       if (windowsMedia()) {
         // Legacy fallback path (used only when LinkShell.Media.exe is absent and explicit FFmpeg is provided).
-        const lending = turn ? this.lendRelay() : undefined;
         await windowsDisplays();
-        if (viewer.closed()) return "refused";
-        viewer.claim();
-        this.video?.taken();
-        const holder = this.holder;
-        if (holder) {
-          this.holder = undefined; holder.end(); holder.on.exit(SCREEN_TAKEN);
-          await captureReleased(holder);
-        }
-        if (viewer.closed()) return "refused";
-        const relay = await lending;
-        if (viewer.closed()) return "refused";
-        const iceServers = this.servers(relay);
-        viewer.tell({ rtc: { t: "config", iceServers } });
-        const session = new WindowsVideoSession(
-          { screen, iceServers, maxWidth, maxFps, ...(viewer.audio ? { audio: true } : {}), ...(relay?.maxKbps ? { relayKbps: relay.maxKbps } : {}) },
-          { tell: message => viewer.tell({ rtc: message }), input: viewer.input, lost: viewer.lost, log: this.log, path: viewer.path },
-          { displaySize: s => this.displays.find(d => d.screen === s) },
-        );
-        const mine = { id: session.id, taken: () => {
-          if (this.video === mine) this.video = undefined;
-          session.end(); viewer.refuse(SCREEN_TAKEN);
-        } };
-        this.video = mine;
-        const cancelled = setInterval(() => { if (viewer.closed()) session.end(); }, 100);
-        try {
-          await session.offer();
-          if (viewer.closed() || this.video !== mine) {
-            session.end();
-            if (this.video === mine) this.video = undefined;
-            return "refused";
-          }
-          return session;
-        }
-        catch (error) {
-          session.end(); if (this.video === mine) this.video = undefined;
-          this.log(`[screen] Windows video could not start: ${String(error)}`);
-          return undefined;
-        } finally { clearInterval(cancelled); }
+        return this.offerHostVideo(screen, maxWidth, maxFps, turn, viewer, { displaySize: s => this.displays.find(d => d.screen === s) });
       }
+    }
+    if (process.platform === "linux" && process.env.LINKSHELL_SCREEN_VIDEO !== "off") {
+      const display = this.displays.find(d => d.screen === screen) ?? this.displays[0];
+      // A wider picture than the display has would only raise the bit rate asked of the encoder.
+      const widest = display?.w ? Math.min(maxWidth ?? display.w, display.w) : maxWidth;
+      const linuxEngine = this.linuxNativeEngine();
+      if (linuxEngine) {
+        const status = await linuxEngine.status().catch(() => undefined);
+        if (status?.video) {
+          const nativeInput = Boolean(status.inputBackend && status.inputBackend !== "host");
+          const session = await this.offerHostVideo(screen, widest, maxFps, turn, viewer, {
+            platform: "Linux",
+            encoder: status.encoder,
+            keys: status.keys,
+            nativeInput,
+            displaySize: s => this.displays.find(d => d.screen === s) ?? display,
+            nativeStream: (opts, callbacks) => linuxEngine.openStream(
+              {
+                screen: opts.screen,
+                width: opts.width,
+                fps: opts.fps,
+                bitrate: opts.bitrate,
+                profile: opts.baseline ? "baseline" : "main",
+                audio: opts.audio,
+              },
+              callbacks,
+            ),
+          });
+          if (typeof session === "object") {
+            if (nativeInput) {
+              const hostSession: HostVideoSession = session;
+              hostSession.watchControl = (listener) => {
+                listener({ available: true, trusted: true, app: status.inputBackend || status.app });
+                return () => {};
+              };
+              if (session instanceof WindowsVideoSession) {
+                hostSession.sendInput = (message) => session.sendNativeInput(message);
+              }
+            }
+            return session;
+          }
+          if (session === "refused") return "refused";
+        }
+      }
+      const prepared = await prepareLinuxVideo(s => this.displays.find(d => d.screen === s) ?? display, process.env, this.log);
+      if (!prepared) return undefined;
+      const session = await this.offerHostVideo(screen, widest, maxFps, turn, viewer, {
+        ...prepared.deps,
+        displaySize: s => this.displays.find(d => d.screen === s) ?? display,
+      });
+      if (typeof session !== "object") prepared.close();
+      return session;
     }
     // LINKSHELL_SCREEN_VIDEO=off: every viewer gets the picture down the socket (to compare the two, or should the track ever misbehave).
     const app = process.platform === "darwin" && process.env.LINKSHELL_SCREEN_VIDEO !== "off" ? inputApp(this.log) : undefined;
     if (!app) return undefined;
+    return this.offerAppVideo(app, screen, maxWidth, maxFps, diagnostics, codec, turn, viewer);
+  }
+
+  /** The picture as a video track this host sends itself (werift), from a capture process on this computer. */
+  private async offerHostVideo(screen: number, maxWidth: number | undefined, maxFps: number | undefined, turn: boolean, viewer: VideoViewer, deps: WindowsVideoDeps): Promise<HostVideoSession | "refused" | undefined> {
+    const lending = turn ? this.lendRelay() : undefined;
+    if (viewer.closed()) return "refused";
+    viewer.claim();
+    this.video?.taken();
+    const holder = this.holder;
+    if (holder) {
+      this.holder = undefined; holder.end(); holder.on.exit(SCREEN_TAKEN);
+      await captureReleased(holder);
+    }
+    if (viewer.closed()) return "refused";
+    const relay = await lending;
+    if (viewer.closed()) return "refused";
+    const iceServers = this.servers(relay);
+    viewer.tell({ rtc: { t: "config", iceServers } });
+    const session = new WindowsVideoSession(
+      { screen, iceServers, maxWidth, maxFps, ...(viewer.audio ? { audio: true } : {}), ...(relay?.maxKbps ? { relayKbps: relay.maxKbps } : {}) },
+      { tell: message => viewer.tell({ rtc: message }), input: viewer.input, lost: viewer.lost, log: this.log, path: viewer.path },
+      deps,
+    );
+    const mine = { id: session.id, taken: () => {
+      if (this.video === mine) this.video = undefined;
+      session.end(); viewer.refuse(SCREEN_TAKEN);
+    } };
+    this.video = mine;
+    const cancelled = setInterval(() => { if (viewer.closed()) session.end(); }, 100);
+    try {
+      await session.offer();
+      if (viewer.closed() || this.video !== mine) {
+        session.end();
+        if (this.video === mine) this.video = undefined;
+        return "refused";
+      }
+      return session;
+    }
+    catch (error) {
+      session.end(); if (this.video === mine) this.video = undefined;
+      this.log(`[screen] ${deps.platform ?? "Windows"} video could not start: ${String(error)}`);
+      return undefined;
+    } finally { clearInterval(cancelled); }
+  }
+
+  /** The picture as a video track LinkShell.app sends. */
+  private async offerAppVideo(app: NonNullable<ReturnType<typeof inputApp>>, screen: number, maxWidth: number | undefined, maxFps: number | undefined, diagnostics: boolean, codec: "hevc" | undefined, turn: boolean, viewer: VideoViewer): Promise<HostVideoSession | "refused" | undefined> {
     const lending = turn ? this.lendRelay() : undefined;
     const status = await app.access(8000, { cachedMs: 5000 });
     if (!status.video) return undefined;
@@ -2107,6 +2266,8 @@ export class ScreenShare {
     this.controls.clear();
     closeInputApp();
     closeWindowsMediaEngine();
+    this.linuxNative?.close();
+    this.linuxNative = undefined;
     this.server?.close();
     this.server = undefined;
     this.listening = undefined;
