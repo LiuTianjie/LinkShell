@@ -44,7 +44,20 @@ const scratch = option("--scratch-path") ? resolve(option("--scratch-path")) : j
 const app = join(out, "LinkShell.app");
 const archive = join(out, "LinkShell.app.tar.gz");
 
-const run = (command, args, options = {}) => execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options });
+const run = (command, args, options = {}) => {
+  const isCodesignTs = command === "/usr/bin/codesign" && args.includes("--timestamp");
+  const maxAttempts = isCodesignTs ? 6 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options });
+    } catch (err) {
+      if (attempt >= maxAttempts) throw err;
+      const delayMs = attempt * 1500;
+      console.warn(`[build-app] codesign --timestamp failed (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms...`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+    }
+  }
+};
 const fail = (reason) => {
   console.error(`[build-app] ${reason}`);
   process.exit(1);

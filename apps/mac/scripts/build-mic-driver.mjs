@@ -15,8 +15,20 @@ const AUDIO_SERVER_PLUGIN_TYPE_UUID = "443ABAB8-E7B3-491A-B985-BEB9187030DB";
 const MINIMUM_SYSTEM = "13.0";
 const ARCHES = ["arm64", "x86_64"];
 
-const run = (command, args) =>
-  execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const run = (command, args) => {
+  const isCodesignTs = command === "/usr/bin/codesign" && args.includes("--timestamp");
+  const maxAttempts = isCodesignTs ? 6 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      if (attempt >= maxAttempts) throw err;
+      const delayMs = attempt * 1500;
+      console.warn(`[build-mic-driver] codesign --timestamp failed (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms...`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+    }
+  }
+};
 
 export function buildMicDriver({ outDir, version, signArgs }) {
   const source = join(macRoot, "Driver/LinkShellMic/LinkShellMicDriver.cpp");
