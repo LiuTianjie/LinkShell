@@ -27,6 +27,8 @@ test('pruning reused bundles retains executable modules, x64 terminals and notic
     'dist/cli/src/index.js.map',
     'dist/cli/src/index.d.ts',
     'node_modules/@linkshell/mac/LinkShell.app.tar.gz',
+    'node_modules/@linkshell/linux-x64/bin/linkshell-screen',
+    'node_modules/@linkshell/linux-arm64/bin/linkshell-screen',
     'node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe',
     'node_modules/@linkshell/host/node_modules/@anthropic-ai/claude-agent-sdk/node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe',
     'node_modules/node-pty/prebuilds/win32-arm64/conpty.node',

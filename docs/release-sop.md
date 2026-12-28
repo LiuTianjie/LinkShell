@@ -13,13 +13,14 @@
 |---|---|---|---|
 | `@linkshell/wire` | `packages/wire` | `package.json` | — |
 | `@linkshell/mac`（LinkShell.app） | `apps/mac` | `package.json` | — |
-| `@linkshell/host` | `packages/host` | `package.json` | wire；mac（可选依赖，macOS arm64/x64） |
+| `@linkshell/linux-x64` / `@linkshell/linux-arm64`（`linkshell-screen`） | `apps/linux/x64`、`apps/linux/arm64` | `package.json` | — |
+| `@linkshell/host` | `packages/host` | `package.json` | wire；mac（可选依赖，macOS arm64/x64）；linux-x64 / linux-arm64（可选依赖，Linux glibc x64/arm64） |
 | `@linkshell/gateway` | `packages/gateway` | `package.json` | wire |
 | `linkshell-cli` | `packages/cli` | `package.json` | wire、host、gateway |
 | Docker 镜像 `nickname4th/linkshell-gateway` | `packages/gateway/Dockerfile` | tag `gateway-vX.Y.Z` | — |
 | App（iOS / Android） | `apps/client` | 本机发布脚本的 `X.Y.Z` 参数；发布 tag `vX.Y.Z` | — |
 
-发布顺序就是依赖顺序：**wire → mac → host → gateway → cli**。没改的包跳过，但要注意：`workspace:*` 在发布时会被写成当时的**确切版本号**，所以上游发了新版本，下游也要跟着发一版才会用上它（改了 wire，就要发 host、gateway、cli；改了 `apps/mac`，就要发 mac、host、cli）。
+发布顺序就是依赖顺序：**wire → mac → linux-x64 / linux-arm64 → host → gateway → cli**。没改的包跳过，但要注意：`workspace:*` 在发布时会被写成当时的**确切版本号**，所以上游发了新版本，下游也要跟着发一版才会用上它（改了 wire，就要发 host、gateway、cli；改了 `apps/mac`，就要发 mac、host、cli；改了 `apps/linux/screen` 或首次发布 Linux 原生画面引擎，就要发 linux-x64、linux-arm64、host、cli）。
 
 **只有 Host 驱动或会话恢复逻辑变化时，仍需发布 host → cli 两个包**，并同步根 `package.json` 的 CLI 版本。CLI 的发布依赖固定了 Host 的确切版本，只发 Host 不会让已安装的 CLI 自动使用它。没有 wire、网关、屏幕原生组件或移动端改动时，不发布这些组件。CLI 0.10.40 起，`linkshell upgrade` 会自动重启旧 Host 并验证重新连接；更早的升级器安装完成后需再运行一次该命令。最后用 `machine.info` / `linkshell host status` 核对运行版本；只看到 `linkshell --version` 变了不算完成。[会话恢复验证范围](v2/session-recovery.md)。
 
@@ -113,9 +114,13 @@ pnpm build
 > `pnpm publish` 在打 tarball 时会把 `workspace:*` 重写成具体版本号；`npm publish` 不会，发出去的包到了用户机器上 `npm install` 会直接报 `EUNSUPPORTEDPROTOCOL "workspace:"`，整个 `linkshell upgrade` 链路就坏了。这种情况发生过一次（v0.4.0），当场只能 deprecate + bump 0.4.1 抢救。
 
 ```bash
-cd packages/wire    && pnpm publish --access public   # 如有改动
-cd ../../apps/mac   && pnpm publish --access public   # 如有改动（见下）
-cd ../../packages/host    && pnpm publish --access public
+cd packages/wire          && pnpm publish --access public   # 如有改动
+cd ../../apps/mac         && pnpm publish --access public   # 如有改动（见下）
+# 若改了 apps/linux/screen 或首次发 Linux 原生画面包，先在仓库根目录拉取并校验 CI 产物：
+# node scripts/stage-linux-packages.mjs
+cd ../../apps/linux/x64   && pnpm publish --access public   # 如有改动（prepack 校验 ELF/x64/权限）
+cd ../arm64               && pnpm publish --access public   # 如有改动（prepack 校验 ELF/arm64/权限）
+cd ../../../packages/host && pnpm publish --access public
 cd ../gateway             && pnpm publish --access public   # 如有改动
 cd ../cli                 && pnpm publish --access public
 ```

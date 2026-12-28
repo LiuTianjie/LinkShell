@@ -87,7 +87,11 @@ try {
     mkdirSync(dest, { recursive: true });
     const pkg = JSON.parse(readFileSync(join(source, 'package.json')));
     delete pkg.scripts; delete pkg.devDependencies;
-    if (pkg.optionalDependencies) delete pkg.optionalDependencies['@linkshell/mac'];
+    if (pkg.optionalDependencies) {
+      delete pkg.optionalDependencies['@linkshell/mac'];
+      delete pkg.optionalDependencies['@linkshell/linux-x64'];
+      delete pkg.optionalDependencies['@linkshell/linux-arm64'];
+    }
     writeFileSync(join(dest, 'package.json'), JSON.stringify(pkg, null, 2));
     for (const item of pkg.files || []) if (existsSync(join(source, item))) cpSync(join(source, item), join(dest, item), { recursive: true, verbatimSymlinks: true });
   }

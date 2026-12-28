@@ -312,6 +312,10 @@ importers:
         specifier: ^3.2.1
         version: 3.2.4(@types/debug@4.1.13)(@types/node@22.19.17)(jiti@2.7.0)(jsdom@26.1.0)(lightningcss@1.32.0)(terser@5.51.4)(tsx@4.21.0)(yaml@2.9.1)
 
+  apps/linux/arm64: {}
+
+  apps/linux/x64: {}
+
   apps/mac:
     devDependencies:
       sharp:
@@ -468,6 +472,12 @@ importers:
         specifier: ^3.2.1
         version: 3.2.4(@types/debug@4.1.13)(@types/node@24.19.2)(jiti@2.7.0)(jsdom@26.1.0)(lightningcss@1.32.0)(terser@5.51.4)(tsx@4.21.0)(yaml@2.9.1)
     optionalDependencies:
+      '@linkshell/linux-arm64':
+        specifier: workspace:*
+        version: link:../../apps/linux/arm64
+      '@linkshell/linux-x64':
+        specifier: workspace:*
+        version: link:../../apps/linux/x64
       '@linkshell/mac':
         specifier: workspace:*
         version: link:../../apps/mac

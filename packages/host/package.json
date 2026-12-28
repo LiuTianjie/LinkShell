@@ -62,7 +62,9 @@
     "zod": "^4.6.7"
   },
   "optionalDependencies": {
-    "@linkshell/mac": "workspace:*"
+    "@linkshell/mac": "workspace:*",
+    "@linkshell/linux-x64": "workspace:*",
+    "@linkshell/linux-arm64": "workspace:*"
   },
   "devDependencies": {
     "@types/cross-spawn": "6.0.6",

@@ -20,14 +20,22 @@ No external `gst-launch-1.0` or `ffmpeg` subprocesses, no stdout Annex-B AUD 1-f
   - Dedicated off-I/O-thread input injector with pointer coalescing and held-key (`keydown`/`keyup`) support: Portal `RemoteDesktop` -> X11 `XTest` -> `/dev/uinput` -> graceful Host fallback.
   - Native PipeWire desktop sink-monitor audio (`48 kHz` stereo `PCM16`, 20 ms LinkShell packets).
 
-## Building
+## Distribution & Building
+
+Prebuilt glibc binaries for Linux `x64` and `arm64` are published to npm as optional platform dependencies of `@linkshell/host`:
+- `@linkshell/linux-x64` (`apps/linux/x64`)
+- `@linkshell/linux-arm64` (`apps/linux/arm64`)
+
+Normal users get `linkshell-screen` automatically via `npm install -g linkshell-cli` or `linkshell upgrade` (no manual Rust build required).
+
+For local development:
 
 ```bash
 cargo build --release --manifest-path apps/linux/screen/Cargo.toml
 install -Dm755 apps/linux/screen/target/release/linkshell-screen ~/.linkshell/bin/linkshell-screen
 ```
 
-No system `-dev` headers are required to compile. The host searches `LINKSHELL_LINUX_SCREEN_HELPER`, `$LINKSHELL_HOME/bin/linkshell-screen`, and the local checkout's `apps/linux/screen/target/release/linkshell-screen`.
+No system `-dev` headers are required to compile. The host searches `LINKSHELL_LINUX_SCREEN_HELPER`, `$LINKSHELL_APP_BUNDLE/linkshell-screen`, the local checkout's `apps/linux/screen/target/release/linkshell-screen`, the installed `@linkshell/linux-{x64,arm64}` optional package, and `$LINKSHELL_HOME/bin/linkshell-screen`.
 
 ## Environment Overrides
 

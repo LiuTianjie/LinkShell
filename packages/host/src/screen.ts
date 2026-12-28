@@ -17,7 +17,7 @@ import { captureWindows, configureWindowsCapture, WINDOWS_SHARING_DISABLED_MESSA
 import { closeWindowsMediaEngine, windowsMediaEngine } from "./windows-media.js";
 import { WindowsVideoSession, windowsMedia, type ScreenVideoSession, type WindowsVideoDeps } from "./windows-video.js";
 import { prepareLinuxVideo } from "./linux-video.js";
-import { LinuxNativeEngine, linuxScreenHelper, type NativeVideoEngine } from "./linux-native.js";
+import { LinuxNativeEngine, linuxNativePackageName, linuxScreenHelper, type NativeVideoEngine } from "./linux-native.js";
 import { fallbackProfile, fallbackSize, SCREEN_RETAIN_MS, screenConfiguration, screenIdleMs, type ScreenConfiguration } from "./screen-session.js";
 
 // Viewing the computer's screen from the phone. The host serves a small
@@ -626,12 +626,25 @@ export class ScreenShare {
         try {
           const status = await native.status();
           if (status.recording) {
+            const nativeOwnsInput = Boolean(status.inputBackend && status.inputBackend !== "host");
+            const encoderTag = status.encoder ? ` (native ${status.encoder})` : " (native)";
+            if (nativeOwnsInput) {
+              return {
+                supported: true,
+                ffmpeg: true,
+                recording: true,
+                control: status.trusted,
+                app: `${status.inputBackend}${encoderTag}`,
+              };
+            }
+            const diag = await probeLinuxScreen();
             return {
               supported: true,
               ffmpeg: true,
               recording: true,
-              control: status.trusted,
-              app: status.inputBackend || status.app,
+              control: diag.control,
+              ...(diag.inputBackend ? { app: `${diag.inputBackend}${encoderTag}` } : { app: `native${status.encoder ? ` ${status.encoder}` : ""}` }),
+              ...(!diag.control && diag.problem ? { problem: diag.problem } : {}),
             };
           }
         } catch {
@@ -882,10 +895,22 @@ export class ScreenShare {
   }
 
   private linuxNative?: LinuxNativeEngine;
+  private loggedMissingLinuxNative = false;
 
   private linuxNativeEngine(): LinuxNativeEngine | undefined {
     const helper = linuxScreenHelper();
-    if (!helper) return undefined;
+    if (!helper) {
+      if (process.platform === "linux" && !this.loggedMissingLinuxNative && process.env.LINKSHELL_NATIVE_TRANSPORT !== "off" && !process.env.VITEST) {
+        this.loggedMissingLinuxNative = true;
+        const pkg = linuxNativePackageName();
+        this.log(
+          pkg
+            ? `[screen] Linux native UDP engine (linkshell-screen) not found; reinstall/upgrade linkshell-cli without --omit=optional (${pkg}) for direct native screen`
+            : `[screen] Linux native UDP engine (linkshell-screen) not prebuilt for ${process.arch}; falling back to compatibility mode`,
+        );
+      }
+      return undefined;
+    }
     this.linuxNative ??= new LinuxNativeEngine(helper, this.log);
     return this.linuxNative;
   }
@@ -928,8 +953,20 @@ export class ScreenShare {
       const nativeEngine: NativeVideoEngine | undefined = linuxEngine ?? windowsMediaEngine(this.log);
       const system = linuxEngine ? "Linux" : "Windows";
       if (!nativeEngine || typeof nativeEngine.offerNativeVideo !== "function") return undefined;
-      const status = await nativeEngine.status().catch(() => undefined);
-      if (!status?.video || !status.nativeTransport) return undefined;
+      const status = await nativeEngine.status().catch((error: unknown) => {
+        if (linuxEngine) {
+          this.log(`[screen] Linux native UDP engine status probe failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        return undefined;
+      });
+      if (!status?.video || !status.nativeTransport) {
+        if (linuxEngine && status) {
+          this.log(
+            `[screen] Linux native UDP engine unavailable (video=${status.video}, encoder=${status.encoder ?? "none"}, capture=${status.captureBackend ?? "none"}); install libx264 or enable VA-API/NVENC for direct native screen`,
+          );
+        }
+        return undefined;
+      }
       if (viewer.closed()) return "refused";
       const lending = turn ? this.lendRelay() : undefined;
       viewer.claim();

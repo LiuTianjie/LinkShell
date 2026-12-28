@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, rmSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -48,6 +49,7 @@ export interface NativeVideoEngine {
     ltr?: boolean;
     audio?: boolean;
     encoder?: string;
+    captureBackend?: string;
     inputBackend?: string;
   }>;
   offerNativeVideo(id: string, offer: NativeVideoOffer, route: Route): Promise<void>;
@@ -113,25 +115,138 @@ function isExecutable(file: string): boolean {
   }
 }
 
+export interface LinuxHelperResolveDeps {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  homeDir?: string;
+  resolvePackage?: (specifier: string) => string | undefined;
+  devCheckoutCandidates?: string[];
+  allowInVitest?: boolean;
+}
+
+/** Optional npm package carrying the prebuilt `linkshell-screen` ELF binary for this Linux CPU. */
+export function linuxNativePackageName(arch: string = process.arch): "@linkshell/linux-x64" | "@linkshell/linux-arm64" | undefined {
+  if (arch === "x64") return "@linkshell/linux-x64";
+  if (arch === "arm64") return "@linkshell/linux-arm64";
+  return undefined;
+}
+
+function defaultResolveLinuxPackageJson(arch: string): string | undefined {
+  const req = createRequire(import.meta.url);
+  try {
+    // Literal specifiers so static dependency analyzers (knip) track both optional platform packages.
+    if (arch === "x64") return req.resolve("@linkshell/linux-x64/package.json");
+    if (arch === "arm64") return req.resolve("@linkshell/linux-arm64/package.json");
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Stages a packaged binary into the user's writable `$LINKSHELL_HOME/bin` with a SHA-256 stamp
+ * when npm/pnpm installed it into a read-only global prefix without executable bits (e.g. under
+ * `--ignore-scripts`). Atomic rename ensures upgrades cleanly replace stale binaries.
+ */
+export function stagePackagedLinuxBinary(source: string, at: string): string | undefined {
+  try {
+    const hash = createHash("sha256").update(readFileSync(source)).digest("hex");
+    const mark = `${at}.sha256`;
+    const current = () => existsSync(mark) && readFileSync(mark, "utf8").trim() === hash && isExecutable(at);
+    if (current()) return at;
+    mkdirSync(dirname(at), { recursive: true });
+    const partial = `${at}.${process.pid}.${randomBytes(3).toString("hex")}.partial`;
+    try {
+      copyFileSync(source, partial);
+      chmodSync(partial, 0o755);
+      if (!current()) {
+        renameSync(partial, at);
+        writeFileSync(mark, hash);
+      } else {
+        rmSync(partial, { force: true });
+      }
+    } catch (error) {
+      rmSync(partial, { force: true });
+      throw error;
+    }
+    return isExecutable(at) ? at : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Resolves the packaged `linkshell-screen` binary from `@linkshell/linux-{x64,arm64}`. */
+export function packagedLinuxScreenHelper(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: LinuxHelperResolveDeps = {},
+): string | undefined {
+  const arch = deps.arch ?? process.arch;
+  const pkgName = linuxNativePackageName(arch);
+  if (!pkgName) return undefined;
+  const pkgJson = deps.resolvePackage
+    ? deps.resolvePackage(`${pkgName}/package.json`)
+    : defaultResolveLinuxPackageJson(arch);
+  if (!pkgJson) return undefined;
+  const binPath = join(dirname(pkgJson), "bin", "linkshell-screen");
+  if (!existsSync(binPath)) return undefined;
+  if (isExecutable(binPath)) return binPath;
+  try {
+    chmodSync(binPath, 0o755);
+    if (isExecutable(binPath)) return binPath;
+  } catch {
+    // Global prefix may be read-only; stage a writable executable copy under LINKSHELL_HOME.
+  }
+  const linkshellHome = deps.homeDir ?? (env.LINKSHELL_HOME || join(homedir(), ".linkshell"));
+  return stagePackagedLinuxBinary(binPath, join(linkshellHome, "bin", "linkshell-screen.packaged"));
+}
+
 /**
  * Locates the native Linux single-process media engine (`linkshell-screen`).
- * Checks: explicit env override -> app bundle -> `$LINKSHELL_HOME/bin` -> local dev checkout.
+ * Priority:
+ *   1. `LINKSHELL_LINUX_SCREEN_HELPER` explicit override
+ *   2. `$LINKSHELL_APP_BUNDLE/linkshell-screen`
+ *   3. Local dev checkout (`apps/linux/screen/target/release/linkshell-screen`)
+ *   4. Packaged optional dependency (`@linkshell/linux-x64` / `@linkshell/linux-arm64`)
+ *   5. Manual user binary (`$LINKSHELL_HOME/bin/linkshell-screen`)
  */
-export function linuxScreenHelper(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  if (process.platform !== "linux" || env.LINKSHELL_NATIVE_TRANSPORT === "off") return undefined;
-  if (env.VITEST && !env.LINKSHELL_LINUX_SCREEN_HELPER?.trim()) return undefined;
-  const candidates: string[] = [];
-  if (env.LINKSHELL_LINUX_SCREEN_HELPER?.trim()) candidates.push(env.LINKSHELL_LINUX_SCREEN_HELPER.trim());
-  if (env.LINKSHELL_APP_BUNDLE?.trim()) candidates.push(join(env.LINKSHELL_APP_BUNDLE.trim(), "linkshell-screen"));
-  candidates.push(join(env.LINKSHELL_HOME || join(homedir(), ".linkshell"), "bin", "linkshell-screen"));
-  try {
-    const here = dirname(fileURLToPath(import.meta.url));
-    // Supports running directly from source (`packages/host/src`) or compiled (`packages/host/dist/host/src`).
-    for (const rel of ["../../../apps/linux/screen/target/release/linkshell-screen", "../../../../../apps/linux/screen/target/release/linkshell-screen"]) {
-      candidates.push(resolve(here, rel));
+export function linuxScreenHelper(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: LinuxHelperResolveDeps = {},
+): string | undefined {
+  const platform = deps.platform ?? process.platform;
+  if (platform !== "linux" || env.LINKSHELL_NATIVE_TRANSPORT === "off") return undefined;
+  if (!deps.allowInVitest && env.VITEST && !env.LINKSHELL_LINUX_SCREEN_HELPER?.trim()) return undefined;
+
+  if (env.LINKSHELL_LINUX_SCREEN_HELPER?.trim()) {
+    const explicit = env.LINKSHELL_LINUX_SCREEN_HELPER.trim();
+    if (isExecutable(explicit)) return explicit;
+  }
+  if (env.LINKSHELL_APP_BUNDLE?.trim()) {
+    const bundled = join(env.LINKSHELL_APP_BUNDLE.trim(), "linkshell-screen");
+    if (isExecutable(bundled)) return bundled;
+  }
+
+  const devCandidates = deps.devCheckoutCandidates ?? (() => {
+    try {
+      const here = dirname(fileURLToPath(import.meta.url));
+      // Supports running directly from source (`packages/host/src`) or compiled (`packages/host/dist/host/src`).
+      return [
+        resolve(here, "../../../apps/linux/screen/target/release/linkshell-screen"),
+        resolve(here, "../../../../../apps/linux/screen/target/release/linkshell-screen"),
+      ];
+    } catch {
+      return [];
     }
-  } catch {}
-  return candidates.find(isExecutable);
+  })();
+  const localDev = devCandidates.find(isExecutable);
+  if (localDev) return localDev;
+
+  const packaged = packagedLinuxScreenHelper(env, deps);
+  if (packaged) return packaged;
+
+  const linkshellHome = deps.homeDir ?? (env.LINKSHELL_HOME || join(homedir(), ".linkshell"));
+  const manual = join(linkshellHome, "bin", "linkshell-screen");
+  return isExecutable(manual) ? manual : undefined;
 }
 
 /** Extracts UDP STUN and authenticated UDP TURN servers from WebRTC-shaped server entries. */
@@ -332,7 +447,9 @@ export class LinuxNativeEngine implements NativeVideoEngine {
 
   async status(timeoutMs = 8_000): Promise<LinuxMediaStatus> {
     this.ensure();
-    if (this.statusCache) return this.statusCache;
+    if (this.statusCache?.recording && this.statusCache.video && this.statusCache.inputBackend && this.statusCache.inputBackend !== "host") {
+      return this.statusCache;
+    }
     return new Promise<LinuxMediaStatus>((resolve, reject) => {
       const entry = {
         resolve: (value: LinuxMediaStatus) => { clearTimeout(timer); resolve(value); },

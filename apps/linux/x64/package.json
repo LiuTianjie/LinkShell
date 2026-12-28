@@ -1,0 +1,32 @@
+{
+  "name": "@linkshell/linux-x64",
+  "version": "0.1.0",
+  "description": "LinkShell's native Linux (x64) screen media engine: zero-copy PipeWire/X11 capture, NVENC/VA-API/x264 encoding, native input, audio, and direct Rust UDP transport.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LiuTianjie/LinkShell.git",
+    "directory": "apps/linux/x64"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin/linkshell-screen",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "prepack": "node ../../../scripts/verify-linux-package.mjs x64",
+    "prepublishOnly": "node ../../../scripts/require-pnpm-publish.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

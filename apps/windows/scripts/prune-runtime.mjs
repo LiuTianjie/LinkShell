@@ -8,7 +8,7 @@ export function normalizeWindowsArch(arch = 'x64') {
 
 export function isRuntimeDependency(name, arch = 'x64') {
   const targetArch = normalizeWindowsArch(arch);
-  if (name === '@linkshell/mac' || /^@anthropic-ai\/claude-agent-sdk-(?:darwin|linux|win32)-/.test(name)) return false;
+  if (/^@linkshell\/(?:mac|linux-(?:x64|arm64))$/.test(name) || /^@anthropic-ai\/claude-agent-sdk-(?:darwin|linux|win32)-/.test(name)) return false;
   if (/^@img\/sharp-(?:libvips-)?(?:darwin|linux|freebsd|openbsd|win32)-/.test(name) && !name.endsWith(`-win32-${targetArch}`)) return false;
   return true;
 }

@@ -9,6 +9,7 @@ on:
       - "packages/host/src/linux*"
       - "packages/host/src/screen*"
       - "packages/host/src/windows-video.ts"
+      - "scripts/verify-linux-package.mjs"
       - ".github/workflows/linux.yml"
   pull_request:
     paths:
@@ -17,6 +18,7 @@ on:
       - "packages/host/src/linux*"
       - "packages/host/src/screen*"
       - "packages/host/src/windows-video.ts"
+      - "scripts/verify-linux-package.mjs"
       - ".github/workflows/linux.yml"
   workflow_dispatch:
 
@@ -35,9 +37,9 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runs_on: ubuntu-latest
+            runs_on: ubuntu-22.04
           - arch: arm64
-            runs_on: ubuntu-24.04-arm
+            runs_on: ubuntu-22.04-arm
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 20
     steps:
@@ -47,6 +49,14 @@ jobs:
         run: cargo test --release --all-targets --manifest-path apps/linux/screen/Cargo.toml
       - name: Build release binary & loopback receiver
         run: cargo build --release --manifest-path apps/linux/screen/Cargo.toml --bin linkshell-screen --example receiver
+      - name: Verify ELF architecture, permissions & GLIBC <= 2.35 compatibility
+        run: |
+          BIN=apps/linux/screen/target/release/linkshell-screen
+          (cd "$(dirname "$BIN")" && sha256sum linkshell-screen > "linkshell-screen-linux-${{ matrix.arch }}.sha256")
+          node scripts/verify-linux-package.mjs "${{ matrix.arch }}" \
+            --binary "$BIN" \
+            --sha256 "apps/linux/screen/target/release/linkshell-screen-linux-${{ matrix.arch }}.sha256" \
+            --check-glibc
       - name: Install Xvfb & runtime shared libraries
         run: |
           sudo apt-get update -qq
@@ -63,4 +73,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: linkshell-screen-linux-${{ matrix.arch }}
-          path: apps/linux/screen/target/release/linkshell-screen
+          path: |
+            apps/linux/screen/target/release/linkshell-screen
+            apps/linux/screen/target/release/linkshell-screen-linux-${{ matrix.arch }}.sha256

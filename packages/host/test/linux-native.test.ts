@@ -1,9 +1,20 @@
 import { EventEmitter } from "node:events";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcess, spawn } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { LinuxNativeEngine, localCandidateIps, nativeIceSettings } from "../src/linux-native.js";
+import {
+  LinuxNativeEngine,
+  linuxNativePackageName,
+  linuxScreenHelper,
+  localCandidateIps,
+  nativeIceSettings,
+  packagedLinuxScreenHelper,
+  stagePackagedLinuxBinary,
+} from "../src/linux-native.js";
 
 function encodeRecord(kind: number, flags: number, generation: number, payload: Buffer): Buffer {
   const header = Buffer.alloc(8);
@@ -255,5 +266,109 @@ describe("the persistent native Linux media engine", () => {
     expect(written.at(-1)).toEqual({ t: "stream.close", v: openMsg.v });
     client.destroy();
     engine.close();
+  });
+});
+
+describe("Linux native engine binary discovery and packaged delivery", () => {
+  it("maps supported Linux architectures to their optional npm package names", () => {
+    expect(linuxNativePackageName("x64")).toBe("@linkshell/linux-x64");
+    expect(linuxNativePackageName("arm64")).toBe("@linkshell/linux-arm64");
+    expect(linuxNativePackageName("riscv64")).toBeUndefined();
+  });
+
+  it("resolves env override > app bundle > local dev checkout > packaged optional dep > manual home bin", () => {
+    const root = mkdtempSync(join(tmpdir(), "lsh-linux-helper-"));
+    try {
+      const home = join(root, "home");
+      const pkgDir = join(root, "pkg-x64");
+      const bundleDir = join(root, "bundle");
+      const devBin = join(root, "dev", "linkshell-screen");
+      const explicitBin = join(root, "explicit", "linkshell-screen");
+      const manualBin = join(home, "bin", "linkshell-screen");
+      const pkgBin = join(pkgDir, "bin", "linkshell-screen");
+      const bundleBin = join(bundleDir, "linkshell-screen");
+
+      for (const file of [manualBin, pkgBin, devBin, bundleBin, explicitBin]) {
+        mkdirSync(join(file, ".."), { recursive: true });
+        writeFileSync(file, "#!/bin/sh\nexit 0\n");
+        chmodSync(file, 0o755);
+      }
+      const pkgJson = join(pkgDir, "package.json");
+      writeFileSync(pkgJson, '{"name":"@linkshell/linux-x64","version":"0.1.0"}\n');
+
+      const baseDeps = {
+        platform: "linux" as const,
+        arch: "x64",
+        homeDir: home,
+        allowInVitest: true,
+        devCheckoutCandidates: [devBin],
+        resolvePackage: (spec: string) => (spec === "@linkshell/linux-x64/package.json" ? pkgJson : undefined),
+      };
+
+      // 1. Explicit env override wins over everything
+      expect(
+        linuxScreenHelper({ LINKSHELL_LINUX_SCREEN_HELPER: explicitBin, LINKSHELL_APP_BUNDLE: bundleDir }, baseDeps),
+      ).toBe(explicitBin);
+
+      // 2. App bundle beats dev checkout and packaged npm dependency
+      expect(linuxScreenHelper({ LINKSHELL_APP_BUNDLE: bundleDir }, baseDeps)).toBe(bundleBin);
+
+      // 3. Local dev checkout beats packaged npm dependency
+      expect(linuxScreenHelper({}, baseDeps)).toBe(devBin);
+
+      // 4. Packaged optional package beats stale manual $LINKSHELL_HOME/bin binary so upgrades take effect immediately
+      expect(linuxScreenHelper({}, { ...baseDeps, devCheckoutCandidates: [] })).toBe(pkgBin);
+
+      // 5. Manual $LINKSHELL_HOME/bin binary acts as fallback when optional package is absent
+      expect(
+        linuxScreenHelper({}, { ...baseDeps, devCheckoutCandidates: [], resolvePackage: () => undefined }),
+      ).toBe(manualBin);
+
+      // 6. Disabled via LINKSHELL_NATIVE_TRANSPORT=off or non-Linux OS
+      expect(linuxScreenHelper({ LINKSHELL_NATIVE_TRANSPORT: "off" }, baseDeps)).toBeUndefined();
+      expect(linuxScreenHelper({}, { ...baseDeps, platform: "darwin" })).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("stages packaged binaries atomically with a SHA-256 stamp and refreshes when upgraded", () => {
+    const root = mkdtempSync(join(tmpdir(), "lsh-linux-stage-"));
+    try {
+      const home = join(root, "home");
+      const src = join(root, "pkg", "bin", "linkshell-screen");
+      const dst = join(home, "bin", "linkshell-screen.packaged");
+      mkdirSync(join(src, ".."), { recursive: true });
+
+      writeFileSync(src, "#!/bin/sh\necho v1\n");
+      chmodSync(src, 0o644);
+      const stagedV1 = stagePackagedLinuxBinary(src, dst);
+      expect(stagedV1).toBe(dst);
+      expect(readFileSync(dst, "utf8")).toContain("v1");
+
+      // Upgrade replaces staged binary when SHA-256 changes
+      writeFileSync(src, "#!/bin/sh\necho v2\n");
+      chmodSync(src, 0o644);
+      const stagedV2 = stagePackagedLinuxBinary(src, dst);
+      expect(stagedV2).toBe(dst);
+      expect(readFileSync(dst, "utf8")).toContain("v2");
+
+      // packagedLinuxScreenHelper restores +x on a writable package binary directly
+      const pkgDir = join(root, "pkg-arm64");
+      const pkgBin = join(pkgDir, "bin", "linkshell-screen");
+      const pkgJson = join(pkgDir, "package.json");
+      mkdirSync(join(pkgBin, ".."), { recursive: true });
+      writeFileSync(pkgJson, '{"name":"@linkshell/linux-arm64","version":"0.1.0"}\n');
+      writeFileSync(pkgBin, "#!/bin/sh\necho arm64\n");
+      chmodSync(pkgBin, 0o644);
+      const resolved = packagedLinuxScreenHelper({}, {
+        arch: "arm64",
+        homeDir: home,
+        resolvePackage: (spec) => (spec === "@linkshell/linux-arm64/package.json" ? pkgJson : undefined),
+      });
+      expect(resolved).toBe(pkgBin);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

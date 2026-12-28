@@ -15,14 +15,17 @@ for path in paths:
         assert not any(name.startswith("package/web/") for name in archive.getnames()), f"legacy console: {path}"
         if manifest["name"] == "@linkshell/gateway":
             assert "package/web-client/index.html" in archive.getnames(), "missing gateway browser client"
+        if manifest["name"] in {"@linkshell/linux-x64", "@linkshell/linux-arm64"}:
+            assert "package/bin/linkshell-screen" in archive.getnames(), f"missing linkshell-screen binary: {path}"
         entries = [manifest["main"]] if manifest.get("main") else []
         bins = manifest.get("bin", {})
         entries.extend(bins.values() if isinstance(bins, dict) else [bins])
         for entry in entries:
             assert "package/" + entry.removeprefix("./") in archive.getnames(), f"missing package entry: {path}: {entry}"
         packages[manifest["name"]] = manifest
-if "@linkshell/mac" in packages:
-    expected.add("@linkshell/mac")
+for optional_pkg in ("@linkshell/mac", "@linkshell/linux-x64", "@linkshell/linux-arm64"):
+    if optional_pkg in packages:
+        expected.add(optional_pkg)
 assert set(packages) == expected, f"expected {expected}, got {set(packages)}"
 for name, manifest in packages.items():
     for dependency, version in {**manifest.get("dependencies", {}), **manifest.get("optionalDependencies", {})}.items():

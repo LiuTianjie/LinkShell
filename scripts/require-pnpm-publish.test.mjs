@@ -56,14 +56,16 @@ test("CLI guard fails fast for npm, yarn, and missing npm_execpath, and succeeds
 });
 
 test("every published package configures prepublishOnly to run scripts/require-pnpm-publish.mjs", () => {
-  const expected = "node ../../scripts/require-pnpm-publish.mjs";
-  for (const rel of [
-    "packages/wire/package.json",
-    "packages/host/package.json",
-    "packages/gateway/package.json",
-    "packages/cli/package.json",
-    "apps/mac/package.json",
-  ]) {
+  const cases = [
+    ["packages/wire/package.json", "node ../../scripts/require-pnpm-publish.mjs"],
+    ["packages/host/package.json", "node ../../scripts/require-pnpm-publish.mjs"],
+    ["packages/gateway/package.json", "node ../../scripts/require-pnpm-publish.mjs"],
+    ["packages/cli/package.json", "node ../../scripts/require-pnpm-publish.mjs"],
+    ["apps/mac/package.json", "node ../../scripts/require-pnpm-publish.mjs"],
+    ["apps/linux/x64/package.json", "node ../../../scripts/require-pnpm-publish.mjs"],
+    ["apps/linux/arm64/package.json", "node ../../../scripts/require-pnpm-publish.mjs"],
+  ];
+  for (const [rel, expected] of cases) {
     const pkg = JSON.parse(readFileSync(join(repoRoot, rel), "utf8"));
     assert.equal(pkg.scripts?.prepublishOnly, expected, `${rel} must set prepublishOnly`);
   }
