@@ -107,6 +107,8 @@ export interface ClientState {
   queueing: Record<string, QueueEntry[]>;
   /** Local feedback until the host reports a turn or a queue entry for this send. */
   promptProgress: Record<string, PromptProgress>;
+  /** Most recent prompt rejected by an external desktop writer lock on a multi-client session (e.g. Codex). */
+  externalLockRejections?: Record<string, { clientMessageId: string; reason?: string }>;
   /** Each session's open side conversations, oldest first (`loadSides`, then kept live). */
   sides: Record<string, SideChat[]>;
   /** LinkShell Live state (additive; populated when target host advertises `capabilities.live`). */
@@ -147,9 +149,23 @@ export interface ClientActions extends LiveActions {
    * Sends a message. While a turn is running it waits in the session's queue
    * (`summary.queue`) and goes out when the turn ends; `now` sends it at once
    * instead, the agent's own way (into the running turn where it can be).
+   * `clientMessageId`: the caller's own idempotency key (a retried watch command reuses its id), else a new one.
+   * `confirmBeforeShow`: defer inserting optimistic timeline/queue entries until the host confirms delivery
+   * (used for externally writer-locked Codex sessions so rejected sends never leave ghost bubbles).
+   * `onExternalLock`: invoked when the host rejects the prompt specifically because an external desktop app
+   * holds the session's writer lock (`busy` + multi-client `driver === "desktop"`).
    */
-  /** `clientMessageId`: the caller's own idempotency key (a retried watch command reuses its id), else a new one. */
-  send(sessionId: string, content: ContentBlock[], options?: { now?: boolean; steer?: boolean; clientMessageId?: string }): Promise<MethodResult<"sessions.prompt">["delivery"] | "failed">;
+  send(
+    sessionId: string,
+    content: ContentBlock[],
+    options?: {
+      now?: boolean;
+      steer?: boolean;
+      clientMessageId?: string;
+      confirmBeforeShow?: boolean;
+      onExternalLock?: (reason?: string) => void;
+    },
+  ): Promise<MethodResult<"sessions.prompt">["delivery"] | "failed">;
   retry(clientMessageId: string): Promise<void>;
   discard(clientMessageId: string): void;
   respond(sessionId: string, requestId: string, optionId: string): Promise<void>;
@@ -608,6 +624,9 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         loadingEarlier: without(state.loadingEarlier),
         queueing: without(state.queueing),
         promptProgress: without(state.promptProgress),
+        ...(state.externalLockRejections && sessionId in state.externalLockRejections
+          ? { externalLockRejections: without(state.externalLockRejections) }
+          : {}),
         subagents: without(state.subagents),
         sides: without(state.sides),
         workflows: without(state.workflows),
@@ -655,12 +674,29 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       updateView(sessionId, view => ({ ...view, permissions: view.permissions.filter(p => p.requestId !== requestId) }));
     };
 
-    const deliver = async (clientMessageId: string, now = false, steer = false) => {
+    const isExternallyLockedMultiClient = (sessionId: string): boolean => {
+      const state = get();
+      const session = state.sessions[sessionId];
+      if (!session) return false;
+      const agentInfo = state.machine?.agents.find((entry) => entry.id === session.agent);
+      const isMultiClient = agentInfo?.tier === "multi_client" || (!agentInfo?.tier && session.agent === "codex");
+      if (!isMultiClient) return false;
+      const driver = state.views[sessionId]?.driver ?? session.driver;
+      return driver === "desktop";
+    };
+
+    const deliver = async (
+      clientMessageId: string,
+      now = false,
+      steer = false,
+      deliverOptions?: { confirmBeforeShow?: boolean; onExternalLock?: (reason?: string) => void },
+    ) => {
       const pending = get().outbox[clientMessageId];
       if (!pending) return "failed" as const;
       flushEvents();
+      const confirmBeforeShow = Boolean(deliverOptions?.confirmBeforeShow);
       const session = get().sessions[pending.sessionId];
-      if (session?.state !== "running" && session?.state !== "waiting" && !get().queueing[pending.sessionId]?.some((entry) => entry.clientMessageId === clientMessageId)) {
+      if (!confirmBeforeShow && session?.state !== "running" && session?.state !== "waiting" && !get().queueing[pending.sessionId]?.some((entry) => entry.clientMessageId === clientMessageId)) {
         updatePromptProgress(pending.sessionId, () => ({ clientMessageId, phase: "sending", afterSeq: get().views[pending.sessionId]?.lastSeq ?? 0 }));
       }
       const finish = (phase?: PromptProgress["phase"]) => updatePromptProgress(pending.sessionId, (current) =>
@@ -675,16 +711,38 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         // A fast turn may already have finished before the RPC response arrives.
         flushEvents();
         const accepted = result.delivery === "started" || result.delivery === "steered" || result.delivery === "duplicate";
-        finish(result.delivery === "started" || result.delivery === "steered" ? "starting" : undefined);
-        if (accepted) updateView(pending.sessionId, (view) => markMessageAccepted(view, clientMessageId));
+        if (confirmBeforeShow && (result.delivery === "started" || result.delivery === "steered")) {
+          updatePromptProgress(pending.sessionId, () => ({ clientMessageId, phase: "starting", afterSeq: get().views[pending.sessionId]?.lastSeq ?? 0 }));
+        } else {
+          finish(result.delivery === "started" || result.delivery === "steered" ? "starting" : undefined);
+        }
+        if (accepted) {
+          const { createdAt = Date.now() } = outboxPositions.get(clientMessageId) ?? {};
+          updateView(pending.sessionId, (view) =>
+            confirmBeforeShow && view.index[`local-${clientMessageId}`] === undefined
+              ? addOptimisticMessage(view, clientMessageId, pending.content, createdAt, true)
+              : markMessageAccepted(view, clientMessageId),
+          );
+        }
         if (result.delivery === "queued") rememberQueued(clientMessageId, pending.content);
         dismissedOutbox.add(clientMessageId);
         outboxPositions.delete(clientMessageId);
         set((state) => {
-          if (!(clientMessageId in state.outbox)) return state;
-          const outbox = { ...state.outbox };
-          delete outbox[clientMessageId];
-          return { outbox };
+          const hasOutbox = clientMessageId in state.outbox;
+          const hasRejection = Boolean(state.externalLockRejections && pending.sessionId in state.externalLockRejections);
+          if (!hasOutbox && !hasRejection) return state;
+          const next: Partial<ClientState> = {};
+          if (hasOutbox) {
+            const outbox = { ...state.outbox };
+            delete outbox[clientMessageId];
+            next.outbox = outbox;
+          }
+          if (hasRejection) {
+            const externalLockRejections = { ...state.externalLockRejections };
+            delete externalLockRejections[pending.sessionId];
+            next.externalLockRejections = externalLockRejections;
+          }
+          return next;
         });
         return result.delivery;
       } catch (error) {
@@ -700,6 +758,32 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         }
         const reason = error instanceof Error ? error.message.trim().slice(0, 320) : undefined;
         const code = extractRpcErrorCode(error).appCode;
+        // When an external desktop app holds the writer lock on a multi-client session (Codex),
+        // discard any optimistic/outbox state so the timeline stays clean and the composer can
+        // degrade cleanly to manual Recheck / Fork without leaving a red ghost bubble.
+        if (code === "busy" && isExternallyLockedMultiClient(pending.sessionId)) {
+          dismissedOutbox.add(clientMessageId);
+          outboxPositions.delete(clientMessageId);
+          updateView(pending.sessionId, (view) => removeItem(view, `local-${clientMessageId}`));
+          set((state) => {
+            const outbox = { ...state.outbox };
+            delete outbox[clientMessageId];
+            const rest = (state.queueing[pending.sessionId] ?? []).filter((entry) => entry.clientMessageId !== clientMessageId);
+            const queueing = { ...state.queueing };
+            if (rest.length > 0) queueing[pending.sessionId] = rest;
+            else delete queueing[pending.sessionId];
+            return {
+              outbox,
+              queueing,
+              externalLockRejections: {
+                ...state.externalLockRejections,
+                [pending.sessionId]: { clientMessageId, ...(reason ? { reason } : {}) },
+              },
+            };
+          });
+          deliverOptions?.onExternalLock?.(reason);
+          return "failed" as const;
+        }
         // A failed enqueue may not have an optimistic bubble yet.
         const { createdAt = Date.now(), ...position } = outboxPositions.get(clientMessageId) ?? {};
         updateView(pending.sessionId, (view) => markMessageFailed(restoreLocalMessage(view, {
@@ -728,6 +812,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       outbox: {},
       queueing: {},
       promptProgress: {},
+      externalLockRejections: {},
       sides: {},
       live: emptyLiveState(),
 
@@ -798,9 +883,10 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       async send(sessionId, content, sendOptions) {
         const clientMessageId = sendOptions?.clientMessageId || newId();
         const session = get().sessions[sessionId];
+        const confirmBeforeShow = Boolean(sendOptions?.confirmBeforeShow);
         // A turn is running (or messages already wait): this one is headed for the
         // queue, so that is where it shows from the start, not as a sent message first.
-        const queues = !sendOptions?.steer && !sendOptions?.now && (session?.state === "running" || session?.state === "waiting" || (session?.queue?.length ?? 0) > 0);
+        const queues = !confirmBeforeShow && !sendOptions?.steer && !sendOptions?.now && (session?.state === "running" || session?.state === "waiting" || (session?.queue?.length ?? 0) > 0);
         dismissedOutbox.delete(clientMessageId);
         const createdAt = Date.now();
         outboxPositions.set(clientMessageId, { createdAt, ...localMessagePosition(get().views[sessionId]) });
@@ -815,10 +901,13 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
             pending: true,
           };
           set((state) => ({ queueing: { ...state.queueing, [sessionId]: [...(state.queueing[sessionId] ?? []), entry] } }));
-        } else {
+        } else if (!confirmBeforeShow) {
           updateView(sessionId, (view) => addOptimisticMessage(view, clientMessageId, content, createdAt));
         }
-        const delivery = await deliver(clientMessageId, sendOptions?.now || sendOptions?.steer, sendOptions?.steer);
+        const delivery = await deliver(clientMessageId, sendOptions?.now || sendOptions?.steer, sendOptions?.steer, {
+          confirmBeforeShow,
+          onExternalLock: sendOptions?.onExternalLock,
+        });
         if (!queues) {
           // Waiting in the host's queue after all: it shows there (summary.queue)
           // until its turn starts, when the agent's echo puts it in the timeline.
@@ -925,6 +1014,12 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
 
       async takeover(sessionId) {
         await link.call("sessions.takeover", { sessionId }, 60_000);
+        set((state) => {
+          if (!state.externalLockRejections || !(sessionId in state.externalLockRejections)) return state;
+          const externalLockRejections = { ...state.externalLockRejections };
+          delete externalLockRejections[sessionId];
+          return { externalLockRejections };
+        });
       },
 
       async release(sessionId) {
@@ -1771,6 +1866,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
           outbox: {},
           queueing: {},
           promptProgress: {},
+      externalLockRejections: {},
           sides: {},
           live: emptyLiveState(),
         });

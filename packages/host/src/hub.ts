@@ -1584,12 +1584,18 @@ export class SessionHub {
     if (afterAttach) return afterAttach;
     this.attachIdleWindows.delete(sessionId);
     const live = this.liveFor(sessionId);
+    const currentSummary = this.getSession(sessionId);
+    // An externally locked multi-client session (e.g. Codex desktop app) must not silently queue
+    // into LinkShell's local held queue while the external turn runs: let `driver.prompt()` probe
+    // the writer lock truthfully and either deliver directly or fail with `busy`.
+    const externallyHeldMultiClient =
+      driver.behavior.desktop === "multi_client" && currentSummary.driver === "desktop";
     // An answer belongs in the turn that asked it, even from an older client using the normal queue.
     // A Claude on the computer waiting on its question waits for nothing else: anything sent answers it.
     const answersQuestion =
       (summary.agent === "codex" && content.length === 1 && content[0]?.type === "text" && questionReplies(content[0].text)) ||
       (summary.agent === "claude" && this.questionsOf(sessionId).length > 0);
-    if (whenBusy === "queue" && !answersQuestion && (live.turnActive || live.held.length > 0)) {
+    if (whenBusy === "queue" && !answersQuestion && !externallyHeldMultiClient && (live.turnActive || live.held.length > 0)) {
       const outcome = this.store.enqueueClientMessage(sessionId, clientMessageId, content);
       if (outcome === "duplicate") return "duplicate";
       this.persistedQueueIds.add(sessionId);

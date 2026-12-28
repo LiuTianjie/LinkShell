@@ -1127,8 +1127,9 @@ describe("session conversation & composer UX redesign", () => {
     expect(userTurns[2]!.querySelector('[data-testid="user-turn-slash-tag"]')).toBeNull();
   });
 
-  it("exposes a Recheck button alongside Fork & Continue on Codex external-lock banner", async () => {
+  it("keeps Codex external-lock composer editable by default, degrades to manual Recheck / Fork on lock rejection, and restores composer with draft on Recheck", async () => {
     const sessionId = "codex:locked-recheck-1";
+    const draftKey = draftKeyFor(DESKTOP_LOCAL, sessionId);
     const takeoverSpy = vi.fn(async () => {});
     const forkSpy = vi.fn(async () => ({
       id: "codex:forked-1",
@@ -1142,6 +1143,16 @@ describe("session conversation & composer UX redesign", () => {
       lastSeq: 0,
       archived: false,
     }));
+    const sendSpy = vi.fn(
+      async (
+        _sid: string,
+        _blocks: unknown,
+        options?: { confirmBeforeShow?: boolean; onExternalLock?: (reason?: string) => void },
+      ) => {
+        options?.onExternalLock?.("此会话仍由电脑上的 ChatGPT / Codex 桌面端独占打开");
+        return "failed" as const;
+      },
+    );
     const lockedSession: SessionSummary = {
       id: sessionId,
       agent: "codex",
@@ -1181,6 +1192,7 @@ describe("session conversation & composer UX redesign", () => {
       actions: {
         takeover: takeoverSpy as unknown as ClientActions["takeover"],
         forkSession: forkSpy as unknown as ClientActions["forkSession"],
+        send: sendSpy as unknown as ClientActions["send"],
       },
     });
 
@@ -1197,6 +1209,25 @@ describe("session conversation & composer UX redesign", () => {
       );
     });
 
+    // Editable by default — no preemptive Recheck / Fork wall.
+    expect(container.querySelector("textarea")).not.toBeNull();
+    expect(container.textContent).not.toContain("重新检测");
+    expect(container.textContent).not.toContain("Recheck");
+
+    // Type draft and submit -> rejected by external lock -> keeps draft intact and degrades to Recheck / Fork banner.
+    composerDrafts.getState().update(draftKey, "check writer lock");
+    await act(async () => {});
+    const sendBtn = container.querySelector<HTMLButtonElement>(".ls-composer-send-btn")!;
+    await act(async () => {
+      sendBtn.click();
+    });
+    expect(sendSpy).toHaveBeenCalledWith(
+      sessionId,
+      expect.any(Array),
+      expect.objectContaining({ confirmBeforeShow: true, onExternalLock: expect.any(Function) }),
+    );
+    expect(composerDrafts.getState().read(draftKey)).toBe("check writer lock");
+
     const recheckBtn = [...container.querySelectorAll("button")].find(
       (b) => b.textContent?.includes("重新检测") || b.textContent?.includes("Recheck"),
     );
@@ -1205,6 +1236,10 @@ describe("session conversation & composer UX redesign", () => {
       recheckBtn!.click();
     });
     expect(takeoverSpy).toHaveBeenCalledWith(sessionId);
+    // Manual Recheck succeeded -> composer returns immediately with draft still intact for manual Send.
+    expect(container.querySelector("textarea")).not.toBeNull();
+    expect(composerDrafts.getState().read(draftKey)).toBe("check writer lock");
+    composerDrafts.getState().update(draftKey, "");
   });
 
   it("clears composer text and image attachments immediately on Enter while upload is in flight without duplicating in queue bar", async () => {

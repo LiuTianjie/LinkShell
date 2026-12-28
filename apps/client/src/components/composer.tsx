@@ -150,6 +150,7 @@ interface ComposerProps {
     content: ContentBlock[],
     steer?: boolean,
     clientMessageId?: string,
+    sendOptions?: { confirmBeforeShow?: boolean; onExternalLock?: (reason?: string) => void },
   ) => Promise<"started" | "steered" | "queued" | "duplicate" | "failed" | "handled">;
   onStop: () => Promise<void>;
   onRespond: (requestId: string, optionId: string) => Promise<void>;
@@ -259,7 +260,12 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const handoffDriving = (tier === "handoff" && driver === "desktop") || (!tier && agent === "claude" && driver === "desktop");
   const multiClientDesktop = (tier === "multi_client" || (!tier && agent === "codex")) && driver === "desktop";
   const externalLocked = multiClientDesktop && (turnActive || hasHostFeature(machine, "externalLockObservation"));
-  const desktopDriving = handoffDriving || externalLocked;
+  const [externalLockFallback, setExternalLockFallback] = useState<{ sessionId: string; reason?: string } | null>(null);
+  const showExternalLockBanner = multiClientDesktop && externalLockFallback?.sessionId === props.sessionId;
+  useEffect(() => {
+    if (!multiClientDesktop && externalLockFallback) setExternalLockFallback(null);
+  }, [multiClientDesktop, externalLockFallback]);
+  const desktopDriving = handoffDriving || showExternalLockBanner;
   const trimmed = text.trim();
   const canUploadFiles = Boolean(props.cwd && hasHostFeature(machine, "fileManage"));
   const canAttachImages = (props.agentInfo?.capabilities.images ?? false) || canUploadFiles;
@@ -517,17 +523,43 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       if (content.length === 0) return;
       const { submission } = resolveSubmissionId(pendingSubmissionRef.current, content, randomUUID);
       pendingSubmissionRef.current = submission;
-      // Also for a message sent by voice: its words are already in the input, and left there a
-      // second tap on send would say them again.
-      setText("");
-      setAttachments([]);
-      clearQuotes();
-      clearedInput = true;
+      const deferClear = multiClientDesktop;
+      if (!deferClear) {
+        // Also for a message sent by voice: its words are already in the input, and left there a
+        // second tap on send would say them again.
+        setText("");
+        setAttachments([]);
+        clearQuotes();
+        clearedInput = true;
+      }
       if (!props.online) {
         showFlash(pick({ zh: "已暂存到离线发件箱，重连后自动发送", en: "Saved to outbox; will send when reconnected", ja: "オフライン送信トレイに保存しました。再接続後に送信されます" }));
       }
-      const delivery = await props.onSend(content, false, submission.clientMessageId);
+      let externalLockHit: { reason?: string } | undefined;
+      const delivery = await props.onSend(content, false, submission.clientMessageId, {
+        ...(deferClear ? { confirmBeforeShow: true } : {}),
+        onExternalLock: (reason) => {
+          externalLockHit = { reason };
+        },
+      });
+      if (externalLockHit) {
+        if (clearedInput) {
+          setText((current) => current || rawText);
+          setAttachments((current) => (current.length ? current : currentAttachments));
+          setQuotes((current) => (current.length ? current : currentQuotes));
+        }
+        pendingSubmissionRef.current = undefined;
+        setExternalLockFallback({ sessionId: props.sessionId, reason: externalLockHit.reason });
+        haptics.error();
+        return;
+      }
       if (delivery !== "failed") {
+        if (deferClear) {
+          setText("");
+          setAttachments([]);
+          clearQuotes();
+        }
+        setExternalLockFallback(null);
         pendingSubmissionRef.current = undefined;
         uploadCacheRef.current.clear();
       }
@@ -941,8 +973,18 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               keyboardShouldPersistTaps="handled"
               bounces={false}
             >
-              {externalLocked ? (
-                <ExternalLockedPanel running={turnActive} onFork={props.onFork} />
+              {showExternalLockBanner ? (
+                <ExternalLockedPanel
+                  running={turnActive}
+                  onRecheck={async () => {
+                    await props.onTakeover();
+                    setExternalLockFallback(null);
+                  }}
+                  onFork={props.onFork ? async () => {
+                    await props.onFork!();
+                    setExternalLockFallback(null);
+                  } : undefined}
+                />
               ) : (
                 <TakeoverPanel onTakeover={props.onTakeover} onStop={turnActive ? stop : undefined} stopping={stopping} />
               )}
@@ -1328,14 +1370,37 @@ function TakeoverPanel({ onTakeover, onStop, stopping = false }: { onTakeover: (
   );
 }
 
-function ExternalLockedPanel({ running, onFork }: { running: boolean; onFork?: () => Promise<void> }) {
+function ExternalLockedPanel({
+  running,
+  onRecheck,
+  onFork,
+}: {
+  running: boolean;
+  onRecheck?: () => Promise<void>;
+  onFork?: () => Promise<void>;
+}) {
   const { pick } = useLocale();
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<"recheck" | "fork" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const recheckNow = async () => {
+    if (!onRecheck || busyAction) return;
+    haptics.light();
+    setBusyAction("recheck");
+    setError(null);
+    try {
+      await onRecheck();
+      haptics.success();
+    } catch (reason) {
+      haptics.error();
+      setError(describeActionError(reason));
+    } finally {
+      setBusyAction(null);
+    }
+  };
   const forkNow = async () => {
-    if (!onFork || busy) return;
+    if (!onFork || busyAction) return;
     haptics.medium();
-    setBusy(true);
+    setBusyAction("fork");
     setError(null);
     try {
       await onFork();
@@ -1344,7 +1409,7 @@ function ExternalLockedPanel({ running, onFork }: { running: boolean; onFork?: (
       haptics.error();
       setError(describeActionError(reason));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
   return (
@@ -1372,34 +1437,47 @@ function ExternalLockedPanel({ running, onFork }: { running: boolean; onFork?: (
                   ja: "ChatGPT / Codex デスクトップで実行中",
                 })
               : pick({
-                  zh: "ChatGPT / Codex 桌面端正独占此会话",
-                  en: "Locked by ChatGPT / Codex desktop app",
-                  ja: "ChatGPT / Codex デスクトップが占有中",
+                  zh: "ChatGPT / Codex 桌面端仍占用写锁",
+                  en: "Still locked by ChatGPT / Codex desktop app",
+                  ja: "ChatGPT / Codex デスクトップがロック中",
                 })}
           </Text>
           <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
             {running
               ? pick({
-                  zh: "实时只读同步中；请在电脑端停止并切走，或分叉到 LinkShell 继续",
-                  en: "Live read-only sync. Stop & switch away there, or fork into LinkShell to continue.",
-                  ja: "読み取り専用で同期中。あちらを停止して切り替えるか、フォークして続行できます。",
+                  zh: "发送未通过，草稿已保留；请在电脑端停止并关闭/退出后点「重新检测」，或点「分叉并继续」带入草稿",
+                  en: "Send blocked (draft kept). Stop & close/quit there then tap Recheck, or tap Fork & Continue.",
+                  ja: "送信できませんでした（下書きは保持）。あちらを停止・終了後に再確認するか、フォークして続行してください。",
                 })
               : pick({
-                  zh: "实时只读同步中；切走那边会自动解锁，或分叉到 LinkShell 立刻继续",
-                  en: "Live read-only sync. Unlocks when closed there, or fork into LinkShell now.",
-                  ja: "読み取り専用で同期中。あちらを閉じると自動解除、または今すぐフォークできます。",
+                  zh: "发送未通过，草稿已保留（桌面端后台可能持续占锁）；关闭/退出那边后点「重新检测」，或点「分叉并继续」",
+                  en: "Send blocked (draft kept; desktop app may cache threads while open). Close/quit it and tap Recheck, or Fork & Continue.",
+                  ja: "送信できませんでした（下書きは保持）。あちらを閉じた後に再確認するか、フォークして続行してください。",
                 })}
           </Text>
         </View>
-        {onFork ? (
-          <Button
-            title={pick({ zh: "分叉并继续", en: "Fork & Continue", ja: "フォークして続行" })}
-            variant="primary"
-            busy={busy}
-            onPress={() => void forkNow()}
-            icon={{ sf: "arrow.triangle.branch", md: "call_split" }}
-          />
-        ) : null}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          {onRecheck ? (
+            <Button
+              title={pick({ zh: "重新检测", en: "Recheck", ja: "再確認" })}
+              variant="tonal"
+              busy={busyAction === "recheck"}
+              disabled={busyAction !== null && busyAction !== "recheck"}
+              onPress={() => void recheckNow()}
+              icon={{ sf: "arrow.clockwise", md: "refresh" }}
+            />
+          ) : null}
+          {onFork ? (
+            <Button
+              title={pick({ zh: "分叉并继续", en: "Fork & Continue", ja: "フォークして続行" })}
+              variant="primary"
+              busy={busyAction === "fork"}
+              disabled={busyAction !== null && busyAction !== "fork"}
+              onPress={() => void forkNow()}
+              icon={{ sf: "arrow.triangle.branch", md: "call_split" }}
+            />
+          ) : null}
+        </View>
       </View>
       {error ? (
         <Text selectable style={[type.footnote, { color: colors.danger }]}>

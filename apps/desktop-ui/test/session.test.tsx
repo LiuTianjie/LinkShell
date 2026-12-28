@@ -1966,6 +1966,17 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
       archived: false,
     };
 
+    const sendSpy = vi.fn(
+      async (
+        _sessionId: string,
+        _content: unknown,
+        options?: { confirmBeforeShow?: boolean; onExternalLock?: (reason?: string) => void },
+      ) => {
+        options?.onExternalLock?.("此会话仍由电脑上的 ChatGPT / Codex 桌面端独占打开");
+        return "failed" as const;
+      },
+    );
+
     const { connection } = createMockConnection({
       state: {
         machine: {
@@ -2014,52 +2025,19 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
             },
           ],
         },
-        sessions: [codexLocked, claudeHandoff],
+        sessions: { [codexLocked.id]: codexLocked, [claudeHandoff.id]: claudeHandoff },
+        ready: { [codexLocked.id]: true, [claudeHandoff.id]: true },
         views: {
           [codexLocked.id]: { ...emptyView(codexLocked.id), driver: "desktop" },
           [claudeHandoff.id]: { ...emptyView(claudeHandoff.id), driver: "desktop" },
         },
-        agents: [
-          {
-            id: "codex",
-            label: "Codex",
-            tier: "multi_client",
-            installed: true,
-            capabilities: {
-              interrupt: true,
-              permissions: true,
-              images: true,
-              models: true,
-              modes: true,
-              steer: true,
-              fork: true,
-              forkTurn: true,
-              side: true,
-            },
-          },
-          {
-            id: "claude",
-            label: "Claude Code",
-            tier: "handoff",
-            installed: true,
-            capabilities: {
-              interrupt: true,
-              permissions: true,
-              images: true,
-              models: true,
-              modes: true,
-              steer: false,
-              fork: true,
-              forkTurn: false,
-              side: true,
-            },
-          },
-        ],
       },
-      actions: { forkSession: forkSpy, takeover: takeoverSpy },
+      actions: { forkSession: forkSpy, takeover: takeoverSpy, send: sendSpy },
     });
 
-    // 1. Codex external lock (idle): shows read-only lock banner + Fork button, hides Send Now on queued item, no Take Over button.
+    // 1. Codex external lock (idle): stays editable by default (no preemptive banner), hides Send Now on queued item,
+    //    and degrades to manual Recheck / Fork & Continue only after a send attempt is actually rejected by the lock,
+    //    carrying the unsent draft into the forked session without auto-sending.
     await act(async () => {
       root.render(
         <DialogProvider>
@@ -2074,11 +2052,32 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     });
     await flushAsync();
 
-    expect(container.textContent).toContain("Fork & Continue");
-    expect(container.textContent).toContain("read-only sync");
+    expect(container.querySelector("textarea")).not.toBeNull();
+    expect(container.textContent).not.toContain("Fork & Continue");
     expect(container.textContent).not.toContain("Take Over Session");
     expect(container.textContent).not.toContain("Send Now");
     expect(container.textContent).toContain("stale queued item");
+
+    const lockedDraftKey = draftKeyFor(connection.computer.key, codexLocked.id);
+    composerDrafts.getState().update(lockedDraftKey, "continue after lock check");
+    await flushAsync();
+
+    const sendBtn = container.querySelector<HTMLButtonElement>(".ls-composer-send-btn");
+    expect(sendBtn).not.toBeNull();
+    await act(async () => {
+      sendBtn!.click();
+    });
+    await flushAsync();
+
+    expect(sendSpy).toHaveBeenCalledWith(
+      codexLocked.id,
+      expect.any(Array),
+      expect.objectContaining({ confirmBeforeShow: true, onExternalLock: expect.any(Function) }),
+    );
+    expect(composerDrafts.getState().read(lockedDraftKey)).toBe("continue after lock check");
+    expect(container.textContent).toContain("Fork & Continue");
+    expect(container.textContent).toContain("Recheck");
+    expect(container.textContent).not.toContain("Take Over Session");
 
     const forkBtn = [...container.querySelectorAll("button")].find((btn) => btn.textContent?.includes("Fork & Continue"));
     expect(forkBtn).toBeDefined();
@@ -2087,6 +2086,10 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     });
     await flushAsync();
     expect(forkSpy).toHaveBeenCalledWith(codexLocked.id);
+    const forkedDraftKey = draftKeyFor(connection.computer.key, "codex:forked-from-lock");
+    expect(composerDrafts.getState().read(forkedDraftKey)).toBe("continue after lock check");
+    expect(composerDrafts.getState().read(lockedDraftKey)).toBe("");
+    composerDrafts.getState().update(forkedDraftKey, "");
 
     // 2. Claude handoff: keeps Take Over Session button calling `takeover`.
     await act(async () => {
@@ -2122,11 +2125,11 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
           hostVersion: "0.10.139",
           protocol: 5,
           capabilities: { durableQueue: true },
-          agents: connection.store.getState().agents,
+          agents: connection.store.getState().machine!.agents,
         },
-        sessions: [codexLocked],
+        sessions: { [codexLocked.id]: codexLocked },
+        ready: { [codexLocked.id]: true },
         views: { [codexLocked.id]: { ...emptyView(codexLocked.id), driver: "desktop" } },
-        agents: connection.store.getState().agents,
       },
     });
     await act(async () => {

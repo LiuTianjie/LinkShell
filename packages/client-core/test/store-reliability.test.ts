@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ContentBlock, MachineInfo, SessionEvent, SessionSummary } from "@linkshell/wire";
+import { RpcError, type ContentBlock, type MachineInfo, type SessionEvent, type SessionSummary } from "@linkshell/wire";
 import { HostLink, type LinkStatus } from "../src/host-link.js";
 import { createClientStore, type ClientSnapshot, type OutboxItem } from "../src/store.js";
 import { applyEvents, emptyView } from "../src/timeline.js";
@@ -601,5 +601,71 @@ describe("client store reliability", () => {
     // s2 image must have been evicted too, requiring a fresh RPC if ever unlocked again.
     await store.getState().loadImage("s2", "linkshell-event:2");
     expect(call).toHaveBeenCalledTimes(6); // 4 prior + 1 send attempt + 1 reloaded image
+  });
+
+  it("defers timeline bubble on confirmBeforeShow and discards failed outbox entries on external Codex writer lock", async () => {
+    const link = new HostLink({ url: "ws://host-external-lock" });
+    let failWithLock = true;
+    let resolvePrompt!: () => void;
+    let promptInFlight!: Promise<void>;
+    vi.spyOn(link, "call").mockImplementation(async (method) => {
+      if (method !== "sessions.prompt") throw new Error(`unexpected ${method}`);
+      await promptInFlight;
+      if (failWithLock) {
+        throw RpcError.app("busy", "此会话仍由电脑上的 ChatGPT / Codex 桌面端独占打开");
+      }
+      return { delivery: "started" } as never;
+    });
+
+    const store = createClientStore(link, { newId: () => "ext-lock-msg" });
+    store.setState({
+      status: "online",
+      sessions: {
+        "codex:t1": {
+          ...baseSession,
+          id: "codex:t1",
+          agent: "codex",
+          nativeId: "t1",
+          state: "idle",
+          driver: "desktop",
+        },
+      },
+      views: {
+        "codex:t1": { ...emptyView("codex:t1"), driver: "desktop" },
+      },
+    });
+
+    // 1. While in flight with confirmBeforeShow: no optimistic bubble in timeline.
+    promptInFlight = new Promise<void>((resolve) => { resolvePrompt = resolve; });
+    const onExternalLock = vi.fn();
+    const pendingSend = store.getState().send("codex:t1", text("hello locked"), {
+      confirmBeforeShow: true,
+      onExternalLock,
+    });
+    expect(store.getState().views["codex:t1"]?.items).toEqual([]);
+    expect(store.getState().promptProgress["codex:t1"]).toBeUndefined();
+
+    // Rejects with external desktop busy -> discards outbox + timeline stays completely clean + triggers callback.
+    resolvePrompt();
+    await expect(pendingSend).resolves.toBe("failed");
+    expect(onExternalLock).toHaveBeenCalledWith(expect.stringContaining("独占打开"));
+    expect(store.getState().outbox).toEqual({});
+    expect(store.getState().views["codex:t1"]?.items).toEqual([]);
+
+    // 2. Once unlocked and host accepts -> bubble appears only after confirmation.
+    failWithLock = false;
+    promptInFlight = Promise.resolve();
+    const onExternalLock2 = vi.fn();
+    await expect(
+      store.getState().send("codex:t1", text("hello unlocked"), {
+        confirmBeforeShow: true,
+        onExternalLock: onExternalLock2,
+      }),
+    ).resolves.toBe("started");
+    expect(onExternalLock2).not.toHaveBeenCalled();
+    expect(store.getState().outbox).toEqual({});
+    expect(store.getState().views["codex:t1"]?.items).toMatchObject([
+      { kind: "user", id: "local-ext-lock-msg", pending: true, accepted: true },
+    ]);
   });
 });

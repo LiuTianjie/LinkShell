@@ -1439,4 +1439,43 @@ describe("SessionHub discovery refresh", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("does not silently queue prompts when a multi_client session is externally locked (driver=desktop) while running", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "linkshell-hub-extlock-"));
+    const store = new HostStore(join(dir, "state.db"));
+    const lockedDriver = new FakeDriver("codex");
+    lockedDriver.tier = "multi_client";
+    let locked = true;
+    lockedDriver.prompt = async (nativeId, content, clientMessageId) => {
+      lockedDriver.prompts.push({ nativeId, content, clientMessageId });
+      if (locked) throw RpcError.app("busy", "当前回合正在电脑上的 ChatGPT / Codex 桌面端运行");
+      return "started" as const;
+    };
+    const hub = new SessionHub(store, [lockedDriver], () => {});
+    try {
+      await hub.start({ discoveryIntervalMs: 0 });
+      const sid = "codex:s1";
+      await hub.subscribe(sid, 0, collector().subscriber);
+      lockedDriver.emit({ sessionUpdate: "ls_driver", driver: "desktop" }, undefined, "s1");
+      lockedDriver.emit({ sessionUpdate: "ls_status", state: "running" }, undefined, "s1");
+      expect(hub.getSession(sid)).toMatchObject({ state: "running", driver: "desktop" });
+
+      // Normal client sends `whenBusy: "queue"` while running: must bypass local held queue and surface `busy`.
+      await expect(hub.prompt(sid, "m-locked", [text("hello while locked")], "queue")).rejects.toMatchObject({
+        appCode: "busy",
+      });
+      expect(lockedDriver.prompts).toHaveLength(1);
+      expect(hub.getSession(sid).queue).toBeUndefined();
+
+      // Once unlocked, sending succeeds directly into the session.
+      locked = false;
+      lockedDriver.emit({ sessionUpdate: "ls_driver", driver: "none" }, undefined, "s1");
+      lockedDriver.emit({ sessionUpdate: "ls_status", state: "idle" }, undefined, "s1");
+      await expect(hub.prompt(sid, "m-unlocked", [text("hello unlocked")], "queue")).resolves.toBe("started");
+    } finally {
+      await hub.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

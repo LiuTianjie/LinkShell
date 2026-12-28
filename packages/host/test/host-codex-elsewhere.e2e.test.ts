@@ -345,11 +345,15 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
   });
 
   it("refuses writes, stops, and mid-turn permission edits cleanly while locked without queueing or notice spam", async () => {
-    // While running: refuses send, cancel, /compact, and live permission switch.
+    // While running: refuses send (including normal client `whenBusy: "queue"`), cancel, /compact, and live permission switch.
     const sendRunningError = await prompt(id, "d-run", "please check tests").catch((error: unknown) => error);
     expect(sendRunningError).toMatchObject({ appCode: "busy", message: expect.stringContaining("ChatGPT / Codex 桌面端运行") });
     expect((sendRunningError as Error).message).not.toContain("从手机");
     expect((sendRunningError as Error).message).not.toContain("重启 Codex 桌面 App");
+    const sendRunningQueuedError = await phone.client
+      .call("sessions.prompt", { sessionId: id, clientMessageId: "d-run-queue", content: text("queue while desktop runs"), whenBusy: "queue" })
+      .catch((error: unknown) => error);
+    expect(sendRunningQueuedError).toMatchObject({ appCode: "busy", message: expect.stringContaining("ChatGPT / Codex 桌面端运行") });
     expect(desk.queue()).toEqual([]);
     expect(host.hub.getSession(id).queue).toBeUndefined();
 

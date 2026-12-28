@@ -66,6 +66,25 @@ export function setComposerDraftText(computerKey: string, sessionId: string, tex
   drafts.getState().update(composerDraftKey(computerKey, sessionId), (current) => ({ ...current, text }));
 }
 
+export function transferComposerDraft(computerKey: string, fromSessionId: string, toSessionId: string): void {
+  const fromKey = composerDraftKey(computerKey, fromSessionId);
+  const toKey = composerDraftKey(computerKey, toSessionId);
+  const draft = drafts.getState().entries[fromKey];
+  const savedQuotes = quotes.getState().read(fromKey);
+  if (!draft?.text && !draft?.attachments.length && savedQuotes.length === 0) return;
+  if (draft?.text || draft?.attachments.length) {
+    drafts.getState().update(toKey, () => ({
+      text: draft.text,
+      attachments: [...draft.attachments],
+    }));
+    drafts.getState().update(fromKey, () => EMPTY_DRAFT);
+  }
+  if (savedQuotes.length > 0) {
+    quotes.getState().update(toKey, [...savedQuotes]);
+    quotes.getState().clear(fromKey);
+  }
+}
+
 /** The welcome view only needs presence, not a re-render for every keystroke. */
 export function useHasComposerDraft(sessionId: string) {
   const { computer } = useConnection();

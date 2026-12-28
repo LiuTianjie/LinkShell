@@ -37,7 +37,13 @@ export function useSessionCommands(id: string, openSide?: (sideId?: string) => v
 
   const sendPrompt = async (
     blocks: ContentBlock[],
-    options?: { now?: boolean; steer?: boolean; clientMessageId?: string },
+    options?: {
+      now?: boolean;
+      steer?: boolean;
+      clientMessageId?: string;
+      confirmBeforeShow?: boolean;
+      onExternalLock?: (reason?: string) => void;
+    },
   ) => {
     const resolved = options?.clientMessageId
       ? {
@@ -53,6 +59,8 @@ export function useSessionCommands(id: string, openSide?: (sideId?: string) => v
     const delivery = await actions.send(id, blocks, {
       ...(options?.now ? { now: true } : {}),
       ...(options?.steer ? { steer: true } : {}),
+      ...(options?.confirmBeforeShow ? { confirmBeforeShow: true } : {}),
+      ...(options?.onExternalLock ? { onExternalLock: options.onExternalLock } : {}),
       clientMessageId: resolved.submission.clientMessageId,
     });
     if (delivery !== "failed") {
@@ -61,10 +69,19 @@ export function useSessionCommands(id: string, openSide?: (sideId?: string) => v
     return delivery;
   };
 
-  const send = async (content: ContentBlock[], steer = false, clientMessageId?: string) => {
+  const send = async (
+    content: ContentBlock[],
+    steer = false,
+    clientMessageId?: string,
+    sendOptions?: { confirmBeforeShow?: boolean; onExternalLock?: (reason?: string) => void },
+  ) => {
     const text = content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined;
     if (!text || !session) {
-      return sendPrompt(content, { steer: steer || undefined, clientMessageId });
+      return sendPrompt(content, {
+        steer: steer || undefined,
+        clientMessageId,
+        ...sendOptions,
+      });
     }
 
     const resolution = resolveSlashExecution({
@@ -87,6 +104,7 @@ export function useSessionCommands(id: string, openSide?: (sideId?: string) => v
         steer: steer || undefined,
         now: !steer && resolution.immediate ? true : undefined,
         clientMessageId,
+        ...sendOptions,
       });
     }
 

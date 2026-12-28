@@ -57,7 +57,7 @@ import { useSessionFoldLayout } from "@/lib/session-fold-layout";
 import { useIPadKeyboard } from "@/lib/use-ipad-keyboard";
 import { JUMP_TO_LATEST_HEIGHT, nextAtEnd } from "@/lib/composer-layout";
 import { ContentHeight } from "@/lib/content-height";
-import { addComposerQuote, requestComposerFocus, setComposerDraftText, useHasComposerDraft } from "@/lib/use-composer-draft";
+import { addComposerQuote, requestComposerFocus, setComposerDraftText, transferComposerDraft, useHasComposerDraft } from "@/lib/use-composer-draft";
 import { useSessionCommands } from "@/lib/use-session-commands";
 import { useSwarmProbe } from "@/lib/use-swarm";
 import { fadeEntering, fadeExiting } from "@/lib/motion";
@@ -922,11 +922,19 @@ export function SessionContent({
   );
 
   const onAutoStartVoiceConsumed = useCallback(() => setQuickVoicePending(false), []);
-  const handleSend = useCallback((content: ContentBlock[], steer?: boolean, clientMessageId?: string) => {
-    // Sent while reading back: what was just said is the thing to look at.
-    listRef.current?.followNow();
-    return commandSendRef.current(content, steer, clientMessageId);
-  }, []);
+  const handleSend = useCallback(
+    (
+      content: ContentBlock[],
+      steer?: boolean,
+      clientMessageId?: string,
+      sendOptions?: { confirmBeforeShow?: boolean; onExternalLock?: (reason?: string) => void },
+    ) => {
+      // Sent while reading back: what was just said is the thing to look at.
+      listRef.current?.followNow();
+      return commandSendRef.current(content, steer, clientMessageId, sendOptions);
+    },
+    [],
+  );
   const handleStop = useCallback(
     () => guard(() => actions.cancel(id), pick({ zh: "停止失败", en: "Stop failed", ja: "停止に失敗しました" })),
     [actions, guard, id, pick],
@@ -974,8 +982,9 @@ export function SessionContent({
   const handleTakeover = useCallback(() => actions.takeover(id), [actions, id]);
   const handleForkQuick = useCallback(async () => {
     const session = await actions.forkSession(id, { worktree: false });
+    transferComposerDraft(computer.key, id, session.id);
     router.push({ pathname: "/session/[id]", params: { id: session.id } });
-  }, [actions, id]);
+  }, [actions, computer.key, id]);
   const handleSettings = useCallback(
     () => router.push({ pathname: "/session/[id]/settings", params: { id } }),
     [id],

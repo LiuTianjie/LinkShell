@@ -26,7 +26,9 @@ import {
 } from "@linkshell/wire";
 import { DESKTOP_LOCAL, formatShortcut, getPathForDroppedFile } from "@/bridge";
 import {
+  composerAttachments,
   composerDrafts,
+  composerPastedDrafts,
   composerPendingSubmissions,
   diffReviewSessionKey,
   diffReviewStore,
@@ -57,6 +59,7 @@ import {
 } from "@/primitives";
 import { ComposerBox } from "./ComposerBox";
 import {
+  composerQuotes,
   composeTextWithQuotes,
   useComposerQuotes,
   type ComposerQuoteItem,
@@ -536,13 +539,28 @@ export const SessionComposer = memo(function SessionComposer({
   // the user sends a message to trigger `takeUp()`, so keep idle unlocked on older hosts for backward compatibility.
   const multiClientDesktop = (agentInfo?.tier === "multi_client" || (!agentInfo?.tier && session.agent === "codex")) && desktopDriven;
   const externalLocked = multiClientDesktop && (isRunning || hasHostFeature(machine, "externalLockObservation"));
+  // Keep externally locked Codex sessions editable by default; only degrade into the manual
+  // Recheck / Fork banner once an actual send attempt is rejected by the external writer lock.
+  const [externalLockFallback, setExternalLockFallback] = useState<{
+    sessionId: string;
+    reason?: string;
+  } | null>(null);
+  const showExternalLockBanner =
+    multiClientDesktop && externalLockFallback?.sessionId === session.id;
+  const [confirmingSend, setConfirmingSend] = useState(false);
   const [forking, setForking] = useState(false);
   const [rechecking, setRechecking] = useState(false);
+
+  useEffect(() => {
+    if (!multiClientDesktop && externalLockFallback) {
+      setExternalLockFallback(null);
+    }
+  }, [multiClientDesktop, externalLockFallback]);
 
   // Register full-canvas drag-and-drop file attachment bridge from SessionWorkspace.
   const ingestExternalFiles = useCallback(
     async (files: Array<File | DroppedFileItem>) => {
-      if (handoffDriven || externalLocked) return;
+      if (handoffDriven || showExternalLockBanner) return;
       const isLocalHost = computerKey === DESKTOP_LOCAL;
       const added: ComposerAttachment[] = [];
       for (const entry of files) {
@@ -566,7 +584,7 @@ export const SessionComposer = memo(function SessionComposer({
         clearSendError();
       }
     },
-    [clearSendError, computerKey, externalLocked, handoffDriven, locale, setAttachments],
+    [clearSendError, computerKey, handoffDriven, locale, setAttachments, showExternalLockBanner],
   );
 
   useEffect(() => {
@@ -885,6 +903,7 @@ export const SessionComposer = memo(function SessionComposer({
    */
   const submitMessage = async (options?: { steerNow?: boolean; overrideText?: string }): Promise<boolean> => {
     const useOverride = options?.overrideText !== undefined;
+    if (confirmingSend) return false;
     if (useOverride && sendingReview) return false;
     clearSendError();
 
@@ -1004,8 +1023,27 @@ export const SessionComposer = memo(function SessionComposer({
       return true;
     };
 
+    const deferClearUntilConfirmed = multiClientDesktop && !useOverride;
+    const clearDeferredDraft = () => {
+      clearSubmitted(rawDraftText);
+      if (currentQuotes.length > 0) {
+        setQuotes((prev) => prev.filter((item) => !currentQuotes.includes(item)));
+      }
+      if (currentPasted.length > 0) {
+        setPastedBlocks((prev) => prev.filter((item) => !currentPasted.includes(item)));
+      }
+      if (currentAttachments.length > 0) {
+        setAttachments((prev) => prev.filter((item) => !currentAttachments.includes(item)));
+        revokeAttachmentPreviews(currentAttachments);
+      }
+    };
+
     if (useOverride) {
       setSendingReview(true);
+    } else if (deferClearUntilConfirmed) {
+      // Wait for host confirmation before clearing input or showing a message bubble so an
+      // externally locked Codex session degrades cleanly with the user's draft intact.
+      setConfirmingSend(true);
     } else {
       // Clear composer synchronously on submit so the user gets instant send feedback
       // and never sees the same message in both the queue bar and the input box.
@@ -1053,7 +1091,7 @@ export const SessionComposer = memo(function SessionComposer({
 
       if (blocks.length === 0) {
         removeUploadingEntry(provisionalId);
-        releaseAttachments(currentAttachments, true);
+        if (!deferClearUntilConfirmed) releaseAttachments(currentAttachments, true);
         return false;
       }
 
@@ -1098,6 +1136,7 @@ export const SessionComposer = memo(function SessionComposer({
       });
       await prevDispatch.catch(() => {});
 
+      let externalLockHit: { reason?: string } | undefined;
       let sendPromise: Promise<Awaited<ReturnType<typeof current.send>>>;
       try {
         removeUploadingEntry(provisionalId);
@@ -1105,6 +1144,14 @@ export const SessionComposer = memo(function SessionComposer({
           now: sendNow,
           ...(session.agent === "codex" && isRunning && sendNow ? { steer: true } : {}),
           clientMessageId: submission.clientMessageId,
+          ...(multiClientDesktop
+            ? {
+                confirmBeforeShow: true,
+                onExternalLock: (reason) => {
+                  externalLockHit = { reason };
+                },
+              }
+            : {}),
         });
       } finally {
         releaseChain();
@@ -1114,6 +1161,30 @@ export const SessionComposer = memo(function SessionComposer({
 
       if (delivery === "failed") {
         const failedState = connection.store.getState();
+        const lockRejection =
+          externalLockHit ??
+          (failedState.externalLockRejections?.[session.id]?.clientMessageId === submission.clientMessageId
+            ? { reason: failedState.externalLockRejections[session.id]?.reason }
+            : undefined);
+        if (lockRejection) {
+          if (useOverride) {
+            reviewPendingSubmissionRef.current = undefined;
+            setHasReviewPending(false);
+          } else {
+            if (!deferClearUntilConfirmed && draftSnapshot) {
+              restoreDraftIfEmpty(draftSnapshot);
+            }
+            if (submittedDraftRef.current?.clientMessageId === submission.clientMessageId) {
+              submittedDraftRef.current = undefined;
+            }
+            clearPendingSubmission();
+          }
+          clearSendError();
+          if (aliveRef.current) {
+            setExternalLockFallback({ sessionId: session.id, reason: lockRejection.reason });
+          }
+          return false;
+        }
         const failedView = failedState.views[session.id];
         const failedSession = failedState.sessions[session.id];
         const alreadyConfirmed = isSubmissionConfirmedByHost(
@@ -1128,7 +1199,11 @@ export const SessionComposer = memo(function SessionComposer({
         );
         if (alreadyConfirmed) {
           removeConfirmedFailure(submission.clientMessageId);
-          releaseAttachments(currentAttachments, true);
+          if (deferClearUntilConfirmed) {
+            clearDeferredDraft();
+          } else {
+            releaseAttachments(currentAttachments, true);
+          }
           if (useOverride) {
             reviewPendingSubmissionRef.current = undefined;
             setHasReviewPending(false);
@@ -1141,7 +1216,7 @@ export const SessionComposer = memo(function SessionComposer({
           clearSendErrorForSubmission(submission.clientMessageId);
           return true;
         }
-        if (draftSnapshot) {
+        if (draftSnapshot && !deferClearUntilConfirmed) {
           restoreDraftIfEmpty(draftSnapshot, submission);
         }
         const localId = `local-${submission.clientMessageId}`;
@@ -1175,7 +1250,11 @@ export const SessionComposer = memo(function SessionComposer({
         return false;
       }
 
-      releaseAttachments(currentAttachments, true);
+      if (deferClearUntilConfirmed) {
+        clearDeferredDraft();
+      } else {
+        releaseAttachments(currentAttachments, true);
+      }
       if (useOverride) {
         reviewPendingSubmissionRef.current = undefined;
         setHasReviewPending(false);
@@ -1185,10 +1264,11 @@ export const SessionComposer = memo(function SessionComposer({
         }
         clearPendingSubmission();
       }
+      if (aliveRef.current && externalLockFallback) setExternalLockFallback(null);
       return true;
     } catch (error) {
       removeUploadingEntry(provisionalId);
-      if (!useOverride) {
+      if (!useOverride && !deferClearUntilConfirmed) {
         restoreDraftIfEmpty({
           clientMessageId: resolvedClientMessageId,
           fingerprint: "",
@@ -1206,6 +1286,7 @@ export const SessionComposer = memo(function SessionComposer({
       return false;
     } finally {
       if (useOverride && aliveRef.current) setSendingReview(false);
+      if (deferClearUntilConfirmed && aliveRef.current) setConfirmingSend(false);
     }
   };
 
@@ -1248,6 +1329,28 @@ export const SessionComposer = memo(function SessionComposer({
     setForking(true);
     try {
       const forked = await connection.store.getState().forkSession(session.id);
+      const forkedDraftKey = draftKeyFor(computerKey, forked.id);
+      const unsentText = composerDrafts.getState().read(draftKey);
+      const unsentPasted = composerPastedDrafts.getState().read(draftKey);
+      const unsentAttachments = composerAttachments.getState().read(draftKey);
+      const unsentQuotes = composerQuotes.getState().read(draftKey);
+      if (
+        unsentText ||
+        unsentPasted.length > 0 ||
+        unsentAttachments.length > 0 ||
+        unsentQuotes.length > 0
+      ) {
+        if (unsentText) composerDrafts.getState().update(forkedDraftKey, unsentText);
+        if (unsentPasted.length > 0) composerPastedDrafts.getState().update(forkedDraftKey, unsentPasted);
+        if (unsentAttachments.length > 0) composerAttachments.getState().update(forkedDraftKey, unsentAttachments);
+        if (unsentQuotes.length > 0) composerQuotes.getState().update(forkedDraftKey, unsentQuotes);
+        composerDrafts.getState().update(draftKey, "");
+        composerPastedDrafts.getState().clear(draftKey);
+        composerAttachments.getState().clear(draftKey);
+        composerQuotes.getState().clear(draftKey);
+        composerPendingSubmissions.getState().clear(draftKey);
+      }
+      if (aliveRef.current) setExternalLockFallback(null);
       routerStore.getState().openSession(computerKey, forked.id);
     } catch (error) {
       reportDesktopError(describeActionError(error, copy.actionFailed, locale));
@@ -1261,6 +1364,7 @@ export const SessionComposer = memo(function SessionComposer({
     setRechecking(true);
     try {
       await connection.store.getState().takeover(session.id);
+      if (aliveRef.current) setExternalLockFallback(null);
     } catch (error) {
       reportDesktopError(describeActionError(error, copy.actionFailed, locale));
     } finally {
@@ -1448,17 +1552,17 @@ export const SessionComposer = memo(function SessionComposer({
           </div>
         )}
 
-        {/* Handoff takeover banner (Claude terminal) or truthful read-only lock banner (external Codex desktop app) */}
-        {handoffDriven || externalLocked ? (
+        {/* Handoff takeover banner (Claude terminal) or degraded external-lock fallback banner (after Codex send rejection) */}
+        {handoffDriven || showExternalLockBanner ? (
           <div className="ls-composer-box ls-composer-box--banner">
             <span className="ls-composer-banner__text">
-              {externalLocked
+              {showExternalLockBanner
                 ? isRunning
                   ? copy.codexLockedRunningBanner
                   : copy.codexLockedIdleBanner
                 : copy.desktopDrivenBanner}
             </span>
-            {externalLocked ? (
+            {showExternalLockBanner ? (
               <div className="ls-composer-banner__actions">
                 <Button
                   variant="ghost"
@@ -1599,6 +1703,7 @@ export const SessionComposer = memo(function SessionComposer({
                     <Button
                       variant="secondary"
                       size="sm"
+                      disabled={confirmingSend}
                       onClick={() => void submitMessage({ steerNow: true })}
                     >
                       {canSteer ? t("desktop.composer.steer") : copy.interruptSendLabel}
@@ -1614,10 +1719,10 @@ export const SessionComposer = memo(function SessionComposer({
                     type="button"
                     className="ls-composer-send-btn"
                     aria-label={isRunning ? t("desktop.composer.queue") : t("desktop.composer.send")}
-                    disabled={!hasSendablePayload}
+                    disabled={!hasSendablePayload || confirmingSend}
                     onClick={() => void submitMessage()}
                   >
-                    <DesktopIcon name="arrow-up" size="sm" />
+                    <DesktopIcon name={confirmingSend ? "spinner" : "arrow-up"} size="sm" />
                   </button>
                 </Tooltip>
               </>

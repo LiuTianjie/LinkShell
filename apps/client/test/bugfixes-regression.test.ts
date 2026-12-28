@@ -408,7 +408,8 @@ describe("P1 Mobile UX pure helpers & structural contracts", () => {
     expect(composerSrc).toContain("mergeVoiceTranscript(current, phrase, speechLocale)");
 
     const sessionSrc = readFileSync(resolve(CLIENT_ROOT, "src/screens/session-screen.tsx"), "utf8");
-    expect(sessionSrc).toContain("commandSendRef.current(content, steer, clientMessageId)");
+    expect(sessionSrc).toContain("commandSendRef.current(content, steer, clientMessageId, sendOptions)");
+    expect(sessionSrc).toContain("transferComposerDraft(computer.key, id, session.id)");
     expect(sessionSrc).toContain("sessionsSynced && online");
     expect(sessionSrc).toContain("stopCommuterSpeech");
 

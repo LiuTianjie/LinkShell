@@ -236,15 +236,15 @@ const sharedRequestId = (id: string): string => `shared-${id}`;
 // Surface-neutral, truthful messages when a Codex thread is exclusively locked
 // by an external desktop app's private stdio app-server (no shared daemon).
 const HELD_RUNNING_SEND =
-  "当前回合正在电脑上的 ChatGPT / Codex 桌面端运行，外部无法直接插话；请在该桌面端停止并切走此会话，或点击「分叉并继续」在 LinkShell 中接续。";
+  "当前回合正在电脑上的 ChatGPT / Codex 桌面端运行，外部无法直接插话；请在该桌面端停止并关闭或退出后点「重新检测」，或点击「分叉并继续」在 LinkShell 中接续。";
 const HELD_IDLE_SEND =
-  "此会话仍由电脑上的 ChatGPT / Codex 桌面端独占打开；请在该桌面端切走或关闭此会话（解锁后会自动恢复控制），或点击「分叉并继续」在 LinkShell 中立刻发送。";
+  "此会话仍由电脑上的 ChatGPT / Codex 桌面端独占打开（回合结束后桌面端后台仍可能持续占用写锁）；请关闭或退出该桌面端后点「重新检测」，或点击「分叉并继续」在 LinkShell 中继续。";
 const HELD_STOP =
   "当前回合正在电脑上的 ChatGPT / Codex 桌面端运行，无法从外部强制停止；请在该桌面端停止此回合。";
 const HELD_ANSWER =
-  "当前问题所在的回合正在电脑上的 ChatGPT / Codex 桌面端运行，无法从外部直接回传回答；请在该桌面端回答，或切走/关闭那边后继续。";
+  "当前问题所在的回合正在电脑上的 ChatGPT / Codex 桌面端运行，无法从外部直接回传回答；请在该桌面端回答，或关闭/退出那边后继续。";
 const HELD_COMMAND =
-  "此会话正由电脑上的 ChatGPT / Codex 桌面端独占打开；请先在那边切走或关闭此会话，或点击「分叉并继续」在 LinkShell 中操作。";
+  "此会话正由电脑上的 ChatGPT / Codex 桌面端独占打开；请先在那边关闭或退出后重试，或点击「分叉并继续」在 LinkShell 中操作。";
 
 /**
  * What a side conversation's thread is told, as Codex's own `/side` tells it:
@@ -1898,7 +1898,13 @@ export class CodexDriver implements AgentDriver {
 
   async prompt(nativeId: string, content: ContentBlock[], clientMessageId: string, _context?: string, steer = false): Promise<"started" | "steered" | "queued"> {
     this.resumeTimestampHold.delete(nativeId);
-    await this.takeUp(nativeId);
+    if (this.observed.has(nativeId)) {
+      await this.takeUp(nativeId);
+      if (this.observed.has(nativeId)) {
+        const unheld = await unheldThreads(this.codexHome(), [nativeId], this.options.openFiles);
+        if (unheld.has(nativeId)) await this.takeUp(nativeId);
+      }
+    }
     const command = commandOf(content);
     if (command) {
       const ran = await this.runCommand(nativeId, command, clientMessageId);
