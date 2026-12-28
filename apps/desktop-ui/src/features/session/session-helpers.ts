@@ -763,6 +763,12 @@ export interface SessionCopy {
   contextUsageNone: string;
   availableCommandsLabel: string;
   configSummaryEmpty: string;
+
+  // Running a code block's command
+  runCommand: string;
+  runCommandConfirmTitle: string;
+  runCommandConfirmBody: string;
+  runCommandConfirm: string;
 }
 
 const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
@@ -968,6 +974,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     contextUsageNone: "当前会话暂无上下文用量数据",
     availableCommandsLabel: "可用命令",
     configSummaryEmpty: "当前会话没有可调整的配置项",
+    runCommand: "在终端运行",
+    runCommandConfirmTitle: "运行这些命令？",
+    runCommandConfirmBody: "将在会话所在的电脑上新开终端，并依次执行：",
+    runCommandConfirm: "运行",
   },
   en: {
     newSessionHeading: "New session",
@@ -1171,6 +1181,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     contextUsageNone: "No context window usage reported yet",
     availableCommandsLabel: "Available commands",
     configSummaryEmpty: "No configurable options for this session",
+    runCommand: "Run in terminal",
+    runCommandConfirmTitle: "Run these commands?",
+    runCommandConfirmBody: "They run in order, in a new terminal on this session's computer:",
+    runCommandConfirm: "Run",
   },
   ja: {
     newSessionHeading: "新しいセッション",
@@ -1374,6 +1388,10 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     contextUsageNone: "コンテキスト使用量はまだありません",
     availableCommandsLabel: "利用可能なコマンド",
     configSummaryEmpty: "このセッションで変更できる設定はありません",
+    runCommand: "ターミナルで実行",
+    runCommandConfirmTitle: "これらのコマンドを実行しますか？",
+    runCommandConfirmBody: "セッションのコンピュータで新しいターミナルを開き、順に実行します：",
+    runCommandConfirm: "実行",
   },
 };
 

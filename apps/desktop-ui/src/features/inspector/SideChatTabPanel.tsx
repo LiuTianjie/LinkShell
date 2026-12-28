@@ -190,6 +190,7 @@ export function SideChatTabPanel({
                       <MarkdownView
                         text={msg.text}
                         streaming={Boolean(activeSide.running && isLast)}
+                        runnableCommands
                         computerKey={computerKey}
                         sessionId={sessionId}
                         cwd={cwd}

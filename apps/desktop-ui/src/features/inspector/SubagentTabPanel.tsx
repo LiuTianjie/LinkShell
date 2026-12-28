@@ -164,6 +164,7 @@ const SubagentTimelineRow = memo(function SubagentTimelineRow({
         <MarkdownView
           text={item.text}
           streaming={item.streaming}
+          runnableCommands
           computerKey={computerKey}
           sessionId={sessionId}
           cwd={cwd}

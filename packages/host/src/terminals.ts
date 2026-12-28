@@ -536,6 +536,8 @@ export class TerminalManager {
   }
 
   list(): TerminalInfo[] {
+    // Asked for now: what is in front must not be up to a poll old.
+    for (const terminal of this.terminals.values()) if (terminal.refreshTitle()) this.emit(terminal.info());
     return [
       ...[...this.terminals.values()].map((terminal) => terminal.info()),
       ...[...this.history.values()].map(({ record, interrupted }) => recordInfo(record, interrupted)),
