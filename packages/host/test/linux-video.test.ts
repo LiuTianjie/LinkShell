@@ -78,4 +78,62 @@ describe("the host's video sender with another computer's capture", () => {
     expect(signals).toEqual(["SIGTERM"]);
     expect(ended).toBe(1);
   });
+
+  it("drives a native in-process stream with live configure, audio toggle, native input, and releaseAll", async () => {
+    const sets: unknown[] = [];
+    const pauses: boolean[] = [];
+    const audios: boolean[] = [];
+    const inputs: unknown[] = [];
+    let keys = 0;
+    let ended = 0;
+
+    const session = new WindowsVideoSession(
+      { screen: 0, iceServers: [], maxWidth: 1920, audio: true },
+      { tell: () => {}, input: () => {}, lost: () => {}, log: () => {} },
+      {
+        platform: "Linux",
+        encoder: "nvenc",
+        keys: true,
+        nativeInput: true,
+        displaySize: (s) => (s === 1 ? { w: 2560, h: 1440 } : { w: 1920, h: 1080 }),
+        nativeStream: async (_opts, callbacks) => {
+          // Emit initial IDR so warmup resolves immediately.
+          setTimeout(() => {
+            callbacks.frame(Buffer.from([0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88]), true, 0);
+          }, 5);
+          return {
+            ready: Promise.resolve({ width: 1920, height: 1080, fps: 60, encoder: "nvenc" }),
+            set: (next) => sets.push(next),
+            key: () => { keys++; },
+            pause: (p) => pauses.push(p),
+            setAudio: (e) => audios.push(e),
+            sendInput: (ev) => inputs.push(ev),
+            end: () => { ended++; },
+          };
+        },
+      },
+    );
+    sessions.push(session);
+    await session.offer();
+    expect(session.keys).toBe(true);
+
+    // Live screen & width switch updates the existing stream without restarting it.
+    const cfg = await session.configure({ requestId: 1, screen: 1, maxWidth: 1280, maxFps: 60, paused: false, inputGeneration: 2 });
+    expect(cfg).toEqual({ screen: 1, width: 1280, height: 720, maxFps: 60, paused: false, generation: 2 });
+    expect(sets.at(-1)).toMatchObject({ screen: 1, width: 1280, fps: 60 });
+    expect(keys).toBe(1);
+
+    session.setAudio(false);
+    expect(audios).toEqual([false]);
+
+    session.sendNativeInput({ t: "keydown", code: "ControlLeft" });
+    expect(inputs).toEqual([{ t: "keydown", code: "ControlLeft" }]);
+
+    session.pause(true);
+    expect(pauses).toEqual([true]);
+    expect(inputs.at(-1)).toEqual({ t: "releaseAll" });
+
+    session.end();
+    expect(ended).toBe(1);
+  });
 });

@@ -147,11 +147,39 @@ export interface WindowsCursorShape {
   displayH: number;
 }
 
+export interface NativeStreamHandle {
+  ready: Promise<{ width: number; height: number; fps: number; encoder?: string }>;
+  set(next: { screen?: number; width?: number; fps?: number; bitrate?: number; profile?: "main" | "baseline" | "high" }): void;
+  key(): void;
+  pause(paused: boolean): void;
+  setAudio(enabled: boolean): void;
+  sendInput(event: unknown): void;
+  end(): void;
+}
+
+export interface NativeStreamCallbacks {
+  frame(unit: Buffer, key: boolean, generation: number): void;
+  audio?(packet: Buffer): void;
+  cursor?(x: number, y: number): void;
+  shape?(shape: Record<string, unknown>): void;
+  exit(error?: string): void;
+}
+
 export interface WindowsVideoDeps {
   helper?: () => string | undefined;
   media?: () => string | undefined;
   spawn?: typeof spawn;
   displaySize?: (screen: number) => { w?: number; h?: number } | undefined;
+  /**
+   * Zero-delay length-framed in-process stream (e.g. Linux `linkshell-screen --engine` `stream.open`):
+   * supports instant PLI keyframes (`key()`), live zero-restart bitrate updates (`set()`),
+   * separate cursor/shape updates, desktop audio, and optional native input injection.
+   */
+  nativeStream?: (options: VideoCaptureOptions & { audio: boolean }, callbacks: NativeStreamCallbacks) => Promise<NativeStreamHandle>;
+  /** When true alongside `nativeStream`, DataChannel input routes straight into `stream.sendInput()`. */
+  nativeInput?: boolean;
+  /** Whether the native stream accepts physical `keydown`/`keyup` & middle-click events. */
+  keys?: boolean;
   /**
    * Another computer's capture: a process that writes Annex-B H.264 with access-unit delimiters
    * to stdout. With it the Windows helper, its cursor shapes and its audio are not used.
@@ -175,6 +203,7 @@ export interface VideoCaptureOptions {
 export class WindowsVideoSession implements ScreenVideoSession {
   readonly id = `windows-video-${randomBytes(6).toString("hex")}`;
   readonly reconfigure = true;
+  readonly keys?: boolean;
   private readonly pc: RTCPeerConnection;
   private readonly sender;
   private readonly channels = new Map<string, RTCDataChannel>();
@@ -187,6 +216,7 @@ export class WindowsVideoSession implements ScreenVideoSession {
   private lastWidth = 0;
   private lastHeight = 0;
   private child?: ChildProcess;
+  private activeStream?: NativeStreamHandle;
   private shapeChild?: ChildProcess;
   private audioChild?: ChildProcess;
   private readonly shapes = new Map<string, WindowsCursorShape>();
@@ -254,6 +284,7 @@ export class WindowsVideoSession implements ScreenVideoSession {
     this.targetScreen = request.screen;
     this.targetMaxWidth = request.maxWidth;
     this.targetMaxFps = request.maxFps;
+    if (deps.keys) this.keys = true;
     this.h264Profile = process.env.LINKSHELL_WINDOWS_PROFILE?.toLowerCase() === "baseline" ? "baseline" : "main";
     this.audioEnabled = request.audio === true;
     const rtcpFeedback = [useNACK(), usePLI(), useREMB(), useTWCC()];
@@ -278,6 +309,13 @@ export class WindowsVideoSession implements ScreenVideoSession {
       this.plis++;
       if (!this.connected || this.closed || this.hidden) return;
       const now = performance.now();
+      if (this.activeStream) {
+        if (now - this.lastPliReplayAt > 120) {
+          this.lastPliReplayAt = now;
+          this.activeStream.key();
+        }
+        return;
+      }
       // On an event-driven static screen (e.g. headless WGC), resend the cached IDR or nudge DWM so a lost keyframe recovers immediately.
       if (now - this.lastCapturedAt > 400 && now - this.lastPliReplayAt > 1000) {
         this.lastPliReplayAt = now;
@@ -323,6 +361,8 @@ export class WindowsVideoSession implements ScreenVideoSession {
           const now = performance.now();
           for (const item of buffered) this.pending.push({ unit: item.unit, key: item.key, at: now });
           this.drainPending();
+        } else if (this.activeStream && !this.hidden) {
+          this.activeStream.key();
         } else if (this.child && !this.hidden) {
           configureWindowsCapture(this.child, { t: "nudge" });
         }
@@ -348,7 +388,15 @@ export class WindowsVideoSession implements ScreenVideoSession {
         try {
           const message: unknown = JSON.parse(data);
           if (this.inputGeneration !== undefined && (message as { screenGeneration?: unknown } | null)?.screenGeneration !== this.inputGeneration) return;
-          if (inputEvent.safeParse(message).success && this.order.accept(message, lossy)) { this.inputUsed = true; this.events.input(message); }
+          if (this.deps.nativeInput && this.activeStream) {
+            if (this.order.accept(message, lossy)) {
+              this.inputUsed = true;
+              this.activeStream.sendInput(message);
+            }
+          } else if (inputEvent.safeParse(message).success && this.order.accept(message, lossy)) {
+            this.inputUsed = true;
+            this.events.input(message);
+          }
         } catch { /* Invalid input cannot terminate a screen session. */ }
       });
       channel.stateChanged.subscribe(state => { if (state === "closed" && !this.closed) this.release(); });
@@ -358,12 +406,12 @@ export class WindowsVideoSession implements ScreenVideoSession {
   }
 
   private get platform(): string { return this.deps.platform ?? "Windows"; }
-  private resolveHelper(): string | undefined { return this.deps.capture ? undefined : (this.deps.helper ?? windowsHelper)(); }
+  private resolveHelper(): string | undefined { return this.deps.capture || this.deps.nativeStream ? undefined : (this.deps.helper ?? windowsHelper)(); }
   private resolveMedia(): string | undefined { return (this.deps.media ?? windowsMedia)(); }
   private spawnProcess(): typeof spawn { return this.deps.spawn ?? spawn; }
 
   async offer(): Promise<void> {
-    if (!this.deps.capture && (!this.resolveMedia() || !this.resolveHelper())) throw new Error("Windows video runtime is missing");
+    if (!this.deps.capture && !this.deps.nativeStream && (!this.resolveMedia() || !this.resolveHelper())) throw new Error("Windows video runtime is missing");
     this.started = true;
     // Warm the encoder during ICE, so a connected receiver need not wait for hardware startup.
     this.captureSerial = this.captureSerial.then(() => this.startCapture()).catch(error => this.fail(String(error)));
@@ -391,8 +439,9 @@ export class WindowsVideoSession implements ScreenVideoSession {
         const params = (this.sender.codec.parameters ?? "").toLowerCase();
         if (/(?:^|;)\s*profile-level-id=42/.test(params) && this.h264Profile !== "baseline") {
           this.h264Profile = "baseline";
-          this.events.log("[screen] viewer accepted Baseline H.264 only; restarting Windows capture in baseline profile");
-          if (this.started && !this.hidden) this.restartCapture();
+          this.events.log(`[screen] viewer accepted Baseline H.264 only; switching ${this.platform} capture to baseline profile`);
+          if (this.activeStream) this.activeStream.set({ profile: "baseline" });
+          else if (this.started && !this.hidden) this.restartCapture();
         }
       } else if (message.t === "rtc.ice") await this.pc.addIceCandidate(message);
     }).catch(error => this.fail(String(error)));
@@ -405,9 +454,19 @@ export class WindowsVideoSession implements ScreenVideoSession {
     catch { return false; }
   }
 
+  sendNativeInput(message: unknown): void {
+    if (this.closed || this.hidden || !this.deps.nativeInput || !this.activeStream) return;
+    this.inputUsed = true;
+    this.activeStream.sendInput(message);
+  }
+
   setAudio(enabled: boolean): void {
     if (this.closed || this.audioEnabled === enabled) return;
     this.audioEnabled = enabled;
+    if (this.activeStream) {
+      this.activeStream.setAudio(enabled && !this.hidden);
+      return;
+    }
     if (!enabled) {
       this.stopAudioCapture();
       return;
@@ -420,6 +479,10 @@ export class WindowsVideoSession implements ScreenVideoSession {
     this.hidden = hidden;
     this.needsKey = true;
     if (hidden) this.release();
+    if (this.activeStream) {
+      this.activeStream.pause(hidden);
+      return;
+    }
     if (this.shapeChild) configureWindowsCapture(this.shapeChild, { t: "pause", value: hidden ? 1 : 0 });
     if (hidden) this.stopAudioCapture();
     else if (this.started && this.audioEnabled) this.startAudioCapture();
@@ -450,6 +513,13 @@ export class WindowsVideoSession implements ScreenVideoSession {
       this.hidden = true;
       this.needsKey = true;
       this.release();
+      if (this.activeStream) {
+        this.activeStream.pause(true);
+        return {
+          screen: this.targetScreen, width: dims.width, height: dims.height, maxFps: after.fps, paused: true,
+          ...(configuration.inputGeneration === undefined ? {} : { generation: configuration.inputGeneration }),
+        };
+      }
       if (screenChanged) {
         this.stopShapeCapture();
         this.shapesSent.clear();
@@ -478,6 +548,21 @@ export class WindowsVideoSession implements ScreenVideoSession {
       else if (this.started) this.startShapeCapture();
     }
     if (wasHidden && this.started && this.audioEnabled) this.startAudioCapture();
+    if (this.activeStream) {
+      this.activeStream.set({
+        screen: this.targetScreen,
+        width: after.width,
+        fps: after.fps,
+        bitrate: after.bitrate,
+        profile: this.h264Profile,
+      });
+      if (wasHidden) this.activeStream.pause(false);
+      else this.activeStream.key();
+      return {
+        screen: this.targetScreen, width: dims.width, height: dims.height, maxFps: after.fps, paused: false,
+        ...(configuration.inputGeneration === undefined ? {} : { generation: configuration.inputGeneration }),
+      };
+    }
     const needsRestart = this.started && (
       wasHidden || screenChanged || !this.child ||
       after.width !== before.width || after.fps !== before.fps || after.bitrate !== before.bitrate
@@ -539,6 +624,66 @@ export class WindowsVideoSession implements ScreenVideoSession {
   private startCapture(): void {
     if (this.closed || this.hidden) return;
     const profile = this.profile();
+    if (this.deps.nativeStream) {
+      if (this.activeStream) {
+        this.activeStream.set({
+          screen: this.targetScreen,
+          width: profile.width,
+          fps: profile.fps,
+          bitrate: profile.bitrate,
+          profile: this.h264Profile,
+        });
+        this.activeStream.key();
+        return;
+      }
+      this.needsKey = true;
+      this.steadySince = Infinity;
+      let received = false;
+      const startup = setTimeout(() => { if (!received && !this.closed) this.fail("native encoder produced no frames"); }, 12_000);
+      void this.deps.nativeStream(
+        { screen: this.targetScreen, ...profile, baseline: this.h264Profile === "baseline", audio: this.audioEnabled },
+        {
+          frame: (unit, key) => {
+            if (this.closed) return;
+            if (!received) {
+              this.steadySince = performance.now() + 3000;
+              received = true;
+              clearTimeout(startup);
+              this.warmed();
+            }
+            this.enqueue(unit, key);
+          },
+          audio: (packet) => {
+            const channel = this.channels.get("audio");
+            if (this.closed || this.hidden || !this.audioEnabled || !this.connected || !channel || channel.readyState !== "open") return;
+            if (channel.bufferedAmount > 64 * 1024) return;
+            try { channel.send(packet); } catch {}
+          },
+          cursor: (x, y) => { this.cursor(x, y); },
+          shape: (message) => { this.ingestShape(message); },
+          exit: (error) => {
+            clearTimeout(startup);
+            this.activeStream = undefined;
+            if (!this.closed) this.fail(error || "native stream ended");
+          },
+        },
+      ).then((stream) => {
+        if (this.closed) {
+          stream.end();
+          return;
+        }
+        this.activeStream = stream;
+        void stream.ready.then(({ width, height, encoder }) => {
+          if (width > 0) this.lastWidth = width;
+          if (height > 0) this.lastHeight = height;
+          if (encoder) this.encoder = encoder;
+        }).catch(() => {});
+      }).catch((error) => {
+        clearTimeout(startup);
+        if (!this.closed) this.fail(error instanceof Error ? error.message : String(error));
+      });
+      return;
+    }
     let child: ChildProcess;
     if (this.deps.capture) {
       child = this.deps.capture({ screen: this.targetScreen, ...profile, baseline: this.h264Profile === "baseline" });
@@ -785,7 +930,13 @@ export class WindowsVideoSession implements ScreenVideoSession {
   private adapt(level: number, reason = ""): void {
     this.level = level; this.changed = performance.now(); this.goodSince = this.changed; this.needsKey = true;
     this.strainedIntervals = this.behindIntervals = 0;
-    this.events.log(`[screen] ${this.platform} video profile: ${JSON.stringify(this.profile())}${reason ? ` (${reason})` : ""}`);
+    const next = this.profile();
+    this.events.log(`[screen] ${this.platform} video profile: ${JSON.stringify(next)}${reason ? ` (${reason})` : ""}`);
+    if (this.activeStream) {
+      // Zero-restart live bitrate/profile adaptation on native in-process encoders!
+      this.activeStream.set({ width: next.width, fps: next.fps, bitrate: next.bitrate });
+      return;
+    }
     this.restartCapture();
   }
 
@@ -807,8 +958,32 @@ export class WindowsVideoSession implements ScreenVideoSession {
     this.warmupBytes = 0;
     this.lastKeyUnit = undefined;
     this.framesAfterKey = 0;
+    if (this.activeStream) {
+      const stream = this.activeStream;
+      this.activeStream = undefined;
+      stream.end();
+      return Promise.resolve();
+    }
     const child = this.child; this.child = undefined;
     return this.stopChild(child);
+  }
+
+  private ingestShape(message: Record<string, unknown>): void {
+    if (message.t !== "shape" || typeof message.id !== "string" || !message.id || message.id.length > 64) return;
+    if (typeof message.png === "string" && message.png.length > 0 && message.png.length <= 1_400_000) {
+      const w = Number(message.w), h = Number(message.h), hotX = Number(message.hotX), hotY = Number(message.hotY);
+      const scale = Number(message.scale), displayW = Number(message.displayW), displayH = Number(message.displayH);
+      if (w > 0 && h > 0 && w <= 256 && h <= 256 && Number.isFinite(hotX) && Number.isFinite(hotY) && Number.isFinite(displayW) && Number.isFinite(displayH)) {
+        if (this.shapes.size >= 64) this.shapes.clear();
+        this.shapes.set(message.id, {
+          id: message.id, png: message.png, w, h, hotX, hotY,
+          scale: scale >= 1 && scale <= 4 ? scale : 1,
+          displayW, displayH,
+        });
+      }
+    }
+    this.lastShapeId = message.id;
+    this.sendShape(message.id);
   }
 
   private startShapeCapture(): void {
@@ -925,6 +1100,10 @@ export class WindowsVideoSession implements ScreenVideoSession {
   private release(): void {
     if (!this.inputUsed) return;
     this.inputUsed = false;
+    if (this.deps.nativeInput && this.activeStream) {
+      this.activeStream.sendInput({ t: "releaseAll" });
+      return;
+    }
     this.events.input({ t: "up", b: "left" });
     this.events.input({ t: "up", b: "right" });
   }

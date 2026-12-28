@@ -512,6 +512,15 @@ export class ScreenShare {
       return displays.map(({ screen, name, w, h }) => ({ index: screen, screen, name: name || `屏幕 ${screen + 1}`, w, h }));
     }
     if (process.platform !== "linux") throw RpcError.app("not_supported", "这台电脑的系统暂不支持查看屏幕");
+    const native = this.linuxNativeEngine();
+    if (native) {
+      try {
+        const list = await native.displays();
+        if (list.length > 0) return list.map(({ screen, name, w, h }) => ({ index: screen, screen, name, w, h }));
+      } catch (error) {
+        this.log(`[screen] native Linux display list fell back: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     const diag = await probeLinuxScreen();
     if (!diag.recording) throw RpcError.app("not_supported", diag.problem || "查看屏幕需要电脑上装有 ffmpeg 或 Wayland 录屏组件");
     return listLinuxDisplays();
@@ -612,6 +621,23 @@ export class ScreenShare {
       }
     }
     if (process.platform === "linux") {
+      const native = this.linuxNativeEngine();
+      if (native) {
+        try {
+          const status = await native.status();
+          if (status.recording) {
+            return {
+              supported: true,
+              ffmpeg: true,
+              recording: true,
+              control: status.trusted,
+              app: status.inputBackend || status.app,
+            };
+          }
+        } catch {
+          // Fall through to legacy CLI diagnostics below.
+        }
+      }
       const diag = await probeLinuxScreen();
       return {
         supported: diag.displayServer !== "headless",
@@ -705,6 +731,52 @@ export class ScreenShare {
       children = [primary];
       stopCapture = (force) => endCapture(primary, force);
     } else {
+      const linuxEngine = this.linuxNativeEngine();
+      if (linuxEngine) {
+        const status = await linuxEngine.status().catch(() => undefined);
+        if (!wanted()) return undefined;
+        if (status?.video) {
+          try {
+            let size: number | undefined;
+            const stream = await linuxEngine.openStream(
+              { screen, width: profile.width, fps: profile.fps, bitrate: profile.bitrate, profile: "main", audio: false },
+              {
+                frame: (unit, key, generation) => {
+                  if (ended || !wanted()) return;
+                  if (size !== undefined && generation !== size) on.resized?.();
+                  size = generation;
+                  on.frame(unit, key, "h264");
+                },
+                exit: (error) => {
+                  leave();
+                  if (ended || !wanted()) return;
+                  if (error) this.log(`[screen] native Linux capture ended: ${error}`);
+                  on.exit(error ? "屏幕捕获失败" : undefined);
+                },
+              },
+            );
+            const ready = stream.ready.then(({ width, height, fps }) => ({ width, height, maxFps: fps }));
+            void ready.catch(() => {});
+            return {
+              on,
+              gone,
+              ready,
+              end: () => {
+                ended = true;
+                stream.end();
+                leave();
+              },
+              change: (next, requested) => {
+                const nextProfile = requested ?? rung(next);
+                stream.set({ width: nextProfile.width, fps: nextProfile.fps, bitrate: nextProfile.bitrate });
+              },
+              key: () => stream.key(),
+            };
+          } catch (error) {
+            this.log(`[screen] native Linux compatibility stream fell back: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
       const diag = await probeLinuxScreen();
       if (!wanted()) return undefined;
       const displays = diag.displayServer !== "headless" ? await listLinuxDisplays() : [];
@@ -814,7 +886,7 @@ export class ScreenShare {
   private linuxNativeEngine(): LinuxNativeEngine | undefined {
     const helper = linuxScreenHelper();
     if (!helper) return undefined;
-    this.linuxNative ??= new LinuxNativeEngine(helper, () => this.displays, this.log);
+    this.linuxNative ??= new LinuxNativeEngine(helper, this.log);
     return this.linuxNative;
   }
 
@@ -970,8 +1042,8 @@ export class ScreenShare {
         signal: (message) => nativeEngine.signal(id, message),
         setAudio: (enabled) => nativeEngine.setNativeAudio(id, enabled),
         watchControl: (listener) => {
-          // The Linux sender hands input back to this host, which posts it with its own input control.
-          if (linuxEngine) return linuxEngine.watchControl(id, listener);
+          // Use the Linux native engine's own Portal/XTest/uinput backend when active, falling back to Host InputControl only when backend is "host".
+          if (linuxEngine) return linuxEngine.watchControl(id, screen, listener);
           listener({ available: true, trusted: true, app: "LinkShell" });
           return () => {};
         },
@@ -1265,11 +1337,53 @@ export class ScreenShare {
     }
     if (process.platform === "linux" && process.env.LINKSHELL_SCREEN_VIDEO !== "off") {
       const display = this.displays.find(d => d.screen === screen) ?? this.displays[0];
-      const prepared = await prepareLinuxVideo(display);
-      if (!prepared) return undefined;
       // A wider picture than the display has would only raise the bit rate asked of the encoder.
       const widest = display?.w ? Math.min(maxWidth ?? display.w, display.w) : maxWidth;
-      const session = await this.offerHostVideo(screen, widest, maxFps, turn, viewer, { ...prepared.deps, displaySize: () => display });
+      const linuxEngine = this.linuxNativeEngine();
+      if (linuxEngine) {
+        const status = await linuxEngine.status().catch(() => undefined);
+        if (status?.video) {
+          const nativeInput = Boolean(status.inputBackend && status.inputBackend !== "host");
+          const session = await this.offerHostVideo(screen, widest, maxFps, turn, viewer, {
+            platform: "Linux",
+            encoder: status.encoder,
+            keys: status.keys,
+            nativeInput,
+            displaySize: s => this.displays.find(d => d.screen === s) ?? display,
+            nativeStream: (opts, callbacks) => linuxEngine.openStream(
+              {
+                screen: opts.screen,
+                width: opts.width,
+                fps: opts.fps,
+                bitrate: opts.bitrate,
+                profile: opts.baseline ? "baseline" : "main",
+                audio: opts.audio,
+              },
+              callbacks,
+            ),
+          });
+          if (typeof session === "object") {
+            if (nativeInput) {
+              const hostSession: HostVideoSession = session;
+              hostSession.watchControl = (listener) => {
+                listener({ available: true, trusted: true, app: status.inputBackend || status.app });
+                return () => {};
+              };
+              if (session instanceof WindowsVideoSession) {
+                hostSession.sendInput = (message) => session.sendNativeInput(message);
+              }
+            }
+            return session;
+          }
+          if (session === "refused") return "refused";
+        }
+      }
+      const prepared = await prepareLinuxVideo(s => this.displays.find(d => d.screen === s) ?? display, process.env, this.log);
+      if (!prepared) return undefined;
+      const session = await this.offerHostVideo(screen, widest, maxFps, turn, viewer, {
+        ...prepared.deps,
+        displaySize: s => this.displays.find(d => d.screen === s) ?? display,
+      });
       if (typeof session !== "object") prepared.close();
       return session;
     }

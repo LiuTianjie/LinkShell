@@ -15,6 +15,7 @@ export type LinuxCaptureBackend =
   | "x11-ffmpeg-mjpeg"
   | "wayland-wf-recorder"
   | "wayland-gst-nvenc"
+  | "wayland-gst-va"
   | "wayland-gst-vaapi"
   | "wayland-gst-x264"
   | "wayland-gst-mjpeg"
@@ -30,6 +31,7 @@ export interface LinuxCaptureTools {
   gstLaunch: boolean;
   gstPipewire: boolean;
   gstNvencH264: boolean;
+  gstVaH264?: boolean;
   gstVaapiH264: boolean;
   gstX264: boolean;
   gstJpeg: boolean;
@@ -126,11 +128,20 @@ async function hasGstPlugin(plugin: string, deps: LinuxProbeDeps): Promise<boole
   return exec("gst-inspect-1.0", [plugin], { timeout: 1500 }).then(() => true, () => false);
 }
 
-/** The element is registered even where the card or driver refuses a session, so encode one frame. */
+let nvencProbeCache: { result: boolean; at: number } | undefined;
+const NVENC_PROBE_CACHE_MS = 60_000;
+
+/** The element is registered even where the card or driver refuses a session, so encode one frame (cached). */
 async function canEncodeNvenc(deps: LinuxProbeDeps): Promise<boolean> {
+  const useCache = !deps.runCommand && !deps.env;
+  if (useCache && nvencProbeCache && Date.now() - nvencProbeCache.at < NVENC_PROBE_CACHE_MS) {
+    return nvencProbeCache.result;
+  }
   const exec = resolveExec(deps);
-  return exec("gst-launch-1.0", ["-q", "videotestsrc", "num-buffers=1", "!", "video/x-raw,format=NV12,width=256,height=256", "!", "nvh264enc", "!", "fakesink"], { timeout: 5000 })
+  const ok = await exec("gst-launch-1.0", ["-q", "videotestsrc", "num-buffers=1", "!", "video/x-raw,format=NV12,width=256,height=256", "!", "nvh264enc", "!", "fakesink"], { timeout: 5000 })
     .then(() => true, () => false);
+  if (useCache) nvencProbeCache = { result: ok, at: Date.now() };
+  return ok;
 }
 
 async function probeFfmpegCapabilities(
@@ -171,11 +182,12 @@ function resolveCaptureSelection(displayServer: LinuxDisplayServer, tools: Linux
   if (tools.wfRecorder) return { backend: "wayland-wf-recorder", format: "h264", missing: [] };
   if (tools.gstLaunch && tools.gstPipewire) {
     if (tools.gstNvencH264) return { backend: "wayland-gst-nvenc", format: "h264", missing: [] };
+    if (tools.gstVaH264) return { backend: "wayland-gst-va", format: "h264", missing: [] };
     if (tools.gstVaapiH264) return { backend: "wayland-gst-vaapi", format: "h264", missing: [] };
     if (tools.gstX264) return { backend: "wayland-gst-x264", format: "h264", missing: [] };
     if (tools.gstJpeg) return { backend: "wayland-gst-mjpeg", format: "jpeg", missing: [] };
     if (tools.ffmpeg) return { backend: "wayland-ffmpeg-mjpeg", format: "jpeg", missing: [] };
-    return { backend: null, format: null, missing: ["x264enc / nvh264enc / vaapih264enc / jpegenc / ffmpeg"] };
+    return { backend: null, format: null, missing: ["x264enc / nvh264enc / vah264enc / vaapih264enc / jpegenc / ffmpeg"] };
   }
   const missing = ["wf-recorder", !tools.gstLaunch ? "gst-launch-1.0" : "pipewiresrc"];
   return { backend: null, format: null, missing };
@@ -265,7 +277,8 @@ export async function probeLinuxScreen(deps: LinuxProbeDeps = {}): Promise<Linux
         gstLaunch: false,
         gstPipewire: false,
         gstNvencH264: false,
-      gstVaapiH264: false,
+        gstVaH264: false,
+        gstVaapiH264: false,
         gstX264: false,
         gstJpeg: false,
         xrandr: false,
@@ -305,13 +318,15 @@ export async function probeLinuxScreen(deps: LinuxProbeDeps = {}): Promise<Linux
 
   let gstPipewire = false;
   let gstNvencH264 = false;
+  let gstVaH264 = false;
   let gstVaapiH264 = false;
   let gstX264 = false;
   let gstJpeg = false;
   if (displayServer === "wayland" && gstLaunch && !wfRecorder) {
-    [gstPipewire, gstNvencH264, gstVaapiH264, gstX264, gstJpeg] = await Promise.all([
+    [gstPipewire, gstNvencH264, gstVaH264, gstVaapiH264, gstX264, gstJpeg] = await Promise.all([
       hasGstPlugin("pipewiresrc", deps),
       canEncodeNvenc(deps),
+      hasGstPlugin("vah264enc", deps),
       hasGstPlugin("vaapih264enc", deps),
       hasGstPlugin("x264enc", deps),
       hasGstPlugin("jpegenc", deps),
@@ -326,6 +341,7 @@ export async function probeLinuxScreen(deps: LinuxProbeDeps = {}): Promise<Linux
     gstLaunch,
     gstPipewire,
     gstNvencH264,
+    gstVaH264,
     gstVaapiH264,
     gstX264,
     gstJpeg,
@@ -580,9 +596,9 @@ function waylandSizeCaps(profile: StreamProfile, display?: LinuxDisplayInfo): st
   return `width=${width},height=${height},pixel-aspect-ratio=1/1`;
 }
 
-/** Builds `gst-launch-1.0` PipeWire capture pipeline args for Wayland (`vaapi`, `x264`, or `mjpeg`). */
+/** Builds `gst-launch-1.0` PipeWire capture pipeline args for Wayland (`nvenc`, `va`, `vaapi`, `x264`, or `mjpeg`). */
 export function buildWaylandGstArgs(
-  encoder: "nvenc" | "vaapi" | "x264" | "mjpeg",
+  encoder: "nvenc" | "va" | "vaapi" | "x264" | "mjpeg",
   profile: StreamProfile,
   level = 0,
   options: { pipewireNode?: string; display?: LinuxDisplayInfo; h264Profile?: "main" } = {},
@@ -615,13 +631,23 @@ export function buildWaylandGstArgs(
       "!", "fdsink", "fd=1",
     ];
   }
+  if (encoder === "va") {
+    return [
+      ...common,
+      `video/x-raw,format=NV12,${size},framerate=${profile.fps}/1`,
+      "!", "vah264enc", "rate-control=cbr", `bitrate=${kbps}`, `key-int-max=${profile.fps}`, "b-frames=0", "aud=true",
+      "!", "h264parse", "config-interval=-1",
+      "!", `video/x-h264,stream-format=byte-stream,alignment=au${options.h264Profile ? `,profile=${options.h264Profile}` : ""}`,
+      "!", "fdsink", "fd=1",
+    ];
+  }
   if (encoder === "vaapi") {
     return [
       ...common,
       `video/x-raw,format=NV12,${size},framerate=${profile.fps}/1`,
       // Emit Annex-B Access Unit Delimiters (NAL type 9) for AccessUnitSplitter and disable B-frames for low latency.
       "!", "vaapih264enc", "rate-control=cbr", `bitrate=${kbps}`, `keyframe-period=${profile.fps}`, "max-bframes=0", "aud=true",
-      "!", "h264parse", "config-interval=1",
+      "!", "h264parse", "config-interval=-1",
       "!", "video/x-h264,stream-format=byte-stream,alignment=au",
       "!", "fdsink", "fd=1",
     ];
@@ -732,6 +758,10 @@ export function buildLinuxCapturePlan(
     case "wayland-gst-nvenc": {
       const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
       return { backend: "wayland-gst-nvenc", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("nvenc", profile, level, { pipewireNode, display, h264Profile }) };
+    }
+    case "wayland-gst-va": {
+      const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;
+      return { backend: "wayland-gst-va", format: "h264", command: "gst-launch-1.0", args: buildWaylandGstArgs("va", profile, level, { pipewireNode, display, h264Profile }) };
     }
     case "wayland-gst-vaapi": {
       const pipewireNode = env.LINKSHELL_PIPEWIRE_NODE?.trim() || undefined;

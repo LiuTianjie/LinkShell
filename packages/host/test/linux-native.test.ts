@@ -1,9 +1,19 @@
 import { EventEmitter } from "node:events";
+import { connect } from "node:net";
 import { PassThrough } from "node:stream";
 import type { ChildProcess, spawn } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { LinuxNativeEngine, localCandidateIps, nativeIceSettings } from "../src/linux-native.js";
-import { probeLinuxScreen } from "../src/linux-screen.js";
+
+function encodeRecord(kind: number, flags: number, generation: number, payload: Buffer): Buffer {
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(payload.length, 0);
+  header[4] = kind;
+  header[5] = flags;
+  header[6] = generation;
+  header[7] = 0;
+  return Buffer.concat([header, payload]);
+}
 
 describe("the direct transport's servers", () => {
   it("takes STUN as a list and TURN only with a login it can use over UDP", () => {
@@ -29,95 +39,221 @@ describe("this computer's candidate addresses", () => {
   });
 });
 
-describe("the Linux sender for the direct transport", () => {
-  const display = { index: 0, screen: 0, name: "screen", w: 1920, h: 1080 };
-  const start = async () => {
+describe("the persistent native Linux media engine", () => {
+  const spawnFakeEngine = (overrides: Record<string, unknown> = {}) => {
     const written: Record<string, unknown>[] = [];
+    const spawnArgs: string[][] = [];
     const child = Object.assign(new EventEmitter(), {
-      stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null, signalCode: null,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: null as number | null,
+      signalCode: null,
       stdin: Object.assign(new PassThrough(), { writable: true, destroyed: false }),
       kill: () => true,
     });
-    child.stdin.on("data", (chunk: Buffer) => { for (const line of chunk.toString().split("\n").filter(Boolean)) written.push(JSON.parse(line) as Record<string, unknown>); });
     const says = (message: object) => child.stdout.write(`${JSON.stringify(message)}\n`);
-    const routed: Record<string, unknown>[] = [];
-    let castClosed = 0;
-    const engine = new LinuxNativeEngine("/opt/linkshell-screen", () => [display], () => {}, {
-      spawn: (() => child as unknown as ChildProcess) as unknown as typeof spawn,
-      probe: () => probeLinuxScreen({
-        env: { XDG_SESSION_TYPE: "wayland", WAYLAND_DISPLAY: "wayland-0" },
-        runCommand: async (command, args) => {
-          if (command === "which" && args[0] !== "gst-launch-1.0") throw new Error("not installed");
-          return { stdout: "", stderr: "" };
-        },
-      }),
-      openCast: async () => ({ node: "57", close: () => { castClosed++; } }),
-      ips: () => "192.168.2.112",
-      env: { XDG_CURRENT_DESKTOP: "ubuntu:GNOME" },
+    child.stdin.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString().split("\n").filter(Boolean)) {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        written.push(parsed);
+        if (parsed.t === "status") {
+          says({
+            t: "status",
+            recording: true,
+            trusted: true,
+            app: "LinkShell",
+            video: true,
+            videoReconfigure: true,
+            nativeTransport: true,
+            chroma444: true,
+            keys: true,
+            hevc: true,
+            hwH264: true,
+            ltr: true,
+            audio: true,
+            encoder: "nvenc",
+            captureBackend: "wayland-pipewire",
+            inputBackend: "portal-remote-desktop",
+            ...overrides,
+          });
+        } else if (parsed.t === "displays") {
+          says({
+            t: "displays",
+            list: [
+              { screen: 0, name: "DP-1", w: 2560, h: 1440, main: true },
+              { screen: 1, name: "HDMI-1", w: 1920, h: 1080, main: false },
+            ],
+          });
+        }
+      }
     });
-    await engine.offerNativeVideo("linux-native-1", { screen: 0, maxWidth: 1280, turnServers: [{ urls: ["stun:stun.example.com:3478"] }] }, message => routed.push(message));
-    const settle = () => new Promise(resolve => setTimeout(resolve, 10));
-    return { engine, child, written, routed, says, settle, casts: () => castClosed };
+    const engine = new LinuxNativeEngine("/opt/linkshell-screen", () => {}, {
+      spawn: ((_cmd: string, args: string[]) => {
+        spawnArgs.push(args);
+        return child as unknown as ChildProcess;
+      }) as unknown as typeof spawn,
+      ips: () => "192.168.2.112",
+    });
+    const settle = () => new Promise(resolve => setTimeout(resolve, 15));
+    return { engine, child, written, spawnArgs, says, settle };
   };
 
-  it("opens the sender with a capture at the viewer's size and this computer's addresses", async () => {
-    const { written } = await start();
-    expect(written).toHaveLength(1);
-    const open = written[0] as { t: string; ips: string; stunServers: string; capture: { command: string; args: string[]; width: number; height: number; fps: number; bitrate: number } };
-    expect(open).toMatchObject({ t: "native.open", ips: "192.168.2.112", stunServers: "stun.example.com:3478" });
-    expect(open.capture).toMatchObject({ command: "gst-launch-1.0", width: 1280, height: 720, fps: 60 });
-    expect(open.capture.args).toContain("path=57");
-    expect(open.capture.args).toContain(`bitrate=${Math.round(open.capture.bitrate / 1000)}`);
+  it("spawns in persistent --engine mode, reports capabilities, and enumerates displays", async () => {
+    const { engine, spawnArgs } = spawnFakeEngine();
+    const status = await engine.status();
+    expect(status).toMatchObject({
+      recording: true,
+      video: true,
+      nativeTransport: true,
+      videoReconfigure: true,
+      hevc: true,
+      chroma444: true,
+      ltr: true,
+      audio: true,
+      keys: true,
+      encoder: "nvenc",
+      inputBackend: "portal-remote-desktop",
+    });
+    const displays = await engine.displays();
+    expect(displays).toEqual([
+      { screen: 0, name: "DP-1", w: 2560, h: 1440, main: true },
+      { screen: 1, name: "HDMI-1", w: 1920, h: 1080, main: false },
+    ]);
+    expect(spawnArgs).toEqual([["--engine", "--parent-pid", String(process.pid)]]);
+    engine.close();
   });
 
-  it("passes signaling both ways and tells the viewer when the sender has gone", async () => {
-    const { engine, child, written, routed, says, settle, casts } = await start();
-    says({ t: "native.offer", offer: "{}", codec: "h264" });
-    says({ t: "native.state", state: "connected" });
+  it("routes native UDP offer, signaling, audio, live configure, native control, and exit cleanly", async () => {
+    const { engine, child, written, says, settle } = spawnFakeEngine();
+    const routed: Record<string, unknown>[] = [];
+    await engine.offerNativeVideo(
+      "linux-native-1",
+      { screen: 0, maxWidth: 1920, maxFps: 60, codec: "hevc", chroma: "auto", audio: true, turnServers: [{ urls: ["stun:stun.example.com:3478"] }] },
+      message => routed.push(message),
+    );
+    expect(written.at(-1)).toMatchObject({
+      t: "native.open",
+      v: "linux-native-1",
+      screen: 0,
+      maxWidth: 1920,
+      maxFps: 60,
+      codec: "hevc",
+      chroma: "auto",
+      audio: true,
+      ips: "192.168.2.112",
+    });
+
+    // Native input backend reports trusted immediately without spawning a Host InputControl subprocess.
+    const controlStates: unknown[] = [];
+    const stopControl = engine.watchControl("linux-native-1", 0, state => controlStates.push(state));
+    expect(controlStates).toEqual([{ available: true, trusted: true, app: "portal-remote-desktop" }]);
+
+    says({ t: "native.offer", v: "linux-native-1", offer: "{}", codec: "hevc", chroma: "444", ltr: true });
+    says({ t: "native.state", v: "linux-native-1", state: "connected" });
     await settle();
-    expect(routed).toEqual([{ t: "native.offer", offer: "{}", codec: "h264" }, { t: "native.state", state: "connected" }]);
+    expect(routed).toEqual([
+      { t: "native.offer", v: "linux-native-1", offer: "{}", codec: "hevc", chroma: "444", ltr: true },
+      { t: "native.state", v: "linux-native-1", state: "connected" },
+    ]);
+
     engine.signal("linux-native-1", { t: "native.answer", answer: "{}" });
-    expect(written.at(-1)).toEqual({ t: "native.answer", answer: "{}" });
+    expect(written.at(-1)).toEqual({ t: "native.answer", v: "linux-native-1", answer: "{}" });
+
+    engine.setNativeAudio("linux-native-1", false);
+    expect(written.at(-1)).toEqual({ t: "native.audio", v: "linux-native-1", enabled: false });
+
+    const configured = engine.configureNativeVideo("linux-native-1", {
+      requestId: 7,
+      screen: 1,
+      maxWidth: 1280,
+      maxFps: 60,
+      paused: false,
+      inputGeneration: 3,
+    });
+    await settle();
+    expect(written.at(-1)).toEqual({
+      t: "native.configure",
+      v: "linux-native-1",
+      requestId: 7,
+      screen: 1,
+      maxWidth: 1280,
+      maxFps: 60,
+      paused: false,
+      inputGeneration: 3,
+    });
+    says({ t: "native.configured", v: "linux-native-1", requestId: 7, screen: 1, width: 1280, height: 720, maxFps: 60, paused: false, generation: 3 });
+    expect(await configured).toEqual({ screen: 1, width: 1280, height: 720, maxFps: 60, paused: false, generation: 3 });
+
+    stopControl();
     child.emit("exit", 1);
     expect(routed.at(-1)).toEqual({ t: "gone" });
-    expect(casts()).toBe(1);
   });
 
-  it("restarts the capture at the bit rate the path carries, within the picture's ceiling", async () => {
-    const { written, says, settle } = await start();
-    const opened = (written[0] as { capture: { bitrate: number } }).capture.bitrate;
-    says({ t: "native.bitrate", bps: 900_000 });
-    await settle();
-    expect(written.at(-1)).toMatchObject({ t: "native.capture", capture: { bitrate: 900_000 } });
-    says({ t: "native.bitrate", bps: 80_000_000 });
-    await settle();
-    expect(written.at(-1)).toMatchObject({ t: "native.capture", capture: { bitrate: opened } });
-    const count = written.length;
-    says({ t: "native.bitrate", bps: opened * 0.95 });
-    await settle();
-    expect(written).toHaveLength(count);
-  });
+  it("streams zero-delay length-framed video, audio, cursor, and shape records over a Unix domain socket", async () => {
+    const { engine, written, says, settle } = spawnFakeEngine();
+    const frames: Array<{ unit: Buffer; key: boolean; gen: number }> = [];
+    const audioPackets: Buffer[] = [];
+    const cursors: Array<[number, number]> = [];
+    const shapes: Record<string, unknown>[] = [];
 
-  it("answers a configuration once the sender has applied it", async () => {
-    const { engine, written, says, settle } = await start();
-    const paused = engine.configureNativeVideo("linux-native-1", { requestId: 7, screen: 0, maxWidth: 1280, paused: true, inputGeneration: 3 });
-    await settle();
-    expect(written.at(-1)).toEqual({ t: "native.configure", requestId: 7, paused: true, inputGeneration: 3 });
-    says({ t: "native.configured", requestId: 7 });
-    expect(await paused).toEqual({ screen: 0, width: 1280, height: 720, maxFps: 60, paused: true, generation: 3 });
-    const resumed = engine.configureNativeVideo("linux-native-1", { requestId: 8, screen: 0, maxWidth: 1920, maxFps: 30, paused: false });
-    await settle();
-    expect(written.at(-1)).toMatchObject({ t: "native.configure", requestId: 8, paused: false, capture: { width: 1920, height: 1080, fps: 30 } });
-    says({ t: "native.configured", requestId: 8 });
-    expect(await resumed).toEqual({ screen: 0, width: 1920, height: 1080, maxFps: 30, paused: false });
-    engine.endNativeVideo("linux-native-1");
-    expect(written.at(-1)).toEqual({ t: "native.close" });
-  });
+    const stream = await engine.openStream(
+      { screen: 0, width: 1920, fps: 60, bitrate: 8_000_000, profile: "main", audio: true },
+      {
+        frame: (unit, key, gen) => frames.push({ unit: Buffer.from(unit), key, gen }),
+        audio: (pkt) => audioPackets.push(Buffer.from(pkt)),
+        cursor: (x, y) => cursors.push([x, y]),
+        shape: (shape) => shapes.push(shape),
+        exit: () => {},
+      },
+    );
 
-  it("tells the viewer to use its video track when the capture never starts", async () => {
-    const { routed, says, settle } = await start();
-    says({ t: "native.capture.exit", message: "no element" });
+    const openMsg = written.at(-1) as { t: string; v: string; socket: string };
+    expect(openMsg.t).toBe("stream.open");
+    expect(typeof openMsg.socket).toBe("string");
+
+    says({ t: "stream.started", v: openMsg.v, width: 1920, height: 1080, fps: 60, encoder: "nvenc" });
+    expect(await stream.ready).toEqual({ width: 1920, height: 1080, fps: 60, encoder: "nvenc" });
+
+    // Connect as the native binary would and send video, audio, cursor, and shape records.
+    const client = connect(openMsg.socket);
+    await new Promise<void>(resolve => client.once("connect", resolve));
+
+    const keyPayload = Buffer.from([0, 0, 0, 1, 0x65, 0x88]);
+    const audioPayload = Buffer.from([1, 2, 0, 1, 0, 0, 0, 20, 0xaa, 0xbb]);
+    const cursorPayload = Buffer.alloc(4);
+    cursorPayload.writeUInt16BE(32768, 0);
+    cursorPayload.writeUInt16BE(16384, 2);
+    const shapePayload = Buffer.from(JSON.stringify({ t: "shape", id: "ptr-1", w: 16, h: 16 }));
+
+    client.write(Buffer.concat([
+      encodeRecord(0, 1, 2, keyPayload),
+      encodeRecord(1, 0, 0, audioPayload),
+      encodeRecord(2, 0, 0, cursorPayload),
+      encodeRecord(3, 0, 0, shapePayload),
+    ]));
     await settle();
-    expect(routed).toEqual([{ t: "native.state", state: "failed", reason: "capture_failed" }]);
+
+    expect(frames).toEqual([{ unit: keyPayload, key: true, gen: 2 }]);
+    expect(audioPackets).toEqual([audioPayload]);
+    expect(cursors[0]![0]).toBeCloseTo(0.5, 3);
+    expect(cursors[0]![1]).toBeCloseTo(0.25, 3);
+    expect(shapes).toEqual([{ t: "shape", id: "ptr-1", w: 16, h: 16 }]);
+
+    // Verify zero-restart live controls.
+    stream.set({ bitrate: 3_000_000 });
+    expect(written.at(-1)).toEqual({ t: "stream.set", v: openMsg.v, bitrate: 3_000_000 });
+    stream.key();
+    expect(written.at(-1)).toEqual({ t: "stream.key", v: openMsg.v });
+    stream.pause(true);
+    expect(written.at(-1)).toEqual({ t: "stream.pause", v: openMsg.v, paused: true });
+    stream.setAudio(false);
+    expect(written.at(-1)).toEqual({ t: "stream.audio", v: openMsg.v, enabled: false });
+    stream.sendInput({ t: "keydown", code: "KeyA" });
+    expect(written.at(-1)).toEqual({ t: "stream.input", v: openMsg.v, event: { t: "keydown", code: "KeyA" } });
+
+    stream.end();
+    expect(written.at(-1)).toEqual({ t: "stream.close", v: openMsg.v });
+    client.destroy();
+    engine.close();
   });
 });

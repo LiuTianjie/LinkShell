@@ -18,18 +18,22 @@ export function linuxVideoCommand(
 }
 
 /**
- * What the host's own video sender needs to show this computer's screen, or undefined when its
- * capture cannot make H.264 in one process. `close` releases the screencast; call it once the
- * session has ended or was never made.
+ * Fallback video sender deps using external GStreamer/FFmpeg when the native `linkshell-screen`
+ * binary is not installed. Supports live display lookup so monitor switching targets the chosen display.
  */
 export async function prepareLinuxVideo(
-  display: LinuxDisplayInfo | undefined,
+  displayOrLookup: LinuxDisplayInfo | undefined | ((screen: number) => LinuxDisplayInfo | undefined),
   env: NodeJS.ProcessEnv = process.env,
+  log?: (message: string) => void,
 ): Promise<{ deps: WindowsVideoDeps; close(): void } | undefined> {
+  const resolveDisplay = typeof displayOrLookup === "function" ? displayOrLookup : () => displayOrLookup;
+  const initialDisplay = resolveDisplay(0);
   const diag = await probeLinuxScreen();
   const probe: VideoCaptureOptions = { screen: 0, width: 1280, fps: 30, bitrate: 2_000_000, baseline: false };
-  if (!linuxVideoCommand(diag, probe, display, env)) return undefined;
-  const cast = needsMutterScreenCast(diag.captureBackend, env) ? await openMutterScreenCast() : undefined;
+  if (!linuxVideoCommand(diag, probe, initialDisplay, env)) return undefined;
+  const cast = needsMutterScreenCast(diag.captureBackend, env)
+    ? await openMutterScreenCast(undefined, undefined, 5000, { connector: initialDisplay?.output, log })
+    : undefined;
   const captureEnv = cast ? { ...env, LINKSHELL_PIPEWIRE_NODE: cast.node } : env;
   let closed = false;
   const close = () => {
@@ -43,8 +47,10 @@ export async function prepareLinuxVideo(
       platform: "Linux",
       encoder: diag.captureBackend ?? undefined,
       ended: close,
+      displaySize: (screen) => resolveDisplay(screen),
       capture: (options) => {
-        const { command, args } = linuxVideoCommand(diag, options, display, captureEnv)!;
+        const target = resolveDisplay(options.screen) ?? initialDisplay;
+        const { command, args } = linuxVideoCommand(diag, options, target, captureEnv)!;
         return spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
       },
     },
