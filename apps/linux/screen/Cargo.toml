@@ -1,17 +1,22 @@
 [package]
 name = "linkshell-screen-linux"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
-description = "LinkShell's Linux screen sender for the direct UDP transport: reads H.264 from a capture process and sends it with linkshell-transport"
+description = "LinkShell's native Linux zero-copy media engine: PipeWire/DMA-BUF & X11 MIT-SHM/XDamage capture, NVENC/VA-API/x264 in-process encoding, Portal/XTest/uinput control, PipeWire audio, and direct linkshell-transport UDP"
 
 [[bin]]
 name = "linkshell-screen"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 linkshell-transport = { path = "../../../packages/transport-rs" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [profile.release]
 opt-level = 3
