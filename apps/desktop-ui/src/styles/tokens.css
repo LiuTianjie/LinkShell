@@ -126,15 +126,18 @@
     --ls-scrollbar-thumb: light-dark(#7d7a74, #7c7972);
     --ls-scrollbar-thumb-hover: light-dark(#5e5b55, #9a978f);
 
-    /* Unified Motion Tokens (max duration <= 200ms) */
+    /* Unified Motion Tokens (max interactive duration <= 200ms) */
     --ls-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
     --ls-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
     --ls-ease-exit: cubic-bezier(0.4, 0, 1, 1);
     --ls-ease-move: cubic-bezier(0.25, 0.1, 0.25, 1);
     --ls-ease-snappy: cubic-bezier(0.2, 0.9, 0.3, 1);
+    --ls-dur-hover: 90ms;
     --ls-dur-fast: 110ms;
     --ls-dur-base: 160ms;
     --ls-dur-slow: 200ms;
+    --ls-dur-spin: 720ms;
+    --ls-dur-attention: 650ms;
 
     /* -----------------------------------------------------------------------
      * 5. Warm Diff (brand-colors.json locked) & Shiki Syntax Tokens
@@ -167,6 +170,7 @@
      * ----------------------------------------------------------------------- */
     --chrome-h: 38px;
     --surface-tabs-h: 32px;
+    --inspector-subbar-h: 36px;
     --sidebar-footer-h: 38px;
     --sidebar-w: 248px;
     --inspector-w: 380px;
@@ -176,6 +180,7 @@
 
     /* Canonical Desktop Control Height Ladder */
     --ls-ctrl-xs: 22px;
+    --ls-ctrl-2xs: 24px;
     --ls-ctrl-sm: 26px;
     --ls-ctrl-md: 28px;
     --ls-ctrl-lg: 34px;
@@ -197,7 +202,7 @@
       Menlo, Monaco, "Cascadia Mono", Consolas, "Liberation Mono", "DejaVu Sans Mono",
       "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", monospace;
     --font-mono: var(--ls-custom-font-mono, var(--ls-default-font-mono));
-    --font-mono-inline: "SF Mono", ui-monospace, var(--font-mono);
+    --font-mono-inline: var(--font-mono);
     --ls-code-font-size: 13px;
     --ls-code-line-height: 20px;
 
@@ -227,14 +232,15 @@
     --ls-divider: var(--ls-hairline) solid var(--ls-border-subtle);
 
     --ls-prose-size: var(--ls-text-md);
-    --ls-prose-leading: 1.7;
+    --ls-prose-leading: 24px;
+    --ls-leading-bubble: 22px;
     --ls-prose-measure: 720px;
     --ls-prose-gutter: 28px;
     --ls-tracking-body: 0;
     --ls-tracking-heading: -0.015em;
     --ls-tracking-caps: 0.03em;
     --ls-inline-code-bg: var(--ls-fill);
-    --ls-inline-code-pad: 1.5px 5px;
+    --ls-inline-code-pad: 2px 4px;
 
     /* Semantic surface/text aliases for cross-module ergonomics */
     --ls-surface-1: var(--ls-plain);
@@ -311,13 +317,18 @@
     background-color: var(--ls-ground);
     color: var(--ls-fg);
     font-family: var(--font-sans);
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11", "calt" 0, "liga" 0;
-    font-variant-ligatures: none;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     font-size: var(--ls-text-base);
     line-height: var(--ls-leading-base);
     font-weight: 400;
     -webkit-font-smoothing: auto;
     text-rendering: optimizeLegibility;
+  }
+
+  /* macOS vibrancy: let NSVisualEffectView ("sidebar") show through L0/L1 when translucent is active */
+  :root[data-translucent="true"],
+  :root[data-translucent="true"] :is(body, #root) {
+    background-color: transparent;
   }
 
   /* Antialiased rendering keeps light-on-dark glyphs crisp without blooming, while light surfaces
@@ -345,6 +356,21 @@
 
   dialog p {
     text-wrap: pretty;
+  }
+
+  /* Zero negative/tight tracking on Chinese text so CJK glyphs never crowd */
+  :lang(zh)
+    :is(
+      h1,
+      h2,
+      h3,
+      h4,
+      .sidebar-section__title,
+      .desktop-sidebar-wordmark,
+      .ls-new-session-heading,
+      .shell-page__title
+    ) {
+    letter-spacing: 0;
   }
 
   /* Thin AA-compliant scrollbars; never animate scrollbar-color */

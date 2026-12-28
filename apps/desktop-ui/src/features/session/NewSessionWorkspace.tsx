@@ -572,7 +572,15 @@ export function NewSessionWorkspace({
               {agentId ? (
                 <AgentMark agent={agentId} size={30} />
               ) : (
-                <DesktopIcon name="linkshell-mark" size="lg" />
+                <img
+                  src="/favicon.png"
+                  alt=""
+                  draggable={false}
+                  width={30}
+                  height={30}
+                  data-icon="linkshell-mark"
+                  className="desktop-sidebar-brand__logo desktop-sidebar-brand__logo--hero"
+                />
               )}
             </span>
             <h1 className="ls-start-heading">{copy.newSessionHeading}</h1>
@@ -715,7 +723,7 @@ export function NewSessionWorkspace({
                       })}
                     >
                       <span className="tabular-nums">+{unavailableAgents.length}</span>
-                      <DesktopIcon name="chevron-down" size={11} />
+                      <DesktopIcon name="chevron-down" size="xs" />
                     </button>
                   }
                 >
@@ -853,7 +861,7 @@ export function NewSessionWorkspace({
                       <span>
                         {shownModel ? formatModelOptionLabel(shownModel, locale) : copy.defaultModel}
                       </span>
-                      <DesktopIcon name="chevron-down" size={11} />
+                      <DesktopIcon name="chevron-down" size="xs" />
                     </button>
                   }
                 >
@@ -910,7 +918,7 @@ export function NewSessionWorkspace({
                         size="xs"
                       />
                       <span>{configOptionDisplayLabel(option, locale)}</span>
-                      <DesktopIcon name="chevron-down" size={11} />
+                      <DesktopIcon name="chevron-down" size="xs" />
                     </button>
                   }
                 >
@@ -973,7 +981,7 @@ export function NewSessionWorkspace({
                 ) : null}
                 <span className="ls-start-context-name">{pathParts.name}</span>
               </span>
-              <DesktopIcon name="chevron-down" size={11} className="ls-start-chevron" />
+              <DesktopIcon name="chevron-down" size="xs" className="ls-start-chevron" />
             </button>
 
             {gitInfo ? (

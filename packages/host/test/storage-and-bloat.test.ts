@@ -366,4 +366,36 @@ describe("external BlobStore, SQLite bloat prevention, indexes & maintenance", (
       store.close();
     }
   });
+
+  it("records PNG/JPEG intrinsic width and height at externalization time so slimEvent never reads blobs from disk", () => {
+    const dir = tempDir();
+    const store = new BlobStore(join(dir, "blobs"));
+    // Build a valid 24 KB PNG header with IHDR 1280x720.
+    const png = Buffer.alloc(24 * 1024, 0);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+    png.writeUInt32BE(13, 8);
+    png.write("IHDR", 12, "ascii");
+    png.writeUInt32BE(1280, 16);
+    png.writeUInt32BE(720, 20);
+    const pngBase64 = png.toString("base64");
+
+    const externalized = store.externalizeUpdate({
+      sessionUpdate: "user_message_chunk",
+      messageId: "u-dim",
+      content: { type: "image", mimeType: "image/png", data: pngBase64 },
+    });
+    expect(externalized).toMatchObject({
+      content: { type: "image", mimeType: "image/png", width: 1280, height: 720 },
+    });
+
+    // Delete the blob file on disk to prove slimEvent performs zero disk I/O while preserving width/height.
+    const storedUri = (externalized as { content: { uri: string } }).content.uri;
+    const sha = parseBlobUri(storedUri)!;
+    rmSync(join(dir, "blobs", sha));
+
+    const slimmed = slimEvent({ seq: 7, ts: 1000, update: externalized }, { lazyImages: true });
+    expect(slimmed.update).toMatchObject({
+      content: { type: "image", mimeType: "image/png", width: 1280, height: 720, uri: "linkshell-event:7/0" },
+    });
+  });
 });

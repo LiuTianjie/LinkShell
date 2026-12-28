@@ -259,7 +259,7 @@ export function ComputerSwitcher({
                       {showFusionAction ? (
                         <IconButton
                           icon="fusion-mode"
-                          variant={fusionActive ? "subtle" : "ghost"}
+                          variant="ghost"
                           aria-pressed={fusionActive}
                           loading={fusionState?.phase === "starting"}
                           disabled={Boolean(fusionDisabledReason)}

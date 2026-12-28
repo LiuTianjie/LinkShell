@@ -1296,6 +1296,7 @@ export class DesktopEngine {
     const persistence = createDesktopStorePersistence(computer.key);
     const store = createClientStore(link, {
       lazyImages: true,
+      disableLive: true,
       sessionPreferences,
       ...persistence,
     });

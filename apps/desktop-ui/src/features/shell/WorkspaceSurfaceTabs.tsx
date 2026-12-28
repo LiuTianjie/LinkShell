@@ -192,16 +192,27 @@ export function WorkspaceSurfaceTabs({
 
         {isRemote ? (
           <>
-            <button
-              type="button"
-              data-surface="screen"
-              disabled={!activeComputer?.machine.online}
-              className="desktop-surface-tab"
-              onClick={() => openScreen(activeComputerKey)}
+            <Tooltip
+              content={
+                !activeComputer?.machine.online
+                  ? t("desktop.shell.offlineTitle", {
+                      name: activeComputer?.machine.name ?? activeComputerKey,
+                    })
+                  : undefined
+              }
+              wrapDisabled={!activeComputer?.machine.online}
             >
-              <DesktopIcon name="remote-screen" size="xs" />
-              <span>{t("desktop.nav.screen")}</span>
-            </button>
+              <button
+                type="button"
+                data-surface="screen"
+                disabled={!activeComputer?.machine.online}
+                className="desktop-surface-tab"
+                onClick={() => openScreen(activeComputerKey)}
+              >
+                <DesktopIcon name="remote-screen" size="xs" />
+                <span>{t("desktop.nav.screen")}</span>
+              </button>
+            </Tooltip>
 
             {fusionCap.reason !== "not-electron" ? (
               <Tooltip

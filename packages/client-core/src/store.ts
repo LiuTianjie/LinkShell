@@ -309,6 +309,8 @@ export interface ClientStoreOptions {
   lazyImages?: boolean;
   /** How many characters of pictures to keep in memory (default 24 MB). */
   imageCacheChars?: number;
+  /** Skip reducing `live.*` notifications inside ClientStore when the host app owns a dedicated Live store. */
+  disableLive?: boolean;
   /** Maximum number of closed session views to keep cached in memory (default 12). */
   maxClosedViews?: number;
   /** Coalescing window in ms for rapid live streaming chunks (default 16). */
@@ -1820,13 +1822,15 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
   });
   link.on("session.removed", ({ sessionId }) => forget(sessionId));
   link.on("session.side", ({ sessionId, side, closed }) => (closed ? dropSide(sessionId, side.sideId) : putSide(sessionId, side)));
-  link.on("live.state", (event) => store.setState((state) => ({ live: reduceLiveState(state.live, event) })));
-  link.on("live.overlay", (event) => store.setState((state) => ({ live: reduceLiveOverlay(state.live, event) })));
-  link.on("live.transcript", (event) => store.setState((state) => ({ live: reduceLiveTranscript(state.live, event) })));
-  link.on("live.confirmRequired", (event) => store.setState((state) => ({ live: reduceLiveConfirmRequired(state.live, event) })));
-  link.on("live.usage", (event) => store.setState((state) => ({ live: reduceLiveUsage(state.live, event) })));
-  link.on("live.audioFlush", (event) => store.setState((state) => ({ live: reduceLiveAudioFlush(state.live, event) })));
-  link.on("live.memory", (event) => store.setState((state) => ({ live: reduceLiveMemory(state.live, event) })));
+  if (!options.disableLive) {
+    link.on("live.state", (event) => store.setState((state) => ({ live: reduceLiveState(state.live, event) })));
+    link.on("live.overlay", (event) => store.setState((state) => ({ live: reduceLiveOverlay(state.live, event) })));
+    link.on("live.transcript", (event) => store.setState((state) => ({ live: reduceLiveTranscript(state.live, event) })));
+    link.on("live.confirmRequired", (event) => store.setState((state) => ({ live: reduceLiveConfirmRequired(state.live, event) })));
+    link.on("live.usage", (event) => store.setState((state) => ({ live: reduceLiveUsage(state.live, event) })));
+    link.on("live.audioFlush", (event) => store.setState((state) => ({ live: reduceLiveAudioFlush(state.live, event) })));
+    link.on("live.memory", (event) => store.setState((state) => ({ live: reduceLiveMemory(state.live, event) })));
+  }
   // What the host sends next for this session starts after `startSeq`.
   link.on("session.window", ({ sessionId, startSeq }) => {
     if (!store.getState().open[sessionId]) return;

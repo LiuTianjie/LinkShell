@@ -27,6 +27,7 @@ import {
   Input,
   Menu,
   MenuItem,
+  Skeleton,
   StatusDot,
 } from "../../primitives";
 import {
@@ -618,9 +619,18 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
             </div>
           )
         ) : !isAllScope && listState === "loading" ? (
-          <div className="home-state" data-state="loading">
-            <DesktopIcon name="spinner" size="sm" />
-            <span>{t("desktop.shell.connectingTo", { name: activeComputerTitle })}</span>
+          <div
+            className="ls-entity-list ls-skeleton-list"
+            role="status"
+            aria-label={t("desktop.shell.connectingTo", { name: activeComputerTitle })}
+          >
+            {Array.from({ length: 4 }, (_, index) => (
+              <div key={index} className="ls-entity-row ls-entity-row--skeleton">
+                <Skeleton width={16} height={16} radius="sm" />
+                <Skeleton width={index % 2 === 0 ? "42%" : "32%"} height={13} radius="xs" />
+                <Skeleton width="24%" height={11} radius="xs" />
+              </div>
+            ))}
           </div>
         ) : !isAllScope && listState === "offline" ? (
           <EmptyState
@@ -631,7 +641,7 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
         ) : (
           <EmptyState
             icon="folder-open"
-            title={t("desktop.nav.projects")}
+            title={t("desktop.shell.projectsEmptyTitle")}
             description={t("desktop.shell.projectsEmpty")}
             actions={
               <Button

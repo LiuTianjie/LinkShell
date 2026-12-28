@@ -11,6 +11,7 @@ import {
   Button,
   DataTable,
   EmptyState,
+  Skeleton,
   Tab,
   TabList,
   Tabs,
@@ -232,9 +233,21 @@ export function SystemUsagePage() {
       ) : null}
 
       {!report && loading && !error ? (
-        <div className="ls-signin-waiting" role="status">
-          <DesktopIcon name="spinner" size="lg" />
-          <p>{ts("usage.scanning")}</p>
+        <div className="ls-usage-skeleton" role="status" aria-label={ts("usage.scanning")}>
+          <span className="ls-sr-only">{ts("usage.scanning")}</span>
+          <div className="ls-usage-kpis" aria-hidden="true">
+            {Array.from({ length: 4 }, (_, index) => (
+              <div key={index} className="ls-usage-kpi">
+                <Skeleton width="48%" height={11} radius="xs" />
+                <Skeleton width="66%" height={22} radius="xs" />
+              </div>
+            ))}
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBlockStart: 16 }} aria-hidden="true">
+            <Skeleton width="100%" height={120} radius="md" />
+            <Skeleton width="100%" height={36} radius="sm" />
+            <Skeleton width="100%" height={36} radius="sm" />
+          </div>
         </div>
       ) : null}
 

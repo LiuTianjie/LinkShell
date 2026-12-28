@@ -220,12 +220,15 @@ interface InspectorWorkbenchProps {
   computerKey: string;
   sessionId?: string;
   cwd?: string;
+  /** False while kept mounted warm inside a closed `.desktop-inspector` (`content-visibility: hidden`). */
+  visible?: boolean;
 }
 
 export function InspectorWorkbench({
   computerKey,
   sessionId,
   cwd: cwdProp,
+  visible = true,
 }: InspectorWorkbenchProps): JSX.Element {
   const inspectorWidth = useStore(routerStore, (s) => s.inspectorWidth);
   const sidebarHidden = useStore(routerStore, (s) => s.sidebarHidden);
@@ -1283,6 +1286,7 @@ export function InspectorWorkbench({
             }
             return scopeTabs.tabs.map((tab) => {
             const isSelected = tab.id === activeTabItem.id;
+            const isTabActive = visible && isSelected;
             const unmountBackgroundFile =
               tab.kind === "file" && !isSelected && !mountedFileIds.has(tab.id);
             return (
@@ -1294,7 +1298,7 @@ export function InspectorWorkbench({
                 data-tab-id={tab.id}
                 data-tab-kind={tab.kind}
                 data-inactive={isSelected ? undefined : "true"}
-                aria-hidden={!isSelected || undefined}
+                aria-hidden={!isTabActive || undefined}
                 className="ls-tab-panel inspector-panel-fill"
               >
                 <ErrorBoundary resetKeys={[computerKey, sessionId, tab.id]}>
@@ -1325,7 +1329,7 @@ export function InspectorWorkbench({
                     <MemoChangesPanel
                       connection={connection}
                       online={online}
-                      active={isSelected}
+                      active={isTabActive}
                       sessionId={sessionId}
                       session={session}
                       cwd={cwd}
@@ -1349,7 +1353,7 @@ export function InspectorWorkbench({
                         computerKey={computerKey}
                         sessionId={sessionId}
                         tabId={tab.id}
-                        active={isSelected}
+                        active={isTabActive}
                         connection={connection}
                         online={online}
                         cwd={cwd}
@@ -1368,14 +1372,14 @@ export function InspectorWorkbench({
                       sessionId={sessionId}
                       cwd={cwd}
                       terminalId={tab.terminalId}
-                      active={isSelected}
+                      active={isTabActive}
                     />
                   ) : tab.kind === "ports" ? (
                     <MemoPreviewPanel
                       computerKey={computerKey}
                       connection={connection}
                       online={online}
-                      active={isSelected}
+                      active={isTabActive}
                       cwd={cwd}
                       actions={actions}
                       requestedPort={tab.port}
@@ -1429,7 +1433,7 @@ export function InspectorWorkbench({
                       sessionId={sessionId}
                       connection={connection}
                       online={online}
-                      active={isSelected}
+                      active={isTabActive}
                       cwd={cwd}
                       subagents={subagents}
                     />
@@ -1762,7 +1766,7 @@ function InspectorTabButton({
             onClose(tab.id);
           }}
         >
-          <DesktopIcon name="close" size={11} />
+          <DesktopIcon name="close" size="xs" />
         </button>
       </div>
     </ContextMenu>

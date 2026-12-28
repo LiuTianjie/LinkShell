@@ -543,7 +543,7 @@ export function ArchiveView() {
           ) : failedMessages.length > 0 ? null : (
             <EmptyState
               icon="archive"
-              title={t("desktop.nav.archive")}
+              title={t("desktop.shell.archiveEmptyTitle")}
               description={t("desktop.shell.archiveEmpty")}
             />
           )
@@ -618,7 +618,7 @@ export function ArchiveView() {
         ) : (
           <EmptyState
             icon="archive"
-            title={t("desktop.nav.archive")}
+            title={t("desktop.shell.archiveEmptyTitle")}
             description={t("desktop.shell.archiveEmpty")}
           />
         )}

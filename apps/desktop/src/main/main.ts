@@ -60,8 +60,14 @@ const MAC = process.platform === "darwin";
 const WINDOWS = process.platform === "win32";
 /** The page's own ground where the window is not translucent (`--ls-ground` L0). */
 const ground = () => (nativeTheme.shouldUseDarkColors ? "#161615" : "#f3f2ee");
-/** Windows draws its caption buttons over the page's 38 px title row (--chrome-h), in the page's ink (`--ls-fg`). */
-const overlay = () => ({ color: "#00000000", symbolColor: nativeTheme.shouldUseDarkColors ? "#f2f0ea" : "#1a1918", height: TOOLBAR });
+/** Windows draws its caption buttons over the page's 38 px title row (--chrome-h), dimming cleanly when unfocused. */
+const overlay = (focused = true) => ({
+  color: "#00000000",
+  symbolColor: focused
+    ? (nativeTheme.shouldUseDarkColors ? "#f2f0ea" : "#1a1918")
+    : (nativeTheme.shouldUseDarkColors ? "#98958c" : "#64615b"),
+  height: TOOLBAR,
+});
 
 let surfaceDark: boolean | undefined;
 let surfaceTranslucent: boolean | undefined;
@@ -308,7 +314,7 @@ function updateWindowSurface(force: unknown = false) {
     if (dark !== surfaceDark) {
       surfaceDark = dark;
       window.setBackgroundColor(ground());
-      if (WINDOWS) window.setTitleBarOverlay(overlay());
+      if (WINDOWS) window.setTitleBarOverlay(overlay(window.isFocused()));
     }
     if (forceSync || surfaceTranslucent !== false) {
       surfaceTranslucent = false;
@@ -510,6 +516,7 @@ function createWindow() {
     pageVisibility.userReturned();
     if (WINDOWS && !created.isDestroyed()) {
       created.flashFrame(false);
+      created.setTitleBarOverlay(overlay(true));
       windowsNativeScreen.raise();
     }
     syncImmersivePresentation();
@@ -518,6 +525,9 @@ function createWindow() {
     updater.maybeAutoCheck();
   });
   window.on("blur", () => {
+    if (WINDOWS && !created.isDestroyed()) {
+      created.setTitleBarOverlay(overlay(false));
+    }
     syncImmersivePresentation();
     updateWindowSurface();
     send("linkshell-desktop-focus", { focused: false });
@@ -993,6 +1003,7 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
     case "closeWindow": window.close(); return;
     case "focusWindow": cameBack(undefined); return;
     case "notify": trayMenu.notify(message); return;
+    case "notifyClear": if (typeof message.id === "string") trayMenu.clearNotification(message.id); return;
     case "badge": {
       const count = badgeCount(message.count);
       if (count !== undefined) { try { app.setBadgeCount(count); } catch { /* Unsupported here. */ } }

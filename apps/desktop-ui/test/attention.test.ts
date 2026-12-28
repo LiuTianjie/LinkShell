@@ -131,9 +131,12 @@ describe("startSessionAttention", () => {
       { action: "badge", count: 1 },
     ]);
 
-    // The same summaries again (another field of the store changed) say nothing new.
-    store.setState({ sessions: { ...store.getState().sessions } });
-    expect(posted).toHaveLength(3);
+    // Resolving a waiting session automatically posts notifyClear so OS notification center doesn't keep stale approvals.
+    store.setState({ sessions: byId(session("a", { state: "running" })) });
+    expect(posted.slice(3)).toEqual([
+      { action: "notifyClear", id: "desktop:local:a" },
+      { action: "badge", count: 0 },
+    ]);
   });
 
   it("reports what happened during a dropped link once the list is read again", () => {

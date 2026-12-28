@@ -10,7 +10,7 @@ const roots: string[] = [], relays: LiveActivityRelay[] = [];
 afterEach(() => { relays.splice(0).forEach((relay) => relay.stop()); roots.splice(0).forEach((path) => rmSync(path, { recursive: true, force: true })); vi.restoreAllMocks(); vi.useRealTimers(); });
 const first: SessionSummary = { id: "task-1", nativeId: "native-1", agent: "codex", cwd: "/test", state: "running", title: "Codex 正在检查", archived: false, createdAt: 1, updatedAt: 2, lastSeq: 1, pendingPermissions: 0 };
 
-function setup() {
+function setup(extra: { isSessionFocused?: (sessionId: string) => boolean } = {}) {
   let now = Date.now(); vi.spyOn(Date, "now").mockImplementation(() => now);
   const directory = mkdtempSync(join(tmpdir(), "linkshell-live-activity-test-")); roots.push(directory);
   const path = join(directory, "live-activities.json");
@@ -31,7 +31,7 @@ function setup() {
   const options = { path, hub, terminals: {
     list: () => terminals,
     onChange(listener: (terminal: TerminalInfo, closed: boolean) => void) { terminalListeners.add(listener); return () => { terminalListeners.delete(listener); }; },
-  }, computerName: () => "Mac", request, log: vi.fn() };
+  }, computerName: () => "Mac", isSessionFocused: extra.isSessionFocused, request, log: vi.fn() };
   const create = () => { const relay = new LiveActivityRelay(options); relays.push(relay); relay.start(); return relay; };
   const relay = create();
   const subscription = { activityId: "activity-1", computerKey: "computer-1", serviceUrl: "https://push.itool.tech", grant: "a".repeat(64), expiresAt: now + 60_000 };
@@ -1009,5 +1009,39 @@ describe("Live Activity text in the phone app's language", () => {
     english.setSessions([{ ...waiting, state: "running", pendingPermissions: 0, permission: undefined }]); await english.relay.flush();
     english.setSessions([waiting]); await english.relay.flush();
     expect(english.body()).toMatchObject({ phase: "waiting_for_approval", title: "Needs your approval", subtitle: "Open LinkShell to respond" });
+  });
+
+  it("keeps silent Live Activity updates while suppressing alert notices and push-to-start when the session is actively focused on desktop", async () => {
+    let focusedSession: string | null = first.id;
+    const s = setup({ isSessionFocused: (id) => focusedSession === id });
+    s.relay.subscribe(s.subscription);
+    s.relay.registerPushToStart({
+      deviceId: "ios-focused-test",
+      pushToStartToken: "cd".repeat(32),
+      platform: "ios",
+      serviceUrl: "https://push.itool.tech",
+      grant: "d".repeat(64),
+      expiresAt: Date.now() + 3_600_000,
+      computerKey: "computer-1",
+    });
+    await s.relay.flush();
+
+    // Waiting transition while desktop is actively looking at `task-1`:
+    // Live Activity contentState still updates silently (`notice: null`), and push-to-start does NOT fire.
+    s.setSessions([{ ...first, state: "waiting", pendingPermissions: 1, updatedAt: 10 }]);
+    await s.relay.flush();
+    expect(s.request.mock.calls.every((call) => !String(call[0]).includes("/v1/activities/start"))).toBe(true);
+    expect(s.body()).toMatchObject({
+      notice: null,
+      contentState: { phase: "waiting_for_approval", waitingCount: 1 },
+    });
+
+    // Once the user switches away (`focusedSession = null`), a new urgent transition fires alerts normally.
+    focusedSession = null;
+    s.setSessions([{ ...first, state: "running", pendingPermissions: 0, updatedAt: 11 }]);
+    await s.relay.flush();
+    s.setSessions([{ ...first, state: "error", updatedAt: 12 }]);
+    await s.relay.flush();
+    expect(s.body().notice?.task).toMatchObject({ id: first.id, phase: "failed" });
   });
 });

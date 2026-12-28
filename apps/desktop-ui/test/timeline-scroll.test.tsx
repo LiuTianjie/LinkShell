@@ -635,4 +635,67 @@ describe("TimelineView scrollback & virtualization stability", () => {
 
     sim.disconnect();
   });
+
+  it("restores saved reading position instead of snapping back to bottom when remounting the same session", async () => {
+    const sessionId = "codex:s-scroll-memory";
+    const items = makeConversationItems(60);
+    const { session, connection } = createHarness(sessionId, makeView(sessionId, items));
+
+    await act(async () => {
+      root.render(<TimelineView key="first" connection={connection} session={session} />);
+    });
+    const scroller1 = container.querySelector<HTMLDivElement>(".ls-timeline-scroller")!;
+    const track1 = container.querySelector<HTMLDivElement>(".ls-timeline-track")!;
+    const sim1 = attachLayoutSimulator(scroller1, track1, () => 120);
+
+    await act(async () => {
+      fireResizeOn(scroller1);
+    });
+    await act(async () => {
+      await flushAsync();
+    });
+
+    // Scroll up into the middle of the conversation and settle there (follow becomes false).
+    await act(async () => {
+      scroller1.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+      scroller1.scrollTop = 1800;
+      scroller1.dispatchEvent(new Event("scroll"));
+    });
+    await act(async () => {
+      await flushAsync();
+    });
+    const savedVisible = sim1.getVisibleEntryIds();
+    expect(savedVisible.length).toBeGreaterThan(0);
+    const savedIdx = Number(savedVisible[0]!.split("-")[1]);
+    expect(savedIdx).toBeLessThan(35);
+
+    // Unmount (simulate switching to another session) and remount the same session.
+    await act(async () => {
+      root.render(<div />);
+    });
+    sim1.disconnect();
+
+    await act(async () => {
+      root.render(<TimelineView key="second" connection={connection} session={session} />);
+    });
+    const scroller2 = container.querySelector<HTMLDivElement>(".ls-timeline-scroller")!;
+    const track2 = container.querySelector<HTMLDivElement>(".ls-timeline-track")!;
+    const sim2 = attachLayoutSimulator(scroller2, track2, () => 120);
+
+    await act(async () => {
+      fireResizeOn(scroller2);
+    });
+    await act(async () => {
+      await flushAsync();
+    });
+
+    const restoredVisible = sim2.getVisibleEntryIds();
+    expect(restoredVisible.length).toBeGreaterThan(0);
+    const restoredIdx = Number(restoredVisible[0]!.split("-")[1]);
+    // Must stay near the saved reading position (not jump to the bottom 50+).
+    expect(Math.abs(restoredIdx - savedIdx)).toBeLessThanOrEqual(4);
+    expect(container.querySelector(".ls-jump-bottom-btn")).not.toBeNull();
+
+    sim2.disconnect();
+  });
 });

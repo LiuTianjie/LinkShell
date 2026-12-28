@@ -57,7 +57,12 @@ import {
   type TurnTimelineRow,
 } from "@linkshell/client-core";
 import { RpcError, type AppErrorCode, type ContentBlock, type SessionSummary } from "@linkshell/wire";
-import { openExternalUrl, requestComposerFocus } from "@/bridge";
+import {
+  openExternalUrl,
+  requestComposerFocus,
+  TIMELINE_JUMP_BOTTOM_EVENT,
+  TIMELINE_PAGE_SCROLL_EVENT,
+} from "@/bridge";
 import {
   changeStat,
   composerDrafts,
@@ -160,8 +165,8 @@ export interface TimelineViewProps {
 
 // scrollTop is fractional; scrollHeight and clientHeight are rounded CSS pixels.
 const END_EPSILON_PX = 1;
-/** Prefetch earlier history ahead of the reader so scrolling up rarely hits the top edge. */
-const EARLIER_PREFETCH_MIN_PX = 400;
+/** Prefetch earlier history ahead of the reader so remote scrolling over gateway rarely hits the top wall. */
+const EARLIER_PREFETCH_MIN_PX = 800;
 /** While pinned to the bottom on open, auto-fill when the top edge is nearly visible (e.g. folded turns). */
 const EARLIER_FOLLOW_FILL_PX = 120;
 /** Cap consecutive bottom-following auto-fills so invisible subagent pages don't fetch endlessly before scrollback. */
@@ -183,6 +188,52 @@ const VIRTUALIZE_MIN_ENTRIES = 48;
 const VIRTUALIZE_OVERSCAN_PX = 1200;
 const VIRTUALIZE_TAIL_PIN = 10;
 const VIRTUALIZE_GAP_PX = 8;
+/** Only recompute O(n) virtualizer offsets during tail streaming after a meaningful height step. */
+const TAIL_HEIGHT_REWINDOW_STEP_PX = 256;
+
+interface TimelineScrollMemory {
+  follow: boolean;
+  anchorEntryKey: string | null;
+  viewportOffset: number;
+  scrollTop: number;
+  heights: Map<string, number>;
+}
+
+const TIMELINE_SCROLL_MEMORY_MAX = 24;
+const timelineScrollMemory = new Map<string, TimelineScrollMemory>();
+
+function readTimelineScrollMemory(key: string): TimelineScrollMemory | undefined {
+  const hit = timelineScrollMemory.get(key);
+  if (!hit) return undefined;
+  timelineScrollMemory.delete(key);
+  timelineScrollMemory.set(key, hit);
+  return hit;
+}
+
+function writeTimelineScrollMemory(key: string, value: TimelineScrollMemory): void {
+  timelineScrollMemory.delete(key);
+  timelineScrollMemory.set(key, value);
+  while (timelineScrollMemory.size > TIMELINE_SCROLL_MEMORY_MAX) {
+    const oldest = timelineScrollMemory.keys().next().value;
+    if (oldest === undefined) break;
+    timelineScrollMemory.delete(oldest);
+  }
+}
+
+function initialViewportHeight(): number {
+  if (typeof window !== "undefined" && window.innerHeight > 0) {
+    return window.innerHeight;
+  }
+  return 800;
+}
+
+function timelinePrefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 function isSubagentSpawnItem(item: TimelineItem): item is ToolItem {
   return (
@@ -219,9 +270,14 @@ function subagentStatusOf(item: ToolItem): {
   return { state: status.phase, isRunning: status.live, isFailed: status.phase === "failed" };
 }
 
-function earlierPrefetchThreshold(scroller: HTMLDivElement, following: boolean): number {
+function earlierPrefetchThreshold(
+  scroller: HTMLDivElement,
+  following: boolean,
+  aggressive = false,
+): number {
   if (following) return EARLIER_FOLLOW_FILL_PX;
-  return Math.max(EARLIER_PREFETCH_MIN_PX, scroller.clientHeight);
+  if (aggressive) return Math.max(EARLIER_PREFETCH_MIN_PX, Math.round(scroller.clientHeight * 2));
+  return Math.max(400, scroller.clientHeight);
 }
 
 /** Find a real visible row. A virtual spacer (including one before the live status row)
@@ -366,15 +422,26 @@ export function TimelineView({
   );
   const activeSubagentId = inspectorOpenForSubagent ? activeSubagentTabId : null;
 
+  const savedMemoryRef = useRef<TimelineScrollMemory | undefined>(undefined);
+  if (savedMemoryRef.current === undefined) {
+    savedMemoryRef.current = readTimelineScrollMemory(sessionKey);
+  }
+  const initialMemory = savedMemoryRef.current;
+
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   // Whether the newest message stays in view: only the person's own scrolling changes it.
-  const followRef = useRef(true);
+  const followRef = useRef(initialMemory ? initialMemory.follow : true);
   // The scrollTop this component last wrote, so its own scroll events aren't read as the person's.
   const expectedTopRef = useRef<number | null>(null);
+  // Active smooth scroll-to-bottom guard so intermediate scroll events don't detach follow mode.
+  const smoothJumpRef = useRef<{ active: boolean; timer: ReturnType<typeof setTimeout> | null }>({
+    active: false,
+    timer: null,
+  });
   // Last observed scrollTop so handleScroll can tell upward scrolling / height-shrink clamping
   // apart from intentional downward scrolling back to the bottom.
-  const lastScrollTopRef = useRef(0);
+  const lastScrollTopRef = useRef(initialMemory && !initialMemory.follow ? initialMemory.scrollTop : 0);
   // Reading back, the row at the top keeps its place when anything above it changes height
   // (a page of earlier history, an image loading, steps opening). Anchored in content coordinates
   // (`contentTop = rect.top - viewTop + scrollTop`) so async ResizeObserver passes never undo
@@ -385,8 +452,23 @@ export function TimelineView({
     contentTop: number;
     viewportOffset: number;
   } | null>(null);
-  const [isAtBottom, setIsAtBottom] = useState(true);
-  const isAtBottomRef = useRef(true);
+  const pendingRestoreRef = useRef<{
+    anchorEntryKey: string;
+    viewportOffset: number;
+    scrollTop: number;
+  } | null>(
+    initialMemory && !initialMemory.follow && initialMemory.anchorEntryKey
+      ? {
+          anchorEntryKey: initialMemory.anchorEntryKey,
+          viewportOffset: initialMemory.viewportOffset,
+          scrollTop: initialMemory.scrollTop,
+        }
+      : null,
+  );
+  const [isAtBottom, setIsAtBottom] = useState(() => followRef.current);
+  const isAtBottomRef = useRef(followRef.current);
+  const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
+  const lastSeenSeqRef = useRef(view.lastSeq);
   const pendingJumpRef = useRef<string | null>(null);
   const fetchingEarlierRef = useRef(false);
   const stalledAtRef = useRef<number | null>(null);
@@ -405,16 +487,25 @@ export function TimelineView({
   topItemIdRef.current = view.items[0]?.id;
 
   // Measured height cache + windowed viewport range for O(viewport) DOM on long sessions.
-  const heightCacheRef = useRef(new Map<string, number>());
+  const heightCacheRef = useRef(
+    initialMemory ? new Map(initialMemory.heights) : new Map<string, number>(),
+  );
+  const lastTailBumpedHeightRef = useRef<number>(0);
   const [heightVersion, setHeightVersion] = useState(0);
-  const [viewportMetrics, setViewportMetrics] = useState<{ scrollTop: number; clientHeight: number }>({
-    scrollTop: 0,
-    clientHeight: 0,
-  });
+  const [viewportMetrics, setViewportMetrics] = useState<{ scrollTop: number; clientHeight: number }>(
+    () => ({
+      scrollTop:
+        initialMemory && !initialMemory.follow ? Math.round(initialMemory.scrollTop / 64) * 64 : 0,
+      clientHeight: initialViewportHeight(),
+    }),
+  );
   const [pinnedEntryIndex, setPinnedEntryIndex] = useState<number | null>(null);
+  const [selectionAnchorIndex, setSelectionAnchorIndex] = useState<number | null>(null);
   const scrollRafRef = useRef<number | null>(null);
+  const mountedSessionKeyRef = useRef(sessionKey);
 
   const markAtBottom = useCallback((value: boolean) => {
+    if (value) setHasUnseenBelow(false);
     if (isAtBottomRef.current === value) return;
     isAtBottomRef.current = value;
     setIsAtBottom(value);
@@ -732,6 +823,11 @@ export function TimelineView({
       if (pinnedEntryIndex >= endIdx) endIdx = Math.min(n, pinnedEntryIndex + 4);
     }
 
+    if (selectionAnchorIndex !== null && selectionAnchorIndex >= 0 && selectionAnchorIndex < n) {
+      if (selectionAnchorIndex < startIdx) startIdx = selectionAnchorIndex & ~3;
+      if (selectionAnchorIndex >= endIdx) endIdx = Math.min(n, selectionAnchorIndex + 4);
+    }
+
     const topSpacerPx =
       startIdx > 0 && entryOffsets[startIdx]! > 0
         ? Math.max(0, Math.round(entryOffsets[startIdx]! - VIRTUALIZE_GAP_PX))
@@ -741,7 +837,15 @@ export function TimelineView({
         ? Math.max(0, Math.round(totalHeight - entryOffsets[endIdx]! - VIRTUALIZE_GAP_PX))
         : 0;
     return { startIdx, endIdx, topSpacerPx, bottomSpacerPx };
-  }, [displayEntries.length, entryIndexByKey, entryOffsets, isVirtualized, pinnedEntryIndex, viewportMetrics]);
+  }, [
+    displayEntries.length,
+    entryIndexByKey,
+    entryOffsets,
+    isVirtualized,
+    pinnedEntryIndex,
+    selectionAnchorIndex,
+    viewportMetrics,
+  ]);
 
   const lastEntryKeyRef = useRef<string | null>(null);
   lastEntryKeyRef.current =
@@ -750,9 +854,12 @@ export function TimelineView({
   const virtualWindowStartRef = useRef(virtualWindow.startIdx);
   virtualWindowStartRef.current = virtualWindow.startIdx;
 
-  const measureVisibleEntries = useCallback((): boolean => {
+  const measureVisibleEntries = useCallback((): {
+    changed: boolean;
+    needsRewindow: boolean;
+  } => {
     const track = trackRef.current;
-    if (!track) return false;
+    if (!track) return { changed: false, needsRewindow: false };
     const cache = heightCacheRef.current;
     const children = track.children;
     const entryEls: HTMLElement[] = [];
@@ -761,6 +868,8 @@ export function TimelineView({
       if (el.dataset.entryKey) entryEls.push(el);
     }
     let changed = false;
+    let nonTailChanged = false;
+    let tailMeasured: number | null = null;
     for (let i = 0; i < entryEls.length; i++) {
       const el = entryEls[i]!;
       const key = el.dataset.entryKey!;
@@ -783,16 +892,38 @@ export function TimelineView({
       if (prev === undefined || Math.abs(prev - measured) >= 2) {
         cache.set(key, measured);
         changed = true;
+        if (key === lastEntryKeyRef.current) {
+          tailMeasured = measured;
+        } else {
+          nonTailChanged = true;
+        }
       }
     }
-    return changed;
+    if (!changed) return { changed: false, needsRewindow: false };
+    if (nonTailChanged || !followRef.current) {
+      if (tailMeasured !== null) lastTailBumpedHeightRef.current = tailMeasured;
+      return { changed: true, needsRewindow: true };
+    }
+    // Follow mode + only the streaming tail grew: skip O(n) offset rebuild on every token unless
+    // the tail grew by a meaningful chunk.
+    if (
+      tailMeasured !== null &&
+      Math.abs(tailMeasured - lastTailBumpedHeightRef.current) >= TAIL_HEIGHT_REWINDOW_STEP_PX
+    ) {
+      lastTailBumpedHeightRef.current = tailMeasured;
+      return { changed: true, needsRewindow: true };
+    }
+    return { changed: true, needsRewindow: false };
   }, []);
 
   const syncViewportMetrics = useCallback(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const nextTop = Math.round(scroller.scrollTop / 64) * 64;
-    const nextHeight = scroller.clientHeight;
+    const pending = pendingRestoreRef.current;
+    const nextTop = pending
+      ? Math.round(pending.scrollTop / 64) * 64
+      : Math.round(scroller.scrollTop / 64) * 64;
+    const nextHeight = scroller.clientHeight > 0 ? scroller.clientHeight : initialViewportHeight();
     setViewportMetrics((prev) =>
       prev.scrollTop === nextTop && prev.clientHeight === nextHeight
         ? prev
@@ -876,11 +1007,13 @@ export function TimelineView({
   const settle = useCallback(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const heightsChanged = measureVisibleEntries();
+    if (pendingRestoreRef.current) return;
+    const { needsRewindow } = measureVisibleEntries();
     // A native drag/touch scroll can move the viewport before its scroll event. A layout
     // or streaming update in that interval must not write the old follow position back.
     if (
       followRef.current &&
+      !smoothJumpRef.current.active &&
       scroller.scrollTop < lastScrollTopRef.current - END_EPSILON_PX &&
       scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > END_EPSILON_PX
     ) {
@@ -888,15 +1021,16 @@ export function TimelineView({
       noteAnchor();
     }
     if (followRef.current) {
+      if (smoothJumpRef.current.active) return;
       const before = scroller.scrollTop;
       writeScrollTop(scroller, scroller.scrollHeight);
       anchorRef.current = null;
       if (
         isVirtualizedRef.current &&
-        (heightsChanged || Math.abs(scroller.scrollTop - before) >= 64) &&
+        (needsRewindow || Math.abs(scroller.scrollTop - before) >= 64) &&
         spendSettleBudget(() => settleRef.current())
       ) {
-        if (heightsChanged) setHeightVersion((v) => v + 1);
+        if (needsRewindow) setHeightVersion((v) => v + 1);
         syncViewportMetrics();
       }
       return;
@@ -928,15 +1062,100 @@ export function TimelineView({
     }
     if (
       isVirtualizedRef.current &&
-      (heightsChanged || adjusted) &&
+      (needsRewindow || adjusted) &&
       spendSettleBudget(() => settleRef.current())
     ) {
-      if (heightsChanged) setHeightVersion((v) => v + 1);
+      if (needsRewindow) setHeightVersion((v) => v + 1);
       syncViewportMetrics();
     }
   }, [markAtBottom, measureVisibleEntries, noteAnchor, spendSettleBudget, syncViewportMetrics, writeScrollTop]);
   const settleRef = useRef(settle);
   settleRef.current = settle;
+
+  // Restore saved scroll position when returning to a previously visited session.
+  const applyPendingRestore = useCallback(() => {
+    const pending = pendingRestoreRef.current;
+    const scroller = scrollerRef.current;
+    const track = trackRef.current;
+    if (!pending || !scroller || !track || displayEntries.length === 0 || scroller.clientHeight <= 0) {
+      return;
+    }
+    const idx = entryIndexByKey.get(pending.anchorEntryKey);
+    if (idx === undefined) {
+      pendingRestoreRef.current = null;
+      followRef.current = true;
+      markAtBottom(true);
+      settleRef.current();
+      return;
+    }
+    const node = Array.from(track.children).find(
+      (el) => (el as HTMLElement).dataset.entryKey === pending.anchorEntryKey,
+    ) as HTMLElement | undefined;
+    if (!node) {
+      if (isVirtualized && pinnedEntryIndex !== idx) {
+        writeScrollTop(scroller, Math.max(0, entryOffsets[idx]! - pending.viewportOffset));
+        setPinnedEntryIndex(idx);
+        syncViewportMetrics();
+      }
+      return;
+    }
+    const viewTop = scroller.getBoundingClientRect().top;
+    const delta = node.getBoundingClientRect().top - viewTop - pending.viewportOffset;
+    if (Math.abs(delta) >= 0.5) {
+      writeScrollTop(scroller, Math.max(0, scroller.scrollTop + delta));
+    }
+    pendingRestoreRef.current = null;
+    followRef.current = false;
+    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    markAtBottom(distance <= END_EPSILON_PX);
+    noteAnchor();
+    if (isVirtualizedRef.current) syncViewportMetrics();
+    if (pinnedEntryIndex !== null) setPinnedEntryIndex(null);
+  }, [
+    displayEntries.length,
+    entryIndexByKey,
+    entryOffsets,
+    isVirtualized,
+    markAtBottom,
+    noteAnchor,
+    pinnedEntryIndex,
+    syncViewportMetrics,
+    writeScrollTop,
+  ]);
+  const applyPendingRestoreRef = useRef(applyPendingRestore);
+  applyPendingRestoreRef.current = applyPendingRestore;
+
+  useLayoutEffect(() => {
+    applyPendingRestore();
+  }, [applyPendingRestore, viewportMetrics.clientHeight]);
+
+  // Persist reading position & measured height cache per session on unmount so returning feels instant.
+  useEffect(() => {
+    const key = sessionKey;
+    const scroller = scrollerRef.current;
+    const heightCache = heightCacheRef.current;
+    return () => {
+      writeTimelineScrollMemory(key, {
+        follow: followRef.current,
+        anchorEntryKey: anchorRef.current?.entryKey ?? pendingRestoreRef.current?.anchorEntryKey ?? null,
+        viewportOffset: anchorRef.current?.viewportOffset ?? pendingRestoreRef.current?.viewportOffset ?? 0,
+        scrollTop: scroller?.scrollTop ?? lastScrollTopRef.current,
+        heights: new Map(heightCache),
+      });
+    };
+  }, [sessionKey]);
+
+  // Flag unseen new messages arriving while the reader is scrolled up.
+  useEffect(() => {
+    if (view.lastSeq > lastSeenSeqRef.current) {
+      lastSeenSeqRef.current = view.lastSeq;
+      if (!isAtBottomRef.current && !followRef.current) {
+        setHasUnseenBelow(true);
+      }
+    } else if (view.lastSeq < lastSeenSeqRef.current) {
+      lastSeenSeqRef.current = view.lastSeq;
+    }
+  }, [view.lastSeq]);
 
   // Text released by the streaming smoother, images and highlighting all change height without a
   // new render here; the observer sees every one of them before paint.
@@ -963,39 +1182,141 @@ export function TimelineView({
     settle,
   ]);
 
+  const finishSmoothJump = useCallback(() => {
+    if (smoothJumpRef.current.timer !== null) {
+      clearTimeout(smoothJumpRef.current.timer);
+      smoothJumpRef.current.timer = null;
+    }
+    smoothJumpRef.current.active = false;
+  }, []);
+
   // Sending or clicking “jump to bottom” is explicit, even if a native scroll event is pending.
-  const scrollToBottom = useCallback(() => {
-    const scroller = scrollerRef.current;
-    if (!scroller) return;
-    followRef.current = true;
-    anchorRef.current = null;
-    markAtBottom(true);
-    writeScrollTop(scroller, scroller.scrollHeight);
-    if (isVirtualizedRef.current) syncViewportMetrics();
-  }, [markAtBottom, syncViewportMetrics, writeScrollTop]);
+  const scrollToBottom = useCallback(
+    (options?: { smooth?: boolean }) => {
+      const scroller = scrollerRef.current;
+      if (!scroller) return;
+      pendingRestoreRef.current = null;
+      followRef.current = true;
+      anchorRef.current = null;
+      markAtBottom(true);
+      const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      const shouldSmooth =
+        Boolean(options?.smooth) &&
+        distance > 2 &&
+        distance <= Math.max(scroller.clientHeight, 600) * 1.5 &&
+        !timelinePrefersReducedMotion() &&
+        typeof scroller.scrollTo === "function";
+      if (shouldSmooth) {
+        finishSmoothJump();
+        smoothJumpRef.current.active = true;
+        const onEnd = () => {
+          finishSmoothJump();
+          if (followRef.current && scrollerRef.current) {
+            writeScrollTop(scrollerRef.current, scrollerRef.current.scrollHeight);
+            if (isVirtualizedRef.current) syncViewportMetrics();
+          }
+        };
+        scroller.addEventListener("scrollend", onEnd, { once: true });
+        smoothJumpRef.current.timer = setTimeout(() => {
+          scroller.removeEventListener("scrollend", onEnd);
+          onEnd();
+        }, 420);
+        scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+        return;
+      }
+      finishSmoothJump();
+      writeScrollTop(scroller, scroller.scrollHeight);
+      if (isVirtualizedRef.current) syncViewportMetrics();
+    },
+    [finishSmoothJump, markAtBottom, syncViewportMetrics, writeScrollTop],
+  );
 
   useLayoutEffect(() => {
     if (ui.followNonce) scrollToBottom();
   }, [scrollToBottom, ui.followNonce]);
 
   useEffect(() => {
+    if (mountedSessionKeyRef.current === sessionKey) return;
+    mountedSessionKeyRef.current = sessionKey;
     fetchingEarlierRef.current = false;
     stalledAtRef.current = null;
     followAutoFillCountRef.current = 0;
     heightCacheRef.current.clear();
+    lastTailBumpedHeightRef.current = 0;
     setHeightVersion(0);
     setPinnedEntryIndex(null);
+    setSelectionAnchorIndex(null);
+    setHasUnseenBelow(false);
     setSeams(new Set());
-  }, [session.id]);
+  }, [sessionKey]);
 
   useEffect(
     () => () => {
+      finishSmoothJump();
       if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(scrollRafRef.current);
       }
     },
-    [],
+    [finishSmoothJump],
   );
+
+  // Keyboard shortcuts forwarded to timeline: ⌘↓ jump to bottom, PageUp/PageDown from composer.
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const onJumpBottom = () => scrollToBottom({ smooth: true });
+    const onPageScroll = (event: Event) => {
+      const scroller = scrollerRef.current;
+      if (!scroller) return;
+      const direction = (event as CustomEvent<{ direction?: -1 | 1 }>).detail?.direction;
+      if (direction !== -1 && direction !== 1) return;
+      const step = Math.max(200, Math.round(scroller.clientHeight * 0.85)) * direction;
+      if (direction < 0) {
+        finishSmoothJump();
+        followRef.current = false;
+        followAutoFillCountRef.current = 0;
+        noteAnchor();
+      }
+      const nextTop = Math.max(
+        0,
+        Math.min(scroller.scrollHeight - scroller.clientHeight, scroller.scrollTop + step),
+      );
+      if (typeof scroller.scrollTo === "function" && !timelinePrefersReducedMotion()) {
+        scroller.scrollTo({ top: nextTop, behavior: "smooth" });
+      } else {
+        scroller.scrollTop = nextTop;
+      }
+    };
+    window.addEventListener(TIMELINE_JUMP_BOTTOM_EVENT, onJumpBottom);
+    window.addEventListener(TIMELINE_PAGE_SCROLL_EVENT, onPageScroll);
+    return () => {
+      window.removeEventListener(TIMELINE_JUMP_BOTTOM_EVENT, onJumpBottom);
+      window.removeEventListener(TIMELINE_PAGE_SCROLL_EVENT, onPageScroll);
+    };
+  }, [finishSmoothJump, noteAnchor, scrollToBottom]);
+
+  // Keep the selection's anchor row mounted across virtual window scroll so drag-selection never collapses.
+  useEffect(() => {
+    if (!isVirtualized || typeof document === "undefined") {
+      setSelectionAnchorIndex(null);
+      return undefined;
+    }
+    const onSelectionChange = () => {
+      const track = trackRef.current;
+      const sel = window.getSelection?.();
+      if (!track || !sel || sel.isCollapsed || !sel.anchorNode || !track.contains(sel.anchorNode)) {
+        setSelectionAnchorIndex((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const el =
+        sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode.parentElement;
+      const rowEl = el?.closest<HTMLElement>("[data-entry-key]");
+      const key = rowEl?.dataset.entryKey;
+      const idx = key ? entryIndexByKey.get(key) : undefined;
+      setSelectionAnchorIndex((prev) => (idx === undefined ? null : prev === idx ? prev : idx));
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => document.removeEventListener("selectionchange", onSelectionChange);
+  }, [entryIndexByKey, isVirtualized]);
 
   useEffect(() => {
     if (online) stalledAtRef.current = null;
@@ -1051,14 +1372,14 @@ export function TimelineView({
   );
 
   const maybeAutoLoadEarlier = useCallback(
-    (options?: { allowStalledRetry?: boolean; requireLayout?: boolean }) => {
+    (options?: { allowStalledRetry?: boolean; requireLayout?: boolean; aggressive?: boolean }) => {
       const scroller = scrollerRef.current;
-      if (!scroller) return;
+      if (!scroller || pendingRestoreRef.current) return;
       if (options?.requireLayout && scroller.clientHeight <= 0) return;
       if (view.startSeq <= 0 || !online || !ready || loadingEarlier || fetchingEarlierRef.current) {
         return;
       }
-      const threshold = earlierPrefetchThreshold(scroller, followRef.current);
+      const threshold = earlierPrefetchThreshold(scroller, followRef.current, Boolean(options?.aggressive));
       if (scroller.scrollTop >= threshold) {
         stalledAtRef.current = null;
         return;
@@ -1090,14 +1411,21 @@ export function TimelineView({
     maybeAutoLoadEarlierRef.current({ requireLayout: true });
   }, [autoLoadTick, loadingEarlier, online, ready, rows.length, view.startSeq, virtualWindow.startIdx]);
 
+  // Measure actual scroller height synchronously before first paint so virtualization uses exact height.
+  useLayoutEffect(() => {
+    syncViewportMetrics();
+  }, [syncViewportMetrics]);
+
   // Growing the viewport (e.g. maximizing the window) updates virtualizer metrics and can bring
   // the top edge into the prefetch zone. Mounted once per session (zero 60 Hz teardown/recreate).
   useEffect(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    syncViewportMetrics();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
+      if (pendingRestoreRef.current) {
+        applyPendingRestoreRef.current();
+      }
       syncViewportMetrics();
       settle();
       maybeAutoLoadEarlierRef.current({ requireLayout: true });
@@ -1258,6 +1586,20 @@ export function TimelineView({
       lastScrollTopRef.current = currentTop;
       return;
     }
+    if (smoothJumpRef.current.active) {
+      lastScrollTopRef.current = currentTop;
+      if (displayEntries.length >= VIRTUALIZE_MIN_ENTRIES && scrollRafRef.current === null) {
+        if (typeof requestAnimationFrame === "function") {
+          scrollRafRef.current = requestAnimationFrame(() => {
+            scrollRafRef.current = null;
+            syncViewportMetrics();
+          });
+        } else {
+          syncViewportMetrics();
+        }
+      }
+      return;
+    }
     const prevTop = lastScrollTopRef.current;
     lastScrollTopRef.current = currentTop;
     const scrolledUp = currentTop < prevTop - 0.5;
@@ -1274,7 +1616,7 @@ export function TimelineView({
     if (!followRef.current) followAutoFillCountRef.current = 0;
     markAtBottom(followRef.current || atEnd);
     noteAnchor();
-    maybeAutoLoadEarlier();
+    maybeAutoLoadEarlier({ aggressive: scrolledUp });
     if (displayEntries.length >= VIRTUALIZE_MIN_ENTRIES) {
       if (typeof requestAnimationFrame === "function") {
         if (scrollRafRef.current === null) {
@@ -1292,6 +1634,7 @@ export function TimelineView({
   // Reading back starts with the wheel, a key or the scrollbar, before the scroll event lands;
   // stop following right away or a streamed chunk would pull the view back down first.
   const stopFollowing = () => {
+    finishSmoothJump();
     const scroller = scrollerRef.current;
     if (scroller && scroller.scrollHeight <= scroller.clientHeight + 1) return;
     followAutoFillCountRef.current = 0;
@@ -1599,10 +1942,11 @@ export function TimelineView({
               type="button"
               className="ls-jump-bottom-btn"
               data-visible={!isAtBottom}
+              data-unseen={!isAtBottom && hasUnseenBelow ? "true" : undefined}
               aria-label={jumpBottomLabel}
               title={jumpBottomLabel}
               tabIndex={isAtBottom ? -1 : undefined}
-              onClick={scrollToBottom}
+              onClick={() => scrollToBottom({ smooth: true })}
             >
               <DesktopIcon name="arrow-down" size="sm" />
             </button>
@@ -2300,7 +2644,7 @@ const UserTurnRow = memo(function UserTurnRow({
                 >
                   <DesktopIcon
                     name={slashTagIcon(sentSlash.name)}
-                    size={13}
+                    size="sm"
                     className="ls-composer-cmd-token__icon"
                   />
                   <span className="ls-composer-cmd-token__name">
@@ -2497,10 +2841,16 @@ function SessionImageThumb({
     };
   }, [connection.link, connection.store, hostCacheKey, hostTarget, inlineSrc, isDirectUri, rawUri, sessionId]);
 
+  const blockDims =
+    typeof block.width === "number" && block.width > 0 && typeof block.height === "number" && block.height > 0
+      ? { width: block.width, height: block.height }
+      : undefined;
+
   if (!resolvedSrc) {
     return (
       <div
         className="ls-user-image-thumb ls-user-image-thumb--placeholder"
+        style={blockDims ? { aspectRatio: `${blockDims.width} / ${blockDims.height}` } : undefined}
         data-openable={failed && hostTarget ? "true" : undefined}
         title={failed && hostTarget ? hostTarget.path : undefined}
         onClick={
@@ -2520,6 +2870,9 @@ function SessionImageThumb({
         ref={imgRef}
         src={resolvedSrc}
         alt={copy.attachedImage}
+        width={blockDims?.width}
+        height={blockDims?.height}
+        decoding="async"
         className="ls-user-image-thumb"
         onClick={() => onOpen(resolvedSrc, copy.attachedImage)}
         onError={() => {
@@ -3054,6 +3407,28 @@ interface SubagentGroupProps {
   sessionId: string;
 }
 
+function subagentGroupPropsEqual(
+  prev: SubagentGroupProps & { entryKey?: string; historical: boolean },
+  next: SubagentGroupProps & { entryKey?: string; historical: boolean },
+): boolean {
+  if (
+    prev.entryKey !== next.entryKey ||
+    prev.historical !== next.historical ||
+    prev.online !== next.online ||
+    prev.activeSubagentId !== next.activeSubagentId ||
+    prev.searchQuery !== next.searchQuery ||
+    prev.connection !== next.connection ||
+    prev.sessionId !== next.sessionId ||
+    prev.items.length !== next.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.items.length; i += 1) {
+    if (prev.items[i] !== next.items[i]) return false;
+  }
+  return true;
+}
+
 /** The group's counts and ranking read every subagent's status; a malformed one must cost this
  * row only, so the computing body sits inside the row's boundary. */
 const SubagentGroupRow = memo(function SubagentGroupRow({
@@ -3061,6 +3436,7 @@ const SubagentGroupRow = memo(function SubagentGroupRow({
   historical,
   ...body
 }: SubagentGroupProps & { entryKey?: string; historical: boolean }) {
+  const stableResetKey = entryKey ?? body.items[0]?.id ?? "subagent-group";
   return (
     <div
       className="ls-timeline-item ls-subagent-group"
@@ -3068,12 +3444,12 @@ const SubagentGroupRow = memo(function SubagentGroupRow({
       data-row-kind="subagent"
       data-historical={historical ? "true" : undefined}
     >
-      <TimelineEntryBoundary resetKey={body.items}>
+      <TimelineEntryBoundary resetKey={stableResetKey}>
         <SubagentGroupBody {...body} />
       </TimelineEntryBoundary>
     </div>
   );
-});
+}, subagentGroupPropsEqual);
 
 const SubagentGroupBody = memo(
   function SubagentGroupBody({

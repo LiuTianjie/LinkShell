@@ -154,8 +154,8 @@ describe("stylesheet guards", () => {
     expect(geometryConflicts(files)).toEqual([]);
   });
 
-  it("keeps font sizes on the visual-system scale and weights at 400/500/600", () => {
-    const scale = new Set([
+  it("keeps font sizes on the visual-system scale (via tokens outside tokens.css), pairs line-heights, and keeps weights at 400/500/600", () => {
+    const tokenScale = new Set([
       "var(--ls-text-xs)",
       "var(--ls-text-sm)",
       "var(--ls-text-base)",
@@ -163,13 +163,6 @@ describe("stylesheet guards", () => {
       "var(--ls-text-lg)",
       "var(--ls-text-xl)",
       "var(--ls-text-2xl)",
-      "11px",
-      "12px",
-      "13px",
-      "14px",
-      "16px",
-      "20px",
-      "24px",
       "inherit",
     ]);
     // Each exception is a size the scale does not cover on purpose.
@@ -177,6 +170,8 @@ describe("stylesheet guards", () => {
       // Code and terminal text follow the user's code font size setting (10–24px, spec).
       "var(--ls-code-font-size, 13px)": "code font size setting",
       "max(11px, calc(var(--ls-code-font-size, 13px) - 1px))": "inline code follows the code size setting",
+      // Inline code inside prose scales proportionally to surrounding prose size (~12px at 14px prose).
+      "0.857em": ".ls-markdown :not(pre) > code",
       // KaTeX glyphs are scaled relative to the prose they sit in.
       "1.04em": ".ls-markdown .katex",
       // A one-letter monogram drawn to fit the 56px Fusion app icon box, not running text.
@@ -184,12 +179,19 @@ describe("stylesheet guards", () => {
     };
     const weights = new Set(["400", "500", "600", "inherit"]);
     const offScale: string[] = [];
+    const missingLineHeight: string[] = [];
 
     for (const file of styleFiles) {
       for (const rule of parseRules(file)) {
+        const hasLineHeight = rule.declarations.some(([prop]) => prop === "line-height");
         for (const [property, value] of rule.declarations) {
-          if (property === "font-size" && !scale.has(value) && !(value in allowedExceptions)) {
-            offScale.push(`${file}:${rule.line} ${rule.selectors.join(", ")} { font-size: ${value} }`);
+          if (property === "font-size") {
+            if (!tokenScale.has(value) && !(value in allowedExceptions)) {
+              offScale.push(`${file}:${rule.line} ${rule.selectors.join(", ")} { font-size: ${value} }`);
+            }
+            if (file !== "tokens.css" && value.startsWith("var(--ls-text-") && !hasLineHeight) {
+              missingLineHeight.push(`${file}:${rule.line} ${rule.selectors.join(", ")} { font-size: ${value} }`);
+            }
           }
           if (property === "font-weight" && !weights.has(value)) {
             offScale.push(`${file}:${rule.line} ${rule.selectors.join(", ")} { font-weight: ${value} }`);
@@ -199,6 +201,31 @@ describe("stylesheet guards", () => {
     }
 
     expect(offScale).toEqual([]);
+    expect(missingLineHeight).toEqual([]);
+  });
+
+  it("uses motion duration tokens and avoids stale chrome/tab height fallbacks", () => {
+    const rawDurations: string[] = [];
+    const staleFallbacks: string[] = [];
+    for (const file of styleFiles) {
+      if (file === "tokens.css") continue;
+      const source = readFileSync(resolve(STYLES_DIR, file), "utf8");
+      if (/var\(--chrome-h,\s*(40|42)px\)|var\(--surface-tabs-h,\s*34px\)/.test(source)) {
+        staleFallbacks.push(file);
+      }
+      for (const rule of parseRules(file, source)) {
+        for (const [property, value] of rule.declarations) {
+          if (
+            (property === "transition" || property === "transition-duration") &&
+            /\b(?:80|90|100|110|120|130|140|150|160|180|190|200)ms\b/.test(value)
+          ) {
+            rawDurations.push(`${file}:${rule.line} ${property}: ${value}`);
+          }
+        }
+      }
+    }
+    expect(staleFallbacks).toEqual([]);
+    expect(rawDurations).toEqual([]);
   });
 
   it("forbids legacy --sys-* custom properties in system.css and primitives.css", () => {

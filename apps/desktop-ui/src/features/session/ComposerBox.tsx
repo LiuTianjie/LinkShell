@@ -15,6 +15,7 @@ import {
   getPathForDroppedFile,
   isElectronRuntime,
   readDesktopClipboardFiles,
+  requestTimelinePageScroll,
   type DesktopClipboardFile,
 } from "@/bridge";
 import {
@@ -671,6 +672,21 @@ export function ComposerBox({
       }
     }
 
+    if (
+      (event.key === "PageUp" || event.key === "PageDown") &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
+      const el = textareaRef.current;
+      const textareaScrolls = el ? el.scrollHeight > el.clientHeight + 2 : false;
+      if (!textareaScrolls) {
+        event.preventDefault();
+        requestTimelinePageScroll(event.key === "PageUp" ? -1 : 1);
+        return;
+      }
+    }
+
     if (event.key === "Escape" && onCancel) {
       event.preventDefault();
       onCancel();
@@ -942,7 +958,7 @@ export function ComposerBox({
           >
             <DesktopIcon
               name={slashTagIcon(activeSlashTag.command.name)}
-              size={13}
+              size="sm"
               className="ls-composer-cmd-token__icon"
             />
             <span className="ls-composer-cmd-token__name">

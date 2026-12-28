@@ -533,6 +533,7 @@ interface WarmTerminalSession {
   lastFrame?: number;
   lastSentCols: number;
   lastSentRows: number;
+  pendingResizeTimer?: ReturnType<typeof setTimeout>;
   replaying: boolean;
   /** Output dropped while replaying: the screen is no base for live chunks, rebuild from a snapshot. */
   overflowed: boolean;
@@ -1084,15 +1085,26 @@ class TerminalStageController {
       !terminalEnded(this.store.getState().terminals.find((t) => t.id === activeId)) &&
       (dims.cols !== warm.lastSentCols || dims.rows !== warm.lastSentRows)
     ) {
-      warm.lastSentCols = dims.cols;
-      warm.lastSentRows = dims.rows;
-      void this.connection.link
-        .call("terminals.resize", {
-          terminalId: activeId,
-          cols: dims.cols,
-          rows: dims.rows,
-        })
-        .catch(() => undefined);
+      if (warm.pendingResizeTimer !== undefined) {
+        clearTimeout(warm.pendingResizeTimer);
+      }
+      const cols = dims.cols;
+      const rows = dims.rows;
+      warm.pendingResizeTimer = setTimeout(() => {
+        warm.pendingResizeTimer = undefined;
+        if (warm.disposed || !this.connection) return;
+        if (terminalEnded(this.store.getState().terminals.find((t) => t.id === activeId))) return;
+        if (cols === warm.lastSentCols && rows === warm.lastSentRows) return;
+        warm.lastSentCols = cols;
+        warm.lastSentRows = rows;
+        void this.connection.link
+          .call("terminals.resize", {
+            terminalId: activeId,
+            cols,
+            rows,
+          })
+          .catch(() => undefined);
+      }, 120);
     }
   }
 
@@ -1368,6 +1380,10 @@ class TerminalStageController {
     if (!warm) return;
     warm.disposed = true;
     this.warmSessions.delete(terminalId);
+    if (warm.pendingResizeTimer !== undefined) {
+      clearTimeout(warm.pendingResizeTimer);
+      warm.pendingResizeTimer = undefined;
+    }
     warm.surface.dispose();
     warm.hostEl.remove();
     this.setRestore(terminalId, undefined);

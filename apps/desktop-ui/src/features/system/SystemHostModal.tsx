@@ -319,6 +319,7 @@ export function SystemHostModal(): ReactElement {
   const titleId = useId();
   const descId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const [confirmAction, setConfirmAction] = useState<SystemConfirmAction | null>(
     null,
@@ -507,6 +508,13 @@ export function SystemHostModal(): ReactElement {
     }
   };
 
+  // Always start at the top when switching between settings / overview / devices / usage pages.
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [page]);
+
   if (browserOnly) {
     return <BrowserPreferencesDialog open={open} onClose={closeModal} />;
   }
@@ -647,6 +655,7 @@ export function SystemHostModal(): ReactElement {
             </header>
 
             <div
+              ref={scrollRef}
               className={
                 page === "log"
                   ? "ls-system-scroll ls-system-scroll--flush"

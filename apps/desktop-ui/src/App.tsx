@@ -306,11 +306,12 @@ function DesktopWorkspaceRoot() {
             sessionId={sessionId}
           />
         )}
-        renderInspector={({ computerKey, sessionId, cwd }) => (
+        renderInspector={({ computerKey, sessionId, cwd, visible }) => (
           <InspectorWorkbench
             computerKey={computerKey}
             sessionId={sessionId}
             cwd={cwd}
+            visible={visible}
           />
         )}
         renderBottomTerminal={({ computerKey, sessionId, cwd }) => (

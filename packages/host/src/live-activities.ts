@@ -189,6 +189,8 @@ export class LiveActivityRelay {
     terminals: Pick<TerminalManager, "list" | "onChange">;
     computerName: () => string;
     machineId?: () => string;
+    /** True when the user is actively viewing this session on a foreground client; downgrades alerts to silent updates. */
+    isSessionFocused?: (sessionId: string) => boolean;
     onWakeup?: (notice: WakeupNotice) => void;
     serviceUrl?: string;
     pushToStartCooldownMs?: number;
@@ -679,15 +681,16 @@ export class LiveActivityRelay {
         }
       }
 
+      const focusedOnDesktop = Boolean(this.options.isSessionFocused?.(session.id));
       const hasActivePts = this.hasActivePushToStartActivity();
       if (this.registrations.size || hasActivePts) {
         // Discovery can replay existing work after a restart. Alert on a transition
         // we observed, not on a historical question being discovered for the first time.
         if (attention && before && (beforePhase !== task.phase || beforeRequestKey !== currentRequestKey)) {
-          this.enqueue(task, currentRequestKey || String(session.updatedAt));
+          if (!focusedOnDesktop) this.enqueue(task, currentRequestKey || String(session.updatedAt));
           immediate = true;
         } else if (completedTransition) {
-          this.enqueue(task, String(session.updatedAt));
+          if (!focusedOnDesktop) this.enqueue(task, String(session.updatedAt));
           immediate = true;
         } else {
           this.removeOutdatedNotices(task);
@@ -698,14 +701,16 @@ export class LiveActivityRelay {
       }
 
       let wakeupEventType: WakeupEventType | undefined;
-      if (attentionTransition) {
-        wakeupEventType = task.phase === "waiting_for_approval"
-          ? "approval"
-          : task.phase === "waiting_for_input"
-            ? "question"
-            : "error";
-      } else if (completedTransition) {
-        wakeupEventType = "completed";
+      if (!focusedOnDesktop) {
+        if (attentionTransition) {
+          wakeupEventType = task.phase === "waiting_for_approval"
+            ? "approval"
+            : task.phase === "waiting_for_input"
+              ? "question"
+              : "error";
+        } else if (completedTransition) {
+          wakeupEventType = "completed";
+        }
       }
 
       const now = Date.now();
@@ -726,8 +731,9 @@ export class LiveActivityRelay {
       }
 
       // Push-to-start wakes idle devices ONLY for actionable/urgent transitions (waiting or error),
-      // never for routine running/starting turns, and respects the 3-state FSM + escalation floor.
-      if (this.pushToStart.size && attentionTransition) {
+      // never for routine running/starting turns or sessions actively focused on desktop,
+      // and respects the 3-state FSM + escalation floor.
+      if (this.pushToStart.size && attentionTransition && !focusedOnDesktop) {
         let queued = false;
         for (const row of this.pushToStart.values()) {
           if (row.expiresAt <= now) continue;

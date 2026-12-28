@@ -64,7 +64,7 @@
   .ls-btn[data-size="lg"] {
     block-size: var(--ls-ctrl-lg);
     padding-inline: 14px;
-    border-radius: var(--ls-radius-md);
+    border-radius: var(--ls-radius-sm);
   }
 
   .ls-btn[data-size="icon-sm"] {
@@ -123,8 +123,18 @@
     border-color: transparent;
   }
 
+  .ls-btn[data-variant="ghost"][aria-pressed="true"] {
+    background-color: var(--ls-selection);
+    color: var(--ls-fg);
+  }
+
   .ls-btn[data-variant="ghost"]:hover:not(:disabled) {
     background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-btn[data-variant="ghost"][aria-pressed="true"]:hover:not(:disabled) {
+    background-color: var(--ls-selection);
     color: var(--ls-fg);
   }
 
@@ -225,9 +235,9 @@
     inline-size: 14px;
     block-size: 14px;
     border-radius: 999px;
-    border: 1.75px solid currentColor;
+    border: 2px solid currentColor;
     border-inline-end-color: transparent;
-    animation: ls-spin 0.72s linear infinite;
+    animation: ls-spin var(--ls-dur-spin) linear infinite;
   }
 
   /* =========================================================================
@@ -440,6 +450,11 @@
   button[interestfor],
   a[interestfor] {
     interest-delay: 0.32s 0.08s;
+  }
+
+  :root[data-tooltip-warm="true"] button[interestfor],
+  :root[data-tooltip-warm="true"] a[interestfor] {
+    interest-delay: 0s 0.08s;
   }
 
   .ls-tooltip-disabled-anchor {
@@ -815,7 +830,7 @@
   .ls-menu__label {
     padding: 6px 8px 4px;
     font-size: var(--ls-text-sm);
-    line-height: var(--ls-leading-xs);
+    line-height: var(--ls-leading-sm);
     font-weight: 500;
     color: var(--ls-fg-3);
     user-select: none;
@@ -835,7 +850,7 @@
     min-block-size: var(--ls-ctrl-sm);
     padding: 3px 8px;
     border: 0;
-    border-radius: var(--ls-radius-xs);
+    border-radius: var(--ls-radius-sm);
     background-color: transparent;
     color: var(--ls-fg);
     font-family: var(--font-sans);
@@ -916,6 +931,7 @@
 
   .ls-menu__badge {
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
   }
@@ -1207,6 +1223,7 @@
     color: var(--ls-fg);
     font-family: var(--font-sans);
     font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
     outline: none;
   }
 
@@ -1220,12 +1237,14 @@
     padding: 16px 12px;
     text-align: center;
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     color: var(--ls-fg-3);
   }
 
   .ls-combobox__group-label {
     padding: 6px 8px 3px;
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     font-weight: 500;
     color: var(--ls-fg-3);
   }
@@ -1238,6 +1257,7 @@
     padding: 4px 8px;
     border-radius: var(--ls-radius-xs);
     font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
     cursor: pointer;
     user-select: none;
   }
@@ -1275,6 +1295,7 @@
 
   .ls-combobox__option-desc {
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     color: var(--ls-fg-3);
   }
 
@@ -1282,6 +1303,7 @@
     margin-inline-start: auto;
     flex-shrink: 0;
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
   }
@@ -1419,7 +1441,7 @@
       background-color: var(--ls-control-bg);
       border: var(--ls-hairline) solid var(--ls-border);
       transition-property: inset-block-start, inset-block-end, inset-inline-start, inset-inline-end;
-      transition-duration: 180ms;
+      transition-duration: var(--ls-dur-base);
       transition-timing-function: var(--ls-ease-move, var(--ls-ease-out));
     }
   }
@@ -1508,6 +1530,7 @@
 
   .ls-disclosure__meta {
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     color: var(--ls-fg-2);
     font-variant-numeric: tabular-nums;
     margin-inline-start: auto;
@@ -1574,7 +1597,7 @@
   .ls-collapsible-log__chevron {
     display: inline-flex;
     color: var(--ls-fg-3);
-    transition: transform 140ms ease-out;
+    transition: transform var(--ls-dur-base) var(--ls-ease-out);
     flex-shrink: 0;
   }
 
@@ -1642,7 +1665,7 @@
     cursor: pointer;
     flex-shrink: 0;
     -webkit-app-region: no-drag;
-    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), border-color var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-switch[data-size="sm"] {
@@ -1658,7 +1681,7 @@
     border-radius: 999px;
     background-color: #ffffff;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-    transition: transform 140ms var(--ls-ease-enter);
+    transition: transform var(--ls-dur-base) var(--ls-ease-enter);
   }
 
   .ls-switch[data-size="sm"]::before {
@@ -1738,9 +1761,10 @@
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     font-weight: 500;
     cursor: pointer;
-    transition: opacity 100ms ease-out, background-color 80ms ease-out, color 80ms ease-out;
+    transition: opacity var(--ls-dur-hover) var(--ls-ease-out), background-color var(--ls-dur-hover) var(--ls-ease-out), color var(--ls-dur-hover) var(--ls-ease-out);
   }
 
   .ls-copy-btn[data-icon-only="true"] {
@@ -1852,7 +1876,7 @@
     font-family: var(--font-sans);
     font-size: var(--ls-text-base);
     line-height: var(--ls-leading-base);
-    transition: border-color 80ms ease-out, box-shadow 80ms ease-out, background-color 80ms ease-out;
+    transition: border-color var(--ls-dur-hover) var(--ls-ease-out), box-shadow var(--ls-dur-hover) var(--ls-ease-out), background-color var(--ls-dur-hover) var(--ls-ease-out);
   }
 
   .ls-input[data-size="sm"] {
@@ -1924,7 +1948,7 @@
     background-color: var(--ls-control-bg);
     cursor: text;
     -webkit-app-region: no-drag;
-    transition: border-color 80ms ease-out, box-shadow 80ms ease-out, background-color 80ms ease-out;
+    transition: border-color var(--ls-dur-hover) var(--ls-ease-out), box-shadow var(--ls-dur-hover) var(--ls-ease-out), background-color var(--ls-dur-hover) var(--ls-ease-out);
   }
 
   .ls-input-wrap[data-size="sm"] {
@@ -2031,6 +2055,7 @@
   .ls-pairing-code-input {
     font-family: var(--font-mono);
     font-size: var(--ls-text-lg);
+    line-height: var(--ls-leading-lg);
     font-weight: 600;
     letter-spacing: 0.28em;
     text-align: center;
@@ -2140,6 +2165,7 @@
     text-align: center;
     color: var(--ls-fg-3);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
   }
 
   /* =========================================================================
@@ -2228,7 +2254,7 @@
   dialog.ls-dialog {
     opacity: 0;
     transition-property: opacity, overlay, display;
-    transition-duration: 90ms;
+    transition-duration: var(--ls-dur-hover);
     transition-timing-function: ease-out;
     transition-behavior: allow-discrete;
   }
@@ -2240,7 +2266,7 @@
   dialog.ls-dialog::backdrop {
     opacity: 0;
     transition-property: opacity, overlay, display;
-    transition-duration: 90ms;
+    transition-duration: var(--ls-dur-hover);
     transition-timing-function: ease-out;
     transition-behavior: allow-discrete;
   }
@@ -2254,7 +2280,7 @@
   select.ls-select::picker(select) {
     opacity: 0;
     transition-property: opacity, overlay, display;
-    transition-duration: 90ms;
+    transition-duration: var(--ls-dur-hover);
     transition-timing-function: ease-out;
     transition-behavior: allow-discrete;
   }
@@ -2283,41 +2309,55 @@
      * at the dialog's top margin instead of OS window `y = 0`! Animate `opacity` on `<dialog>` and `transform`
      * strictly on `dialog.ls-dialog > .ls-dialog__surface`. */
     dialog.ls-dialog {
-      transition-duration: 150ms;
+      transition-duration: var(--ls-dur-fast);
+      transition-timing-function: var(--ls-ease-exit);
+    }
+
+    dialog.ls-dialog[open] {
+      transition-duration: var(--ls-dur-base);
       transition-timing-function: var(--ls-ease-enter);
     }
 
     dialog.ls-dialog > .ls-dialog__surface {
       transform: translateY(4px) scale(0.985);
       transition-property: transform, opacity;
-      transition-duration: 160ms;
-      transition-timing-function: var(--ls-ease-enter);
+      transition-duration: var(--ls-dur-fast);
+      transition-timing-function: var(--ls-ease-exit);
     }
 
     dialog.ls-dialog[open] > .ls-dialog__surface {
       transform: none;
+      transition-duration: var(--ls-dur-base);
+      transition-timing-function: var(--ls-ease-enter);
     }
 
     .ls-popover,
-    .ls-tooltip,
     select.ls-select::picker(select) {
       transform: translate3d(var(--ls-pop-offset-x, 0px), var(--ls-pop-offset-y, -3px), 0) scale(0.97);
       transition-property: opacity, transform, overlay, display;
-      transition-duration: 150ms;
-      transition-timing-function: var(--ls-ease-enter);
+      transition-duration: var(--ls-dur-fast);
+      transition-timing-function: var(--ls-ease-exit);
+      transition-behavior: allow-discrete;
+    }
+
+    /* Tooltips fade cleanly without fixed directional offset so flipped placements never slide away from their anchor */
+    .ls-tooltip {
+      transition-property: opacity, overlay, display;
+      transition-duration: var(--ls-dur-fast);
+      transition-timing-function: var(--ls-ease-out);
       transition-behavior: allow-discrete;
     }
 
     .ls-popover:popover-open,
     .ls-popover[data-state="open"],
-    .ls-tooltip:popover-open,
-    .ls-tooltip[data-open="true"],
     select.ls-select:open::picker(select) {
       transform: none;
+      transition-duration: var(--ls-dur-base);
+      transition-timing-function: var(--ls-ease-enter);
     }
 
     dialog.ls-dialog::backdrop {
-      transition-duration: 150ms;
+      transition-duration: var(--ls-dur-base);
       transition-timing-function: var(--ls-ease-out);
     }
 
@@ -2327,7 +2367,6 @@
       }
 
       .ls-popover:popover-open,
-      .ls-tooltip:popover-open,
       select.ls-select:open::picker(select) {
         transform: translate3d(var(--ls-pop-offset-x, 0px), var(--ls-pop-offset-y, -3px), 0) scale(0.97);
       }
@@ -2337,7 +2376,7 @@
   @media (prefers-reduced-motion: reduce) {
     .ls-disclosure::details-content {
       transition-property: opacity, content-visibility;
-      transition-duration: 90ms;
+      transition-duration: var(--ls-dur-hover);
     }
 
     .ls-tab-list[data-variant="segmented"] > .ls-tab-list__indicator,
@@ -2382,7 +2421,7 @@
   .ls-toast-host {
     position: fixed;
     inset: auto;
-    inset-block-start: calc(var(--chrome-h, 40px) + 12px);
+    inset-block-start: calc(var(--chrome-h, 38px) + 12px);
     inset-inline-end: 16px;
     margin: 0;
     padding: 0;
@@ -2396,7 +2435,7 @@
     -webkit-app-region: no-drag;
     opacity: 0;
     transition-property: opacity, overlay, display;
-    transition-duration: 140ms;
+    transition-duration: var(--ls-dur-fast);
     transition-timing-function: var(--ls-ease-out);
     transition-behavior: allow-discrete;
   }
@@ -2424,8 +2463,16 @@
     pointer-events: auto;
     opacity: 1;
     transition-property: opacity, transform;
-    transition-duration: 150ms;
+    transition-duration: var(--ls-dur-base);
     transition-timing-function: var(--ls-ease-enter);
+  }
+
+  .ls-toast[data-leaving="true"] {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+    pointer-events: none;
+    transition-duration: var(--ls-dur-fast);
+    transition-timing-function: var(--ls-ease-exit);
   }
 
   .ls-toast[data-tone="ok"] {
@@ -2535,7 +2582,7 @@
   @media (prefers-reduced-motion: no-preference) {
     .ls-toast {
       transform: none;
-      transition-duration: 160ms;
+      transition-duration: var(--ls-dur-base);
       transition-timing-function: var(--ls-ease-enter);
     }
 
@@ -2803,11 +2850,11 @@
      Lives in @layer utilities so it overrides @layer components (.desktop-sidebar / .desktop-inspector opacity: 1). */
   :not(.ls-split-resizer)[data-collapse-armed="true"] {
     opacity: 0.52;
-    transition: opacity 120ms ease-out;
+    transition: opacity var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   html[data-resizing] :not(.ls-split-resizer)[data-collapse-armed="true"] {
-    transition: opacity 120ms ease-out !important;
+    transition: opacity var(--ls-dur-fast) var(--ls-ease-out) !important;
   }
 
   html[data-resizing] :is(iframe, webview) {

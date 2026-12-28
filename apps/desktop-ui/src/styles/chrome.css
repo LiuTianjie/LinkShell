@@ -15,17 +15,21 @@
     color: var(--ls-fg);
   }
 
+  :root[data-platform="windows"],
   .desktop-root[data-platform="windows"] {
     --font-sans: "Inter Variable", "Inter", "Segoe UI Variable Text", "Segoe UI",
       "Microsoft YaHei UI", system-ui, sans-serif;
+    --font-prose: var(--font-sans);
     --ls-default-font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono",
       Consolas, ui-monospace, "Liberation Mono", "Microsoft YaHei UI", "PingFang SC", monospace;
     --font-mono: var(--ls-custom-font-mono, var(--ls-default-font-mono));
+    --font-mono-inline: var(--font-mono);
     /* Crisp 1px hairlines across 100%, 125%, 150%, 175% Windows fractional DPI */
     --ls-hairline: 1px;
   }
 
   @media (min-resolution: 2dppx) {
+    :root[data-platform="windows"],
     .desktop-root[data-platform="windows"] {
       --ls-hairline: 0.5px;
     }
@@ -38,33 +42,60 @@
     --ls-sidebar: var(--ls-sidebar-translucent);
   }
 
-  /* Native inactive window chrome dimming on unfocused Electron windows */
+  /* Native inactive window chrome dimming on unfocused Electron windows:
+     dims chrome titles/icons uniformly across top stack, headers, and surface tabs
+     while keeping main conversation prose legible (matching macOS & Windows conventions). */
   .desktop-root[data-shell="electron"]
     :is(
       .desktop-sidebar-header,
-      .desktop-sidebar-scroll,
+      .sidebar-top-stack,
       .desktop-sidebar-footer,
       .desktop-main-header,
+      .desktop-surface-tabs,
       .ls-inspector-header,
       .desktop-inspector-header
     ) {
-    transition: opacity var(--ls-dur-base) var(--ls-ease-out);
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-out),
+      color var(--ls-dur-base) var(--ls-ease-out);
   }
 
   .desktop-root[data-shell="electron"][data-window-focused="false"]
     :is(
       .desktop-sidebar-header,
-      .desktop-sidebar-scroll,
+      .sidebar-top-stack,
       .desktop-sidebar-footer,
       .desktop-main-header,
+      .desktop-surface-tabs,
       .ls-inspector-header,
       .desktop-inspector-header
     ) {
-    opacity: 0.72;
+    opacity: 0.78;
+  }
+
+  .desktop-root[data-shell="electron"][data-window-focused="false"]
+    :is(.desktop-sidebar, .desktop-main-header, .desktop-inspector) {
+    --ls-selection: var(--ls-fill);
+  }
+
+  /* Native desktop cursor convention (macOS / Windows): controls use default arrow, links keep pointer */
+  .desktop-root[data-shell="electron"]
+    :is(
+      button,
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      [role="menuitemcheckbox"],
+      [role="menuitemradio"],
+      [role="option"],
+      [role="switch"],
+      summary
+    ) {
+    cursor: default;
   }
 
   /* =========================================================================
-   * 2. Cross-Platform Window Chrome & Drag / Safe-Zone Geometry (42px)
+   * 2. Cross-Platform Window Chrome & Drag / Safe-Zone Geometry (38px)
    *    - macOS traffic lights sit in pure empty drag space (x: 0..80px, zero buttons)
    *    - Sidebar toggle [◧] sits right-aligned in .desktop-sidebar-header when expanded,
    *      and right-aligned in .workspace-topbar__right when collapsed.
@@ -307,6 +338,8 @@
     min-block-size: 0;
     overflow-y: auto;
     overflow-x: clip;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
     padding: 4px 8px 10px;
   }
 
@@ -423,6 +456,7 @@
     border-inline-start: 0;
     visibility: hidden;
     pointer-events: none;
+    content-visibility: hidden;
   }
 
   /* =========================================================================
@@ -468,12 +502,13 @@
   }
 
   .ls-icon-spin {
-    animation: ls-spin 0.75s linear infinite;
+    animation: ls-spin var(--ls-dur-spin) linear infinite;
   }
 
   /* =========================================================================
    * 5. 60/120fps Desktop Workbench & Stage Motion System (all durations <= 200ms)
-   *    - Panel collapse/expand eased at 180ms, instantly disabled during sash drag.
+   *    - Column tracks snap in a single layout pass (no per-frame text reflow);
+   *      panels themselves enter/exit via GPU-composited opacity + transform.
    *    - Keyed stage entrance (160ms) ending at transform: none.
    * ========================================================================= */
   @keyframes ls-stage-enter {
@@ -508,36 +543,20 @@
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    .desktop-workbench {
-      transition: grid-template-columns 180ms var(--ls-ease-out);
+    .desktop-bottom-dock-slot[data-open="true"] .desktop-bottom-dock {
+      animation: ls-dock-enter var(--ls-dur-base) var(--ls-ease-enter);
     }
 
-    :root[data-resizing] .desktop-workbench,
-    .desktop-workbench[data-resizing="true"] {
-      transition: none;
-    }
-
-    .desktop-bottom-dock-slot {
-      transition-property: block-size, opacity, visibility;
-      transition-duration: 190ms, 140ms, 190ms;
-      transition-timing-function: var(--ls-ease-enter, var(--ls-ease-out)), ease-out, step-end;
-      transition-behavior: allow-discrete;
-    }
-
-    .desktop-bottom-dock-slot[data-open="true"] {
-      transition-timing-function: var(--ls-ease-enter, var(--ls-ease-out)), ease-out, step-start;
-    }
-
-    :root[data-resizing] .desktop-bottom-dock-slot,
-    .desktop-workbench[data-resizing="true"] .desktop-bottom-dock-slot {
-      transition: none;
+    :root[data-resizing] .desktop-bottom-dock-slot .desktop-bottom-dock,
+    .desktop-workbench[data-resizing="true"] .desktop-bottom-dock-slot .desktop-bottom-dock {
+      animation: none;
     }
 
     .desktop-sidebar {
       opacity: 1;
       transform: translateX(0);
       transition-property: opacity, transform, visibility;
-      transition-duration: 180ms;
+      transition-duration: var(--ls-dur-base);
       transition-timing-function: var(--ls-ease-out);
       transition-behavior: allow-discrete;
     }
@@ -558,7 +577,7 @@
       opacity: 1;
       transform: translateX(0);
       transition-property: opacity, transform, visibility;
-      transition-duration: 180ms;
+      transition-duration: var(--ls-dur-base);
       transition-timing-function: var(--ls-ease-out);
       transition-behavior: allow-discrete;
     }
@@ -567,8 +586,8 @@
       opacity: 1;
       transform: translateX(0);
       transition:
-        opacity 180ms var(--ls-ease-out),
-        transform 180ms var(--ls-ease-out);
+        opacity var(--ls-dur-base) var(--ls-ease-out),
+        transform var(--ls-dur-base) var(--ls-ease-out);
     }
 
     @starting-style {
@@ -589,7 +608,7 @@
     }
 
     .desktop-stage-enter[data-stage-kind="screen"] {
-      animation: ls-stage-fade 140ms var(--ls-ease-out);
+      animation: ls-stage-fade var(--ls-dur-fast) var(--ls-ease-out);
     }
   }
 
@@ -597,7 +616,7 @@
     .desktop-bottom-dock-slot,
     .desktop-sidebar,
     .desktop-inspector {
-      transition: opacity 90ms ease-out;
+      transition: opacity var(--ls-dur-hover) var(--ls-ease-out);
     }
   }
 

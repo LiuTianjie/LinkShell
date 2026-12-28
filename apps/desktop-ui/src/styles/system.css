@@ -142,7 +142,6 @@
   .ls-system-nav-item[data-active="true"] {
     background-color: var(--ls-selection);
     color: var(--ls-fg);
-    font-weight: 600;
   }
 
   .ls-system-nav-item:focus-visible {
@@ -549,6 +548,7 @@
     padding: 6px 12px;
     border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
     font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
     color: var(--ls-fg-3);
     font-variant-numeric: tabular-nums;
   }
@@ -611,6 +611,7 @@
     border: var(--ls-hairline) solid var(--ls-border-subtle);
     font-family: var(--font-mono);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     color: var(--ls-fg-2);
     vertical-align: bottom;
   }
@@ -864,6 +865,7 @@
     color: var(--ls-fg-3);
     border-color: var(--ls-border);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     font-weight: 500;
     text-align: center;
     padding: 12px;
@@ -982,6 +984,7 @@
   .ls-usage-kpi__unit {
     margin-inline-start: 3px;
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     font-weight: 400;
     color: var(--ls-fg-3);
   }
@@ -1036,12 +1039,14 @@
     align-items: baseline;
     gap: 8px;
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     color: var(--ls-fg-2);
     font-variant-numeric: tabular-nums;
   }
 
   .ls-usage-chart-readout strong {
     font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
     font-weight: 600;
     color: var(--ls-fg);
   }
@@ -1079,6 +1084,7 @@
     fill: var(--ls-fg-3);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     font-variant-numeric: tabular-nums;
   }
 
@@ -1149,6 +1155,7 @@
     margin: 8px 0 4px;
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     font-weight: 600;
     color: var(--ls-fg-3);
   }
@@ -1161,7 +1168,7 @@
     display: flex;
     align-items: baseline;
     gap: 8px;
-    padding-block: 1.5px;
+    padding-block: 2px;
   }
 
   .ls-log-time {
@@ -1199,6 +1206,7 @@
     box-shadow: var(--ls-shadow-popover);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     font-weight: 500;
     cursor: pointer;
   }
@@ -1255,6 +1263,7 @@
     color: var(--ls-fg);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     font-weight: 500;
     cursor: pointer;
     transition:
@@ -1288,6 +1297,7 @@
     gap: 10px;
     color: var(--ls-fg-3);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
   }
 
   .ls-signin-divider::before,
@@ -1312,6 +1322,7 @@
     color: var(--ls-fg-2);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     font-weight: 500;
     text-decoration: underline;
     text-decoration-color: var(--ls-border-strong);
@@ -1334,6 +1345,7 @@
     gap: 6px;
     flex-wrap: wrap;
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     color: var(--ls-fg-3);
   }
 
@@ -1365,6 +1377,7 @@
   .ls-signin-waiting h3 {
     margin: 0;
     font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
     font-weight: 600;
     color: var(--ls-fg);
   }
@@ -1372,6 +1385,7 @@
   .ls-signin-waiting p {
     margin: 0;
     font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
     color: var(--ls-fg-2);
     max-inline-size: 320px;
   }

@@ -29,6 +29,27 @@ interface TooltipProps {
   children: ReactElement;
 }
 
+const TOOLTIP_WARM_WINDOW_MS = 600;
+let tooltipWarmUntil = 0;
+let tooltipWarmTimer: ReturnType<typeof setTimeout> | null = null;
+
+function markTooltipWarm(): void {
+  tooltipWarmUntil = Date.now() + TOOLTIP_WARM_WINDOW_MS;
+  if (typeof document === "undefined") return;
+  document.documentElement.dataset.tooltipWarm = "true";
+  if (tooltipWarmTimer !== null) clearTimeout(tooltipWarmTimer);
+  tooltipWarmTimer = setTimeout(() => {
+    tooltipWarmTimer = null;
+    if (Date.now() >= tooltipWarmUntil) {
+      delete document.documentElement.dataset.tooltipWarm;
+    }
+  }, TOOLTIP_WARM_WINDOW_MS + 20);
+}
+
+function isTooltipWarm(): boolean {
+  return Date.now() < tooltipWarmUntil;
+}
+
 function supportsInterestInvoker(): boolean {
   return (
     typeof HTMLButtonElement !== "undefined" &&
@@ -90,8 +111,9 @@ export function Tooltip({
         }
       }
       setFallbackOpen(true);
+      markTooltipWarm();
     };
-    if (immediate || delayMs <= 0) {
+    if (immediate || delayMs <= 0 || isTooltipWarm()) {
       run();
     } else {
       timerRef.current = setTimeout(run, delayMs);
@@ -108,8 +130,20 @@ export function Tooltip({
         // Ignore InvalidStateError if already closed.
       }
     }
-    setFallbackOpen(false);
+    setFallbackOpen((wasOpen) => {
+      if (wasOpen) markTooltipWarm();
+      return false;
+    });
   }, [clearTimer]);
+
+  // Keep global warm state in sync for declarative `interestfor` tooltips too.
+  useEffect(() => {
+    const pop = popoverRef.current;
+    if (!pop || !useDeclarativeInterest) return undefined;
+    const onToggle = () => markTooltipWarm();
+    pop.addEventListener("toggle", onToggle);
+    return () => pop.removeEventListener("toggle", onToggle);
+  }, [useDeclarativeInterest]);
 
   useEffect(() => {
     return () => {

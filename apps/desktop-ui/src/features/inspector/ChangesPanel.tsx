@@ -34,6 +34,7 @@ import {
   EmptyState,
   IconButton,
   Input,
+  Skeleton,
   useDialogs,
 } from "../../primitives";
 import type { Connection } from "../../core/connections";
@@ -1105,6 +1106,33 @@ function useChangesMachine(connection?: Connection) {
   );
 }
 
+interface CachedGitDiff {
+  files: GitDiffFile[];
+  truncated: boolean;
+  branch?: string;
+}
+
+const GIT_DIFF_CACHE_MAX = 16;
+const gitDiffCache = new Map<string, CachedGitDiff>();
+
+function readGitDiffCache(key: string): CachedGitDiff | undefined {
+  const hit = gitDiffCache.get(key);
+  if (!hit) return undefined;
+  gitDiffCache.delete(key);
+  gitDiffCache.set(key, hit);
+  return hit;
+}
+
+function writeGitDiffCache(key: string, value: CachedGitDiff): void {
+  gitDiffCache.delete(key);
+  gitDiffCache.set(key, value);
+  while (gitDiffCache.size > GIT_DIFF_CACHE_MAX) {
+    const oldest = gitDiffCache.keys().next().value;
+    if (oldest === undefined) break;
+    gitDiffCache.delete(oldest);
+  }
+}
+
 export function ChangesPanel({
   connection,
   online,
@@ -1123,17 +1151,30 @@ export function ChangesPanel({
   const supportsGitDiff = hasHostFeature(machine, "gitDiff");
   const gitOutdatedCopy = GIT_DIFF_OUTDATED_COPY[locale] ?? GIT_DIFF_OUTDATED_COPY.zh;
 
+  // A worktree session is compared with the branch it started from, so committed work shows too.
+  const worktreeBase = (
+    session?.worktree as { branch: string; source: string; base?: string } | undefined
+  )?.base;
+  const gitCacheKey =
+    connection && cwd ? `${connection.computer.key}\0${cwd}\0${worktreeBase ?? ""}` : null;
+  const initialCachedGit = gitCacheKey ? readGitDiffCache(gitCacheKey) : undefined;
+
   // Read from the store, not a live `view` prop: the workbench subscribes to that only for the
   // sub-agent tab, and a panel kept mounted behind another tab must keep its entries.
   const sessionEntries = useSessionChangeEntriesFromStore(connection, sessionId, cwd);
-  const [sourceMode, setSourceMode] = useState<ChangesSourceMode>(() =>
-    sessionId ? "session" : "git",
-  );
+  const [sourceMode, setSourceMode] = useState<ChangesSourceMode>(() => {
+    if (!sessionId) return "git";
+    if (sessionEntries.length === 0 && (initialCachedGit?.files.length ?? 0) > 0) return "git";
+    return "session";
+  });
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>("unified");
-  const [gitFiles, setGitFiles] = useState<GitDiffFile[]>([]);
-  const [gitTruncated, setGitTruncated] = useState(false);
-  const [gitBranch, setGitBranch] = useState<string | undefined>(undefined);
-  const [gitLoading, setGitLoading] = useState(false);
+  const [gitFiles, setGitFiles] = useState<GitDiffFile[]>(() => initialCachedGit?.files ?? []);
+  const [gitTruncated, setGitTruncated] = useState(() => initialCachedGit?.truncated ?? false);
+  const [gitBranch, setGitBranch] = useState<string | undefined>(() => initialCachedGit?.branch);
+  const [gitLoadState, setGitLoadState] = useState<"idle" | "loading" | "loaded">(() =>
+    initialCachedGit ? "loaded" : connection && online && cwd ? "loading" : "idle",
+  );
+  const gitLoading = gitLoadState === "loading";
   const [gitError, setGitError] = useState<string | null>(null);
   const [commitMessage, setCommitMessage] = useState("");
   const [commitTrayOpen, setCommitTrayOpen] = useState(false);
@@ -1147,17 +1188,15 @@ export function ChangesPanel({
     {},
   );
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const autoSwitchedRef = useRef<string | undefined>(undefined);
+  const autoSwitchedRef = useRef<string | undefined>(
+    initialCachedGit && sessionEntries.length === 0 && initialCachedGit.files.length > 0 ? cwd : undefined,
+  );
   const userPickedModeRef = useRef(false);
   const loadSeqRef = useRef(0);
 
   const reviewKey =
     diffReviewSessionKey(connection?.computer.key, sessionId, cwd) ?? "inspector";
   const comments = useDiffReviews(reviewKey);
-  // A worktree session is compared with the branch it started from, so committed work shows too.
-  const worktreeBase = (
-    session?.worktree as { branch: string; source: string; base?: string } | undefined
-  )?.base;
 
   const sessionCountRef = useRef(sessionEntries.length);
   sessionCountRef.current = sessionEntries.length;
@@ -1167,15 +1206,17 @@ export function ChangesPanel({
   const loadGitDiff = useCallback(async () => {
     if (!connection || !online || !cwd) return;
     if (machine && !supportsGitDiff) {
+      if (gitCacheKey) gitDiffCache.delete(gitCacheKey);
       setGitFiles([]);
       setGitTruncated(false);
       setGitBranch(undefined);
       setGitError(gitOutdatedCopy.desc);
-      setGitLoading(false);
+      setGitLoadState("loaded");
       return;
     }
     const seq = ++loadSeqRef.current;
-    setGitLoading(true);
+    const hasCached = Boolean(gitCacheKey && readGitDiffCache(gitCacheKey));
+    if (!hasCached) setGitLoadState("loading");
     setGitError(null);
     try {
       const res = await connection.link.call("git.diff", {
@@ -1185,10 +1226,20 @@ export function ChangesPanel({
       });
       if (seq !== loadSeqRef.current) return;
       const nextFiles = Array.isArray(res?.files) ? res.files : [];
+      const nextTruncated = Boolean(res?.truncated);
+      const nextBranch = res?.branch;
+      if (gitCacheKey) {
+        writeGitDiffCache(gitCacheKey, {
+          files: nextFiles,
+          truncated: nextTruncated,
+          branch: nextBranch,
+        });
+      }
       setGitFiles(nextFiles);
-      setGitTruncated(Boolean(res?.truncated));
-      setGitBranch(res?.branch);
-      onBranchChangeRef.current?.(res?.branch);
+      setGitTruncated(nextTruncated);
+      setGitBranch(nextBranch);
+      setGitLoadState("loaded");
+      onBranchChangeRef.current?.(nextBranch);
       if (
         !userPickedModeRef.current &&
         sessionCountRef.current === 0 &&
@@ -1200,27 +1251,33 @@ export function ChangesPanel({
       }
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
+      if (gitCacheKey) gitDiffCache.delete(gitCacheKey);
       setGitFiles([]);
       setGitTruncated(false);
+      setGitLoadState("loaded");
       setGitError(
         isFeatureUnsupportedError(err)
           ? gitOutdatedCopy.desc
           : formatActionError(err, locale, { fallback: ti("notGitRepo") }),
       );
-    } finally {
-      if (seq === loadSeqRef.current) setGitLoading(false);
     }
-  }, [connection, online, cwd, machine, supportsGitDiff, gitOutdatedCopy.desc, worktreeBase, locale, ti]);
+  }, [connection, online, cwd, machine, supportsGitDiff, gitOutdatedCopy.desc, gitCacheKey, worktreeBase, locale, ti]);
 
-  // A new folder: nothing from the old one's diff may linger while the new one loads.
+  // A new folder: restore cached diff immediately if warm, otherwise enter loading state (never flash empty).
+  const prevCwdRef = useRef(cwd);
   useEffect(() => {
+    if (prevCwdRef.current === cwd) return;
+    prevCwdRef.current = cwd;
     loadSeqRef.current += 1;
-    setGitFiles([]);
-    setGitTruncated(false);
+    const cached = gitCacheKey ? readGitDiffCache(gitCacheKey) : undefined;
+    setGitFiles(cached?.files ?? []);
+    setGitTruncated(cached?.truncated ?? false);
+    setGitBranch(cached?.branch);
+    setGitLoadState(cached ? "loaded" : connection && online && cwd ? "loading" : "idle");
     setGitError(null);
     setSelectedFileKey(null);
     setOpenOverrides({});
-  }, [cwd]);
+  }, [connection, cwd, gitCacheKey, online]);
 
   useEffect(() => {
     if (active) void loadGitDiff();
@@ -1279,9 +1336,23 @@ export function ChangesPanel({
   const handleSelectTreeFile = useCallback((entry: UnifiedChangeEntry) => {
     setSelectedFileKey(entry.key);
     setOpenOverrides((prev) => ({ ...prev, [entry.key]: true }));
-    const targetEl = cardRefs.current.get(entry.key);
-    if (targetEl && typeof targetEl.scrollIntoView === "function") {
-      targetEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const scrollTarget = () => {
+      const targetEl = cardRefs.current.get(entry.key);
+      if (targetEl && typeof targetEl.scrollIntoView === "function") {
+        targetEl.scrollIntoView({
+          block: "nearest",
+          behavior: reducedMotion ? "auto" : "smooth",
+        });
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(scrollTarget);
+    } else {
+      scrollTarget();
     }
   }, []);
 
@@ -1299,13 +1370,14 @@ export function ChangesPanel({
       setCommitMessage("");
       setCommitTrayOpen(false);
       setCommitFeedback(ti("commitSuccess", { hash: res.sha.slice(0, 7) }));
+      if (gitCacheKey) gitDiffCache.delete(gitCacheKey);
       await loadGitDiff();
     } catch (err) {
       await dialogs.alert(formatActionError(err, locale));
     } finally {
       setCommitting(false);
     }
-  }, [commitMessage, connection, cwd, committing, supportsGitDiff, ti, loadGitDiff, dialogs, locale]);
+  }, [commitMessage, connection, cwd, committing, supportsGitDiff, ti, gitCacheKey, loadGitDiff, dialogs, locale]);
 
   const handleRevertFile = useCallback(
     async (filePath: string) => {
@@ -1322,12 +1394,13 @@ export function ChangesPanel({
       if (!confirmed) return;
       try {
         await connection.link.call("git.revertFile", { cwd, path: filePath });
+        if (gitCacheKey) gitDiffCache.delete(gitCacheKey);
         await loadGitDiff();
       } catch (err) {
         await dialogs.alert(formatActionError(err, locale));
       }
     },
-    [connection, cwd, supportsGitDiff, dialogs, ti, t, loadGitDiff, locale],
+    [connection, cwd, supportsGitDiff, dialogs, ti, t, gitCacheKey, loadGitDiff, locale],
   );
 
   const handleSendAllComments = useCallback(async () => {
@@ -1657,6 +1730,18 @@ export function ChangesPanel({
             title={machine && !supportsGitDiff ? gitOutdatedCopy.title : ti("notGitRepo")}
             description={gitError}
           />
+        ) : activeEntries.length === 0 &&
+          gitLoadState === "loading" &&
+          (sourceMode === "git" || (!userPickedModeRef.current && sessionEntries.length === 0)) ? (
+          <div className="ls-skeleton-list" role="status" aria-busy="true" style={{ padding: "12px" }}>
+            {Array.from({ length: 4 }, (_, index) => (
+              <div key={index} className="ls-entity-row ls-entity-row--skeleton">
+                <Skeleton width={14} height={14} radius="xs" />
+                <Skeleton width={index % 2 === 0 ? "56%" : "42%"} height={13} radius="xs" />
+                <Skeleton width="18%" height={11} radius="xs" />
+              </div>
+            ))}
+          </div>
         ) : activeEntries.length === 0 ? (
           <EmptyState
             compact

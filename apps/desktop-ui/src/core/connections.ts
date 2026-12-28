@@ -113,6 +113,16 @@ export class SessionSubscriptions {
     };
   }
 
+  /** Pre-warms a cold session into the bounded warm LRU without disturbing active subscriptions. */
+  prefetch(sessionId: string): void {
+    if (this.closed || !sessionId) return;
+    if (this.counts.has(sessionId) || this.warm.has(sessionId)) return;
+    const summary = this.store.getState().sessions?.[sessionId];
+    if (summary?.archived) return;
+    const release = this.acquire(sessionId);
+    release();
+  }
+
   evict(sessionId: string): void {
     const timer = this.warm.get(sessionId);
     if (timer !== undefined) {

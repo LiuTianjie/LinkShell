@@ -494,7 +494,7 @@ describe("Stage 1 Foundation Primitives & Design Tokens", () => {
     expect(primitivesCss).toContain('.ls-split-resizer[data-collapse-armed="true"]');
     expect(primitivesCss).toContain('[data-collapse-armed="true"]');
     expect(primitivesCss).toContain("opacity: 0.52;");
-    expect(primitivesCss).toContain("transition: opacity 120ms ease-out;");
+    expect(primitivesCss).toContain("transition: opacity var(--ls-dur-fast) var(--ls-ease-out);");
 
     // 4. CSS Anchor Positioning sliding segmented tabs with anchor-scope isolation
     expect(primitivesCss).toContain("anchor-scope: --ls-seg-active;");
@@ -502,7 +502,7 @@ describe("Stage 1 Foundation Primitives & Design Tokens", () => {
       "@supports (anchor-name: --a) and (inset-block-start: anchor(top))",
     );
     expect(primitivesCss).toContain("position-anchor: --ls-seg-active;");
-    expect(primitivesCss).toContain("transition-duration: 180ms;");
+    expect(primitivesCss).toContain("transition-duration: var(--ls-dur-base);");
     expect(primitivesCss).toContain(
       "transition-timing-function: var(--ls-ease-move, var(--ls-ease-out));",
     );
@@ -512,7 +512,7 @@ describe("Stage 1 Foundation Primitives & Design Tokens", () => {
     expect(primitivesCss).toContain("inline-size: fit-content;");
     expect(primitivesCss).toContain("max-inline-size: min(400px, calc(100vw - 32px));");
     expect(primitivesCss).toContain(
-      "inset-block-start: calc(var(--chrome-h, 40px) + 12px);",
+      "inset-block-start: calc(var(--chrome-h, 38px) + 12px);",
     );
     expect(primitivesCss).toContain("inset-inline-end: 16px;");
 

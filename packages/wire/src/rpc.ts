@@ -222,6 +222,14 @@ const coreMethods = {
     params: liveActivityPushToStartSchema,
     result: z.looseObject({ ok: z.boolean().optional() }),
   },
+  /** Reports which session an active foreground client is looking at so mobile Live Activities update silently instead of ringing. */
+  "client.presence": {
+    params: z.object({
+      active: z.boolean(),
+      focusedSessionId: z.string().min(1).nullable().optional(),
+    }),
+    result: empty,
+  },
   "machine.info": {
     params: empty,
     result: machineInfoSchema,

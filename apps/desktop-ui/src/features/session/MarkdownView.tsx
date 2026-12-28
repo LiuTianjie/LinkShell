@@ -34,7 +34,7 @@ import {
   type Connection,
   type MathPluginBundle,
 } from "@/core";
-import { CopyButton, StatusDot, usePrimitiveLabels } from "@/primitives";
+import { CopyButton, Skeleton, StatusDot, usePrimitiveLabels } from "@/primitives";
 import { DesktopIcon } from "@/icons";
 import {
   inspectorScopeKey,
@@ -467,6 +467,18 @@ interface MarkdownImageProps {
  * `/path/to/a.gif`, `./_artifacts/a.gif`) are fetched over `fs.read` so Chromium never blocks
  * `file://` resources and remote computers work identically to local ones; GIFs animate natively.
  */
+export const desktopHostImageDimensions = new Map<string, { width: number; height: number }>();
+
+function rememberImageDimensions(key: string, width: number, height: number): void {
+  if (!(width > 0 && height > 0)) return;
+  desktopHostImageDimensions.delete(key);
+  desktopHostImageDimensions.set(key, { width, height });
+  if (desktopHostImageDimensions.size > 200) {
+    const oldest = desktopHostImageDimensions.keys().next().value;
+    if (oldest !== undefined) desktopHostImageDimensions.delete(oldest);
+  }
+}
+
 export function MarkdownImage({
   src,
   alt,
@@ -537,6 +549,9 @@ export function MarkdownImage({
   if (!cleanSrc) return null;
 
   const label = alt?.trim() || (hostTarget ? basenameOfPath(hostTarget.path) : "图片");
+  const dimsKey = cacheKey ?? cleanSrc;
+  const cachedDims = desktopHostImageDimensions.get(dimsKey);
+  const isDataUri = Boolean(resolvedSrc?.startsWith("data:"));
 
   if (resolvedSrc && !failedMessage) {
     return (
@@ -546,9 +561,18 @@ export function MarkdownImage({
           className="ls-md-image"
           src={resolvedSrc}
           alt={label}
-          loading="lazy"
+          width={cachedDims?.width}
+          height={cachedDims?.height}
+          loading={isDataUri ? "eager" : "lazy"}
+          decoding="async"
           referrerPolicy="no-referrer"
           data-zoomable={onOpenImage ? "true" : undefined}
+          onLoad={(event) => {
+            const el = event.currentTarget;
+            if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+              rememberImageDimensions(dimsKey, el.naturalWidth, el.naturalHeight);
+            }
+          }}
           onClick={
             onOpenImage
               ? (event) => {
@@ -635,9 +659,14 @@ export function MarkdownImage({
     );
   }
 
+  const placeholderW = cachedDims ? Math.min(480, cachedDims.width) : 320;
+  const placeholderH = cachedDims
+    ? Math.min(420, Math.max(80, Math.round((placeholderW * cachedDims.height) / cachedDims.width)))
+    : 200;
+
   return (
-    <span className="ls-md-image-state" role="status">
-      {labels.imageLoading}
+    <span className="ls-md-image-wrap" role="status" aria-label={labels.imageLoading}>
+      <Skeleton width={placeholderW} height={placeholderH} radius="md" />
     </span>
   );
 }

@@ -13,6 +13,8 @@ const contentVariants = z.discriminatedUnion("type", [
     mimeType: z.string(),
     data: optionalString,
     uri: optionalString,
+    width: z.number().int().positive().optional(),
+    height: z.number().int().positive().optional(),
     ...contentMetadata,
   }),
   z.object({ type: z.literal("audio"), mimeType: z.string(), data: optionalString, uri: optionalString, ...contentMetadata }),

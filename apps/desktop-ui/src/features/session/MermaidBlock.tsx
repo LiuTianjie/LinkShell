@@ -142,7 +142,8 @@ export const MermaidBlock = memo(function MermaidBlock({
   const renderError = activeState?.error;
 
   const showingSource = streaming || mode === "source" || Boolean(renderError);
-  const highlighted = useHighlight(trimmedCode, "mermaid", showingSource && !streaming);
+  const diagramPending = !showingSource && !cachedHit;
+  const highlighted = useHighlight(trimmedCode, "mermaid", (showingSource || diagramPending) && !streaming);
   const highlightedFor = useMemo(
     () => (highlighted ? { code: trimmedCode, tokens: highlighted } : undefined),
     [highlighted, trimmedCode],
@@ -176,6 +177,11 @@ export const MermaidBlock = memo(function MermaidBlock({
       <div className="ls-code-header ls-mermaid-header">
         <div className="ls-mermaid-header__left">
           <span className="ls-code-lang">mermaid</span>
+          {diagramPending ? (
+            <span className="ls-mermaid-pending-indicator" role="status" aria-label={labels.diagramLoading}>
+              <DesktopIcon name="spinner" size="xs" />
+            </span>
+          ) : null}
           {!streaming && !renderError ? (
             <div className="ls-mermaid-tabs" role="tablist" aria-label="mermaid">
               <button
@@ -235,7 +241,7 @@ export const MermaidBlock = memo(function MermaidBlock({
         </div>
       ) : null}
 
-      {showingSource ? (
+      {showingSource || diagramPending ? (
         <pre className="ls-code-pre" tabIndex={0}>
           <code>{tokens ? renderHighlightedTokens(tokens) : trimmedCode}</code>
         </pre>
@@ -245,6 +251,11 @@ export const MermaidBlock = memo(function MermaidBlock({
           role="figure"
           aria-label={labels.diagramPreview}
           data-wide={cachedHit.width > 1100 ? "true" : undefined}
+          style={
+            cachedHit.width > 0 && cachedHit.height > 0
+              ? { aspectRatio: `${cachedHit.width} / ${cachedHit.height}` }
+              : undefined
+          }
           onClick={(event) => {
             if (event.target instanceof Element && event.target.closest("a")) return;
             const selection = typeof window !== "undefined" ? window.getSelection() : null;
@@ -255,12 +266,7 @@ export const MermaidBlock = memo(function MermaidBlock({
           }}
           dangerouslySetInnerHTML={{ __html: cachedHit.svg }}
         />
-      ) : (
-        <div className="ls-mermaid-loading" role="status">
-          <DesktopIcon name="spinner" size="sm" />
-          <span>{labels.diagramLoading}</span>
-        </div>
-      )}
+      ) : null}
 
       {!onOpenImage && localLightbox ? (
         <ImageLightboxDialog

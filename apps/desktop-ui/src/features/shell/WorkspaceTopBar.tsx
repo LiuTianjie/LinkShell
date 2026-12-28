@@ -307,7 +307,19 @@ export function WorkspaceTopBar({
                     }}
                   />
                 ) : (
-                  <span className="ls-truncate">{currentTitle}</span>
+                  <span
+                    className="ls-truncate"
+                    onMouseEnter={(event) => {
+                      const el = event.currentTarget;
+                      if (el.scrollWidth > el.clientWidth + 1) {
+                        if (el.title !== currentTitle) el.title = currentTitle;
+                      } else if (el.title) {
+                        el.removeAttribute("title");
+                      }
+                    }}
+                  >
+                    {currentTitle}
+                  </span>
                 )}
               </span>
 
@@ -517,7 +529,7 @@ export function WorkspaceTopBar({
           <>
             <IconButton
               icon="terminal"
-              variant={bottomDockOpen ? "subtle" : "ghost"}
+              variant="ghost"
               aria-pressed={bottomDockOpen}
               label={t("desktop.toggleBottomDock")}
               shortcut={formatShortcut(DESKTOP_SHORTCUTS.terminal, activePlatform)}
@@ -527,7 +539,7 @@ export function WorkspaceTopBar({
             <IconButton
               icon="inspector-toggle"
               className="workspace-topbar__inspector-toggle"
-              variant={inspectorOpen ? "subtle" : "ghost"}
+              variant="ghost"
               aria-pressed={inspectorOpen}
               label={t("desktop.toggleInspector")}
               shortcut={inspectorShortcut}

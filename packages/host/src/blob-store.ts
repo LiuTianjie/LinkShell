@@ -33,6 +33,105 @@ export function parseBlobUri(uri: string): string | undefined {
   return match?.[1];
 }
 
+/** Reads PNG / GIF / JPEG / WebP intrinsic dimensions from the leading bytes of a base64 payload. */
+export function sniffImageDimensions(base64: string): { width: number; height: number } | undefined {
+  if (!base64 || base64.length < 24) return undefined;
+  // Decode at most the first ~32 KB (aligned to 4-char base64 quantum) so JPEG EXIF segments are skipped cheaply.
+  const prefixLen = Math.min(base64.length, 44_000) & ~3;
+  if (prefixLen < 16) return undefined;
+  let buf: Buffer;
+  try {
+    buf = Buffer.from(base64.slice(0, prefixLen), "base64");
+  } catch {
+    return undefined;
+  }
+  if (buf.length < 16) return undefined;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A ... IHDR (bytes 12..15), width/height at offset 16..24
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[12] === 0x49 &&
+    buf[13] === 0x48 &&
+    buf[14] === 0x44 &&
+    buf[15] === 0x52
+  ) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width > 0 && height > 0 && width <= 32768 && height <= 32768 ? { width, height } : undefined;
+  }
+
+  // GIF87a / GIF89a: width/height uint16LE at offset 6..10
+  if (buf.length >= 10 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    return width > 0 && height > 0 ? { width, height } : undefined;
+  }
+
+  // WebP: RIFF....WEBP (VP8 / VP8L / VP8X)
+  if (
+    buf.length >= 30 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    const chunk = buf.toString("ascii", 12, 16);
+    if (chunk === "VP8X") {
+      const width = 1 + (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16));
+      const height = 1 + (buf[27]! | (buf[28]! << 8) | (buf[29]! << 16));
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    if (chunk === "VP8 " && buf.length >= 30 && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    if (chunk === "VP8L" && buf.length >= 25 && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+  }
+
+  // JPEG: FF D8 ... scan segments for SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 < buf.length) {
+      if (buf[offset] !== 0xff) break;
+      while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+      if (offset >= buf.length) break;
+      const marker = buf[offset]!;
+      offset += 1;
+      if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 7 <= buf.length) {
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        return width > 0 && height > 0 ? { width, height } : undefined;
+      }
+      offset += segLen;
+    }
+  }
+
+  return undefined;
+}
+
 function defaultMaxBytes(): number {
   const raw = process.env.LINKSHELL_BLOBS_MAX_MB;
   if (raw !== undefined) {
@@ -236,7 +335,11 @@ export class BlobStore {
       if (typeof record.data === "string" && record.data.length > INLINE_BLOB_THRESHOLD) {
         const { uri } = this.putBase64(record.data);
         const { data: _data, ...rest } = record;
-        return { ...rest, uri };
+        const dims =
+          record.type === "image" && (typeof record.width !== "number" || typeof record.height !== "number")
+            ? sniffImageDimensions(record.data)
+            : undefined;
+        return { ...rest, ...(dims ? { width: dims.width, height: dims.height } : {}), uri };
       }
       if (typeof record.uri === "string" && record.uri.length > INLINE_BLOB_THRESHOLD) {
         const match = DATA_URL_RE.exec(record.uri);
@@ -244,7 +347,11 @@ export class BlobStore {
           const payload = record.uri.slice(match[0].length);
           if (payload.length > INLINE_BLOB_THRESHOLD) {
             const { uri } = this.putBase64(payload);
-            return { ...record, mimeType: match[1]!, uri };
+            const dims =
+              record.type === "image" && (typeof record.width !== "number" || typeof record.height !== "number")
+                ? sniffImageDimensions(payload)
+                : undefined;
+            return { ...record, mimeType: match[1]!, ...(dims ? { width: dims.width, height: dims.height } : {}), uri };
           }
         }
       }

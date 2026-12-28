@@ -298,6 +298,8 @@ interface SidebarSessionRef {
 /**
  * The sidebar's visible session order, read from the docked sidebar so ⌘1…9 and ⇧⌘[ / ] follow
  * exactly what the user sees (collapsed groups are `inert` and skipped; pinned duplicates collapse).
+ * When the sidebar is collapsed or unmounted (e.g. fullscreen / collapsed rail), falls back to
+ * the live session data ordered by active status and recency so keyboard navigation always works.
  */
 export function visibleSidebarSessions(root: ParentNode = document): SidebarSessionRef[] {
   const rows = root.querySelectorAll<HTMLElement>(
@@ -314,6 +316,22 @@ export function visibleSidebarSessions(root: ParentNode = document): SidebarSess
     if (seen.has(id)) continue;
     seen.add(id);
     result.push({ computerKey, sessionId });
+  }
+  if (result.length > 0) return result;
+
+  // Data-driven fallback when the sidebar DOM is collapsed or hidden.
+  const conn = engine.state.getState().connection;
+  if (!conn) return result;
+  const computerKey = conn.computer.key;
+  const sessions = Object.values(conn.store.getState().sessions ?? {}).filter((s) => !s.archived);
+  sessions.sort((a, b) => {
+    const aActive = a.pendingPermissions > 0 ? 2 : a.state === "running" ? 1 : 0;
+    const bActive = b.pendingPermissions > 0 ? 2 : b.state === "running" ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+    return sessionRecency(b) - sessionRecency(a);
+  });
+  for (const session of sessions) {
+    result.push({ computerKey, sessionId: session.id });
   }
   return result;
 }
@@ -674,7 +692,12 @@ export interface ShellRenderSlots {
   renderSessionWorkspace?: (props: { computerKey: string; sessionId: string }) => ReactNode;
   renderNewSessionWorkspace?: (props: { computerKey: string; initialCwd?: string }) => ReactNode;
   renderSessionHeaderActions?: (props: { computerKey: string; sessionId: string }) => ReactNode;
-  renderInspector?: (props: { computerKey: string; sessionId?: string; cwd?: string }) => ReactNode;
+  renderInspector?: (props: {
+    computerKey: string;
+    sessionId?: string;
+    cwd?: string;
+    visible?: boolean;
+  }) => ReactNode;
   renderBottomTerminal?: (props: {
     computerKey: string;
     sessionId?: string;

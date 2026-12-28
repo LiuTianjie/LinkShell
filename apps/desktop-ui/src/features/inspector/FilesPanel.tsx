@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -158,6 +159,8 @@ export function FilesPanel({
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const dirScrollMemoryRef = useRef(new Map<string, number>());
   const dragDepthRef = useRef(0);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const openLocally = canOpenOnThisComputer(connection);
@@ -174,6 +177,17 @@ export function FilesPanel({
     window.addEventListener(INSPECTOR_FOCUS_FILE_SEARCH_EVENT, focusSearch);
     return () => window.removeEventListener(INSPECTOR_FOCUS_FILE_SEARCH_EVENT, focusSearch);
   }, []);
+
+  // Restore per-directory scrollTop when navigating folders; reset to top when search changes.
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    if (searchQuery.trim().length > 0) {
+      el.scrollTop = 0;
+      return;
+    }
+    el.scrollTop = dirScrollMemoryRef.current.get(currentDir) ?? 0;
+  }, [currentDir, searchQuery]);
 
   const copyPath = useCallback(
     (path: string) => {
@@ -799,8 +813,14 @@ export function FilesPanel({
       </div>
 
       <div
+        ref={listRef}
         className="ls-files-list inspector-files-list inspector-panel-scroll"
         role="list"
+        onScroll={(event) => {
+          if (!isSearching) {
+            dirScrollMemoryRef.current.set(currentDir, event.currentTarget.scrollTop);
+          }
+        }}
       >
         {dirError ? (
           <EmptyState

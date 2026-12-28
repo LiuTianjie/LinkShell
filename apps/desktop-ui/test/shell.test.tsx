@@ -53,6 +53,7 @@ import {
   switchToComputer,
 } from "../src/features/shell";
 import { recordCommandUsage } from "../src/features/shell/CommandCenter";
+import { toastStore } from "../src/primitives";
 
 const bridgeMock = vi.hoisted(() => ({
   nativeMenuChoice: null as string | null,
@@ -813,7 +814,8 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     const chromeCss = readFileSync(chromeCssPath, "utf8");
     expect(chromeCss).not.toContain(".desktop-sidebar-toggle-pin");
     expect(chromeCss).toContain("--titlebar-left-inset: 84px;");
-    expect(chromeCss).toContain("grid-template-columns 180ms var(--ls-ease-out)");
+    expect(chromeCss).not.toContain("grid-template-columns 180ms");
+    expect(chromeCss).toContain("transition-property: opacity, transform, visibility;");
   });
 
   it("enforces Phase 5 popover hit-target safety and radical UI de-cluttering across Sidebar, LocalHostCapsule, WorkspaceSurfaceTabs, and WorkspaceTopBar", () => {
@@ -2160,11 +2162,13 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     act(() => {
       engine.report("访问密码不正确");
     });
-    expect(host.querySelector(".shell-notice")?.textContent).toContain("访问密码不正确");
+    expect(
+      toastStore.getState().toasts.some((toast) => toast.message.includes("访问密码不正确")),
+    ).toBe(true);
     act(() => {
-      (host.querySelector(".shell-notice button") as HTMLButtonElement).click();
+      toastStore.getState().dismiss("shell-engine-error");
     });
-    expect(host.querySelector(".shell-notice")).toBeNull();
+    expect(engine.state.getState().error).toBeUndefined();
   });
 
   it("collapses and expands Windows projects reliably across active sessions, path-case updates, peek drawer, keyboard arrows, and ProjectsOverview", () => {
@@ -2638,28 +2642,25 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       window.removeEventListener(FOCUS_COMPOSER_EVENT, focusSpy);
     }
 
-    // 2. Smooth exit-delayed collapse on Inspector stays mounted briefly on session route, then unmounts cleanly
-    vi.useFakeTimers();
-    try {
-      act(() => {
-        dispatchDesktopCommand({ command: "toggle-inspector" });
-      });
-      expect(routerStore.getState().inspectorOpen).toBe(true);
-      expect(host.querySelector('[data-testid="insp-body"]')).not.toBeNull();
+    // 2. Closing Inspector within the same session keeps it warm (inert + content-visibility: hidden),
+    //    and leaving the session route tears it down immediately.
+    act(() => {
+      dispatchDesktopCommand({ command: "toggle-inspector" });
+    });
+    expect(routerStore.getState().inspectorOpen).toBe(true);
+    expect(host.querySelector('[data-testid="insp-body"]')).not.toBeNull();
 
-      act(() => {
-        dispatchDesktopCommand({ command: "toggle-inspector" });
-      });
-      expect(routerStore.getState().inspectorOpen).toBe(false);
-      // Still mounted during the 180ms close glide, with inert on the container
-      expect(host.querySelector(".desktop-inspector")?.hasAttribute("inert")).toBe(true);
-      act(() => {
-        vi.advanceTimersByTime(200);
-      });
-      expect(host.querySelector('[data-testid="insp-body"]')).toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
+    act(() => {
+      dispatchDesktopCommand({ command: "toggle-inspector" });
+    });
+    expect(routerStore.getState().inspectorOpen).toBe(false);
+    expect(host.querySelector(".desktop-inspector")?.hasAttribute("inert")).toBe(true);
+    expect(host.querySelector('[data-testid="insp-body"]')).not.toBeNull();
+
+    act(() => {
+      routerStore.getState().navigate({ kind: "home" });
+    });
+    expect(host.querySelector('[data-testid="insp-body"]')).toBeNull();
   });
 
   it("upgrades CommandCenter with <mark class='ls-cmd-match'> highlighting, frecency ranking, and > / @ / # mode prefixes", async () => {

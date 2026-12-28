@@ -293,4 +293,16 @@ export class TrayMenuController {
     if (this.deps.mac) app.dock?.bounce("informational");
     else if (this.deps.windows && win && !win.isDestroyed()) win.flashFrame(true);
   }
+
+  clearNotification(id: string): void {
+    if (!id) return;
+    const shown = this.notifications.get(id);
+    if (!shown) return;
+    this.notifications.delete(id);
+    try {
+      shown.close();
+    } catch {
+      // Already dismissed by OS.
+    }
+  }
 }

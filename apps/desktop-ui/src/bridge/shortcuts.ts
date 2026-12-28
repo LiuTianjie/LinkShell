@@ -47,6 +47,7 @@ export const DESKTOP_SHORTCUTS = {
   findInSession: { key: "f" },
   goToFile: { key: "p" },
   goToLine: { key: "g" },
+  jumpToBottom: { key: "arrowdown" },
 } as const satisfies Record<string, ShortcutBinding>;
 
 export type AllDesktopShortcutId = keyof typeof DESKTOP_SHORTCUTS;
@@ -83,6 +84,7 @@ export const DESKTOP_SHORTCUT_META: Record<
   findInSession: { label: "desktop.timeline.searchPlaceholder", section: "session", scope: "session" },
   goToFile: { label: "desktop.shell.goToFile", section: "session", scope: "session" },
   goToLine: { label: "desktop.shell.goToLine", section: "session", scope: "session" },
+  jumpToBottom: { label: "desktop.timeline.jumpToBottom", section: "session", scope: "session" },
 };
 
 interface ShortcutSheetExtra {
@@ -178,10 +180,30 @@ export function requestQuoteSelection(): boolean {
   return !window.dispatchEvent(new CustomEvent(QUOTE_SELECTION_EVENT, { cancelable: true }));
 }
 
+/** ⌘↓: jump the active session timeline to the latest message. */
+export const TIMELINE_JUMP_BOTTOM_EVENT = "linkshell-timeline-jump-bottom";
+
+export function requestTimelineJumpBottom(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(TIMELINE_JUMP_BOTTOM_EVENT));
+}
+
+/** PageUp / PageDown forwarded from the composer when it does not scroll internally. */
+export const TIMELINE_PAGE_SCROLL_EVENT = "linkshell-timeline-page-scroll";
+
+export function requestTimelinePageScroll(direction: -1 | 1): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<{ direction: -1 | 1 }>(TIMELINE_PAGE_SCROLL_EVENT, { detail: { direction } }),
+  );
+}
+
 function displayKeyName(key: string, nonMac: boolean): string {
   if (key === "tab") return "Tab";
   if (key === "enter") return nonMac ? "Enter" : "↵";
   if (key === "escape") return "Esc";
+  if (key === "arrowdown") return "↓";
+  if (key === "arrowup") return "↑";
   if (key.startsWith("f") && key.length > 1) return key.toUpperCase();
   return key.length === 1 ? key.toUpperCase() : key;
 }
@@ -248,6 +270,10 @@ function resolvePhysicalKey(event: KeyboardEvent): string {
       return "enter";
     case "Escape":
       return "escape";
+    case "ArrowDown":
+      return "arrowdown";
+    case "ArrowUp":
+      return "arrowup";
     case "F11":
       return "f11";
     default:

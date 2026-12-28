@@ -8,6 +8,7 @@ import {
 } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
 import {
+  DESKTOP_FOCUS_EVENT,
   isElectronDesktop,
   postDesktopMessage,
   setDesktopTaskbarProgress,
@@ -319,6 +320,16 @@ function createBrowserAttentionSink(env: BrowserAttentionEnv = {}): {
         applyTitleBadge(count);
         return true;
       }
+      if (message.action === "notifyClear") {
+        const id = typeof message.id === "string" ? message.id : "";
+        if (!id) return false;
+        const shown = activeNotifications.get(id);
+        if (shown) {
+          activeNotifications.delete(id);
+          shown.close?.();
+        }
+        return true;
+      }
       if (message.action === "notify") {
         if (
           !NotificationCtor ||
@@ -461,6 +472,65 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
     syncNativeExtras();
   };
 
+  // Report foreground session presence (`client.presence`) to the host so mobile Live Activities
+  // update silently while the user is actively watching the same session on desktop.
+  const lastPresenceByConn = new WeakMap<Connection, string>();
+  const unsupportedPresenceConns = new WeakSet<Connection>();
+  let nativeWindowFocused: boolean | undefined;
+  const isForegroundActive = (): boolean => {
+    if (nativeWindowFocused === false) return false;
+    if (typeof document === "undefined") return false;
+    if (document.visibilityState === "hidden") return false;
+    if (nativeWindowFocused === true) return true;
+    return typeof document.hasFocus !== "function" || document.hasFocus();
+  };
+  const syncPresence = () => {
+    const route = routerStore.getState().activeRoute;
+    const docActive = isForegroundActive();
+    for (const connection of tracked.keys()) {
+      if (unsupportedPresenceConns.has(connection)) continue;
+      if (connection.store.getState().status !== "online") continue;
+      const call = connection.link?.call;
+      if (typeof call !== "function") continue;
+      const focusedSessionId =
+        docActive && route.kind === "session" && route.computerKey === connection.computer.key
+          ? route.sessionId
+          : null;
+      const sig = `${docActive ? 1 : 0}:${focusedSessionId ?? ""}`;
+      if (lastPresenceByConn.get(connection) === sig) continue;
+      lastPresenceByConn.set(connection, sig);
+      void Promise.resolve(
+        call.call(connection.link, "client.presence", {
+          active: docActive,
+          focusedSessionId,
+        }),
+      ).catch((error: unknown) => {
+        const code = (error as { code?: unknown })?.code;
+        if (code === -32601 || code === "not_supported") {
+          unsupportedPresenceConns.add(connection);
+        } else {
+          lastPresenceByConn.delete(connection);
+        }
+      });
+    }
+  };
+
+  const activeNotifiedIds = new Set<string>();
+  const clearNotification = (id: string) => {
+    if (!activeNotifiedIds.delete(id)) return;
+    post({ action: "notifyClear", id });
+  };
+
+  const isActivelyViewingSession = (computerKey: string, sessionId: string): boolean => {
+    if (!isForegroundActive()) return false;
+    const route = routerStore.getState().activeRoute;
+    return (
+      route.kind === "session" &&
+      route.computerKey === computerKey &&
+      route.sessionId === sessionId
+    );
+  };
+
   const attachConnection = (connection: Connection): TrackedConnection => {
     const computerKey = connection.computer.key;
     const entry: TrackedConnection = {
@@ -476,7 +546,17 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
     const observe = () => {
       const state = connection.store.getState();
       const next = attentionPhases(state.sessions ?? {});
-      if (state.status === "online") {
+      if (state.status !== "online") {
+        // Reconnecting creates a fresh host RPC context; drop cached presence so it re-syncs on return.
+        lastPresenceByConn.delete(connection);
+      } else {
+        syncPresence();
+        // Dismiss stale notifications once a waiting session has been resolved or archived.
+        for (const [sid, prevPhase] of entry.phases) {
+          if (prevPhase === "waiting" && next.get(sid) !== "waiting") {
+            clearNotification(`${computerKey}:${sid}`);
+          }
+        }
         const machineLabel =
           tracked.size > 1 && connection.computer.machine
             ? computerName(connection.computer, computerNames.store.getState())
@@ -487,16 +567,21 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
           if (!session) continue;
           const message = attentionMessage(event, session);
           const body = machineLabel ? `${message.body} · ${machineLabel}` : message.body;
+          const id = `${computerKey}:${event.sessionId}`;
+          activeNotifiedIds.add(id);
           post({
             action: "notify",
-            id: `${computerKey}:${event.sessionId}`,
+            id,
             computerKey,
             sessionId: event.sessionId,
             title: message.title,
             body,
           });
-          if (event.kind === "waiting") chimeKind = "waiting";
-          else if (!chimeKind) chimeKind = "done";
+          // Skip audible chime when the user is actively looking at this exact session in the foreground.
+          if (!isActivelyViewingSession(computerKey, event.sessionId)) {
+            if (event.kind === "waiting") chimeKind = "waiting";
+            else if (!chimeKind) chimeKind = "done";
+          }
         }
         if (chimeKind) {
           playGentleAttentionChime(chimeKind);
@@ -538,10 +623,67 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
     syncBadge();
   });
 
+  // Clear any lingering notification as soon as the user navigates to that session.
+  const detachRouter = routerStore.subscribe((state, prev) => {
+    const route = state.activeRoute;
+    if (route === prev.activeRoute) return;
+    if (route.kind === "session") {
+      clearNotification(`${route.computerKey}:${route.sessionId}`);
+    }
+    syncPresence();
+  });
+
+  const onWindowFocus = () => {
+    nativeWindowFocused = true;
+    const route = routerStore.getState().activeRoute;
+    if (route.kind === "session") {
+      clearNotification(`${route.computerKey}:${route.sessionId}`);
+    }
+    syncPresence();
+  };
+  const onWindowBlur = () => {
+    nativeWindowFocused = false;
+    syncPresence();
+  };
+  const onVisibilityChange = () => {
+    syncPresence();
+  };
+  const onDesktopFocus = (event: Event) => {
+    const focused = (event as CustomEvent<{ focused?: boolean }>).detail?.focused;
+    if (typeof focused !== "boolean") return;
+    nativeWindowFocused = focused;
+    if (focused) {
+      const route = routerStore.getState().activeRoute;
+      if (route.kind === "session") {
+        clearNotification(`${route.computerKey}:${route.sessionId}`);
+      }
+    }
+    syncPresence();
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener(DESKTOP_FOCUS_EVENT, onDesktopFocus);
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  syncPresence();
+
   return () => {
+    detachRouter();
+    if (typeof window !== "undefined") {
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener(DESKTOP_FOCUS_EVENT, onDesktopFocus);
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
     unsubscribe();
     for (const entry of tracked.values()) entry.detach();
     tracked.clear();
+    activeNotifiedIds.clear();
     setBadge(0);
     if (syncNativeShellExtras) {
       if (lastProgressState !== "none") {

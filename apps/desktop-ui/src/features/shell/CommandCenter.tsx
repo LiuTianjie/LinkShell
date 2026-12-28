@@ -29,6 +29,7 @@ import {
 import {
   DESKTOP_SHORTCUTS,
   formatShortcut,
+  requestComposerFocus,
 } from "../../bridge/shortcuts";
 import { openFileTabInInspector } from "../inspector/inspector-tabs-store";
 import { AgentMark, DesktopIcon, type DesktopIconName } from "../../icons";
@@ -558,6 +559,11 @@ export function CommandCenter({
         run: () => {
           if (entry.computer) engine.select(entry.computer);
           openSession(entry.computerKey, entry.session.id);
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => requestComposerFocus());
+          } else {
+            requestComposerFocus();
+          }
         },
       });
     }
@@ -771,6 +777,11 @@ export function CommandCenter({
         run: () => {
           if (entry.computer) engine.select(entry.computer);
           openSession(entry.computerKey, entry.session.id);
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => requestComposerFocus());
+          } else {
+            requestComposerFocus();
+          }
         },
       });
     }
@@ -1041,9 +1052,12 @@ export function CommandCenter({
     ? `ls-command-option-${filteredItems[safeActiveIndex].id.replace(/[^a-zA-Z0-9_-]/g, "_")}`
     : undefined;
 
-  // Arrow keys move the highlight; keep it on screen like any native list.
+  const keyboardNavRef = useRef(false);
+
+  // Arrow keys move the highlight; keep it on screen like any native list (never crawl on mouse hover).
   useEffect(() => {
-    if (!open || !activeOptionId) return;
+    if (!open || !activeOptionId || !keyboardNavRef.current) return;
+    keyboardNavRef.current = false;
     const option = listRef.current?.querySelector<HTMLElement>(`#${activeOptionId}`);
     option?.scrollIntoView?.({ block: "nearest" });
   }, [activeOptionId, open]);
@@ -1108,11 +1122,13 @@ export function CommandCenter({
               if (event.key === "ArrowDown") {
                 event.preventDefault();
                 if (filteredItems.length > 0) {
+                  keyboardNavRef.current = true;
                   setActiveIndex((prev) => (prev + 1) % filteredItems.length);
                 }
               } else if (event.key === "ArrowUp") {
                 event.preventDefault();
                 if (filteredItems.length > 0) {
+                  keyboardNavRef.current = true;
                   setActiveIndex((prev) =>
                     prev <= 0 ? filteredItems.length - 1 : prev - 1,
                   );
@@ -1150,9 +1166,11 @@ export function CommandCenter({
                       data-active={isActive ? "true" : undefined}
                       className="command-center__item"
                       onMouseMove={() => {
+                        keyboardNavRef.current = false;
                         if (safeActiveIndex !== flatIndex) setActiveIndex(flatIndex);
                       }}
                       onPointerMove={() => {
+                        keyboardNavRef.current = false;
                         if (safeActiveIndex !== flatIndex) setActiveIndex(flatIndex);
                       }}
                       onClick={() => executeItem(item)}

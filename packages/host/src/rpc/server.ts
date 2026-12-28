@@ -380,6 +380,8 @@ interface ConnectionContext {
   unlocked: boolean;
   deviceId?: string;
   bufferedAmount?: () => number;
+  /** Latest foreground presence reported by this client (`client.presence`). */
+  presence?: { active: boolean; focusedSessionId?: string };
   close: () => void;
 }
 
@@ -487,6 +489,13 @@ export class HostRpcServer {
       "liveActivities.registerPushToStart": (params: P<"liveActivities.registerPushToStart">) => {
         if (!options.liveActivities) throw RpcError.app("not_supported", "电脑端尚不支持实时活动推送，请更新 CLI");
         return options.liveActivities.registerPushToStart(params);
+      },
+      "client.presence": (params: P<"client.presence">, context) => {
+        context.presence = {
+          active: params.active,
+          focusedSessionId: params.active && params.focusedSessionId ? params.focusedSessionId : undefined,
+        };
+        return {};
       },
       "agents.editor": (params: P<"agents.editor">) => hub.editor(params),
       "agents.acp": (params: P<"agents.acp">) => hub.acpInfo(params.agent, params.sessionId),
@@ -898,6 +907,16 @@ export class HostRpcServer {
     return this.live.hasActiveSession();
   }
 
+  /** True when any connected client is actively focused on `sessionId` in the foreground. */
+  isSessionActivelyFocused(sessionId: string): boolean {
+    for (const context of this.connections.values()) {
+      if (context.unlocked && context.presence?.active && context.presence.focusedSessionId === sessionId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   refreshKeepAwakeMetrics(): void {
     this.metrics.refreshKeepAwake();
   }
@@ -1239,12 +1258,63 @@ export class HostRpcServer {
     const stops: Array<() => void> = [];
     // A locked connection hears nothing until it unlocks: these carry sessions, prompts and terminals.
     this.listeners.set(context, () => {
+      // Coalesce rapid activity-title-only summary broadcasts per session (~120 ms trailing)
+      // while flushing every state, permission, subagent, title, or activity-kind change immediately.
+      const lastSummarySig = new Map<string, string>();
+      const pendingSummaries = new Map<
+        string,
+        { timer: ReturnType<typeof setTimeout>; latest?: import("@linkshell/wire").SessionSummary }
+      >();
+      const summaryCriticalSig = (s: import("@linkshell/wire").SessionSummary) =>
+        `${s.state}|${s.pendingPermissions}|${s.archived ? 1 : 0}|${s.title ?? ""}|${s.driver ?? ""}|${s.model ?? ""}|${s.permission?.requestId ?? ""}|${s.asyncQuestions?.length ?? 0}|${s.subagents?.running ?? 0}/${s.subagents?.total ?? 0}|${s.tasks?.running ?? 0}/${s.tasks?.total ?? 0}|${s.activity?.kind ?? ""}|${s.queue?.length ?? 0}`;
+      const flushSummary = (session: import("@linkshell/wire").SessionSummary) => {
+        const entry = pendingSummaries.get(session.id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          pendingSummaries.delete(session.id);
+        }
+        lastSummarySig.set(session.id, summaryCriticalSig(session));
+        context.peer.notify("session.summary", { session });
+      };
       stops.push(
+        () => {
+          for (const entry of pendingSummaries.values()) clearTimeout(entry.timer);
+          pendingSummaries.clear();
+          lastSummarySig.clear();
+        },
         this.options.hub.onInteraction((agent, request) => context.peer.notify("agent.interaction", { agent, request })),
         this.options.hub.onAgent((agent) => context.peer.notify("agent.changed", { agent })),
-        this.options.hub.onSummary((session) => context.peer.notify("session.summary", { session })),
+        this.options.hub.onSummary((session) => {
+          const sig = summaryCriticalSig(session);
+          const prevSig = lastSummarySig.get(session.id);
+          if (prevSig !== sig) {
+            flushSummary(session);
+            return;
+          }
+          const existing = pendingSummaries.get(session.id);
+          if (existing) {
+            existing.latest = session;
+            return;
+          }
+          // Leading edge goes out immediately; subsequent same-kind activity ticks coalesce for 120 ms.
+          context.peer.notify("session.summary", { session });
+          const entry: { timer: ReturnType<typeof setTimeout>; latest?: import("@linkshell/wire").SessionSummary } = {
+            timer: setTimeout(() => {
+              pendingSummaries.delete(session.id);
+              if (entry.latest) context.peer.notify("session.summary", { session: entry.latest });
+            }, 120),
+          };
+          entry.timer.unref();
+          pendingSummaries.set(session.id, entry);
+        }),
         this.options.hub.onSide((sessionId, side, closed) => context.peer.notify("session.side", closed ? { sessionId, side, closed } : { sessionId, side })),
         this.options.hub.onRemoved((sessionId) => {
+          const entry = pendingSummaries.get(sessionId);
+          if (entry) {
+            clearTimeout(entry.timer);
+            pendingSummaries.delete(sessionId);
+          }
+          lastSummarySig.delete(sessionId);
           context.subscriptions.get(sessionId)?.close?.();
           context.subscriptions.delete(sessionId);
           context.peer.notify("session.removed", { sessionId });

@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -33,6 +34,7 @@ import {
   isSessionPinned,
   openProjectContextMenu,
   pinnedSessionsStore,
+  probeGitDirectory,
   projectFoldKey,
   projectScopeStore,
   readTreeFold,
@@ -150,6 +152,7 @@ const INITIAL_VISIBLE_RECENT = 24;
 
 interface SidebarProps {
   isPeekDrawer?: boolean;
+  peekOpen?: boolean;
   exiting?: boolean;
   onToggleSidebar?: () => void;
   onNavigateDone?: () => void;
@@ -158,6 +161,15 @@ interface SidebarProps {
     computerKey: string;
     onClick?: () => void;
   }) => ReactNode;
+}
+
+function applyTruncatedTitle(el: HTMLElement | null, fullText: string): void {
+  if (!el) return;
+  if (el.scrollWidth > el.clientWidth + 1) {
+    if (el.title !== fullText) el.title = fullText;
+  } else if (el.title) {
+    el.removeAttribute("title");
+  }
 }
 
 interface SessionRowProps {
@@ -222,6 +234,17 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
   const [draftTitle, setDraftTitle] = useState("");
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameSettledRef = useRef(false);
+  const hoverPrefetchRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (hoverPrefetchRef.current) {
+        clearTimeout(hoverPrefetchRef.current);
+        hoverPrefetchRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!renaming) return;
@@ -323,15 +346,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
   const handleNativeContextMenu = async (at: { x: number; y: number }) => {
     if (!connection) return;
     const inGit =
-      online && !session.worktree
-        ? await Promise.race([
-            connection.store
-              .getState()
-              .gitInfo(session.cwd)
-              .then((info) => Boolean(info), () => false),
-            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 300)),
-          ])
-        : false;
+      online && !session.worktree ? await probeGitDirectory(connection, session.cwd) : false;
     const items = [
       {
         id: "toggle-pin",
@@ -542,6 +557,23 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
     );
   }
 
+  const handleRowPointerEnter = () => {
+    if (!online || !connection || isActiveRoute) return;
+    if (!session.worktree) void probeGitDirectory(connection, session.cwd);
+    if (hoverPrefetchRef.current) return;
+    hoverPrefetchRef.current = setTimeout(() => {
+      hoverPrefetchRef.current = null;
+      connection.sessions?.prefetch?.(session.id);
+    }, 120);
+  };
+
+  const handleRowPointerLeave = () => {
+    if (hoverPrefetchRef.current) {
+      clearTimeout(hoverPrefetchRef.current);
+      hoverPrefetchRef.current = null;
+    }
+  };
+
   const buttonNode = (
     <button
       type="button"
@@ -557,6 +589,8 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
       className="tree-session"
       onClick={() => onOpen(computerKey, session.id)}
       onKeyDown={handleKeyDown}
+      onPointerEnter={handleRowPointerEnter}
+      onPointerLeave={handleRowPointerLeave}
       onContextMenu={
         isElectronDesktop && connection
           ? (event) => {
@@ -571,6 +605,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
 
         <span
           className="tree-session__title"
+          onMouseEnter={(event) => applyTruncatedTitle(event.currentTarget, title)}
           onDoubleClick={
             online && connection
               ? (event) => {
@@ -832,7 +867,15 @@ const ProjectTreeBlock = memo(function ProjectTreeBlock({
       <span className="tree-project__icon" aria-hidden="true">
         <DesktopIcon name={collapsed ? "folder" : "folder-open"} size={14} />
       </span>
-      <span className="tree-project__name">
+      <span
+        className="tree-project__name"
+        onMouseEnter={(event) =>
+          applyTruncatedTitle(
+            event.currentTarget,
+            computerBadge ? `${group.name} · ${computerBadge}` : group.name,
+          )
+        }
+      >
         {computerBadge ? `${group.name} · ${computerBadge}` : group.name}
       </span>
       <span className="tree-project__count">{group.sessions.length}</span>
@@ -1061,6 +1104,7 @@ function ComputerTreeBlock({
 
 export function Sidebar({
   isPeekDrawer = false,
+  peekOpen = true,
   exiting = false,
   onToggleSidebar,
   onNavigateDone,
@@ -1088,6 +1132,7 @@ export function Sidebar({
   const pinnedKeys = usePinnedSessions();
   const [showAllRecent, setShowAllRecent] = useState(false);
   const sortSectionRef = useRef<HTMLElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const mgmt = useLocalHostState();
 
   const activeComputer: Computer | undefined =
@@ -1398,23 +1443,57 @@ export function Sidebar({
     <div className="sidebar-empty-hint">{t("desktop.shell.noSessions")}</div>
   );
 
+  // Keep the active session row visible inside the sidebar when navigating via keyboard, ⌘K, or notification.
+  const activeRouteSessionKey =
+    activeRoute.kind === "session" ? `${activeRoute.computerKey}:${activeRoute.sessionId}` : null;
+  useLayoutEffect(() => {
+    if (!activeRouteSessionKey || exiting || (isPeekDrawer && !peekOpen)) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const activeRow = container.querySelector<HTMLElement>(
+      '.tree-session[aria-current="page"]',
+    );
+    if (activeRow && typeof activeRow.scrollIntoView === "function") {
+      activeRow.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeRouteSessionKey, exiting, isPeekDrawer, peekOpen]);
+
+  // Pre-warm up to 2 running/waiting sessions once the session list lands so opening them is instant.
+  const warmedActiveConnRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeConnection || linkStatus !== "online" || !sessionsLoaded) return;
+    const key = activeConnection.computer.key;
+    if (warmedActiveConnRef.current === key) return;
+    warmedActiveConnRef.current = key;
+    let warmed = 0;
+    for (const entry of activeEntries) {
+      if (entry.computerKey !== key) continue;
+      activeConnection.sessions?.prefetch?.(entry.session.id);
+      warmed += 1;
+      if (warmed >= 2) break;
+    }
+  }, [activeConnection, activeEntries, linkStatus, sessionsLoaded]);
+
   return (
     <aside
       aria-label={t("desktop.workspace")}
       className={isPeekDrawer ? "desktop-sidebar-peek" : "desktop-sidebar"}
-      data-open={isPeekDrawer ? "true" : undefined}
+      data-open={isPeekDrawer ? (peekOpen ? "true" : "false") : undefined}
       data-exiting={exiting ? "true" : undefined}
-      data-native-overlay={isPeekDrawer ? "" : undefined}
-      inert={exiting || undefined}
+      data-native-overlay={isPeekDrawer && peekOpen ? "" : undefined}
+      inert={exiting || (isPeekDrawer && !peekOpen) || undefined}
       onKeyDown={handleTreeKeyDown}
     >
       {isPeekDrawer ? (
         <div className="desktop-sidebar-peek-header">
           <span className="desktop-sidebar-brand">
-            <DesktopIcon
-              name="linkshell-mark"
-              size="sm"
-              className="desktop-sidebar-brand__mark"
+            <img
+              src="/favicon.png"
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              data-icon="linkshell-mark"
+              className="desktop-sidebar-brand__logo"
             />
             <span className="desktop-sidebar-wordmark">LinkShell</span>
           </span>
@@ -1431,10 +1510,13 @@ export function Sidebar({
       ) : (
         <div className="chrome-bar desktop-sidebar-header">
           <span className="desktop-sidebar-brand">
-            <DesktopIcon
-              name="linkshell-mark"
-              size="sm"
-              className="desktop-sidebar-brand__mark"
+            <img
+              src="/favicon.png"
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              data-icon="linkshell-mark"
+              className="desktop-sidebar-brand__logo"
             />
             <span className="desktop-sidebar-wordmark">LinkShell</span>
           </span>
@@ -1490,7 +1572,7 @@ export function Sidebar({
         </button>
       </div>
 
-      <div className="desktop-sidebar-scroll">
+      <div ref={scrollContainerRef} className="desktop-sidebar-scroll">
         {/* Primary Navigation Places (.desktop-places .desktop-place — E2E invariant!) */}
         <nav className="desktop-places" aria-label={t("desktop.workspace")}>
           <button

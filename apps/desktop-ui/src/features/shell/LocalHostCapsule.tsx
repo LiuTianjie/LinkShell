@@ -121,7 +121,7 @@ export function LocalHostCapsule({ onActionDone }: LocalHostCapsuleProps) {
           ) : null}
           {hasUpdate ? (
             <span className="local-host-capsule__update-dot" aria-hidden="true">
-              <DesktopIcon name="sparkles" size="xs" />
+              <DesktopIcon name="arrow-up" size="xs" />
             </span>
           ) : null}
         </span>

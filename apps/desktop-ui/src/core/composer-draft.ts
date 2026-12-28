@@ -53,6 +53,8 @@ export function createTextDrafts(storage: {
   read: (key: string) => string;
   write: (key: string, text: string | undefined) => void;
 }) {
+  // Negative-cache reads (including empty drafts) so Sidebar rows never hit localStorage + JSON.parse per keystroke.
+  const readCache = new Map<string, string>();
   return createStore<{
     entries: Record<string, string>;
     read: (key: string) => string;
@@ -61,11 +63,20 @@ export function createTextDrafts(storage: {
     resetCache: () => void;
   }>((set, get) => ({
     entries: {},
-    read: (key) => get().entries[key] ?? storage.read(key),
+    read: (key) => {
+      const inEntries = get().entries[key];
+      if (inEntries !== undefined) return inEntries;
+      const cached = readCache.get(key);
+      if (cached !== undefined) return cached;
+      const loaded = storage.read(key);
+      readCache.set(key, loaded);
+      return loaded;
+    },
     update: (key, change) => {
       const current = get().read(key);
       const text = typeof change === "function" ? change(current) : change;
       if (text === current) return;
+      readCache.set(key, text);
       set((state) => ({ entries: { ...state.entries, [key]: text } }));
       try {
         storage.write(key, text || undefined);
@@ -75,7 +86,10 @@ export function createTextDrafts(storage: {
     },
     clearSubmitted: (key, submitted) =>
       get().update(key, (current) => (current === submitted ? "" : current)),
-    resetCache: () => set({ entries: {} }),
+    resetCache: () => {
+      readCache.clear();
+      set({ entries: {} });
+    },
   }));
 }
 

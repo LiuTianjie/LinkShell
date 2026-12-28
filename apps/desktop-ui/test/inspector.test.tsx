@@ -494,7 +494,7 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     expect(cssText).not.toContain("overflow: hidden");
     expect(cssText).toContain("content-visibility: hidden");
     expect(cssText).toContain("content-visibility: auto");
-    expect(cssText).toContain("contain-intrinsic-size: auto 96px");
+    expect(cssText).toContain("contain-intrinsic-size: auto 35px");
     expect(cssText).toContain("@container inspector-pane (max-width: 480px)");
     expect(cssText).toContain(
       '.inspector-tabs .ls-tab:not([aria-selected="true"]) .inspector-tab-title',

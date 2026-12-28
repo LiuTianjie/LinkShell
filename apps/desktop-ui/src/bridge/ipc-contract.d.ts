@@ -77,6 +77,7 @@ export type DesktopMessage =
   | { action: "closeWindow" }
   | { action: "focusWindow" }
   | { action: "notify"; id: string; computerKey: string; sessionId: string; title: string; body: string }
+  | { action: "notifyClear"; id: string }
   | { action: "badge"; count: number }
   | ({ action: "setWindowMeta" } & DesktopWindowMeta)
   | { action: "setTaskbarProgress"; state: DesktopTaskbarProgressState; value?: number }

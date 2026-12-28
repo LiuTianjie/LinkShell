@@ -325,9 +325,11 @@ export function useSmoothText(text: string, streaming: boolean): string {
           publish((value) => value + 1);
         }
       }
-      // Slightly ease release cadence on very large single streaming messages (>4 KB) to keep
-      // ReactMarkdown tail parsing well inside the 60/120 Hz frame budget.
-      if (buffer.pending) timer.current = setTimeout(tick, text.length > 4000 ? 80 : 50);
+      // Smooth 30 Hz release cadence (33 ms); only ease to 60 ms when the active tail block itself is large (>4 KB),
+      // because completed blocks above the tail are memoized and never re-parsed.
+      const tailBreak = text.lastIndexOf("\n\n");
+      const tailLength = tailBreak >= 0 ? text.length - tailBreak : text.length;
+      if (buffer.pending) timer.current = setTimeout(tick, tailLength > 4000 ? 60 : 33);
     };
     if (timer.current === undefined) tick();
   }, [text, streaming]);
@@ -349,10 +351,39 @@ export function useSmoothText(text: string, streaming: boolean): string {
 /**
  * Splits Markdown at top-level blank-line boundaries outside fences/lists/quotes/tables so
  * completed blocks keep stable React subtree memoization while only the tail block reparses.
+ * Link reference definitions (`[id]: url`) are extracted and appended only to blocks referencing them
+ * so a single link definition never collapses an entire long message into one re-parsed block.
  */
 export function markdownBlocks(text: string): string[] {
-  if (/^ {0,3}\[[^\]]+\]:/m.test(text)) return [text];
-  const lines = text.split("\n");
+  const linkDefs: string[] = [];
+  let source = text;
+  if (/^ {0,3}\[[^\]]+\]:/m.test(text)) {
+    const rawLines = text.split("\n");
+    const kept: string[] = [];
+    let inFence: { char: string; length: number } | undefined;
+    for (const line of rawLines) {
+      const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (marker) {
+        if (!inFence) inFence = { char: marker[0]!, length: marker.length };
+        else if (
+          marker[0] === inFence.char &&
+          marker.length >= inFence.length &&
+          /^ {0,3}[`~]+\s*$/.test(line)
+        ) {
+          inFence = undefined;
+        }
+      }
+      if (!inFence && /^ {0,3}\[[^\]]+\]:\s*\S/.test(line)) {
+        linkDefs.push(line);
+      } else {
+        kept.push(line);
+      }
+    }
+    if (linkDefs.length > 0) {
+      source = kept.join("\n");
+    }
+  }
+  const lines = source.split("\n");
   const blocks: string[] = [];
   let current: string[] = [];
   let fence: { char: string; length: number } | undefined;
@@ -412,5 +443,8 @@ export function markdownBlocks(text: string): string[] {
     current = [];
   }
   if (current.length) blocks.push(current.join("\n"));
-  return blocks.filter((block) => block !== "");
+  const filtered = blocks.filter((block) => block !== "");
+  if (linkDefs.length === 0) return filtered;
+  const suffix = `\n\n${linkDefs.join("\n")}`;
+  return filtered.map((block) => (block.includes("[") ? `${block}${suffix}` : block));
 }

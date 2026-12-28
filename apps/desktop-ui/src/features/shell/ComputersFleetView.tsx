@@ -209,6 +209,8 @@ interface FleetComputerRowProps {
   renderFusionStatusBadge?: (props: { computerKey: string; onClick?: () => void }) => ReactNode;
 }
 
+const cachedFleetMetrics = new Map<string, MachineMetricsState>();
+
 function FleetComputerRow({
   computer,
   isSelected,
@@ -227,7 +229,9 @@ function FleetComputerRow({
   const [draftName, setDraftName] = useState("");
   const [renameError, setRenameError] = useState<string | undefined>();
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [metricsState, setMetricsState] = useState<MachineMetricsState>({ history: [] });
+  const [metricsState, setMetricsState] = useState<MachineMetricsState>(
+    () => cachedFleetMetrics.get(computer.key) ?? { history: [] },
+  );
   const [sessionCount, setSessionCount] = useState(0);
 
   const isLocal = isLocalComputer(computer);
@@ -269,7 +273,10 @@ function FleetComputerRow({
     const unsubStore = retained.connection.store.subscribe(syncStore);
     const unsubMetrics = observeMachineMetrics(
       () => retained.connection.link.call("machine.metrics", {}),
-      (next) => setMetricsState(next),
+      (next) => {
+        cachedFleetMetrics.set(computerKey, next);
+        setMetricsState(next);
+      },
     );
     return () => {
       unsubMetrics();
@@ -299,9 +306,13 @@ function FleetComputerRow({
     parts.push(formatSessionCountLabel(sessionCount, locale));
     if (metrics && metrics.cpu.usage !== null) {
       parts.push(`${t("desktop.fleet.cpu")} ${Math.round(metrics.cpu.usage)}%`);
+    } else if (isOnline) {
+      parts.push(`${t("desktop.fleet.cpu")} —`);
     }
     if (metrics && memPct !== null) {
       parts.push(`${t("desktop.fleet.memory")} ${Math.round(memPct)}%`);
+    } else if (isOnline) {
+      parts.push(`${t("desktop.fleet.memory")} —`);
     }
     if (metrics) {
       parts.push(
@@ -309,6 +320,8 @@ function FleetComputerRow({
           ? `${t("desktop.fleet.disk")} ${Math.round(diskPct)}%`
           : `${t("desktop.fleet.disk")} ${t("desktop.fleet.notProvided")}`,
       );
+    } else if (isOnline) {
+      parts.push(`${t("desktop.fleet.disk")} —`);
     }
     return parts.join(" · ");
   })();
@@ -480,7 +493,8 @@ function FleetComputerRow({
           <IconButton
             icon="activity"
             size="icon-sm"
-            variant={detailsOpen ? "subtle" : "ghost"}
+            variant="ghost"
+            aria-pressed={detailsOpen}
             aria-expanded={detailsOpen}
             label={resourceToggleLabel}
             tooltip={resourceToggleLabel}
@@ -514,7 +528,8 @@ function FleetComputerRow({
             {supportsFusion ? (
               <Button
                 size="sm"
-                variant={fusionState.connected ? "subtle" : "ghost"}
+                variant="ghost"
+                aria-pressed={fusionState.connected}
                 leadingIcon="fusion-mode"
                 loading={fusionState.phase === "starting"}
                 onClick={() => {
@@ -794,7 +809,7 @@ export function ComputersFleetView({
         ) : (
           <EmptyState
             icon="computer-pc"
-            title={t("desktop.nav.computers")}
+            title={t("desktop.shell.computersEmptyTitle")}
             description={t("desktop.shell.fleetEmpty")}
             actions={
               <Button

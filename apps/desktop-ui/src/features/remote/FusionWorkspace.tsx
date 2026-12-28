@@ -165,7 +165,7 @@ function FusionAppIcon({
       )}
       {showRemoteBadge ? (
         <span className="ls-fusion-icon__badge" aria-hidden="true">
-          <DesktopIcon name="fusion-mode" size={10} />
+          <DesktopIcon name="fusion-mode" size="xs" />
         </span>
       ) : null}
     </span>

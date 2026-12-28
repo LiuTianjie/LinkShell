@@ -182,6 +182,36 @@ function deleteSnapshotFromDb(db: IDBDatabase, key: string): Promise<void> {
   });
 }
 
+const MAX_PERSISTED_VIEW_ITEMS = 80;
+
+function trimSnapshotForStorage(snapshot: ClientSnapshot): ClientSnapshot {
+  const views = snapshot.views;
+  if (!Array.isArray(views) || views.length === 0) return snapshot;
+  let changed = false;
+  const trimmedViews = views.map((view) => {
+    if (!view || !Array.isArray(view.items) || view.items.length <= MAX_PERSISTED_VIEW_ITEMS) {
+      return view;
+    }
+    changed = true;
+    const kept = view.items.slice(-MAX_PERSISTED_VIEW_ITEMS);
+    const index: Record<string, number> = {};
+    for (let i = 0; i < kept.length; i += 1) {
+      index[kept[i]!.id] = i;
+    }
+    return { ...view, items: kept, index };
+  });
+  return changed ? { ...snapshot, views: trimmedViews } : snapshot;
+}
+
+function scheduleIdleWrite(run: () => void): void {
+  const win = typeof globalThis !== "undefined" ? (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number }) : undefined;
+  if (typeof win?.requestIdleCallback === "function") {
+    win.requestIdleCallback(run, { timeout: 1500 });
+  } else {
+    run();
+  }
+}
+
 /**
  * IndexedDB-backed `SnapshotStorage` for 0ms Desktop/Web cold starts, with automatic
  * in-memory fallback when IndexedDB is unavailable (e.g. restricted browsing or unit tests).
@@ -189,6 +219,28 @@ function deleteSnapshotFromDb(db: IDBDatabase, key: string): Promise<void> {
 export function createIndexedDbSnapshotStorage(
   dbName = SNAPSHOT_DB_NAME,
 ): SnapshotStorage {
+  const lastInputByKey = new Map<string, ClientSnapshot>();
+  const pendingWrites = new Map<string, ClientSnapshot>();
+  const scheduledKeys = new Set<string>();
+
+  const flushKey = (key: string) => {
+    scheduledKeys.delete(key);
+    const latest = pendingWrites.get(key);
+    pendingWrites.delete(key);
+    if (!latest) return;
+    void openSnapshotDb(dbName).then((db) => {
+      if (db) void writeSnapshotToDb(db, key, latest);
+    });
+  };
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", () => {
+      for (const key of [...pendingWrites.keys()]) {
+        flushKey(key);
+      }
+    });
+  }
+
   return {
     async load(key: string): Promise<ClientSnapshot | undefined> {
       const db = await openSnapshotDb(dbName);
@@ -202,12 +254,18 @@ export function createIndexedDbSnapshotStorage(
       return memorySnapshots.get(key);
     },
     save(key: string, snapshot: ClientSnapshot): void {
-      memorySnapshots.set(key, snapshot);
-      void openSnapshotDb(dbName).then((db) => {
-        if (db) void writeSnapshotToDb(db, key, snapshot);
-      });
+      if (lastInputByKey.get(key) === snapshot || memorySnapshots.get(key) === snapshot) return;
+      lastInputByKey.set(key, snapshot);
+      const trimmed = trimSnapshotForStorage(snapshot);
+      memorySnapshots.set(key, trimmed);
+      pendingWrites.set(key, trimmed);
+      if (scheduledKeys.has(key)) return;
+      scheduledKeys.add(key);
+      scheduleIdleWrite(() => flushKey(key));
     },
     clear(key: string): void {
+      lastInputByKey.delete(key);
+      pendingWrites.delete(key);
       memorySnapshots.delete(key);
       void openSnapshotDb(dbName).then((db) => {
         if (db) void deleteSnapshotFromDb(db, key);

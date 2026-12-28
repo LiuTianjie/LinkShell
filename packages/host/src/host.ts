@@ -497,6 +497,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       terminals: terminalManager,
       computerName: () => machineInfo().hostname,
       machineId: () => machineId,
+      isSessionFocused: (sessionId) => serverRef?.isSessionActivelyFocused(sessionId) ?? false,
       onWakeup: (notice) => serverRef?.broadcast("liveActivities.wakeup", notice),
       serviceUrl: process.env.LINKSHELL_PUSH_SERVICE_URL,
       log,

@@ -1680,7 +1680,7 @@ function SessionConfigChipMenu({
             <DesktopIcon name={iconName} size="xs" />
           )}
           <span>{displayLabel}</span>
-          <DesktopIcon name="chevron-down" size={11} />
+          <DesktopIcon name="chevron-down" size="xs" />
         </button>
       }
     >

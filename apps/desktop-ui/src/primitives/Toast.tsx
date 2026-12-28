@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type JSX } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type JSX } from "react";
 import { useStore } from "zustand";
 import {
   notifyOverlayLayout,
@@ -6,7 +6,23 @@ import {
 } from "../bridge/top-layer-registry";
 import { DesktopIcon, type DesktopIconName } from "../icons";
 import { usePrimitiveLabels } from "./labels";
-import { dismissToast, toastStore, type ToastTone } from "./toast-store";
+import { dismissToast, toastStore, type ToastItem, type ToastTone } from "./toast-store";
+
+interface RenderedToast extends ToastItem {
+  leaving?: boolean;
+}
+
+function supportsToastExitAnimation(): boolean {
+  if (typeof window === "undefined" || typeof Element === "undefined") return false;
+  if (typeof Element.prototype.getAnimations !== "function") return false;
+  if (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    return false;
+  }
+  return true;
+}
 
 function isNativePopoverOpen(el: HTMLElement): boolean {
   try {
@@ -34,13 +50,60 @@ function toastToneIcon(tone: ToastTone): DesktopIconName | null {
  *   rounded cutout hole and restores full uncut geometry the instant toasts dismiss.
  */
 export function ToastHost(): JSX.Element {
-  const toasts = useStore(toastStore, (state) => state.toasts);
+  const storeToasts = useStore(toastStore, (state) => state.toasts);
   const labels = usePrimitiveLabels();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const popoverShownRef = useRef(false);
   const hoveredRef = useRef(false);
   const focusedRef = useRef(false);
+  const exitTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const [renderedToasts, setRenderedToasts] = useState<RenderedToast[]>(() => storeToasts);
 
+  useEffect(() => {
+    if (!supportsToastExitAnimation()) {
+      setRenderedToasts(storeToasts);
+      return;
+    }
+    setRenderedToasts((prev) => {
+      const activeIds = new Set(storeToasts.map((t) => t.id));
+      for (const item of storeToasts) {
+        const timer = exitTimersRef.current.get(item.id);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          exitTimersRef.current.delete(item.id);
+        }
+      }
+      const next: RenderedToast[] = [];
+      for (const existing of prev) {
+        if (!activeIds.has(existing.id)) {
+          if (!existing.leaving) {
+            const timer = setTimeout(() => {
+              exitTimersRef.current.delete(existing.id);
+              setRenderedToasts((cur) => cur.filter((t) => t.id !== existing.id));
+            }, 115);
+            exitTimersRef.current.set(existing.id, timer);
+          }
+          next.push({ ...existing, leaving: true });
+        }
+      }
+      for (const item of storeToasts) {
+        next.push(item);
+      }
+      return next;
+    });
+  }, [storeToasts]);
+
+  useEffect(
+    () => () => {
+      for (const timer of exitTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      exitTimersRef.current.clear();
+    },
+    [],
+  );
+
+  const toasts: RenderedToast[] = supportsToastExitAnimation() ? renderedToasts : storeToasts;
   const hasToasts = toasts.length > 0;
 
   const syncPauseState = () => {
@@ -182,6 +245,7 @@ export function ToastHost(): JSX.Element {
             className="ls-toast"
             data-toast-id={toast.id}
             data-tone={toast.tone}
+            data-leaving={toast.leaving ? "true" : undefined}
           >
             {iconName ? (
               <span className="ls-toast__icon" aria-hidden="true">

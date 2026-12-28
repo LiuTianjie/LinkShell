@@ -1,5 +1,5 @@
 import type { SessionEvent, SessionUpdate } from "@linkshell/wire";
-import { blobStoreOf, INLINE_BLOB_THRESHOLD, parseBlobUri, type BlobStore } from "./blob-store.js";
+import { blobStoreOf, INLINE_BLOB_THRESHOLD, parseBlobUri, sniffImageDimensions, type BlobStore } from "./blob-store.js";
 
 // What a client is sent of an event. The log keeps everything an agent
 // produced; a phone reading a session through a relay needs the conversation,
@@ -107,10 +107,23 @@ export function slimEvent(event: SessionEvent, options: SlimOptions = {}): Sessi
     event.update,
     { images: 0 },
     (image, index) => {
-      const { data: _data, blobUri: _blobUri, ...metadata } = image;
-      return options.lazyImages
-        ? { ...metadata, uri: `linkshell-event:${event.seq}/${index}` }
-        : { type: "text", text: image.type === "audio" ? "[音频]" : "[图片]" };
+      const { data, blobUri: _blobUri, ...metadata } = image;
+      if (!options.lazyImages) {
+        return { type: "text", text: image.type === "audio" ? "[音频]" : "[图片]" };
+      }
+      // Sniff inline payloads in memory only — externalized blobs already carry dimensions recorded
+      // at ingestion time (`BlobStore.externalizeUpdate`), keeping `slimEvent` completely free of disk I/O.
+      const dims =
+        image.type === "image" &&
+        typeof data === "string" &&
+        (typeof metadata.width !== "number" || typeof metadata.height !== "number")
+          ? sniffImageDimensions(data)
+          : undefined;
+      return {
+        ...metadata,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
+        uri: `linkshell-event:${event.seq}/${index}`,
+      };
     },
     true,
   );

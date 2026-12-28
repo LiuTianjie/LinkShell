@@ -8,12 +8,12 @@ import type { ReactNode } from "react";
 export const DOMAIN_ICON_GLYPHS = {
   /**
    * LinkShell 品牌标识 (Brand Mark):
-   * Two interlocked precision chamfered frames representing the local + remote bridge.
+   * Authentic LinkShell `>_` shell chevron + underscore silhouette (matches trayTemplate & app icon).
    */
   "linkshell-mark": (
     <>
-      <path d="M6.5 14.5H5L3 12.5V5L5 3H12.5L14.5 5V12.5L12.5 14.5" />
-      <path d="M17.5 9.5H19L21 11.5V19L19 21H11.5L9.5 19V11.5L11.5 9.5" />
+      <path d="M4.5 6.25L10.75 12L4.5 17.75" />
+      <path d="M12.5 17.75H19.5" />
     </>
   ),
 

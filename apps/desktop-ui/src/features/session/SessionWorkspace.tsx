@@ -152,6 +152,33 @@ export function SessionWorkspace({
     );
   };
 
+  const rawConnectionBar =
+    status !== "online" && Boolean(statusDetail || status === "reconnecting" || status === "locked");
+  const isTransientReconnect =
+    rawConnectionBar && (status === "reconnecting" || status === "connecting");
+  const [showTransientBar, setShowTransientBar] = useState(false);
+  const transientShownAtRef = useRef(0);
+
+  useEffect(() => {
+    if (isTransientReconnect) {
+      if (showTransientBar) return undefined;
+      const timer = setTimeout(() => {
+        transientShownAtRef.current = Date.now();
+        setShowTransientBar(true);
+      }, 600);
+      return () => clearTimeout(timer);
+    }
+    if (!showTransientBar) return undefined;
+    const elapsed = Date.now() - transientShownAtRef.current;
+    const holdRemaining = Math.max(0, 400 - elapsed);
+    if (holdRemaining === 0) {
+      setShowTransientBar(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => setShowTransientBar(false), holdRemaining);
+    return () => clearTimeout(timer);
+  }, [isTransientReconnect, showTransientBar]);
+
   if (!connection || !fallbackSession) {
     if (!connection && computerKey === DESKTOP_LOCAL && isLocalHostUnavailable(mgmt)) {
       return (
@@ -214,6 +241,8 @@ export function SessionWorkspace({
     }
   };
 
+  const showConnectionBar = rawConnectionBar && (!isTransientReconnect || showTransientBar);
+
   return (
     <div
       ref={workspaceRef}
@@ -261,8 +290,8 @@ export function SessionWorkspace({
         />
       )}
 
-      {/* Offline / Reconnecting / Locked recovery bar */}
-      {status !== "online" && (statusDetail || status === "reconnecting" || status === "locked") && (
+      {/* Offline / Reconnecting / Locked recovery bar (floating overlay so transient blips never jump timeline layout) */}
+      {showConnectionBar && (
         <div
           className="ls-session-connection-bar"
           data-tone={status === "locked" ? "waiting" : status === "connecting" || status === "reconnecting" ? "waiting" : "danger"}

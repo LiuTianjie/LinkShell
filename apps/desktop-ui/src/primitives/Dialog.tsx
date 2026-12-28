@@ -139,6 +139,46 @@ export const Dialog = forwardRef<HTMLDialogElement, DialogProps>(
     const internalRef = useRef<HTMLDialogElement | null>(null);
     const onOpenChangeRef = useRef(onOpenChange);
     onOpenChangeRef.current = onOpenChange;
+    const [surfaceMounted, setSurfaceMounted] = useState(() => !unmountWhenClosed || open);
+
+    // Hold `unmountWhenClosed` surface mounted until CSS exit animations finish in real browsers,
+    // while unmounting synchronously in environments lacking Web Animations (jsdom / reduced motion).
+    useEffect(() => {
+      if (!unmountWhenClosed) {
+        setSurfaceMounted(true);
+        return undefined;
+      }
+      if (open) {
+        setSurfaceMounted(true);
+        return undefined;
+      }
+      const el = internalRef.current;
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (!el || reducedMotion || typeof el.getAnimations !== "function") {
+        setSurfaceMounted(false);
+        return undefined;
+      }
+      let cancelled = false;
+      const anims = el.getAnimations({ subtree: true });
+      if (anims.length === 0) {
+        const timer = setTimeout(() => {
+          if (!cancelled) setSurfaceMounted(false);
+        }, 160);
+        return () => {
+          cancelled = true;
+          clearTimeout(timer);
+        };
+      }
+      void Promise.allSettled(anims.map((anim) => anim.finished)).then(() => {
+        if (!cancelled) setSurfaceMounted(false);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [open, unmountWhenClosed]);
 
     const closedByValue: "any" | "closerequest" | "none" = preventDismiss
       ? "none"
@@ -233,7 +273,7 @@ export const Dialog = forwardRef<HTMLDialogElement, DialogProps>(
         {open && (dragStripPlatform === "windows" || dragStripPlatform === "macos") ? (
           <div className="modal-window-drag-strip" aria-hidden="true" />
         ) : null}
-        {!unmountWhenClosed || open ? (
+        {!unmountWhenClosed || open || surfaceMounted ? (
           <div className="ls-dialog__surface">{children}</div>
         ) : null}
       </dialog>

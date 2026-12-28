@@ -38,6 +38,7 @@ import {
   requestGoToLine,
   requestQuoteSelection,
   requestReopenTab,
+  requestTimelineJumpBottom,
   useDesktopCommand,
   type DesktopShortcutId,
   type ShortcutBinding,
@@ -64,11 +65,13 @@ import { ScreenSessionSlot } from "../../core/screen-client";
 import { AgentMark, DesktopIcon } from "../../icons";
 import {
   Button,
+  dismissToast,
   EmptyState,
   ErrorBoundary,
-  IconButton,
+  showToast,
   SplitResizer,
   StatusDot,
+  toastStore,
   useDialogs,
 } from "../../primitives";
 import { AccessUnlockView } from "./AccessUnlockView";
@@ -142,32 +145,34 @@ function useExitDelayedMount(
 }
 
 const NOTICE_DISMISS_MS = 6_000;
+const SHELL_ERROR_TOAST_ID = "shell-engine-error";
 
-/** The one place failed actions surface; before it, `engine.state.error` was written and never shown. */
+/** Routes `engine.state.error` through the unified top-layer Toast stack so notices never overlap toasts or hide under macOS Metal. */
 function ShellNoticeHost() {
-  const { t } = useI18n();
   const error = useStore(engine.state, (s) => s.error);
+
   useEffect(() => {
-    if (!error) return undefined;
-    const timer = setTimeout(() => {
-      if (engine.state.getState().error === error) engine.clearError();
-    }, NOTICE_DISMISS_MS);
-    return () => clearTimeout(timer);
+    if (!error) {
+      dismissToast(SHELL_ERROR_TOAST_ID);
+      return undefined;
+    }
+    showToast({
+      id: SHELL_ERROR_TOAST_ID,
+      message: error,
+      tone: "danger",
+      durationMs: NOTICE_DISMISS_MS,
+    });
+    const unsub = toastStore.subscribe((state) => {
+      if (!state.toasts.some((item) => item.id === SHELL_ERROR_TOAST_ID)) {
+        if (engine.state.getState().error === error) engine.clearError();
+      }
+    });
+    return () => {
+      unsub();
+    };
   }, [error]);
-  if (!error) return null;
-  return (
-    <div className="shell-notice" role="alert">
-      <DesktopIcon name="alert-circle" size="sm" className="shell-notice__icon" />
-      <span className="shell-notice__text">{error}</span>
-      <IconButton
-        icon="close"
-        size="icon-sm"
-        variant="ghost"
-        label={t("desktop.shell.dismiss")}
-        onClick={() => engine.clearError()}
-      />
-    </div>
-  );
+
+  return null;
 }
 
 /** Lets ⌘W / the menu's Close dismiss the topmost overlay first, the way native windows do. */
@@ -469,13 +474,16 @@ export function DesktopAppShell({
   const sessionsLoaded = useConnectionStore(activeConnection, (s) => s.sessionsLoaded);
   const restoredRoute = useRouter((s) => s.restoredRoute);
 
-  const [windowFocused, setWindowFocused] = useState(true);
+  const windowFocusedRef = useRef(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [nativeScreenActive, setNativeScreenActive] = useState(false);
   const [surfaceOpaque, setSurfaceOpaque] = useState(() => getShellOpaqueWindow());
   const [peekOpen, setPeekOpen] = useState(false);
+  const [peekMounted, setPeekMounted] = useState(false);
+  const peekOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const peekCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressPeekUntilRef = useRef(0);
+  const inspectorWarmScopeRef = useRef<string | null>(null);
 
   const activeComputer: Computer | undefined =
     activeConnection?.computer ?? localComputer ?? computers[0];
@@ -557,17 +565,25 @@ export function DesktopAppShell({
       }
     };
 
+    const applyWindowFocus = (focused: boolean) => {
+      if (windowFocusedRef.current === focused) return;
+      windowFocusedRef.current = focused;
+      if (rootElRef.current) {
+        rootElRef.current.dataset.windowFocused = focused ? "true" : "false";
+      }
+    };
+
     const onWindowState = (event: Event) => {
       const detail = ((
         event as CustomEvent<{ focused?: boolean; fullscreen?: boolean }>
       ).detail ?? {});
-      if (typeof detail.focused === "boolean") setWindowFocused(detail.focused);
+      if (typeof detail.focused === "boolean") applyWindowFocus(detail.focused);
       if (typeof detail.fullscreen === "boolean") setIsFullscreen(detail.fullscreen);
     };
 
     const onWindowFocus = (event: Event) => {
       const detail = ((event as CustomEvent<{ focused?: boolean }>).detail ?? {});
-      if (typeof detail.focused === "boolean") setWindowFocused(detail.focused);
+      if (typeof detail.focused === "boolean") applyWindowFocus(detail.focused);
     };
 
     const onFullscreen = (event: Event) => {
@@ -590,8 +606,8 @@ export function DesktopAppShell({
       }
     };
 
-    const onFocus = () => setWindowFocused(true);
-    const onBlur = () => setWindowFocused(false);
+    const onFocus = () => applyWindowFocus(true);
+    const onBlur = () => applyWindowFocus(false);
 
     window.addEventListener(DESKTOP_SURFACE_EVENT, onSurface);
     window.addEventListener(DESKTOP_WINDOW_EVENT, onWindowState);
@@ -686,10 +702,15 @@ export function DesktopAppShell({
     }
   }, []);
 
-  // Close hover peek whenever docked sidebar re-opens
+  // Close hover peek & unmount kept peek sidebar whenever docked sidebar re-opens
   useEffect(() => {
     if (!sidebarHidden) {
+      if (peekOpenTimerRef.current) {
+        clearTimeout(peekOpenTimerRef.current);
+        peekOpenTimerRef.current = null;
+      }
       setPeekOpen(false);
+      setPeekMounted(false);
     }
   }, [sidebarHidden]);
 
@@ -774,7 +795,14 @@ export function DesktopAppShell({
       } else {
         target = rows[offset.index];
       }
-      if (target) openSessionOnComputer(target.computerKey, target.sessionId);
+      if (target) {
+        openSessionOnComputer(target.computerKey, target.sessionId);
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => requestComposerFocus());
+        } else {
+          requestComposerFocus();
+        }
+      }
     };
 
     const run: Record<DesktopShortcutId, () => void> = {
@@ -818,7 +846,15 @@ export function DesktopAppShell({
         toggleBottomDock();
         if (wasOpen) requestComposerFocus();
       },
-      toggleInspector: () => toggleInspector(),
+      toggleInspector: () => {
+        const wasOpen = routerStore.getState().inspectorOpen;
+        const focusInInspector =
+          typeof document !== "undefined" &&
+          document.activeElement instanceof Element &&
+          Boolean(document.activeElement.closest(".desktop-inspector"));
+        toggleInspector();
+        if (wasOpen && focusInInspector) requestComposerFocus();
+      },
       focusComposer: () => {
         // ⌘L quotes any active timeline/file selection into the composer first, then focuses composer.
         if (!requestQuoteSelection()) {
@@ -836,6 +872,9 @@ export function DesktopAppShell({
       },
       goToLine: () => {
         requestGoToLine();
+      },
+      jumpToBottom: () => {
+        requestTimelineJumpBottom();
       },
       findInSession: () => {
         const isMac = getActiveDesktopPlatform() === "macos";
@@ -860,8 +899,8 @@ export function DesktopAppShell({
       },
     };
 
-    // Keys that edit text where they land: ⌘[ / ⌘] indent in editors, so they stay with the field.
-    const editingKeys = new Set<DesktopShortcutId>(["back", "forward"]);
+    // Keys that edit text where they land: ⌘[ / ⌘] indent and ⌘↓ moves caret to end in editors.
+    const editingKeys = new Set<DesktopShortcutId>(["back", "forward", "jumpToBottom"]);
 
     // Where Ctrl is the app's modifier it is also the shell's: in a terminal ^K ^L ^W ^B ^N ^P ^F
     // and ^[ belong to readline and tmux. Only chords that mean nothing to a shell still reach
@@ -976,6 +1015,19 @@ export function DesktopAppShell({
     !surfaceOpaque &&
     !nativeScreenActive;
 
+  // Mirror `data-translucent` onto `:root` so `html, body, #root` yield transparent background to NSVisualEffectView.
+  useLayoutEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    if (isTranslucent) {
+      document.documentElement.dataset.translucent = "true";
+    } else {
+      delete document.documentElement.dataset.translucent;
+    }
+    return () => {
+      delete document.documentElement.dataset.translucent;
+    };
+  }, [isTranslucent]);
+
   const isBrowserTabLocked = Boolean(locked && !activeConnection);
   const isConnectionLocked = Boolean(
     activeConnection && (locked || linkStatus === "locked"),
@@ -989,21 +1041,27 @@ export function DesktopAppShell({
     activeRoute.kind === "screen" && Boolean(renderRemoteScreenWorkspace);
   const isScreenFullscreen = activeRoute.kind === "screen" && isFullscreen;
 
-  // Exit-delayed unmount (180ms) so Sidebar and Inspector glide closed smoothly before DOM teardown.
-  // Strict invariants:
-  // - Leaving a session route tears down Inspector immediately (no stale session panel on other routes).
-  // - Opening the hover-peek drawer immediately unmounts any exiting docked Sidebar so at most ONE
-  //   <Sidebar /> instance ever exists in the DOM (`visibleSidebarSessions()` & E2E hooks).
+  // Keep docked Sidebar mounted while visible; opening hover-peek immediately unmounts docked sidebar
+  // so at most ONE <Sidebar /> exists in the DOM.
   const dockedSidebarMounted = useExitDelayedMount(
     !sidebarHidden && !isScreenFullscreen,
     PANEL_EXIT_MS,
-    peekOpen || isScreenFullscreen,
+    peekOpen || peekMounted || isScreenFullscreen,
   );
-  const inspectorMounted = useExitDelayedMount(
-    showInspector,
-    PANEL_EXIT_MS,
-    !isSessionRoute || isScreenFullscreen,
-  );
+  // Keep Inspector warm (`content-visibility: hidden` + `inert`) while closed within the same session
+  // so ⌥⌘B toggle never cold-restarts git diff / ports / scroll state; tear down immediately on route or session change.
+  const currentSessionScope =
+    isSessionRoute && !isScreenFullscreen
+      ? `${activeRoute.computerKey}:${activeRoute.sessionId}`
+      : null;
+  if (showInspector && currentSessionScope) {
+    inspectorWarmScopeRef.current = currentSessionScope;
+  } else if (!currentSessionScope || inspectorWarmScopeRef.current !== currentSessionScope) {
+    inspectorWarmScopeRef.current = null;
+  }
+  const inspectorMounted =
+    Boolean(currentSessionScope) &&
+    (showInspector || inspectorWarmScopeRef.current === currentSessionScope);
 
   const currentCwd =
     routedSessionCwd ??
@@ -1131,11 +1189,14 @@ export function DesktopAppShell({
     "--bottom-dock-h": `${bottomDockHeight}px`,
   } as CSSProperties;
 
+  // Key stage entrance animation by route family only: session→session and new-session cwd switches
+  // happen instantaneously without flashing opacity 0 / translateY(4px). SessionWorkspace itself
+  // stays keyed by `computerKey:sessionId` inside `renderSessionWorkspace` (AGENTS invariant #5).
   const stageMotionKey =
     activeRoute.kind === "session"
-      ? `session:${activeRoute.computerKey}:${activeRoute.sessionId}`
+      ? "session"
       : activeRoute.kind === "new-session"
-        ? `new-session:${activeRoute.computerKey ?? activeComputerKey}:${activeRoute.cwd ?? ""}`
+        ? `new-session:${activeRoute.computerKey ?? activeComputerKey}`
         : activeRoute.kind === "computers" || activeRoute.kind === "projects"
           ? activeRoute.kind
           : activeRoute.kind === "screen" ||
@@ -1148,13 +1209,37 @@ export function DesktopAppShell({
             : `${activeRoute.kind}:${activeComputerKey}`;
 
   useEffect(() => () => {
+    if (peekOpenTimerRef.current) {
+      clearTimeout(peekOpenTimerRef.current);
+      peekOpenTimerRef.current = null;
+    }
     if (peekCloseTimerRef.current) {
       clearTimeout(peekCloseTimerRef.current);
       peekCloseTimerRef.current = null;
     }
   }, []);
 
+  const schedulePeekOpen = () => {
+    if (Date.now() < suppressPeekUntilRef.current) return;
+    cancelPeekClose();
+    if (peekOpenTimerRef.current) return;
+    peekOpenTimerRef.current = setTimeout(() => {
+      peekOpenTimerRef.current = null;
+      if (Date.now() < suppressPeekUntilRef.current) return;
+      setPeekMounted(true);
+      setPeekOpen(true);
+    }, 150);
+  };
+
+  const cancelPeekOpen = () => {
+    if (peekOpenTimerRef.current) {
+      clearTimeout(peekOpenTimerRef.current);
+      peekOpenTimerRef.current = null;
+    }
+  };
+
   const schedulePeekClose = () => {
+    cancelPeekOpen();
     if (typeof document !== "undefined" && document.querySelector(".desktop-sidebar-peek :popover-open")) {
       return;
     }
@@ -1178,32 +1263,26 @@ export function DesktopAppShell({
       data-shell={isElectronShell ? "electron" : "browser"}
       data-platform={effectivePlatform}
       data-translucent={isTranslucent ? "true" : undefined}
-      data-window-focused={windowFocused ? "true" : "false"}
+      data-window-focused={windowFocusedRef.current ? "true" : "false"}
       data-fullscreen={isFullscreen ? "true" : undefined}
       data-screen-fullscreen={isScreenFullscreen ? "true" : undefined}
       data-sidebar-collapsed={sidebarHidden ? "true" : undefined}
       data-inspector-open={showInspector ? "true" : undefined}
     >
-      {/* Left-Edge 8px Hover Peek Sensor & Floating Drawer when collapsed (suppressed for 450ms on collapse click & in screen fullscreen) */}
+      {/* Left-Edge 8px Hover Peek Sensor (150ms hover intent) & Floating Drawer when collapsed */}
       {sidebarHidden && !isScreenFullscreen ? (
         <>
           {!peekOpen ? (
             <div
               aria-hidden="true"
               className="desktop-sidebar-edge-sensor"
-              onMouseEnter={() => {
-                if (Date.now() < suppressPeekUntilRef.current) return;
-                cancelPeekClose();
-                setPeekOpen(true);
-              }}
-              onPointerEnter={() => {
-                if (Date.now() < suppressPeekUntilRef.current) return;
-                cancelPeekClose();
-                setPeekOpen(true);
-              }}
+              onMouseEnter={schedulePeekOpen}
+              onPointerEnter={schedulePeekOpen}
+              onMouseLeave={cancelPeekOpen}
+              onPointerLeave={cancelPeekOpen}
             />
           ) : null}
-          {peekOpen ? (
+          {peekMounted ? (
             <div
               onMouseEnter={cancelPeekClose}
               onMouseLeave={schedulePeekClose}
@@ -1212,6 +1291,7 @@ export function DesktopAppShell({
             >
               <Sidebar
                 isPeekDrawer
+                peekOpen={peekOpen}
                 onToggleSidebar={handleToggleSidebar}
                 onNavigateDone={() => setPeekOpen(false)}
                 onRequestNewSession={handleRequestNewSession}
@@ -1376,6 +1456,7 @@ export function DesktopAppShell({
                       computerKey: activeComputerKey,
                       sessionId: currentSessionId,
                       cwd: currentCwd,
+                      visible: showInspector,
                     })
                   }
                 />
