@@ -564,7 +564,13 @@ export const Composer = memo(function Composer(props: ComposerProps) {
         uploadCacheRef.current.clear();
       }
       if (delivery === "steered") showFlash(pick({ zh: "已插话，正在调整方向", en: "Steered into current turn", ja: "現在のターンに指示を反映しました" }));
-      else if (delivery === "failed") haptics.error();
+      else if (delivery === "queued" && multiClientDesktop) {
+        showFlash(
+          turnActive
+            ? pick({ zh: "已排入桌面端队列，本轮结束后自动开始", en: "Queued in desktop app; starts after current turn", ja: "デスクトップのキューに追加済み（ターン終了後に開始）" })
+            : pick({ zh: "已交给桌面端队列，约 10 秒内自动开始", en: "Sent to desktop queue; starts within ~10s", ja: "デスクトップのキューへ送信済み（約10秒以内に開始）" }),
+        );
+      } else if (delivery === "failed") haptics.error();
     } catch (error) {
       if (clearedInput) {
         setText((current) => current || rawText);
@@ -870,14 +876,16 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                 status={
                   blocked?.title ??
                   (externalLocked
-                    ? pick({ zh: "电脑端独占锁定中，释放或分叉后可发送", en: "Locked by desktop app; release or fork to send", ja: "デスクトップアプリがロック中。解除またはフォーク後に送信できます" })
+                    ? turnActive
+                      ? pick({ zh: "已排入桌面端队列，本轮结束后自动开始", en: "Queued in desktop app — starts after current turn", ja: "デスクトップのキューに追加済み（ターン終了後に開始）" })
+                      : pick({ zh: "已交给桌面端队列，约 10 秒内自动开始", en: "Sent to desktop queue — starts within ~10s", ja: "デスクトップのキューへ送信済み（約10秒以内に開始）" })
                     : handoffDriving
                       ? pick({ zh: "接管后可调整队列", en: "Take over to manage queue", ja: "引き継ぐとキューを編集できます" })
                       : turnActive
                         ? pick({ zh: "完成当前回合后依次发送", en: "Sends after current turn", ja: "現在のターン終了後に順次送信" })
                         : pick({ zh: "等待电脑接收", en: "Waiting for computer", ja: "PC の受信待ち" }))
                 }
-                onSendNow={props.onSendQueuedNow}
+                onSendNow={externalLocked ? undefined : props.onSendQueuedNow}
                 onEdit={(clientMessageId) => void editQueued(clientMessageId)}
                 onRemove={props.onUnqueue}
                 onReorder={props.onReorderQueue}
@@ -976,6 +984,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               {showExternalLockBanner ? (
                 <ExternalLockedPanel
                   running={turnActive}
+                  reason={externalLockFallback?.reason}
                   onRecheck={async () => {
                     await props.onTakeover();
                     setExternalLockFallback(null);
@@ -1372,10 +1381,12 @@ function TakeoverPanel({ onTakeover, onStop, stopping = false }: { onTakeover: (
 
 function ExternalLockedPanel({
   running,
+  reason,
   onRecheck,
   onFork,
 }: {
   running: boolean;
+  reason?: string;
   onRecheck?: () => Promise<void>;
   onFork?: () => Promise<void>;
 }) {
@@ -1443,17 +1454,18 @@ function ExternalLockedPanel({
                 })}
           </Text>
           <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
-            {running
-              ? pick({
-                  zh: "发送未通过，草稿已保留；请在电脑端停止并关闭/退出后点「重新检测」，或点「分叉并继续」带入草稿",
-                  en: "Send blocked (draft kept). Stop & close/quit there then tap Recheck, or tap Fork & Continue.",
-                  ja: "送信できませんでした（下書きは保持）。あちらを停止・終了後に再確認するか、フォークして続行してください。",
-                })
-              : pick({
-                  zh: "发送未通过，草稿已保留（桌面端后台可能持续占锁）；关闭/退出那边后点「重新检测」，或点「分叉并继续」",
-                  en: "Send blocked (draft kept; desktop app may cache threads while open). Close/quit it and tap Recheck, or Fork & Continue.",
-                  ja: "送信できませんでした（下書きは保持）。あちらを閉じた後に再確認するか、フォークして続行してください。",
-                })}
+            {reason ||
+              (running
+                ? pick({
+                    zh: "发送未通过，草稿已保留；请在电脑端停止并关闭/退出后点「重新检测」，或点「分叉并继续」带入草稿",
+                    en: "Send blocked (draft kept). Stop & close/quit there then tap Recheck, or tap Fork & Continue.",
+                    ja: "送信できませんでした（下書きは保持）。あちらを停止・終了後に再確認するか、フォークして続行してください。",
+                  })
+                : pick({
+                    zh: "发送未通过，草稿已保留（桌面端后台可能持续占锁）；关闭/退出那边后点「重新检测」，或点「分叉并继续」",
+                    en: "Send blocked (draft kept; desktop app may cache threads while open). Close/quit it and tap Recheck, or Fork & Continue.",
+                    ja: "送信できませんでした（下書きは保持）。あちらを閉じた後に再確認するか、フォークして続行してください。",
+                  }))}
           </Text>
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>

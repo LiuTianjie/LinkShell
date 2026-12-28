@@ -2057,6 +2057,7 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     expect(container.textContent).not.toContain("Take Over Session");
     expect(container.textContent).not.toContain("Send Now");
     expect(container.textContent).toContain("stale queued item");
+    expect(container.textContent).toContain("Sent to desktop queue");
 
     const lockedDraftKey = draftKeyFor(connection.computer.key, codexLocked.id);
     composerDrafts.getState().update(lockedDraftKey, "continue after lock check");
@@ -2075,6 +2076,7 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
       expect.objectContaining({ confirmBeforeShow: true, onExternalLock: expect.any(Function) }),
     );
     expect(composerDrafts.getState().read(lockedDraftKey)).toBe("continue after lock check");
+    expect(container.textContent).toContain("此会话仍由电脑上的 ChatGPT / Codex 桌面端独占打开");
     expect(container.textContent).toContain("Fork & Continue");
     expect(container.textContent).toContain("Recheck");
     expect(container.textContent).not.toContain("Take Over Session");

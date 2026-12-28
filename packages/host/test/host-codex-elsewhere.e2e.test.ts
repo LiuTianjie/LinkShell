@@ -14,8 +14,9 @@ import { CodexDriver } from "../src/drivers/codex/driver.js";
 // threads loaded somewhere other than the host's own app-server: in Codex's
 // background server (a plain `codex` in a terminal), which the host joins, and
 // in a Codex that takes no other clients (the desktop app), which LinkShell
-// observes read-only over official protocols, auto-promotes once the writer
-// lock is released, and can fork cleanly via official `thread/fork`.
+// observes read-only over official protocols, delivers follow-up prompts to
+// via official `thread/queue/add` (unless manually interrupted), auto-promotes
+// once the writer lock is released, and can fork cleanly via official `thread/fork`.
 
 const FAKE_CODEX = fileURLToPath(new URL("./fixtures/fake-codex.mjs", import.meta.url));
 
@@ -344,18 +345,32 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
     expect(phone.tools(id)).toHaveLength(2);
   });
 
-  it("refuses writes, stops, and mid-turn permission edits cleanly while locked without queueing or notice spam", async () => {
-    // While running: refuses send (including normal client `whenBusy: "queue"`), cancel, /compact, and live permission switch.
-    const sendRunningError = await prompt(id, "d-run", "please check tests").catch((error: unknown) => error);
-    expect(sendRunningError).toMatchObject({ appCode: "busy", message: expect.stringContaining("ChatGPT / Codex 桌面端运行") });
-    expect((sendRunningError as Error).message).not.toContain("从手机");
-    expect((sendRunningError as Error).message).not.toContain("重启 Codex 桌面 App");
-    const sendRunningQueuedError = await phone.client
-      .call("sessions.prompt", { sessionId: id, clientMessageId: "d-run-queue", content: text("queue while desktop runs"), whenBusy: "queue" })
+  it("queues ordinary prompts to Codex's official queue while locked (running or idle), refuses steer/stop/compact/interrupted honestly", async () => {
+    // While running: ordinary prompts (default or whenBusy="queue") go to Codex's official queue (`thread/queue/add`).
+    expect(await prompt(id, "d-run-1", "please check tests")).toEqual({ delivery: "queued" });
+    expect(
+      await phone.client.call("sessions.prompt", {
+        sessionId: id,
+        clientMessageId: "d-run-2",
+        content: text("queue second item"),
+        whenBusy: "queue",
+      }),
+    ).toEqual({ delivery: "queued" });
+    expect(desk.queue().map((entry) => entry.clientUserMessageId)).toEqual(["d-run-1", "d-run-2"]);
+    expect(host.hub.getSession(id).queue?.map((entry) => entry.clientMessageId)).toEqual(["d-run-1", "d-run-2"]);
+
+    // Queue reorder and delete propagate directly to Codex's queue.
+    await phone.client.call("sessions.reorderQueue", { sessionId: id, clientMessageIds: ["d-run-2", "d-run-1"] });
+    await waitFor(() => desk.queue().map((entry) => entry.clientUserMessageId).join(",") === "d-run-2,d-run-1");
+    await phone.client.call("sessions.unqueue", { sessionId: id, clientMessageId: "d-run-2" });
+    await waitFor(() => desk.queue().map((entry) => entry.clientUserMessageId).join(",") === "d-run-1");
+
+    // Explicit steer while desktop is running, cancel, /compact, and live permission edits remain refused honestly.
+    const steerError = await phone.client
+      .call("sessions.prompt", { sessionId: id, clientMessageId: "d-steer", content: text("steer now"), whenBusy: "steer" })
       .catch((error: unknown) => error);
-    expect(sendRunningQueuedError).toMatchObject({ appCode: "busy", message: expect.stringContaining("ChatGPT / Codex 桌面端运行") });
-    expect(desk.queue()).toEqual([]);
-    expect(host.hub.getSession(id).queue).toBeUndefined();
+    expect(steerError).toMatchObject({ appCode: "busy", message: expect.stringContaining("无法直接插话") });
+    expect(desk.queue().map((entry) => entry.clientUserMessageId)).toEqual(["d-run-1"]);
 
     await expect(phone.client.call("sessions.cancel", { sessionId: id })).rejects.toMatchObject({
       appCode: "busy",
@@ -369,15 +384,56 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
       appCode: "not_supported",
     });
 
-    // When idle but still locked by the desktop app: gives an accurate idle-lock message (not "running").
+    // Desktop ends its running turn normally and drains the queued item from `queue_1.sqlite`.
     desk.endTurn();
     await waitFor(() => host.hub.getSession(id).state === "idle");
     expect(host.hub.getSession(id).driver).toBe("desktop");
-    const sendIdleError = await prompt(id, "d-idle", "follow up while idle").catch((error: unknown) => error);
-    expect(sendIdleError).toMatchObject({ appCode: "busy", message: expect.stringContaining("分叉并继续") });
-    expect((sendIdleError as Error).message).not.toContain("正在运行");
-    expect(desk.queue()).toEqual([]);
+    desk.runQueued("Tests passed.");
+    await waitFor(() => phone.agentText(id) === "Looking.Built.Tests passed.");
+    await waitFor(() => !host.hub.getSession(id).queue?.length);
+    expect(phone.said(id)).toEqual(["fix the build", "please check tests"]);
+
+    // When idle after a normally completed turn: prompts ALSO queue cleanly via `thread/queue/add` for Desktop's watcher.
+    expect(await prompt(id, "d-idle", "follow up while idle")).toEqual({ delivery: "queued" });
+    expect(desk.queue().map((entry) => entry.clientUserMessageId)).toEqual(["d-idle"]);
+    expect(host.hub.getSession(id).queue?.map((entry) => entry.clientMessageId)).toEqual(["d-idle"]);
+    desk.runQueued("Idle follow-up done.");
+    await waitFor(() => phone.agentText(id) === "Looking.Built.Tests passed.Idle follow-up done.");
+    await waitFor(() => !host.hub.getSession(id).queue?.length);
     expect(phone.of(id).filter((e) => e.update.sessionUpdate === "ls_notice")).toEqual([]);
+  });
+
+  it("refuses queueing when the desktop turn was manually interrupted so messages aren't trapped in a paused queue", async () => {
+    const stopped = deskCodex(disk, "desk-interrupted-thread", "/desk/interrupted");
+    stopped.hold();
+    stopped.startTurn("do long refactor");
+    stopped.add({ type: "agentMessage", id: "int-a1", text: "Starting..." });
+    stopped.endTurn("interrupted");
+    await host.hub.refreshDiscovery();
+
+    const stoppedId = "codex:desk-interrupted-thread";
+    await phone.client.call("sessions.subscribe", { sessionId: stoppedId, fromSeq: 0 });
+    expect(host.hub.getSession(stoppedId)).toMatchObject({ state: "idle", driver: "desktop" });
+
+    // Codex pauses external queue auto-dispatch after an interrupted turn; LinkShell refuses cleanly so the draft stays intact for Recheck / Fork.
+    const err = await prompt(stoppedId, "int-msg-1", "continue please").catch((error: unknown) => error);
+    expect(err).toMatchObject({ appCode: "busy", message: expect.stringContaining("手动中断") });
+    expect(stopped.queue()).toEqual([]);
+    expect(host.hub.getSession(stoppedId).queue).toBeUndefined();
+
+    // Once Desktop runs and completes a turn normally again, queueing succeeds immediately.
+    stopped.startTurn("resume from desktop");
+    stopped.add({ type: "agentMessage", id: "int-a2", text: "Resumed." });
+    stopped.endTurn("completed");
+    expect(await prompt(stoppedId, "int-msg-2", "now queue works")).toEqual({ delivery: "queued" });
+    expect(stopped.queue().map((entry) => entry.clientUserMessageId)).toEqual(["int-msg-2"]);
+
+    // If Desktop releases its lock before polling the queued item, takeUp promotes and starts it immediately via thread/queue/start.
+    stopped.letGo();
+    await waitFor(() => host.hub.getSession(stoppedId).driver === "none");
+    await waitFor(() => phone.agentText(stoppedId).includes("echo: now queue works"));
+    await waitFor(() => !host.hub.getSession(stoppedId).queue?.length);
+    await phone.client.call("sessions.unsubscribe", { sessionId: stoppedId });
   });
 
   it("forks a locked desktop thread immediately via official thread/fork into a controllable LinkShell session", async () => {
@@ -387,11 +443,11 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
     expect(forked.driver).toBeUndefined();
 
     await phone.client.call("sessions.subscribe", { sessionId: forked.id, fromSeq: 0 });
-    expect(phone.said(forked.id)).toEqual(["fix the build"]);
-    expect(phone.agentText(forked.id)).toBe("Looking.Built.");
+    expect(phone.said(forked.id)).toEqual(["fix the build", "please check tests", "follow up while idle"]);
+    expect(phone.agentText(forked.id)).toBe("Looking.Built.Tests passed.Idle follow-up done.");
     expect(await prompt(forked.id, "fork-msg-1", "continue in fork")).toEqual({ delivery: "started" });
     await waitFor(() => phone.turnsEnded(forked.id).length === 1);
-    expect(phone.agentText(forked.id)).toBe("Looking.Built.echo: continue in fork");
+    expect(phone.agentText(forked.id)).toBe("Looking.Built.Tests passed.Idle follow-up done.echo: continue in fork");
 
     // Because `fork()` tracks `forkedHere`, the forked thread is NOT misclassified as external `kept`
     // and cleanly unloads + releases its writer lock once no client watches it.
@@ -412,8 +468,8 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
 
     expect(await prompt(id, "d3", "from LinkShell again")).toEqual({ delivery: "started" });
     await waitFor(() => phone.turnsEnded(id).length === 1);
-    expect(phone.said(id)).toEqual(["fix the build", "one more thing", "from LinkShell again"]);
-    expect(phone.agentText(id)).toBe("Looking.Built.Done.echo: from LinkShell again");
+    expect(phone.said(id)).toEqual(["fix the build", "please check tests", "follow up while idle", "one more thing", "from LinkShell again"]);
+    expect(phone.agentText(id)).toBe("Looking.Built.Tests passed.Idle follow-up done.Done.echo: from LinkShell again");
     expect(phone.tools(id)).toHaveLength(2);
     expect(phone.of(id).filter((e) => e.update.sessionUpdate === "ls_notice")).toEqual([]);
     // What the client has is the log, in order.

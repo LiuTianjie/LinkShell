@@ -1587,7 +1587,8 @@ export class SessionHub {
     const currentSummary = this.getSession(sessionId);
     // An externally locked multi-client session (e.g. Codex desktop app) must not silently queue
     // into LinkShell's local held queue while the external turn runs: let `driver.prompt()` probe
-    // the writer lock truthfully and either deliver directly or fail with `busy`.
+    // the writer lock and either deliver directly, hand off to Codex's official queue (`thread/queue/add`),
+    // or fail truthfully with `busy` when external queueing is paused/unavailable.
     const externallyHeldMultiClient =
       driver.behavior.desktop === "multi_client" && currentSummary.driver === "desktop";
     // An answer belongs in the turn that asked it, even from an older client using the normal queue.

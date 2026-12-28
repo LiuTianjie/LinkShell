@@ -11,7 +11,7 @@ The contract every driver follows is in [`../README.md`](../README.md); this fil
 - **Changes made in another client:** `thread/started`, `thread/deleted` (the session is removed), `thread/archived` / `thread/unarchived` (the thread is read and reported with its archive state), `thread/closed` (a thread this host was still joined to is detached and joined again on next use), `thread/reverted` (logged, and a passing notice on the open session: see "Not done").
 - **Requests:** approvals, `request_user_input` and MCP forms become permission cards. An MCP form the host can't show: on a thread another Codex client has open too (`inShared`, `kept`) it is not answered, and a card says to finish it on the computer, offering only refusal (`unshownElicitation`); on a thread only this host has, it is declined with a notice, since nobody else could answer and the turn would wait for ever.
 
-A thread another process holds (`already has an active writer`) is read through the app-server too, again whenever its rollout file changes (`observe`, `refresh`).
+A thread another process holds (`already has an active writer`) is read through the app-server too, again whenever its rollout file changes (`observe`, `refresh`). Ordinary prompts for it are submitted via Codex's official durable queue (`thread/queue/add`, backed by shared `queue_1.sqlite`), which the holding Codex Desktop `app-server` polls via `QueuedItemService::watch_external_messages` (draining immediately at normal turn end, or within ~10 s when idle). Because Codex intentionally pauses automatic queue dispatch after a manually interrupted turn (`AgentStatus::Interrupted`), LinkShell checks the last turn's status first and refuses cleanly with a recheck/fork fallback rather than stranding a message in a paused queue; once the external process releases its writer lock, `takeUp` promotes the thread and calls `thread/queue/start` to drain any pending items immediately.
 
 ## Read from disk
 
@@ -54,4 +54,4 @@ No file found, no zstd, a compressed file over 64 MB (tail reads) or content ove
 
 - `nativeSessionAvailability`: the app-server answers `no rollout found` both for a deleted thread and for one that has had no turn yet, so it is no proof of deletion; `thread/list` with `includedThreadIds` could be, once checked against a real server.
 - A reverted thread's removed turns stay in the host's log (the log only grows).
-- Queueing through `thread/queue/add` for desktop-held threads beyond what exists, `item/autoApprovalReview/*`, `account/rateLimits/read`, calling `thread/revert` / `thread/shellCommand` / `thread/settings/update`.
+- `item/autoApprovalReview/*`, `account/rateLimits/read`, calling `thread/revert` / `thread/shellCommand` / `thread/settings/update`.

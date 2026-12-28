@@ -620,6 +620,8 @@ export interface SessionCopy {
   cmdClearDraft: string;
   codexLockedRunningBanner: string;
   codexLockedIdleBanner: string;
+  codexDesktopQueueRunningHint: string;
+  codexDesktopQueueIdleHint: string;
   forkAndContinue: string;
   recheckUnlock: string;
   uploadingPromptLabel: string;
@@ -826,6 +828,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     cmdClearDraft: "清空当前已输入的草稿",
     codexLockedRunningBanner: "发送未通过：当前回合正在电脑的 ChatGPT / Codex 桌面端运行，草稿已保留。请在那边停止并关闭/退出后点「重新检测」，或点「分叉并继续」带入草稿继续。",
     codexLockedIdleBanner: "发送未通过：此会话仍被电脑的 ChatGPT / Codex 桌面端占用写锁（回合结束后桌面端后台仍可能缓存在内存），草稿已保留。关闭或退出那边后可点「重新检测」，或点「分叉并继续」带入草稿继续。",
+    codexDesktopQueueRunningHint: "已排入桌面端队列 · 本轮结束后自动开始",
+    codexDesktopQueueIdleHint: "已交给桌面端队列 · 约 10 秒内自动开始",
     forkAndContinue: "分叉并继续",
     recheckUnlock: "重新检测",
     uploadingPromptLabel: "正在上传并发送",
@@ -1029,6 +1033,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     cmdClearDraft: "Clear what you've typed",
     codexLockedRunningBanner: "Send blocked: this turn is running in the ChatGPT / Codex desktop app (draft kept). Stop and close/quit it there then click Recheck, or click Fork & Continue to carry your draft into LinkShell.",
     codexLockedIdleBanner: "Send blocked: this session is still writer-locked by the ChatGPT / Codex desktop app (it may keep threads cached in memory while open; draft kept). Close or quit it there and click Recheck, or click Fork & Continue to carry your draft into LinkShell.",
+    codexDesktopQueueRunningHint: "Queued in desktop app · starts after current turn",
+    codexDesktopQueueIdleHint: "Sent to desktop queue · starts within ~10s",
     forkAndContinue: "Fork & Continue",
     recheckUnlock: "Recheck",
     uploadingPromptLabel: "Uploading & sending",
@@ -1232,6 +1238,8 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     cmdClearDraft: "入力中の下書きを消去",
     codexLockedRunningBanner: "送信できませんでした：このターンは ChatGPT / Codex デスクトップアプリで実行中です（下書きは保持）。あちらを停止して閉じた後に「再確認」するか、「フォークして続行」で下書きを引き継いで続けられます。",
     codexLockedIdleBanner: "送信できませんでした：このセッションは ChatGPT / Codex デスクトップアプリが書き込みロックを保持しています（待機中でもメモリに保持される場合があります・下書きは保持）。あちらを閉じた後に「再確認」するか、「フォークして続行」で下書きを引き継いで続けられます。",
+    codexDesktopQueueRunningHint: "デスクトップのキューに追加済み · ターン終了後に自動開始",
+    codexDesktopQueueIdleHint: "デスクトップのキューに送信済み · 約10秒以内に自動開始",
     forkAndContinue: "フォークして続行",
     recheckUnlock: "再確認",
     uploadingPromptLabel: "アップロードして送信中",

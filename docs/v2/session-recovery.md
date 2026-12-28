@@ -21,7 +21,7 @@ Host 的 SQLite 保存会话摘要与已经导入的消息。摘要出现在列�
 
 | 驱动 | 活动状态 | 历史与归档 |
 |---|---|---|
-| Codex | 已订阅会话以实时事件为准；外部会话读取 rollout 的当前回合。`task_complete` 和 `turn_aborted` 都结束运行状态。内置共享 app-server 重连恢复（X1）、显式权限作用域校验（X2）与分叉会话保护（X3）。 | 原生归档同步到 LinkShell；归档历史通过 `thread/read` 读取，不解除归档，不启动 Agent。 |
+| Codex | 已订阅会话以实时事件为准；外部会话读取 rollout 的当前回合。`task_complete` 和 `turn_aborted` 都结束运行状态。内置共享 app-server 重连恢复（X1）、显式权限作用域校验（X2）与分叉会话保护（X3）；被桌面端私有 `app-server` 持锁的会话通过官方 `thread/queue/add`（共享 `queue_1.sqlite`）续发并在放锁后自动接管/拉起，上一轮被手动中断（`interrupted`）时明确提示并引导重新检测或分叉。 | 原生归档同步到 LinkShell；归档历史通过 `thread/read` 读取，不解除归档，不启动 Agent。 |
 | Claude | Host 驱动的回合使用本连接状态；桌面会话结合转录内容、持有会话的进程与终端注册判断。进程消失时清除未闭合的运行状态。交还/取消桌面控制权遵循显式回执 `desktop.yieldCancel`（C1）与统一启动策略 `launch-policy`（C2）。 | 确认原始 transcript 缺失时隐藏会话并保留缓存；记录恢复后重新显示并导入。暂时无法读取时仅提示。归档仅作用于 LinkShell；重命名和主动删除使用 Claude 原生记录。 |
 | 通用 ACP | ACP 1 的 `session/list` 没有标准运行状态字段，不能沿用 SQLite 的旧运行标记。以本 Host 当前回合、审批和提问为准；ACP 2 使用 `state_update`，prompt 的确认响应不结束回合（A1/A2/A3 严格隔离协议版本、重放边界与能力协商）。 | 初始化完成后才读取能力；ACP 1 支持 `loadSession` 时加载历史，仅支持 `resume` 时提示只能显示缓存及之后的新消息；ACP 2 从头回放并按消息 ID 合并。归档仅作用于 LinkShell。 |
 

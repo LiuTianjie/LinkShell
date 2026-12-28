@@ -448,7 +448,7 @@ const handlers = {
       ...[...threads.values()].filter((t) => t.turns.length > 0 && !t.archived).map((t) => view(t, false)),
       // What other processes have written.
       ...(DISK ? readdirSync(DISK) : [])
-        .filter((name) => name.endsWith(".json") && !threads.has(name.slice(0, -5)))
+        .filter((name) => name.endsWith(".json") && !name.endsWith(".queue.json") && !threads.has(name.slice(0, -5)))
         .map((name) => onDisk(name.slice(0, -5)))
         .filter((stored) => !stored.archived)
         .map((stored) => diskView(stored, false)),
@@ -614,6 +614,18 @@ const handlers = {
     const kept = entries.filter((entry) => entry.id !== params.queuedSubmissionId);
     if (kept.length !== entries.length) setQueued(params.threadId, kept);
     return { deleted: kept.length !== entries.length };
+  },
+  "thread/queue/start": (params) => {
+    const thread = threads.get(params.threadId);
+    if (!thread) throw { code: -32600, message: "resume the thread before starting a queued message" };
+    if (thread.active) throw { code: -32600, message: "thread already has an active or pending turn" };
+    const entries = queued(params.threadId);
+    const index = params.queuedSubmissionId ? entries.findIndex((entry) => entry.id === params.queuedSubmissionId) : 0;
+    if (index < 0 || !entries[index]) throw { code: -32600, message: "queued submission not found" };
+    const [entry] = entries.splice(index, 1);
+    setQueued(params.threadId, entries);
+    const turn = startTurn(thread, entry.input, entry.clientUserMessageId);
+    return { turn: { id: turn.id, items: [], status: "inProgress" } };
   },
   "turn/steer": (params) => {
     const thread = threads.get(params.threadId);

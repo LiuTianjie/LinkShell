@@ -25,7 +25,7 @@ interface QueuePanelProps {
   contained?: boolean;
   sendAction: ReturnType<typeof queuedSendAction>;
   status: string;
-  onSendNow: (clientMessageId: string) => Promise<void>;
+  onSendNow?: (clientMessageId: string) => Promise<void>;
   /** Takes the message back into the composer. */
   onEdit: (clientMessageId: string) => void;
   onRemove: (clientMessageId: string) => void;
@@ -51,7 +51,7 @@ function Row({
   first: boolean;
   disabled: boolean;
   sendAction: QueuePanelProps["sendAction"];
-  onSendNow: () => Promise<void>;
+  onSendNow?: () => Promise<void>;
   onEdit: () => void;
   onRemove: () => void;
   onMove: (by: -1 | 1) => void;
@@ -67,14 +67,16 @@ function Row({
         ? pick({ zh: `${entry.images} 张图片`, en: entry.images === 1 ? "1 image" : `${entry.images} images`, ja: `画像 ${entry.images} 枚` })
         : pick({ zh: `${totalAttachments} 个附件`, en: totalAttachments === 1 ? "1 attachment" : `${totalAttachments} attachments`, ja: `添付 ${totalAttachments} 件` });
   const actions: MenuAction[] = [
-    { id: "now", title: sendAction.label, subtitle: sendAction.detail, image: "arrow.up.circle", attributes: { disabled: sending } },
+    ...(onSendNow
+      ? [{ id: "now", title: sendAction.label, subtitle: sendAction.detail, image: "arrow.up.circle", attributes: { disabled: sending } }]
+      : []),
     { id: "edit", title: pick({ zh: "编辑", en: "Edit", ja: "編集" }), image: "pencil" },
     { id: "up", title: pick({ zh: "上移", en: "Move Up", ja: "上へ移動" }), image: "arrow.up", attributes: { disabled: index === 0 } },
     { id: "down", title: pick({ zh: "下移", en: "Move Down", ja: "下へ移動" }), image: "arrow.down", attributes: { disabled: index === count - 1 } },
     { id: "remove", title: pick({ zh: "删除", en: "Delete", ja: "削除" }), image: "trash", attributes: { destructive: true } },
   ];
   const sendNow = () => {
-    if (sending) return;
+    if (!onSendNow || sending) return;
     haptics.light();
     setSending(true);
     void onSendNow().finally(() => setSending(false));
@@ -112,25 +114,27 @@ function Row({
         </View>
       ) : disabled ? null : (
         <>
-          <Pressable
-            onPress={sendNow}
-            accessibilityRole="button"
-            disabled={sending}
-            accessibilityLabel={sendAction.label}
-            accessibilityHint={sendAction.detail}
-            accessibilityState={{ disabled: sending, busy: sending }}
-            hitSlop={4}
-            style={{ minWidth: 54, height: 44, paddingHorizontal: 6, alignItems: "center", justifyContent: "center" }}
-          >
-            {/* An action either way, so accent: amber is kept for what waits on the user, and the label says it interrupts. */}
-            <View style={{ minHeight: 28, paddingHorizontal: 9, borderRadius: 14, backgroundColor: colors.accentSoft, alignItems: "center", justifyContent: "center" }}>
-              {sending ? (
-                <ActivityIndicator size="small" color={colors.accent} style={{ transform: [{ scale: 0.7 }] }} />
-              ) : (
-                <Text style={[type.caption, { fontWeight: "600", color: colors.accent }]}>{sendAction.label}</Text>
-              )}
-            </View>
-          </Pressable>
+          {onSendNow ? (
+            <Pressable
+              onPress={sendNow}
+              accessibilityRole="button"
+              disabled={sending}
+              accessibilityLabel={sendAction.label}
+              accessibilityHint={sendAction.detail}
+              accessibilityState={{ disabled: sending, busy: sending }}
+              hitSlop={4}
+              style={{ minWidth: 54, height: 44, paddingHorizontal: 6, alignItems: "center", justifyContent: "center" }}
+            >
+              {/* An action either way, so accent: amber is kept for what waits on the user, and the label says it interrupts. */}
+              <View style={{ minHeight: 28, paddingHorizontal: 9, borderRadius: 14, backgroundColor: colors.accentSoft, alignItems: "center", justifyContent: "center" }}>
+                {sending ? (
+                  <ActivityIndicator size="small" color={colors.accent} style={{ transform: [{ scale: 0.7 }] }} />
+                ) : (
+                  <Text style={[type.caption, { fontWeight: "600", color: colors.accent }]}>{sendAction.label}</Text>
+                )}
+              </View>
+            </Pressable>
+          ) : null}
           <AppMenu
             actions={actions}
             shouldOpenOnLongPress={false}
@@ -188,7 +192,7 @@ export function QueuePanel({ queue, disabled = false, contained = false, sendAct
             first={index === 0}
             disabled={disabled}
             sendAction={sendAction}
-            onSendNow={() => onSendNow(entry.clientMessageId)}
+            onSendNow={onSendNow ? () => onSendNow(entry.clientMessageId) : undefined}
             onEdit={() => onEdit(entry.clientMessageId)}
             onRemove={() => {
               haptics.selection();

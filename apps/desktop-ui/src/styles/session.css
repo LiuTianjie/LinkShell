@@ -4511,10 +4511,19 @@
   }
 
   .ls-composer-queue-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     font-weight: 600;
     color: var(--ls-fg-3);
+  }
+
+  .ls-composer-queue-hint {
+    font-weight: 400;
+    color: var(--ls-fg-4);
   }
 
   .ls-composer-queue-row {

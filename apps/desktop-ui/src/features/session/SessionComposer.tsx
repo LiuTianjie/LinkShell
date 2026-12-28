@@ -600,10 +600,12 @@ export const SessionComposer = memo(function SessionComposer({
     return extractUserPromptHistory(items);
   }, [connection.store, passedView, session.id]);
 
-  // While the computer's own terminal drives a handoff session, a message there can only stop
-  // the turn; elsewhere the agent's capabilities say whether it can be taken into the turn.
+  // While the computer's own terminal drives a handoff session, or an external desktop app
+  // exclusively holds a multi-client session (Codex), messages cannot steer mid-turn across processes.
   const canSteer = Boolean(
-    agentCapabilities?.steer && !(agentInfo?.tier === "handoff" && desktopDriven),
+    agentCapabilities?.steer &&
+      !(agentInfo?.tier === "handoff" && desktopDriven) &&
+      !externalLocked,
   );
   const sendShortcut = sendKeyMode === "mod-enter" ? "Mod+Enter" : "Enter";
   const steerShortcut =
@@ -1421,6 +1423,11 @@ export const SessionComposer = memo(function SessionComposer({
           <div className="ls-composer-queue-bar">
             <div className="ls-composer-queue-head">
               <span>{t("desktop.composer.queuedCount", { count: queueItems.length })}</span>
+              {externalLocked && (
+                <span className="ls-composer-queue-hint">
+                  {isRunning ? copy.codexDesktopQueueRunningHint : copy.codexDesktopQueueIdleHint}
+                </span>
+              )}
             </div>
             {queueItems.map((entry, idx) => (
               <div key={entry.clientMessageId} className="ls-composer-queue-row">
@@ -1557,9 +1564,8 @@ export const SessionComposer = memo(function SessionComposer({
           <div className="ls-composer-box ls-composer-box--banner">
             <span className="ls-composer-banner__text">
               {showExternalLockBanner
-                ? isRunning
-                  ? copy.codexLockedRunningBanner
-                  : copy.codexLockedIdleBanner
+                ? externalLockFallback?.reason ||
+                  (isRunning ? copy.codexLockedRunningBanner : copy.codexLockedIdleBanner)
                 : copy.desktopDrivenBanner}
             </span>
             {showExternalLockBanner ? (
@@ -1695,7 +1701,7 @@ export const SessionComposer = memo(function SessionComposer({
                   </Tooltip>
                 )}
 
-                {isRunning && hasSendablePayload && (
+                {isRunning && hasSendablePayload && !externalLocked && (
                   <Tooltip
                     content={canSteer ? t("desktop.composer.steer") : copy.interruptSendLabel}
                     shortcut={steerShortcut}

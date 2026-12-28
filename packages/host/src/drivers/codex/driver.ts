@@ -106,6 +106,8 @@ interface Observed {
   /** The items already reported. */
   seen: Set<string>;
   running: boolean;
+  /** True when the last completed turn was explicitly interrupted (Codex pauses automatic queue dispatch). */
+  interrupted: boolean;
   /** The turn that is running there. */
   turnId?: string;
   timer: ReturnType<typeof setInterval>;
@@ -137,6 +139,11 @@ interface Joined {
 /** Codex's refusal to load a thread that another process has loaded. */
 function heldElsewhere(error: unknown): boolean {
   return error instanceof Error && /already has (?:an active|a live local) writer/i.test(error.message);
+}
+
+/** A turn explicitly stopped by the user: Codex pauses automatic queue dispatch (`AgentStatus::Interrupted`). */
+function isInterruptedTurn(turn: CodexTurn | undefined, cutOff = false): boolean {
+  return !cutOff && turn?.status === "interrupted" && turn.completedAt != null;
 }
 
 /** True when an older app-server does not support our `thread/turns/list` / `thread/items/list` contract at all. */
@@ -236,9 +243,13 @@ const sharedRequestId = (id: string): string => `shared-${id}`;
 // Surface-neutral, truthful messages when a Codex thread is exclusively locked
 // by an external desktop app's private stdio app-server (no shared daemon).
 const HELD_RUNNING_SEND =
-  "当前回合正在电脑上的 ChatGPT / Codex 桌面端运行，外部无法直接插话；请在该桌面端停止并关闭或退出后点「重新检测」，或点击「分叉并继续」在 LinkShell 中接续。";
+  "当前回合正在电脑上的 ChatGPT / Codex 桌面端运行，未能写入桌面端队列；请在该桌面端停止并关闭/退出后点「重新检测」，或点击「分叉并继续」在 LinkShell 中接续。";
 const HELD_IDLE_SEND =
-  "此会话仍由电脑上的 ChatGPT / Codex 桌面端独占打开（回合结束后桌面端后台仍可能持续占用写锁）；请关闭或退出该桌面端后点「重新检测」，或点击「分叉并继续」在 LinkShell 中继续。";
+  "此会话仍由电脑上的 ChatGPT / Codex 桌面端独占打开，且未能写入桌面端队列；请关闭或退出该桌面端后点「重新检测」，或点击「分叉并继续」在 LinkShell 中继续。";
+const HELD_STEER_SEND =
+  "当前回合正在电脑上的 ChatGPT / Codex 桌面端运行，外部无法直接插话；请改用普通发送排入桌面端队列（本轮结束后自动开始），或点「分叉并继续」。";
+const HELD_INTERRUPTED_SEND =
+  "此会话在电脑上的 ChatGPT / Codex 桌面端已被手动中断，桌面端会暂停自动发送外部队列消息；请在桌面端继续或关闭该会话后点「重新检测」，或点击「分叉并继续」在 LinkShell 中立刻发送。";
 const HELD_STOP =
   "当前回合正在电脑上的 ChatGPT / Codex 桌面端运行，无法从外部强制停止；请在该桌面端停止此回合。";
 const HELD_ANSWER =
@@ -287,9 +298,11 @@ interface PendingApproval {
  * Codex's own background server (a plain `codex` in a terminal) is joined
  * there, as one more client. A thread exclusively locked by a process that
  * exposes no shared server (e.g. ChatGPT / Codex desktop app's private stdio
- * app-server) is observed read-only from disk until that writer lock is
- * released (auto-promoted back to full control) or forked via official
- * `thread/fork` into a LinkShell-owned thread.
+ * app-server) is observed read-only from disk; ordinary messages are handed
+ * off through Codex's official durable queue (`thread/queue/add`, watched and
+ * auto-dispatched by the desktop app-server unless the thread was manually
+ * interrupted), auto-promoted back to full control once that writer lock is
+ * released, and cleanly forkable via official `thread/fork`.
  */
 export class CodexDriver implements AgentDriver {
   readonly id = "codex";
@@ -1284,11 +1297,13 @@ export class CodexDriver implements AgentDriver {
     timer.unref?.();
     const last = thread.turns?.at(-1);
     const running = turnUnderWay(last);
+    const interrupted = !running && isInterruptedTurn(last);
     // (No stamp yet: the file may have grown since it was read, so the first look reads it again.)
     this.observed.set(threadId, {
       path: thread.path ?? undefined,
       seen: new Set(history.map((item) => item.itemId)),
       running,
+      interrupted,
       turnId: running ? last?.id : undefined,
       timer,
       takeUpCheckedAt: Date.now(),
@@ -1357,11 +1372,21 @@ export class CodexDriver implements AgentDriver {
       const cutOff = !!last && last.id === watch.cutOff;
       this.announceQuestions(threadId, thread, false, cutOff);
       const running = turnUnderWay(last, cutOff);
+      const interrupted = !running && isInterruptedTurn(last, cutOff);
+      const wasInterrupted = watch.interrupted;
+      watch.interrupted = interrupted;
       watch.turnId = running ? last?.id : undefined;
       if (running !== watch.running) {
         watch.running = running;
         this.host?.update(this.id, threadId, { sessionUpdate: "ls_status", state: running ? "running" : "idle" });
         if (!running) {
+          if (interrupted && !wasInterrupted && this.waiting.has(threadId)) {
+            this.host?.notice?.(this.id, threadId, {
+              severity: "warning",
+              title: "桌面端已中断当前回合",
+              description: "Codex 桌面端在中断状态下会暂停自动发送排队消息；请在桌面端继续，或删除排队消息后使用「分叉并继续」。",
+            });
+          }
           maybeProbeTakeUp(true);
           this.considerRelease(threadId);
         }
@@ -1452,6 +1477,12 @@ export class CodexDriver implements AgentDriver {
         if (this.isNews(`questions:${threadId}`, [])) this.host?.update(this.id, threadId, { sessionUpdate: "ls_async_questions", questions: [] });
       }
       if (!this.watching.has(threadId)) {
+        // If queued messages are still waiting and the external app just released its lock,
+        // promote the thread here so LinkShell's app-server drains them immediately instead of stranding them.
+        if (this.waiting.has(threadId) && !watch.interrupted) {
+          void this.takeUp(threadId).catch(() => {});
+          return;
+        }
         this.stopObserving(threadId);
         this.reportHeld(threadId, false);
         this.host?.detached(this.id, threadId);
@@ -1501,29 +1532,119 @@ export class CodexDriver implements AgentDriver {
         void this.announceCommands(threadId);
         void this.announceGoal(threadId);
         // What still waits in Codex's queue is started by this host's app-server now.
-        void this.syncWaiting(threadId);
+        const wasInterrupted = watch.interrupted;
+        void this.syncWaiting(threadId).then(() => {
+          if (!wasInterrupted && this.attached.has(threadId) && !this.stateOf(threadId).activeTurnId && (this.waiting.get(threadId)?.length ?? 0) > 0) {
+            void this.startHeadQueuedIfIdle(threadId);
+          }
+        });
       })().finally(() => this.takingUp.delete(threadId));
       this.takingUp.set(threadId, taking);
     }
     return taking;
   }
 
+  /** Prompts our own app-server to start the head queued item right away instead of waiting for its 10s poll. */
+  private async startHeadQueuedIfIdle(threadId: string, queuedSubmissionId?: string): Promise<boolean> {
+    try {
+      await this.rpcFor(threadId, "thread/queue/start", {
+        threadId,
+        ...(queuedSubmissionId ? { queuedSubmissionId } : {}),
+      });
+      void this.syncWaiting(threadId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Hands a user message to an externally locked Codex thread (e.g. ChatGPT / Codex desktop app)
+   * via the official `thread/queue/add` RPC backed by shared `$CODEX_HOME/queue_1.sqlite`.
+   * Codex's `QueuedItemService::watch_external_messages` picks up queued items automatically
+   * (on turn end when running, or within ~10s when idle) unless the thread was manually interrupted.
+   */
+  private async enqueueExternal(
+    nativeId: string,
+    watch: Observed,
+    input: unknown[],
+    clientMessageId: string,
+  ): Promise<"started" | "steered" | "queued"> {
+    // Re-check turn state from disk when the rollout changed or was previously interrupted
+    // so we never trap a message behind an `AgentStatus::Interrupted` pause (nor misblock a resumed thread).
+    const currentStamp = watch.path ? rolloutStampAt(watch.path) : undefined;
+    if (watch.interrupted || currentStamp === undefined || currentStamp !== watch.stamp) {
+      const latest = await this.readThread(nativeId).catch(() => undefined);
+      if (this.observed.get(nativeId) !== watch) {
+        return this.send(nativeId, input, clientMessageId, false);
+      }
+      if (latest) {
+        const last = latest.turns?.at(-1);
+        const cutOff = !!last && last.id === watch.cutOff;
+        watch.running = turnUnderWay(last, cutOff);
+        watch.interrupted = !watch.running && isInterruptedTurn(last, cutOff);
+        watch.turnId = watch.running ? last?.id : undefined;
+      }
+    }
+    if (!watch.running && watch.interrupted) {
+      throw RpcError.app("busy", HELD_INTERRUPTED_SEND);
+    }
+    let added: { queuedSubmission?: { id?: string; clientUserMessageId?: string; input?: Record<string, unknown>[] } } | undefined;
+    try {
+      added = await this.rpc<{ queuedSubmission?: { id?: string; clientUserMessageId?: string; input?: Record<string, unknown>[] } }>(
+        "thread/queue/add",
+        { threadId: nativeId, input, clientUserMessageId: clientMessageId },
+      );
+    } catch (error) {
+      this.host?.log(`[codex] couldn't queue a message for ${nativeId}: ${error instanceof Error ? error.message : String(error)}`);
+      throw RpcError.app("busy", watch.running ? HELD_RUNNING_SEND : HELD_IDLE_SEND);
+    }
+    const synced = await this.syncWaiting(nativeId);
+    const sub = added?.queuedSubmission;
+    if (!synced && typeof sub?.id === "string") {
+      const entryInput = (sub.input ?? input) as Record<string, unknown>[];
+      const current = this.waiting.get(nativeId) ?? [];
+      if (!current.some((entry) => entry.clientMessageId === clientMessageId)) {
+        this.setWaiting(nativeId, [
+          ...current,
+          {
+            clientMessageId: sub.clientUserMessageId ?? clientMessageId,
+            submissionId: sub.id,
+            text: textOf(entryInput),
+            images: entryInput.filter((part) => part.type === "image" || part.type === "localImage").length,
+            input: entryInput,
+          },
+        ]);
+      }
+    }
+    return "queued";
+  }
+
   /** What waits in Codex's queue for the thread, as the session's queue on the devices. */
-  private async syncWaiting(threadId: string): Promise<void> {
+  private async syncWaiting(threadId: string): Promise<boolean> {
     const listed = await this.rpc<{ data: { id: string; clientUserMessageId: string; input: Record<string, unknown>[] }[] }>("thread/queue/list", {
       threadId,
     }).catch(() => undefined);
-    if (!listed) return;
-    this.setWaiting(
-      threadId,
-      listed.data.map((entry) => ({
-        clientMessageId: entry.clientUserMessageId,
-        submissionId: entry.id,
-        text: textOf(entry.input),
-        images: entry.input.filter((part) => part.type === "image" || part.type === "localImage").length,
-        input: entry.input,
-      })),
-    );
+    if (!listed) return false;
+    const previousCount = this.waiting.get(threadId)?.length ?? 0;
+    const next = listed.data.map((entry) => ({
+      clientMessageId: entry.clientUserMessageId,
+      submissionId: entry.id,
+      text: textOf(entry.input),
+      images: entry.input.filter((part) => part.type === "image" || part.type === "localImage").length,
+      input: entry.input,
+    }));
+    this.setWaiting(threadId, next);
+    const watch = this.observed.get(threadId);
+    if (watch && next.length < previousCount) {
+      // The external desktop app popped a queued item; refresh rollout promptly so the started turn shows right away.
+      watch.stamp = undefined;
+      if (!watch.reading) void this.refresh(threadId);
+    }
+    if (watch && next.length === 0 && previousCount > 0 && !watch.running && !this.watching.has(threadId)) {
+      this.considerRelease(threadId);
+    }
+    return true;
   }
 
   private setWaiting(threadId: string, waiting: Waiting[]): void {
@@ -1542,12 +1663,11 @@ export class CodexDriver implements AgentDriver {
     const waiting = this.waiting.get(nativeId) ?? [];
     const entry = waiting.find((candidate) => candidate.clientMessageId === clientMessageId);
     if (!entry) return false;
-    this.setWaiting(
-      nativeId,
-      waiting.filter((candidate) => candidate !== entry),
-    );
+    const remaining = waiting.filter((candidate) => candidate !== entry);
+    this.setWaiting(nativeId, remaining);
     // (Already started over there: then it runs, and shows as any message does.)
     void this.rpc("thread/queue/delete", { threadId: nativeId, queuedSubmissionId: entry.submissionId }).catch(() => {});
+    if (remaining.length === 0 && !this.watching.has(nativeId)) this.considerRelease(nativeId);
     return true;
   }
 
@@ -1580,13 +1700,24 @@ export class CodexDriver implements AgentDriver {
     if (!entry) return;
     const watch = this.observed.get(nativeId);
     if (watch) {
-      throw RpcError.app("busy", watch.running ? HELD_RUNNING_SEND : HELD_IDLE_SEND);
+      throw RpcError.app("busy", watch.running ? HELD_STEER_SEND : HELD_IDLE_SEND);
+    }
+    if (!this.stateOf(nativeId).activeTurnId) {
+      if (await this.startHeadQueuedIfIdle(nativeId, entry.submissionId)) return;
     }
     this.setWaiting(
       nativeId,
       waiting.filter((candidate) => candidate !== entry),
     );
-    await this.rpcFor(nativeId, "thread/queue/delete", { threadId: nativeId, queuedSubmissionId: entry.submissionId }).catch(() => {});
+    const removed = await this.rpcFor<{ deleted?: boolean }>(nativeId, "thread/queue/delete", {
+      threadId: nativeId,
+      queuedSubmissionId: entry.submissionId,
+    }).catch(() => undefined);
+    // If Codex already popped and dispatched this item moments earlier, don't double-send it.
+    if (removed?.deleted === false) {
+      void this.syncWaiting(nativeId);
+      return;
+    }
     await this.send(nativeId, entry.input, entry.clientMessageId, true);
   }
 
@@ -1611,7 +1742,7 @@ export class CodexDriver implements AgentDriver {
       throw RpcError.app(
         "busy",
         watch?.running
-          ? HELD_RUNNING_SEND
+          ? "当前回合仍在电脑上的 ChatGPT / Codex 桌面端运行，写锁尚未释放；请等待结束后关闭或退出桌面端再点「重新检测」，或点击「分叉并继续」。"
           : "此会话仍被电脑上的 ChatGPT / Codex 桌面端进程占用写锁（回合结束后桌面端后台仍可能缓存该会话）。请在该桌面端关闭或退出后点「重新检测」，或点击「分叉并继续」立即发送。",
       );
     }
@@ -1746,9 +1877,9 @@ export class CodexDriver implements AgentDriver {
     if (this.watching.has(threadId) || this.kept.has(threadId) || this.fresh.has(threadId)) return;
     const observed = this.observed.get(threadId);
     if (observed) {
-      // Keep observing while the desktop turn is still active (e.g. waiting on an async question)
-      // so answers entered on the computer clear promptly instead of falling back to 30s discovery.
-      if (observed.running) return;
+      // Keep observing while the desktop turn is active (e.g. waiting on an async question)
+      // or while non-interrupted queued messages await desktop pickup.
+      if (observed.running || (this.waiting.has(threadId) && !observed.interrupted)) return;
       this.stopObserving(threadId);
       this.host?.detached(this.id, threadId);
       return;
@@ -2013,7 +2144,7 @@ export class CodexDriver implements AgentDriver {
     );
   }
 
-  private async send(nativeId: string, input: unknown[], clientMessageId: string, _steer = false): Promise<"started" | "steered" | "queued"> {
+  private async send(nativeId: string, input: unknown[], clientMessageId: string, steer = false): Promise<"started" | "steered" | "queued"> {
     if (input.length === 0) throw RpcError.app("invalid_params", "没有可发送的内容");
     const watch = this.observed.get(nativeId);
     const replies = questionReplies(textOf(input as Record<string, unknown>[]));
@@ -2026,7 +2157,8 @@ export class CodexDriver implements AgentDriver {
       throw RpcError.app("busy", HELD_ANSWER);
     }
     if (watch) {
-      throw RpcError.app("busy", watch.running ? HELD_RUNNING_SEND : HELD_IDLE_SEND);
+      if (steer && watch.running) throw RpcError.app("busy", HELD_STEER_SEND);
+      return this.enqueueExternal(nativeId, watch, input, clientMessageId);
     }
     const activeTurnId = this.stateOf(nativeId).activeTurnId;
     if (replies && !activeTurnId) throw RpcError.app("question_resolved", "提问的回合已经结束");
@@ -2566,10 +2698,13 @@ export class CodexDriver implements AgentDriver {
       await this.takeUp(nativeId).catch(() => {});
     }
     if (this.observed.has(nativeId)) {
-      // Clear any leftover waiting queue entries; if the desktop turn already ended, stop succeeds as a no-op.
-      for (const entry of this.waiting.get(nativeId) ?? []) this.unqueue(nativeId, entry.clientMessageId);
-      if (!this.observed.get(nativeId)?.running) return;
-      throw RpcError.app("busy", HELD_STOP);
+      if (this.observed.get(nativeId)?.running) throw RpcError.app("busy", HELD_STOP);
+      // Desktop turn already ended: clear any waiting queue entries and release their client IDs.
+      for (const entry of [...(this.waiting.get(nativeId) ?? [])]) {
+        this.unqueue(nativeId, entry.clientMessageId);
+        this.host?.releaseClientMessage?.(this.id, nativeId, entry.clientMessageId);
+      }
+      return;
     }
     const turnId = this.stateOf(nativeId).activeTurnId;
     if (expectedTurnId && turnId !== expectedTurnId) return;
