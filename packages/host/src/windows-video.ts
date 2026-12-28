@@ -152,6 +152,23 @@ export interface WindowsVideoDeps {
   media?: () => string | undefined;
   spawn?: typeof spawn;
   displaySize?: (screen: number) => { w?: number; h?: number } | undefined;
+  /**
+   * Another computer's capture: a process that writes Annex-B H.264 with access-unit delimiters
+   * to stdout. With it the Windows helper, its cursor shapes and its audio are not used.
+   */
+  capture?: (options: VideoCaptureOptions) => ChildProcess;
+  /** The name that capture goes by in the log and the viewer's statistics. */
+  platform?: string;
+  encoder?: string;
+  ended?: () => void;
+}
+
+export interface VideoCaptureOptions {
+  screen: number;
+  width: number;
+  fps: number;
+  bitrate: number;
+  baseline: boolean;
 }
 
 /** Same SDP and input protocol as the Mac helper; media leaves through DTLS-SRTP, never the gateway. */
@@ -298,7 +315,7 @@ export class WindowsVideoSession implements ScreenVideoSession {
         this.needsKey = true;
         this.goodSince = performance.now();
         this.strainedIntervals = this.behindIntervals = 0;
-        this.events.log("[screen] Windows H.264 video connected directly to the viewer");
+        this.events.log(`[screen] ${this.platform} H.264 video connected directly to the viewer`);
         // Immediately flush any GOP buffered while ICE was connecting so both static and moving WGC desktops render in <30ms.
         if (this.warmupGop.length > 0 && !this.hidden) {
           const buffered = this.warmupGop.splice(0);
@@ -340,12 +357,13 @@ export class WindowsVideoSession implements ScreenVideoSession {
     this.timeout = setTimeout(() => { if (!this.connected) this.fail("video negotiation timed out"); }, 30_000);
   }
 
-  private resolveHelper(): string | undefined { return (this.deps.helper ?? windowsHelper)(); }
+  private get platform(): string { return this.deps.platform ?? "Windows"; }
+  private resolveHelper(): string | undefined { return this.deps.capture ? undefined : (this.deps.helper ?? windowsHelper)(); }
   private resolveMedia(): string | undefined { return (this.deps.media ?? windowsMedia)(); }
   private spawnProcess(): typeof spawn { return this.deps.spawn ?? spawn; }
 
   async offer(): Promise<void> {
-    if (!this.resolveMedia() || !this.resolveHelper()) throw new Error("Windows video runtime is missing");
+    if (!this.deps.capture && (!this.resolveMedia() || !this.resolveHelper())) throw new Error("Windows video runtime is missing");
     this.started = true;
     // Warm the encoder during ICE, so a connected receiver need not wait for hardware startup.
     this.captureSerial = this.captureSerial.then(() => this.startCapture()).catch(error => this.fail(String(error)));
@@ -520,22 +538,28 @@ export class WindowsVideoSession implements ScreenVideoSession {
 
   private startCapture(): void {
     if (this.closed || this.hidden) return;
-    const helper = this.resolveHelper(), media = this.resolveMedia();
-    if (!helper || !media) return;
     const profile = this.profile();
-    const env: NodeJS.ProcessEnv = this.h264Profile === "baseline"
-      ? { ...windowsVideoEnv(), LINKSHELL_WINDOWS_PROFILE: "baseline" }
-      : windowsVideoEnv();
-    const child = this.spawnProcess()(helper, ["--video", String(this.targetScreen), String(profile.width), String(profile.fps), String(profile.bitrate), media], {
-      windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env,
-    });
+    let child: ChildProcess;
+    if (this.deps.capture) {
+      child = this.deps.capture({ screen: this.targetScreen, ...profile, baseline: this.h264Profile === "baseline" });
+      if (this.deps.encoder) this.encoder = this.deps.encoder;
+    } else {
+      const helper = this.resolveHelper(), media = this.resolveMedia();
+      if (!helper || !media) return;
+      const env: NodeJS.ProcessEnv = this.h264Profile === "baseline"
+        ? { ...windowsVideoEnv(), LINKSHELL_WINDOWS_PROFILE: "baseline" }
+        : windowsVideoEnv();
+      child = this.spawnProcess()(helper, ["--video", String(this.targetScreen), String(profile.width), String(profile.fps), String(profile.bitrate), media], {
+        windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env,
+      });
+    }
     this.child = child;
     this.needsKey = true;
     this.steadySince = Infinity;
     const splitter = new H264AccessUnits();
     let errors = "", received = false;
     const startup = setTimeout(() => { if (this.child === child && !received) this.fail("hardware encoder produced no frames"); }, 12_000);
-    child.stdin!.on("error", () => {});
+    child.stdin?.on("error", () => {});
     child.stdout!.on("data", (chunk: Buffer) => {
       if (this.child !== child || this.closed) return;
       try {
@@ -684,7 +708,7 @@ export class WindowsVideoSession implements ScreenVideoSession {
     this.lastStats = now;
     const sendBitrate = Math.round(sentBytes * 8 / elapsed);
     if (process.env.LINKSHELL_SCREEN_DIAGNOSTICS === "1") {
-      this.events.log(`[screen] Windows video ${JSON.stringify({ captured, sent: sentFrames, dropped, queueDrops, pli: plis, bitrate: sendBitrate, estimate: this.estimate, source: this.feedbackSource })}`);
+      this.events.log(`[screen] ${this.platform} video ${JSON.stringify({ captured, sent: sentFrames, dropped, queueDrops, pli: plis, bitrate: sendBitrate, estimate: this.estimate, source: this.feedbackSource })}`);
     }
     // What the capture and encoder delivered, whatever was then sent: the computer's own limit.
     this.made = captured / elapsed;
@@ -700,7 +724,7 @@ export class WindowsVideoSession implements ScreenVideoSession {
       const before = profile.bitrate;
       this.relayed = relayed;
       this.events.path?.(relayed);
-      this.events.log(`[screen] Windows video ${relayed ? "goes through a TURN relay" : "no longer goes through a relay"}`);
+      this.events.log(`[screen] ${this.platform} video ${relayed ? "goes through a TURN relay" : "no longer goes through a relay"}`);
       // A new ceiling for the encoder only takes effect in a new capture.
       if (this.profile().bitrate !== before) { this.adapt(this.level); return; }
     }
@@ -761,7 +785,7 @@ export class WindowsVideoSession implements ScreenVideoSession {
   private adapt(level: number, reason = ""): void {
     this.level = level; this.changed = performance.now(); this.goodSince = this.changed; this.needsKey = true;
     this.strainedIntervals = this.behindIntervals = 0;
-    this.events.log(`[screen] Windows video profile: ${JSON.stringify(this.profile())}${reason ? ` (${reason})` : ""}`);
+    this.events.log(`[screen] ${this.platform} video profile: ${JSON.stringify(this.profile())}${reason ? ` (${reason})` : ""}`);
     this.restartCapture();
   }
 
@@ -771,7 +795,9 @@ export class WindowsVideoSession implements ScreenVideoSession {
       const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { } }, 1500);
       timer.unref?.();
       child.once("close", () => { clearTimeout(timer); resolve(); });
-      child.stdin?.end();
+      // The Windows helper leaves when its stdin closes; a capture without one is asked to.
+      if (child.stdin) child.stdin.end();
+      else child.kill("SIGTERM");
     });
   }
 
@@ -905,7 +931,7 @@ export class WindowsVideoSession implements ScreenVideoSession {
 
   private fail(reason: string): void {
     if (this.closed) return;
-    this.events.log(`[screen] Windows video unavailable: ${reason}`);
+    this.events.log(`[screen] ${this.platform} video unavailable: ${reason}`);
     this.end(); this.events.lost();
   }
 
@@ -919,5 +945,6 @@ export class WindowsVideoSession implements ScreenVideoSession {
     this.stopAudioCapture();
     void this.stopCapture();
     void this.pc.close().catch(() => {});
+    this.deps.ended?.();
   }
 }

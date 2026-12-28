@@ -15,7 +15,8 @@ import { SCREEN_IDLE, SCREEN_TAKEN, viewerPage } from "./screen-viewer.js";
 import { screenMeasurementLog } from "./screen-metrics.js";
 import { captureWindows, configureWindowsCapture, WINDOWS_SHARING_DISABLED_MESSAGE, WindowsFrameSplitter, windowsDisplays, windowsHelper, windowsProfile, windowsScreenSharingEnabled } from "./windows-screen.js";
 import { closeWindowsMediaEngine, windowsMediaEngine } from "./windows-media.js";
-import { WindowsVideoSession, windowsMedia, type ScreenVideoSession } from "./windows-video.js";
+import { WindowsVideoSession, windowsMedia, type ScreenVideoSession, type WindowsVideoDeps } from "./windows-video.js";
+import { prepareLinuxVideo } from "./linux-video.js";
 import { fallbackProfile, fallbackSize, SCREEN_RETAIN_MS, screenConfiguration, screenIdleMs, type ScreenConfiguration } from "./screen-session.js";
 
 // Viewing the computer's screen from the phone. The host serves a small
@@ -1242,51 +1243,71 @@ export class ScreenShare {
       }
       if (windowsMedia()) {
         // Legacy fallback path (used only when LinkShell.Media.exe is absent and explicit FFmpeg is provided).
-        const lending = turn ? this.lendRelay() : undefined;
         await windowsDisplays();
-        if (viewer.closed()) return "refused";
-        viewer.claim();
-        this.video?.taken();
-        const holder = this.holder;
-        if (holder) {
-          this.holder = undefined; holder.end(); holder.on.exit(SCREEN_TAKEN);
-          await captureReleased(holder);
-        }
-        if (viewer.closed()) return "refused";
-        const relay = await lending;
-        if (viewer.closed()) return "refused";
-        const iceServers = this.servers(relay);
-        viewer.tell({ rtc: { t: "config", iceServers } });
-        const session = new WindowsVideoSession(
-          { screen, iceServers, maxWidth, maxFps, ...(viewer.audio ? { audio: true } : {}), ...(relay?.maxKbps ? { relayKbps: relay.maxKbps } : {}) },
-          { tell: message => viewer.tell({ rtc: message }), input: viewer.input, lost: viewer.lost, log: this.log, path: viewer.path },
-          { displaySize: s => this.displays.find(d => d.screen === s) },
-        );
-        const mine = { id: session.id, taken: () => {
-          if (this.video === mine) this.video = undefined;
-          session.end(); viewer.refuse(SCREEN_TAKEN);
-        } };
-        this.video = mine;
-        const cancelled = setInterval(() => { if (viewer.closed()) session.end(); }, 100);
-        try {
-          await session.offer();
-          if (viewer.closed() || this.video !== mine) {
-            session.end();
-            if (this.video === mine) this.video = undefined;
-            return "refused";
-          }
-          return session;
-        }
-        catch (error) {
-          session.end(); if (this.video === mine) this.video = undefined;
-          this.log(`[screen] Windows video could not start: ${String(error)}`);
-          return undefined;
-        } finally { clearInterval(cancelled); }
+        return this.offerHostVideo(screen, maxWidth, maxFps, turn, viewer, { displaySize: s => this.displays.find(d => d.screen === s) });
       }
+    }
+    if (process.platform === "linux" && process.env.LINKSHELL_SCREEN_VIDEO !== "off") {
+      const display = this.displays.find(d => d.screen === screen) ?? this.displays[0];
+      const prepared = await prepareLinuxVideo(display);
+      if (!prepared) return undefined;
+      // A wider picture than the display has would only raise the bit rate asked of the encoder.
+      const widest = display?.w ? Math.min(maxWidth ?? display.w, display.w) : maxWidth;
+      const session = await this.offerHostVideo(screen, widest, maxFps, turn, viewer, { ...prepared.deps, displaySize: () => display });
+      if (typeof session !== "object") prepared.close();
+      return session;
     }
     // LINKSHELL_SCREEN_VIDEO=off: every viewer gets the picture down the socket (to compare the two, or should the track ever misbehave).
     const app = process.platform === "darwin" && process.env.LINKSHELL_SCREEN_VIDEO !== "off" ? inputApp(this.log) : undefined;
     if (!app) return undefined;
+    return this.offerAppVideo(app, screen, maxWidth, maxFps, diagnostics, codec, turn, viewer);
+  }
+
+  /** The picture as a video track this host sends itself (werift), from a capture process on this computer. */
+  private async offerHostVideo(screen: number, maxWidth: number | undefined, maxFps: number | undefined, turn: boolean, viewer: VideoViewer, deps: WindowsVideoDeps): Promise<HostVideoSession | "refused" | undefined> {
+    const lending = turn ? this.lendRelay() : undefined;
+    if (viewer.closed()) return "refused";
+    viewer.claim();
+    this.video?.taken();
+    const holder = this.holder;
+    if (holder) {
+      this.holder = undefined; holder.end(); holder.on.exit(SCREEN_TAKEN);
+      await captureReleased(holder);
+    }
+    if (viewer.closed()) return "refused";
+    const relay = await lending;
+    if (viewer.closed()) return "refused";
+    const iceServers = this.servers(relay);
+    viewer.tell({ rtc: { t: "config", iceServers } });
+    const session = new WindowsVideoSession(
+      { screen, iceServers, maxWidth, maxFps, ...(viewer.audio ? { audio: true } : {}), ...(relay?.maxKbps ? { relayKbps: relay.maxKbps } : {}) },
+      { tell: message => viewer.tell({ rtc: message }), input: viewer.input, lost: viewer.lost, log: this.log, path: viewer.path },
+      deps,
+    );
+    const mine = { id: session.id, taken: () => {
+      if (this.video === mine) this.video = undefined;
+      session.end(); viewer.refuse(SCREEN_TAKEN);
+    } };
+    this.video = mine;
+    const cancelled = setInterval(() => { if (viewer.closed()) session.end(); }, 100);
+    try {
+      await session.offer();
+      if (viewer.closed() || this.video !== mine) {
+        session.end();
+        if (this.video === mine) this.video = undefined;
+        return "refused";
+      }
+      return session;
+    }
+    catch (error) {
+      session.end(); if (this.video === mine) this.video = undefined;
+      this.log(`[screen] ${deps.platform ?? "Windows"} video could not start: ${String(error)}`);
+      return undefined;
+    } finally { clearInterval(cancelled); }
+  }
+
+  /** The picture as a video track LinkShell.app sends. */
+  private async offerAppVideo(app: NonNullable<ReturnType<typeof inputApp>>, screen: number, maxWidth: number | undefined, maxFps: number | undefined, diagnostics: boolean, codec: "hevc" | undefined, turn: boolean, viewer: VideoViewer): Promise<HostVideoSession | "refused" | undefined> {
     const lending = turn ? this.lendRelay() : undefined;
     const status = await app.access(8000, { cachedMs: 5000 });
     if (!status.video) return undefined;
