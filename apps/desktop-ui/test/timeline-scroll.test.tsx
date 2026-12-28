@@ -395,8 +395,8 @@ describe("TimelineView scrollback & virtualization stability", () => {
       window.removeEventListener("error", onError);
       sim.disconnect();
     }
-    // Sixty scroll steps through the layout simulator: seconds on a busy machine.
-  }, 20_000);
+    // Sixty scroll steps through the layout simulator: takes ~11s on fast Apple Silicon and >20s on busy CI runners.
+  }, 60_000);
 
   it("stays detached through a small scroll reversal and resumes only at the actual end", async () => {
     const sessionId = "codex:s-gentle-up";
