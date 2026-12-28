@@ -1,0 +1,20 @@
+[package]
+name = "linkshell-screen-linux"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "LinkShell's Linux screen sender for the direct UDP transport: reads H.264 from a capture process and sends it with linkshell-transport"
+
+[[bin]]
+name = "linkshell-screen"
+path = "src/main.rs"
+
+[dependencies]
+linkshell-transport = { path = "../../../packages/transport-rs" }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

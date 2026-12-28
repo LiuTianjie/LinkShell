@@ -17,6 +17,7 @@ import { captureWindows, configureWindowsCapture, WINDOWS_SHARING_DISABLED_MESSA
 import { closeWindowsMediaEngine, windowsMediaEngine } from "./windows-media.js";
 import { WindowsVideoSession, windowsMedia, type ScreenVideoSession, type WindowsVideoDeps } from "./windows-video.js";
 import { prepareLinuxVideo } from "./linux-video.js";
+import { LinuxNativeEngine, linuxScreenHelper, type NativeVideoEngine } from "./linux-native.js";
 import { fallbackProfile, fallbackSize, SCREEN_RETAIN_MS, screenConfiguration, screenIdleMs, type ScreenConfiguration } from "./screen-session.js";
 
 // Viewing the computer's screen from the phone. The host serves a small
@@ -808,6 +809,15 @@ export class ScreenShare {
     return mine;
   }
 
+  private linuxNative?: LinuxNativeEngine;
+
+  private linuxNativeEngine(): LinuxNativeEngine | undefined {
+    const helper = linuxScreenHelper();
+    if (!helper) return undefined;
+    this.linuxNative ??= new LinuxNativeEngine(helper, () => this.displays, this.log);
+    return this.linuxNative;
+  }
+
   /**
    * Offers a direct Rust UDP screen session (`native.open` / `native.offer` / `native.answer`)
    * when both viewer (`?transport=native`) and helper (`status.nativeTransport === true`) support it.
@@ -837,12 +847,14 @@ export class ScreenShare {
       ...(viewer.audio ? { audio: true } : {}),
     };
 
-    if (process.platform === "win32") {
-      if (!windowsScreenSharingEnabled()) {
+    const linuxEngine = process.platform === "linux" ? this.linuxNativeEngine() : undefined;
+    if (process.platform === "win32" || linuxEngine) {
+      if (!linuxEngine && !windowsScreenSharingEnabled()) {
         viewer.refuse(WINDOWS_SHARING_DISABLED_MESSAGE);
         return "refused";
       }
-      const nativeEngine = windowsMediaEngine(this.log);
+      const nativeEngine: NativeVideoEngine | undefined = linuxEngine ?? windowsMediaEngine(this.log);
+      const system = linuxEngine ? "Linux" : "Windows";
       if (!nativeEngine || typeof nativeEngine.offerNativeVideo !== "function") return undefined;
       const status = await nativeEngine.status().catch(() => undefined);
       if (!status?.video || !status.nativeTransport) return undefined;
@@ -858,7 +870,7 @@ export class ScreenShare {
         await captureReleased(holder);
       }
       if (viewer.closed()) return "refused";
-      const id = `win-native-${randomBytes(6).toString("hex")}`;
+      const id = `${linuxEngine ? "linux" : "win"}-native-${randomBytes(6).toString("hex")}`;
       const mine = {
         id,
         taken: () => {
@@ -894,13 +906,13 @@ export class ScreenShare {
           if (this.video !== mine) return;
           const kind = String(message.t);
           if (kind === "gone") {
-            this.log("[screen] Windows native UDP transport ended: LinkShell.Media exited");
+            this.log(`[screen] ${system} native UDP transport ended: ${linuxEngine ? "its sender exited" : "LinkShell.Media exited"}`);
             viewer.lost();
           } else if (kind === "native.state") {
             const st = String(message.state ?? "");
             if (st === "connected") {
               everConnected = true;
-              this.log("[screen] Windows native Rust UDP screen transport connected");
+              this.log(`[screen] ${system} native Rust UDP screen transport connected`);
             }
             if (st === "failed" && !everConnected) {
               viewer.nativeOff?.();
@@ -940,6 +952,8 @@ export class ScreenShare {
         });
       } catch (error) {
         if (this.video === mine) this.video = undefined;
+        // A Linux capture the transport cannot take (JPEG, two processes) leaves the viewer its video track.
+        if (linuxEngine) { this.log(`[screen] Linux native UDP transport unavailable: ${String(error)}`); return undefined; }
         throw error;
       }
       if (viewer.closed() || this.video !== mine) {
@@ -956,6 +970,8 @@ export class ScreenShare {
         signal: (message) => nativeEngine.signal(id, message),
         setAudio: (enabled) => nativeEngine.setNativeAudio(id, enabled),
         watchControl: (listener) => {
+          // The Linux sender hands input back to this host, which posts it with its own input control.
+          if (linuxEngine) return linuxEngine.watchControl(id, listener);
           listener({ available: true, trusted: true, app: "LinkShell" });
           return () => {};
         },
@@ -2136,6 +2152,8 @@ export class ScreenShare {
     this.controls.clear();
     closeInputApp();
     closeWindowsMediaEngine();
+    this.linuxNative?.close();
+    this.linuxNative = undefined;
     this.server?.close();
     this.server = undefined;
     this.listening = undefined;
