@@ -13,12 +13,12 @@ import { DialogProvider } from "../src/primitives";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const { createTerminal, bindConnection } = vi.hoisted(() => ({
-  createTerminal: vi.fn(),
+const { runCommand, bindConnection } = vi.hoisted(() => ({
+  runCommand: vi.fn(),
   bindConnection: vi.fn(),
 }));
 vi.mock("../src/features/inspector/terminal-runtime", () => ({
-  getTerminalStageController: () => ({ bindConnection, createTerminal }),
+  getTerminalStageController: () => ({ bindConnection, runCommand }),
 }));
 
 const input = (code: string, lang = "bash", platform = "darwin") =>
@@ -74,7 +74,7 @@ describe("running a code block from an answer", () => {
     store.setState({ status: "online" });
     inspectorTabsStore.setState({ byScope: {}, drafts: {}, closedByScope: {} });
     routerStore.getState().toggleBottomDock(false);
-    createTerminal.mockReset().mockResolvedValue({ id: "t1", title: "zsh" });
+    runCommand.mockReset().mockResolvedValue({ id: "t1", title: "zsh" });
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -113,8 +113,8 @@ describe("running a code block from an answer", () => {
       runButton()!.click();
       runButton()!.click();
     });
-    expect(createTerminal).toHaveBeenCalledTimes(1);
-    expect(createTerminal).toHaveBeenCalledWith({
+    expect(runCommand).toHaveBeenCalledTimes(1);
+    expect(runCommand).toHaveBeenCalledWith({
       cwd: "/work",
       sessionId: "s1",
       command: "pnpm test",
@@ -125,16 +125,16 @@ describe("running a code block from an answer", () => {
   it("asks before several commands, showing them, and runs nothing when cancelled", async () => {
     await render(block("pnpm i\npnpm build"));
     await click(runButton()!);
-    expect(createTerminal).not.toHaveBeenCalled();
+    expect(runCommand).not.toHaveBeenCalled();
     expect(document.querySelector(".ls-dialog__code")?.textContent).toBe("pnpm i\npnpm build");
     const buttons = () =>
       document.querySelectorAll<HTMLButtonElement>("dialog .ls-dialog__footer button");
     await click(buttons()[0]!);
-    expect(createTerminal).not.toHaveBeenCalled();
+    expect(runCommand).not.toHaveBeenCalled();
 
     await click(runButton()!);
     await click(buttons()[1]!);
-    expect(createTerminal).toHaveBeenCalledWith(
+    expect(runCommand).toHaveBeenCalledWith(
       expect.objectContaining({ command: "pnpm i\rpnpm build" }),
     );
   });
@@ -146,7 +146,7 @@ describe("running a code block from an answer", () => {
     await click(
       document.querySelectorAll<HTMLButtonElement>("dialog .ls-dialog__footer button")[1]!,
     );
-    expect(createTerminal).not.toHaveBeenCalled();
+    expect(runCommand).not.toHaveBeenCalled();
     expect(runButton()!.disabled).toBe(true);
   });
 

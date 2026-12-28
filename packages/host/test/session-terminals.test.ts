@@ -49,6 +49,18 @@ describe("session terminals", () => {
     expect(closed).toEqual([terminal.id]);
   });
 
+  it("lists what is in front now, and tells the others", async () => {
+    const { home, open } = setup();
+    const manager = open();
+    const titles: string[] = [];
+    const terminal = manager.create({ cwd: home, cols: 80, rows: 24 });
+    manager.onChange((changed) => titles.push(changed.title));
+    manager.input(terminal.id, "sleep 30\n");
+    // Well inside the 3-second poll, which would hide a stale title.
+    await until(() => manager.list()[0]?.title === "sleep", 2000);
+    expect(titles).toContain("sleep");
+  });
+
   it("keeps a plain terminal that exits as history", async () => {
     const { home, open } = setup();
     const manager = open();

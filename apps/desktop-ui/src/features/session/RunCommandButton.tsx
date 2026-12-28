@@ -16,7 +16,7 @@ interface RunCommandButtonProps {
   cwd?: string;
 }
 
-/** Runs a shell code block in a new terminal, on the computer and in the directory of its session. */
+/** Runs a shell code block in its session's terminal, on the session's computer. */
 export function RunCommandButton({
   code,
   language,
@@ -62,12 +62,12 @@ export function RunCommandButton({
       }
       const controller = getTerminalStageController(computerKey, computerKey);
       controller.bindConnection(connection);
-      const created = await controller.createTerminal({ cwd, sessionId, command: command.input });
+      const terminal = await controller.runCommand({ cwd, sessionId, command: command.input });
       // An open bottom dock already shows the terminal just selected.
-      if (created && !routerStore.getState().bottomDockOpen) {
+      if (terminal && !routerStore.getState().bottomDockOpen) {
         openTerminalTabInInspector(computerKey, sessionId, {
-          id: created.id,
-          title: created.title,
+          id: terminal.id,
+          title: terminal.title,
         });
       }
     } catch (error) {

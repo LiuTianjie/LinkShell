@@ -34,6 +34,14 @@ import { getResolvedTheme, getTerminalAnsiPalette } from "../../theme";
 
 const MAX_TERMINAL_QUEUE_BYTES = 4 * 1024 * 1024;
 
+/** Shells whose line editor is known to drop its input on ^C and then take a new command. */
+const REUSABLE_SHELLS = new Set(["zsh"]);
+const CLEAR_SHELL_INPUT = "\x03";
+/** A prompt this long without output or typing is waiting, not between two commands. */
+const PROMPT_SETTLE_MS = 400;
+const PROMPT_WAIT_MS = 2000;
+const PROMPT_POLL_MS = 50;
+
 const MIN_FIT_WIDTH_PX = 40;
 const MIN_FIT_HEIGHT_PX = 24;
 
@@ -192,6 +200,8 @@ interface MountedTerminalSurface {
   getSelection: () => string;
   clear: () => void;
   getBufferLines: () => string[];
+  /** Bracketed paste: a line editor turns it on while it waits for input, off while a command runs. */
+  bracketedPaste: () => boolean;
   selectMatch: (row: number, col: number, length: number) => void;
   clearSelection: () => void;
   dispose: () => void;
@@ -410,6 +420,7 @@ function mountXtermOrHeadless(
           }
           return lines;
         },
+        bracketedPaste: () => term.modes.bracketedPasteMode,
         selectMatch: (row, col, length) => {
           term.select(col, row, length);
           const centerOffset = Math.floor((term.rows || 24) / 2);
@@ -509,6 +520,10 @@ function mountXtermOrHeadless(
     },
     getBufferLines: () =>
       (screenEl.textContent ?? "").replace(/\r\n?/g, "\n").split("\n"),
+    bracketedPaste: () => {
+      const text = screenEl.textContent ?? "";
+      return text.lastIndexOf("\x1b[?2004h") > text.lastIndexOf("\x1b[?2004l");
+    },
     selectMatch: (row, col, length) => {
       screenEl.dataset.findMatch = `${row}:${col}:${length}`;
     },
@@ -539,6 +554,8 @@ interface WarmTerminalSession {
   generation: number;
   queuedChunks: Array<{ seq: number; data: string }>;
   queuedBytes: number;
+  /** When it last printed something or was typed into. */
+  lastActivityAt: number;
   disposed: boolean;
 }
 
@@ -587,6 +604,9 @@ class TerminalStageController {
   private lastSessionId?: string;
   private linkHandler?: (url: string) => void;
   private activeStageOwners = new Map<object, string | undefined>();
+  /** The terminal each session last ran a code block in. */
+  private runTerminals = new Map<string, string>();
+  private runQueue: Promise<unknown> = Promise.resolve();
 
   constructor(stageKey: string, computerKey: string) {
     this.stageKey = stageKey;
@@ -765,6 +785,7 @@ class TerminalStageController {
       const offOutput = connection.link.on("terminal.output", (payload) => {
         const warm = this.warmSessions.get(payload.terminalId);
         if (!warm || warm.disposed) return;
+        warm.lastActivityAt = Date.now();
         if (warm.replaying) {
           if (warm.overflowed) return;
           const byteLen = payload.data.length;
@@ -949,6 +970,86 @@ class TerminalStageController {
     });
     this.selectTerminal(created.id);
     return created;
+  }
+
+  /**
+   * Runs a code block's command, in the terminal the session's previous one ran in when that is
+   * back at its prompt, in a new terminal otherwise. Anything left typed at the prompt is dropped.
+   */
+  runCommand(opts: {
+    cwd?: string;
+    sessionId?: string;
+    command: string;
+  }): Promise<TerminalInfo | undefined> {
+    // One at a time: two blocks clicked together must not both find the same prompt free.
+    const run = this.runQueue.then(() => this.runCommandNow(opts));
+    this.runQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async runCommandNow(opts: {
+    cwd?: string;
+    sessionId?: string;
+    command: string;
+  }): Promise<TerminalInfo | undefined> {
+    const key = opts.sessionId ?? `cwd:${opts.cwd ?? ""}`;
+    const previousId = this.runTerminals.get(key);
+    const reusable = previousId ? await this.terminalAtPrompt(previousId) : undefined;
+    const conn = this.connection;
+    if (reusable && conn) {
+      this.selectTerminal(reusable.id);
+      const warm = this.warmSessions.get(reusable.id);
+      if (warm) warm.lastActivityAt = Date.now();
+      await conn.link.call("terminals.input", {
+        terminalId: reusable.id,
+        data: `${CLEAR_SHELL_INPUT}${opts.command}\r`,
+      });
+      if (warm) warm.lastActivityAt = Date.now();
+      return reusable;
+    }
+    const created = await this.createTerminal(opts);
+    if (created) this.runTerminals.set(key, created.id);
+    return created;
+  }
+
+  /** The terminal, if a shell is waiting for input in it. In doubt it isn't: ^C would stop what runs. */
+  private async terminalAtPrompt(terminalId: string): Promise<TerminalInfo | undefined> {
+    const conn = this.connection;
+    const known = this.store.getState().terminals.find((t) => t.id === terminalId);
+    if (!conn || !known || terminalEnded(known)) return undefined;
+    // Only a mounted terminal's modes are known; one put away is restored first.
+    if (!this.warmSessions.has(terminalId)) this.selectTerminal(terminalId);
+
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < PROMPT_WAIT_MS) {
+      const warm = this.warmSessions.get(terminalId);
+      if (!warm || warm.disposed || this.connection !== conn) return undefined;
+      if (this.store.getState().restore[terminalId]?.status === "failed") return undefined;
+      const now = Date.now();
+      const settled = now - warm.lastActivityAt >= PROMPT_SETTLE_MS;
+      if (!warm.replaying && !warm.surface.bracketedPaste()) {
+        // A command that keeps printing never settles; don't hold the click for it.
+        if (settled || now - startedAt >= PROMPT_SETTLE_MS) return undefined;
+      } else if (!warm.replaying && settled) {
+        const seenAt = warm.lastActivityAt;
+        // Other programs (a REPL, an editor) wait for input the same way: ask what is in front now.
+        const { terminals } = await conn.link.call("terminals.list", {});
+        const info = terminals.find((t) => t.id === terminalId);
+        if (!info || terminalEnded(info) || !REUSABLE_SHELLS.has(info.title.replace(/^-/, ""))) {
+          return undefined;
+        }
+        if (
+          !warm.disposed &&
+          !warm.replaying &&
+          warm.lastActivityAt === seenAt &&
+          this.connection === conn
+        ) {
+          return info;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, PROMPT_POLL_MS));
+    }
+    return undefined;
   }
 
   selectTerminal(terminalId: string): void {
@@ -1233,6 +1334,7 @@ class TerminalStageController {
         const warm = this.warmSessions.get(terminalId);
         // Keystrokes typed over a half-restored screen would land in the wrong place.
         if (warm?.replaying) return;
+        if (warm) warm.lastActivityAt = Date.now();
         void this.connection.link
           .call("terminals.input", { terminalId, data })
           .catch(() => undefined);
@@ -1257,6 +1359,7 @@ class TerminalStageController {
       generation: 0,
       queuedChunks: [],
       queuedBytes: 0,
+      lastActivityAt: Date.now(),
       disposed: false,
     };
 
