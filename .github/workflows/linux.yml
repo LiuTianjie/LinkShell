@@ -50,7 +50,7 @@ jobs:
       - name: Install Xvfb & runtime shared libraries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb libx11-6 libxext6 libxdamage1 libxfixes3 libxrandr2 libxtst6 libx264-164 python3
+          sudo apt-get install -y -qq xvfb libx11-6 libxext6 libxdamage1 libxfixes3 libxrandr2 libxtst6 libx264-dev python3
       - name: Verify live Xvfb + libx264 native UDP & framed stream E2E
         run: |
           Xvfb :99 -screen 0 1280x720x24 +extension RANDR +extension DAMAGE +extension XFIXES +extension XTEST -ac >/tmp/xvfb.log 2>&1 &

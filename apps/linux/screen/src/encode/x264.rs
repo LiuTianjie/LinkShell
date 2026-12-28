@@ -60,8 +60,9 @@ struct X264Api {
 impl X264Api {
     fn load() -> Result<Self, String> {
         let lib = DynLib::open_any(&[
-            "libx264.so.164",
             "libx264.so.165",
+            "libx264.so.164",
+            "libx264.so.166",
             "libx264.so.163",
             "libx264.so.160",
             "libx264.so",
@@ -70,8 +71,9 @@ impl X264Api {
         unsafe {
             // Probe exact build-suffixed entry point so ABI always matches the loaded soname.
             let encoder_open = [
-                "x264_encoder_open_164",
                 "x264_encoder_open_165",
+                "x264_encoder_open_164",
+                "x264_encoder_open_166",
                 "x264_encoder_open_163",
                 "x264_encoder_open_160",
             ]
