@@ -8,6 +8,7 @@ export function renderViewerHtml(
   platform: NodeJS.Platform,
   locale: "zh" | "en" | "ja",
   script: string,
+  options: { appManagedLoading?: boolean } = {},
 ): string {
   const dataPlatform = platform === "win32" ? "win32" : platform === "linux" ? "linux" : "darwin";
   const altGlyph = platform === "darwin" ? "⌥" : "Alt";
@@ -17,8 +18,9 @@ export function renderViewerHtml(
   const copy = VIEWER_LANGS[locale] ?? VIEWER_LANGS.zh;
   const t = (key: keyof ViewerCopy) => escapeHtml(copy[key]);
   const widthAria = (name: keyof ViewerCopy, width: string) => escapeHtml(copy.wAria.replace("{name}", copy[name]).replace("{width}", width));
+  const htmlClass = options.appManagedLoading ? ' class="app-managed-loading"' : "";
   return `<!doctype html>
-<html><head><meta charset="utf-8">
+<html${htmlClass}><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>${t("title")}</title>
 <style>${VIEWER_STYLE}${SCREEN_LOADING_STYLE}</style></head>

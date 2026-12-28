@@ -4245,12 +4245,7 @@ fn handle_incoming_hello(
     if s.role != Role::Sender || raw.len() != PACKET_HEADER_LEN + 168 {
         return None;
     }
-    // Once connected and authenticated AEAD traffic has flowed, ignore plaintext HELLO packets
-    // completely so an off-path attacker replaying a captured HELLO can never hijack `paths`.
-    if s.state == TransportState::Connected && s.has_seen_aead {
-        s.replay_rejects += 1;
-        return None;
-    }
+    let already_connected_with_aead = s.state == TransportState::Connected && s.has_seen_aead;
     let Ok(hdr) = PacketHeader::parse(raw) else { return None };
     if hdr.pkt_type != PKT_HELLO || hdr.session_id != s.session_id {
         return None;
@@ -4292,11 +4287,48 @@ fn handle_incoming_hello(
 
     // Reject strictly older replayed HELLO timestamps; allow simultaneous multi-path fanout
     // packets carrying the same `client_us` during Connecting so LAN can always beat Tailscale.
-    if s.last_hello_client_us > 0 && client_us < s.last_hello_client_us {
+    let prev_hello_client_us = s.last_hello_client_us;
+    if prev_hello_client_us > 0 && client_us < prev_hello_client_us {
         s.replay_rejects += 1;
         return None;
     }
-    s.last_hello_client_us = s.last_hello_client_us.max(client_us);
+
+    // Once connected and authenticated AEAD traffic has flowed, NEVER let a HELLO mutate `paths`
+    // or hijack routing, and strictly reject any replayed HELLO (`client_us <= prev_hello_client_us`).
+    // Only if the already-authenticated peer (exact same sign/box/eph keys) signs a strictly fresher
+    // `client_us` because our earlier `PKT_HELLO_ACK` dropped on WAN, re-emit `PKT_HELLO_ACK` to
+    // `from_key` so Receiver exits `Connecting` instead of timing out (`state=4`).
+    if already_connected_with_aead {
+        if client_us > prev_hello_client_us
+            && s.remote_sign_pub == Some(recv_sign)
+            && s.remote_box_pub == Some(recv_box)
+            && s.remote_eph_pub == Some(recv_eph)
+        {
+            s.last_hello_client_us = client_us;
+            let mut ack_plain = [0u8; 16];
+            ack_plain[0..8].copy_from_slice(&client_us.to_be_bytes());
+            ack_plain[8..16].copy_from_slice(&now_us.to_be_bytes());
+            let ack_flags = if s.peer_supports_v2 { HELLO_FLAG_V2_EXT } else { 0 };
+            let _ = send_sealed_to(
+                socket,
+                socket_is_v6,
+                s,
+                from_key,
+                PKT_HELLO_ACK,
+                ack_flags,
+                &ack_plain,
+                true,
+                false,
+                now_us,
+                scratch,
+                turn_scratch,
+            );
+        } else {
+            s.replay_rejects += 1;
+        }
+        return None;
+    }
+    s.last_hello_client_us = prev_hello_client_us.max(client_us);
     let peer_v2 = (hdr.flags & HELLO_FLAG_V2_EXT) != 0;
     s.peer_supports_v2 = s.peer_supports_v2 || peer_v2;
 
@@ -4716,6 +4748,23 @@ fn io_loop(
                                         }
                                         PKT_VIDEO_SHARD => {
                                             if let Some(shard) = VideoShard::decode(&plain_buf) {
+                                                // If `PKT_HELLO_ACK` dropped on WAN while Sender already
+                                                // entered `Connected` and started streaming video, promote
+                                                // Receiver cleanly to `Connected` and measure RTT immediately
+                                                // instead of deadlocking until handshake timeout (`state=4`).
+                                                if s.role == Role::Receiver
+                                                    && s.state == TransportState::Connecting
+                                                {
+                                                    s.hello_packet_bytes = None;
+                                                    s.last_keepalive_tx_us = 0;
+                                                    s.rx_loss.reset_at(if is_probe_pkt {
+                                                        0
+                                                    } else {
+                                                        hdr.packet_seq
+                                                    });
+                                                    state_event =
+                                                        s.transition_state(TransportState::Connected);
+                                                }
                                                 if s.role == Role::Receiver
                                                     && s.state == TransportState::Connected
                                                     && s.paths.active_key() != Some(rx_key)
@@ -5089,9 +5138,15 @@ fn io_loop(
                                                 }
                                                 let is_hs_confirm =
                                                     (hdr.flags & PKT_FLAG_HANDSHAKE_CONFIRM) != 0;
+                                                // For v2 peers, a non-confirm `PKT_KEEPALIVE` pong only
+                                                // answers Sender's own NAT hole-punch ping and does NOT prove
+                                                // Receiver got `PKT_HELLO_ACK`; only `PKT_FLAG_HANDSHAKE_CONFIRM`
+                                                // (or post-connect non-keepalive AEAD packets above) proves it.
                                                 if s.role == Role::Sender
                                                     && s.state == TransportState::Connecting
-                                                    && (is_hs_confirm || s.handshake_ack_sent_us > 0)
+                                                    && (is_hs_confirm
+                                                        || (!s.peer_supports_v2
+                                                            && s.handshake_ack_sent_us > 0))
                                                 {
                                                     s.has_seen_aead = true;
                                                     // Only feed `rtt_us` into CC if `rx_key` IS the active path!
@@ -12106,5 +12161,223 @@ mod tests {
         assert_eq!(pt.follow_media_path(wan_a, 24_500_000), Some(wan_a));
         assert_eq!(pt.active_key(), Some(wan_a));
         assert_eq!(pt.switch_backoff_level, level_before);
+    }
+
+    #[test]
+    fn connected_sender_reemits_hello_ack_for_same_peer_without_hijacking_paths() {
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_eph = EphemeralX25519::generate();
+        let recv_eph = EphemeralX25519::generate();
+        let session_id = 0x55AA_1234;
+
+        let sender_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let recv_addr = recv_sock.local_addr().unwrap();
+        let primary_addr: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+
+        let mat = derive_session_keys(
+            false,
+            session_id,
+            &sender_id,
+            &sender_eph,
+            &recv_id.box_public,
+            &recv_eph.public,
+        )
+        .unwrap();
+        let recv_mat = derive_session_keys(
+            true,
+            session_id,
+            &recv_id,
+            &recv_eph,
+            &sender_id.box_public,
+            &sender_eph.public,
+        )
+        .unwrap();
+        let mut recv_cipher = PacketCipher::new(session_id, &recv_mat);
+
+        let mut s = SharedState {
+            role: Role::Sender,
+            state: TransportState::Connected,
+            origin: Instant::now(),
+            session_id,
+            identity: sender_id.clone(),
+            local_eph: sender_eph.clone(),
+            expected_peer_sign: Some(recv_id.sign_public),
+            supports_hevc: true,
+            supports_yuv444: false,
+            supports_ltr: true,
+            peer_supports_v2: true,
+            local_endpoints: Vec::new(),
+            offer_or_answer_emitted: true,
+            dual_stun: None,
+            stun_done: true,
+            turn: None,
+            turn_max_kbps: DEFAULT_TURN_MAX_KBPS,
+            nat_mapping: None,
+            pending_local_candidates: VecDeque::new(),
+            remote_sign_pub: Some(recv_id.sign_public),
+            remote_box_pub: Some(recv_id.box_public),
+            remote_eph_pub: Some(recv_eph.public),
+            paths: PathTable::default(),
+            last_path_switch_us: 0,
+            first_post_switch_shard_send_us: 0,
+            last_notified_connected: None,
+            cipher: Some(PacketCipher::new(session_id, &mat)),
+            handshake_started_us: 1,
+            handshake_timeout_us: 6_000_000,
+            handshake_ack_sent_us: 100,
+            connected_since_us: 200,
+            last_hello_tx_us: 0,
+            last_punch_tx_us: 0,
+            last_hello_client_us: 1000,
+            has_seen_aead: true,
+            last_rx_us: 500,
+            last_keepalive_tx_us: 0,
+            hello_packet_bytes: None,
+            cc: DesktopCongestionController::new(CcConfig::default()),
+            fec: AdaptiveFecPolicy::default(),
+            ltr: LtrRecoveryTracker::new(true),
+            recovery_epoch: 0,
+            next_frame_id: 0,
+            last_encoded_frame_id: 0,
+            last_encoded_total_stripes: 0,
+            urgent_shards: VecDeque::new(),
+            paced_shards: VecDeque::new(),
+            paced_bytes: 0,
+            retransmit_cache: VecDeque::new(),
+            frame_deadline_us: 400_000,
+            last_fec_overhead_pct: 0,
+            lan_pmtu_disabled: false,
+            pending_cursor: None,
+            reassembler: FrameReassembler::new(400),
+            last_decoded_frame: 0,
+            last_acked_ltr_token: 0,
+            last_fb_decoded_frame: 0,
+            last_fb_ltr_token: 0,
+            needs_true_keyframe: false,
+            last_post_req_keyframe_id: 0,
+            pending_recovery_req: None,
+            last_shard_send_us: 0,
+            last_shard_recv_us: 0,
+            has_fresh_shard_sample: false,
+            last_active_video_shard_us: 0,
+            off_path_video_shards: None,
+            last_feedback_tx_us: 0,
+            recv_acked_bytes: 0,
+            recv_rate_bps: 0.0,
+            last_rate_acked_bytes: 0,
+            last_rate_sample_us: 0,
+            rx_jitter_samples: VecDeque::new(),
+            rx_loss: RxLossTracker::default(),
+            input_tx: InputSenderQueue::default(),
+            input_rx: InputReceiverGate::default(),
+            pending_input_ack: None,
+            live_audio_tx: VecDeque::new(),
+            desktop_audio_tx: VecDeque::new(),
+            next_audio_seq: [0; AUDIO_CHANNEL_COUNT],
+            audio_rx_highest_seq: [0; AUDIO_CHANNEL_COUNT],
+            audio_rx_pending: HashMap::new(),
+            next_ctrl_msg_id: 0,
+            ctrl_tx: VecDeque::new(),
+            last_ctrl_burst_us: 0,
+            ctrl_acked_id: 0,
+            ctrl_rx_highest_delivered: 0,
+            ctrl_rx_pending: HashMap::new(),
+            ctrl_rx_ready: BTreeMap::new(),
+            pending_ctrl_ack: None,
+            packets_sent: 0,
+            packets_received: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            frames_sent: 0,
+            frames_received: 0,
+            nack_retransmits: 0,
+            replay_rejects: 0,
+            auth_rejects: 0,
+        };
+        let primary_key = PathKey {
+            addr: primary_addr,
+            via_turn: false,
+        };
+        let _ = s.paths.on_rtt_key(primary_key, 8_000, 100);
+        assert_eq!(s.paths.active_key(), Some(primary_key));
+
+        // Legitimate peer retries HELLO with fresh timestamp `client_us = 2000` after earlier
+        // `PKT_HELLO_ACK` dropped on WAN. Sender must re-emit `PKT_HELLO_ACK` to `recv_addr`
+        // WITHOUT letting that HELLO mutate `s.paths.active_key()`.
+        let retry_hello = build_hello_datagram(
+            session_id,
+            &recv_id,
+            &recv_eph,
+            &sender_id.sign_public,
+            &sender_eph.public,
+            2000,
+            true,
+            false,
+            true,
+        );
+        let mut wire_buf = Vec::new();
+        let mut turn_scratch = Vec::new();
+        let ev = handle_incoming_hello(
+            &sender_sock,
+            false,
+            &mut s,
+            &retry_hello,
+            PathKey {
+                addr: recv_addr,
+                via_turn: false,
+            },
+            3000,
+            &mut wire_buf,
+            &mut turn_scratch,
+        );
+        assert!(ev.is_none());
+        assert_eq!(
+            s.paths.active_key(),
+            Some(primary_key),
+            "HELLO_ACK re-emit must never hijack active path"
+        );
+
+        let mut rx_buf = [0u8; 512];
+        let (n, _) = recv_sock
+            .recv_from(&mut rx_buf)
+            .expect("Receiver must receive re-emitted PKT_HELLO_ACK");
+        let mut plain = Vec::new();
+        let hdr = recv_cipher.open_into(&rx_buf[..n], &mut plain).unwrap();
+        assert_eq!(hdr.pkt_type, PKT_HELLO_ACK);
+        assert_eq!(u64::from_be_bytes(plain[0..8].try_into().unwrap()), 2000);
+
+        // Different ephemeral key (spoofed/stale attempt) must be rejected and NOT answered.
+        let other_eph = EphemeralX25519::generate();
+        let spoof_hello = build_hello_datagram(
+            session_id,
+            &recv_id,
+            &other_eph,
+            &sender_id.sign_public,
+            &sender_eph.public,
+            3000,
+            true,
+            false,
+            true,
+        );
+        let before_rejects = s.replay_rejects;
+        let _ = handle_incoming_hello(
+            &sender_sock,
+            false,
+            &mut s,
+            &spoof_hello,
+            PathKey {
+                addr: recv_addr,
+                via_turn: false,
+            },
+            4000,
+            &mut wire_buf,
+            &mut turn_scratch,
+        );
+        assert_eq!(s.replay_rejects, before_rejects + 1);
     }
 }

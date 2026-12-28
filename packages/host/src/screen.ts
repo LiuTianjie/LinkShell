@@ -537,7 +537,8 @@ export class ScreenShare {
         response.writeHead(302, { location: `${url.pathname}${url.search}`, "cache-control": "no-store" }).end();
         return;
       }
-      response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(viewerPage(process.platform));
+      const appManagedLoading = url.searchParams.get("nativeLoading") === "1" || url.searchParams.get("transport") === "native";
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(viewerPage(process.platform, "zh", { appManagedLoading }));
     });
     const sockets = new WebSocketServer({ noServer: true });
     sockets.on("error", (error) => {

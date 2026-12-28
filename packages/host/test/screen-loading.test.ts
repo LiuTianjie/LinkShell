@@ -107,4 +107,14 @@ describe("screen connection feedback", () => {
     expect(SCREEN_LOADING_SCRIPT).not.toContain("正在应用屏幕设置");
     expect(SCREEN_LOADING_SCRIPT).not.toContain("'adjusting'");
   });
+
+  it("SSRs html.app-managed-loading when mobile passes nativeLoading=1 so WebView never flashes a second loading UI", () => {
+    const mobileHtml = viewerPage("darwin", "zh", { appManagedLoading: true });
+    expect(mobileHtml).toContain('<html class="app-managed-loading">');
+    expect(mobileHtml).toContain("if (!appManagedLoading && loading.phase !== \"error\")");
+
+    const browserHtml = viewerPage("darwin", "zh");
+    expect(browserHtml).toContain("<html><head>");
+    expect(browserHtml).not.toContain('<html class="app-managed-loading">');
+  });
 });

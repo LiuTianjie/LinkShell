@@ -601,7 +601,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     void link.call("screen.start", {}, 20_000).then(async ({ port, token, displays }) => {
       if (!lease.isCurrent(generation)) return;
       advanceStage(generation, "receiving");
-      const forward = await forwardPort(streams, port, { direct: playback !== "relay" });
+      // Native UDP carries all video/input/audio on its own encrypted UDP + TURN transport; keeping
+      // its tiny `/stream` signaling socket on the gateway RPC tunnel prevents unrelated WebRTC
+      // direct-data-channel drops from tearing down an otherwise healthy native screen session.
+      const forward = await forwardPort(streams, port, { direct: playback === "standard" });
       if (!lease.isCurrent(generation)) { forward.stop(); return; }
       const targetDisplay = displays.some((entry) => entry.index === desired.current.display) ? desired.current.display! : displays[0]?.index ?? 0;
       const target = { active: true, display: targetDisplay, width: desired.current.width, maxFps: 120 };
@@ -774,7 +777,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       const nextPath = message.path === "lan" || message.path === "direct" || message.path === "relay" ? message.path : null;
       setVideoPath((previous) => (previous === nextPath ? previous : nextPath));
     } else if (message.type === "screenLoading") {
-      if (message.phase === "ready" || message.phase === "blocked" || message.phase === "error") {
+      if (message.phase === "ready" || message.phase === "blocked") {
         advanceStage(current.generation, "live");
       } else if (message.phase === "receiving") {
         advanceStage(current.generation, "receiving");
@@ -811,7 +814,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         ? 'if (window.__linkshellScreenAndroidReady === true && !window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));'
         : 'if (!window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));'
       : "";
-    const loadingGuard = screenAppLoadingGuardScript(current.playback === "native");
+    const loadingGuard = screenAppLoadingGuardScript(true);
     web.current?.injectJavaScript(`${nativeMissingCheck} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${loadingGuard} ${audioBridge} ${audioSync} ${nativePointerBridge} true;`);
     sendChrome();
     sendSession(lease.getSnapshot().active && AppState.currentState !== "background");

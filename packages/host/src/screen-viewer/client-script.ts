@@ -61,7 +61,7 @@ browserInsets();
 // Also accept ?transport=native because on Android injectedJavaScriptBeforeContentLoaded
 // can arrive after this inline script starts.
 const nativePicture = chrome.nativePicture === true || query.get("transport") === "native";
-let appManagedLoading = !!app && (chrome.nativeLoading === true || query.get("nativeLoading") === "1" || nativePicture);
+let appManagedLoading = query.get("nativeLoading") === "1" || (!!app && (chrome.nativeLoading === true || nativePicture));
 document.documentElement.classList.toggle("native-picture", nativePicture);
 document.documentElement.classList.toggle("app-managed-loading", appManagedLoading);
 const nativePost = (message) => window.webkit?.messageHandlers?.linkshellScreen?.postMessage(message);
@@ -358,7 +358,7 @@ ws.onclose = () => {
   // Ended for being unused: another path would only start the picture again by itself.
   if (!taken && !idle && requestRelay()) return;
   tellApp({ type: "screenClosed", ...(taken ? { reason: "taken" } : idle ? { reason: "idle" } : {}) });
-  if (loading.phase !== "error") say(idle ? L().screenIdle + L().reconnectSuffix : L().disconnected);
+  if (!appManagedLoading && loading.phase !== "error") say(idle ? L().screenIdle + L().reconnectSuffix : L().disconnected);
   blocked = false;
 };
 

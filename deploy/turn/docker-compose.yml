@@ -53,6 +53,6 @@ services:
       - --max-bps=1500000
       - --bps-capacity=25000000
       # One username is one computer's (expiry:computer): its pictures and the viewers it lends it to.
-      - --user-quota=12
+      - --user-quota=32
       - --total-quota=400
       - --stale-nonce=600
