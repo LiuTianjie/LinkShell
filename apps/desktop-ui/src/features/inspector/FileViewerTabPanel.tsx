@@ -28,6 +28,8 @@ import {
   hasHostFeature,
   isFeatureUnsupportedError,
   isHtmlPath,
+  isMermaidLanguage,
+  isMermaidPath,
   normalizeMarkdownForDisplay,
   normalizeMathDelimiters,
   readFileAtLine,
@@ -105,6 +107,7 @@ import {
 } from "../session/session-helpers";
 import { DesktopIcon } from "@/icons";
 import { MarkdownImage, MarkdownTable } from "../session/MarkdownView";
+import { MermaidBlock } from "../session/MermaidBlock";
 import {
   CopyImageButton,
   ImageLightboxDialog,
@@ -545,7 +548,7 @@ function isSvgPath(path: string): boolean {
 }
 
 function isPreviewTogglePath(path: string): boolean {
-  return isMarkdownPath(path) || isHtmlPath(path) || isSvgPath(path);
+  return isMarkdownPath(path) || isHtmlPath(path) || isSvgPath(path) || isMermaidPath(path);
 }
 
 function decodeBase64Utf8(data: string | undefined): string | undefined {
@@ -1606,7 +1609,8 @@ export function FileViewerTabPanel({
       !editing &&
       !showImagePreview &&
       html === undefined &&
-      !(isMarkdownPath(loadedFile.path) && markdownMode === "preview"),
+      !(isMarkdownPath(loadedFile.path) && markdownMode === "preview") &&
+      !(isMermaidPath(loadedFile.path) && markdownMode === "preview"),
   );
 
   const activePath = loadedFile?.path ?? effectivePath;
@@ -3078,6 +3082,14 @@ export function FileViewerTabPanel({
           />
         ) : html !== undefined ? (
           <><iframe sandbox="" title={t("desktop.inspector.preview")} referrerPolicy="no-referrer" srcDoc={html} className="ls-file-html-preview" />{loadMoreBanner}</>
+        ) : isMermaidPath(loadedFile.path) && markdownMode === "preview" ? (
+          <div className="inspector-markdown-body ls-markdown">
+            {loadMoreBanner}
+            <MermaidBlock
+              code={loadedFile.text ?? ""}
+              onOpenImage={(src, alt) => openLightbox(src, alt, true)}
+            />
+          </div>
         ) : isMarkdownPath(loadedFile.path) && markdownMode === "preview" ? (
           <div ref={markdownBodyRef} className="inspector-markdown-body ls-markdown">
             {loadMoreBanner}
@@ -3207,11 +3219,22 @@ export function FileViewerTabPanel({
                     />
                   );
                 },
+                pre({ children }) {
+                  return <>{children}</>;
+                },
                 code(codeProps) {
                   const { className, children } = codeProps;
                   const langMatch = /language-([\w+-]+)/.exec(className ?? "");
                   const rawCode = String(children ?? "").replace(/\n$/, "");
                   if (langMatch || rawCode.includes("\n")) {
+                    if (isMermaidLanguage(langMatch?.[1])) {
+                      return (
+                        <MermaidBlock
+                          code={rawCode}
+                          onOpenImage={(src, alt) => openLightbox(src, alt, true)}
+                        />
+                      );
+                    }
                     return (
                       <HighlightedCodeBlock
                         code={rawCode}

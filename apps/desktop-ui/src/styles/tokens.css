@@ -43,6 +43,7 @@
 
     --ls-inset: light-dark(#eeede8, #161614);
     --ls-code: light-dark(#f1f0eb, #171715);
+    --ls-mermaid-canvas: light-dark(#fcfbf8, #171715);
 
     --ls-card: light-dark(#ffffff, #232320);
     --ls-card-raised: light-dark(#faf9f6, #2a2926);

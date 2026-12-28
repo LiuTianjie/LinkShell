@@ -60,6 +60,7 @@ vi.mock("@/lib/content-width", () => ({ ContentWidth: "ContentWidth", useContent
 vi.mock("@/components/header-actions", () => ({ HeaderActions: "HeaderActions", useHeaderTitleWidth: () => 200 }));
 vi.mock("@/components/scrollable-state", () => ({ ScrollableState: "ScrollableState" }));
 vi.mock("@/components/markdown", () => ({ Markdown: "Markdown" }));
+vi.mock("@/components/mermaid-block", () => ({ MermaidBlock: "MermaidBlock" }));
 vi.mock("@/components/state-views", () => ({
   EmptyState: "EmptyState",
   LoadingState: "LoadingState",
@@ -119,6 +120,10 @@ vi.mock("@/theme/colors", () => ({
     accentSoft: "#024",
     dangerSoft: "#400",
     background: "#000",
+  },
+  palette: {
+    light: { label: "#101014", code: "#f1f1f6", codeBorder: "#ccc", codeText: "#2a2b35" },
+    dark: { label: "#f3f3f6", code: "#1c1c22", codeBorder: "#333", codeText: "#e4e4ec" },
   },
 }));
 vi.mock("@/theme/type", () => ({

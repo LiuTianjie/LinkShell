@@ -38,6 +38,12 @@ interface PrimitiveLabels {
   tableRegion: string;
   wrapLines: string;
   unwrapLines: string;
+  diagram: string;
+  source: string;
+  diagramLoading: string;
+  diagramError: string;
+  downloadSvg: string;
+  diagramPreview: string;
   select: string;
   filter: string;
   noMatches: string;
@@ -88,6 +94,12 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     tableRegion: "数据表格",
     wrapLines: "自动换行",
     unwrapLines: "取消换行",
+    diagram: "图表",
+    source: "源码",
+    diagramLoading: "正在渲染图表…",
+    diagramError: "图表语法有误，已显示源码",
+    downloadSvg: "下载 SVG",
+    diagramPreview: "图表预览",
     select: "选择",
     filter: "筛选",
     noMatches: "无匹配结果",
@@ -134,6 +146,12 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     tableRegion: "Data table",
     wrapLines: "Wrap lines",
     unwrapLines: "Unwrap lines",
+    diagram: "Diagram",
+    source: "Source",
+    diagramLoading: "Rendering diagram…",
+    diagramError: "Invalid diagram syntax — showing source",
+    downloadSvg: "Download SVG",
+    diagramPreview: "Diagram preview",
     select: "Select",
     filter: "Filter",
     noMatches: "No matches",
@@ -180,6 +198,12 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     tableRegion: "データテーブル",
     wrapLines: "折り返し",
     unwrapLines: "折り返し解除",
+    diagram: "図",
+    source: "ソース",
+    diagramLoading: "図を描画中…",
+    diagramError: "図の構文エラーのためソースを表示しています",
+    downloadSvg: "SVG を保存",
+    diagramPreview: "図のプレビュー",
     select: "選択",
     filter: "絞り込み",
     noMatches: "一致する項目がありません",

@@ -4,6 +4,7 @@ import {
   countTextLines,
   FileChangedWhileReadingError,
   isHtmlPath,
+  isMermaidPath,
   parentDirectory,
   staticHtmlPreview,
   type FileReadResult,
@@ -25,6 +26,7 @@ import { ContentWidth, useContentWidth } from "@/lib/content-width";
 import { HeaderActions, useHeaderTitleWidth, type HeaderMenuItem } from "@/components/header-actions";
 import { ScrollableState } from "@/components/scrollable-state";
 import { Markdown } from "@/components/markdown";
+import { MermaidBlock } from "@/components/mermaid-block";
 import { EmptyState, LoadingState } from "@/components/state-views";
 import { errorCode } from "@/lib/action-error";
 import { deleteConfirmCopy, renameTargetPath } from "@/lib/file-actions";
@@ -35,7 +37,7 @@ import { baseName, fileSize, relativeTime, shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { copyImageUriToClipboard } from "@/lib/image-clipboard";
 import { LinkBase } from "@/lib/links";
-import { colors } from "@/theme/colors";
+import { colors, palette } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 
 type Loaded = FileReadResult;
@@ -426,6 +428,7 @@ export function FileContent({
 
   const name = baseName(currentPath);
   const isMarkdownFile = MARKDOWN.test(currentPath);
+  const isMermaidFile = isMermaidPath(currentPath);
   const isSvgFile = SVG_FILE.test(currentPath);
   const svgSourceText = useMemo(() => {
     if (!file || file.kind !== "image" || !file.data) return undefined;
@@ -443,6 +446,9 @@ export function FileContent({
       (previewOverride?.path === currentPath ? previewOverride.mode === "preview" : !target));
   const markdown =
     isMarkdownFile &&
+    (previewOverride?.path === currentPath ? previewOverride.mode === "preview" : !target);
+  const mermaidPreview =
+    isMermaidFile &&
     (previewOverride?.path === currentPath ? previewOverride.mode === "preview" : !target);
   const directory = parentDirectory(currentPath);
   const footer = file ? <MoreRow file={file} state={more} onPress={loadMore} onReload={reload} /> : undefined;
@@ -526,6 +532,16 @@ export function FileContent({
           },
         ]
       : []),
+    ...(file?.kind === "text" && isMermaidFile
+      ? [
+          {
+            title: mermaidPreview ? pick({ zh: "查看源代码", en: "View Source", ja: "ソースを表示" }) : pick({ zh: "图表预览", en: "Diagram Preview", ja: "図のプレビュー" }),
+            icon: { sf: "doc.text" as const, md: "description" as const },
+            onPress: () =>
+              setPreviewOverride({ path: currentPath, mode: mermaidPreview ? "source" : "preview" }),
+          },
+        ]
+      : []),
     ...(svgSourceText !== undefined
       ? [
           {
@@ -567,7 +583,7 @@ export function FileContent({
           },
         ]
       : []),
-    ...(!markdown && !showSvgImage && sourceText !== undefined
+    ...(!markdown && !mermaidPreview && !showSvgImage && sourceText !== undefined
       ? [{ title: wrap ? pick({ zh: "不换行", en: "No Wrap", ja: "折り返さない" }) : pick({ zh: "自动换行", en: "Wrap Lines", ja: "折り返す" }), icon: { sf: "text.word.spacing", md: "wrap_text" } as const, onPress: () => setWrap((value) => !value) }]
       : []),
     {
@@ -603,7 +619,7 @@ export function FileContent({
         const next = Math.round(event.nativeEvent.layout.width);
         if (next > 0) setPaneWidth((prev) => (prev === next ? prev : next));
       }}
-      style={{ flex: 1, minWidth: 0, backgroundColor: markdown || html ? colors.plain : colors.code }}
+      style={{ flex: 1, minWidth: 0, backgroundColor: markdown || mermaidPreview || html ? colors.plain : colors.code }}
     >
       <ContentWidth value={paneWidth}>
       {embedded ? (
@@ -678,7 +694,7 @@ export function FileContent({
           ),
           headerShadowVisible: false,
           headerTransparent: false,
-          headerStyle: { backgroundColor: (markdown || html ? colors.plain : colors.code) as string },
+          headerStyle: { backgroundColor: (markdown || mermaidPreview || html ? colors.plain : colors.code) as string },
         }}
       />
       <HeaderActions
@@ -712,6 +728,17 @@ export function FileContent({
         </ScrollableState>
       ) : html ? (
         <><WebView source={html} originWhitelist={["*"]} javaScriptEnabled={false} domStorageEnabled={false} allowFileAccess={false} allowUniversalAccessFromFileURLs={false} style={{ flex: 1, backgroundColor: "transparent" }} containerStyle={{ flex: 1, backgroundColor: colors.plain }} onShouldStartLoadWithRequest={request => request.url === "about:blank" || request.url.startsWith("data:text/html")} />{footer}</>
+      ) : mermaidPreview ? (
+        <ScrollView contentContainerStyle={{ paddingVertical: 18, paddingBottom: insets.bottom + 32 }}>
+          <View style={{ paddingHorizontal: 18 }}>
+            <MermaidBlock
+              code={file.text ?? ""}
+              colors={scheme === "dark" ? palette.dark : palette.light}
+              dark={scheme === "dark"}
+            />
+          </View>
+          {footer}
+        </ScrollView>
       ) : markdown ? (
         <LinkBase value={directory}>
           <ScrollView contentContainerStyle={{ paddingVertical: 18, paddingBottom: insets.bottom + 32 }}>

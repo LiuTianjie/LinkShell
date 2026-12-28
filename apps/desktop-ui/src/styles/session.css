@@ -1792,6 +1792,101 @@
     outline-offset: -2px;
   }
 
+  /* Mermaid Diagram Card: shares `.ls-code-fence` geometry with crisp Diagram/Source switcher */
+  .ls-mermaid-header__left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .ls-mermaid-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--ls-radius-xs);
+    background: var(--ls-fill);
+  }
+
+  .ls-mermaid-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    block-size: 20px;
+    padding-inline: 7px;
+    border: 0;
+    border-radius: calc(var(--ls-radius-xs) - 1px);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-xs);
+    font-weight: 500;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 110ms ease-out, color 110ms ease-out;
+  }
+
+  .ls-mermaid-tab:hover {
+    color: var(--ls-fg);
+  }
+
+  .ls-mermaid-tab[data-active="true"] {
+    background: var(--ls-card);
+    color: var(--ls-fg);
+  }
+
+  .ls-mermaid-tab:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-mermaid-canvas {
+    display: flex;
+    padding: 16px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+    background: var(--ls-mermaid-canvas);
+    cursor: zoom-in;
+  }
+
+  .ls-mermaid-canvas > svg {
+    display: block;
+    margin-inline: auto;
+    block-size: auto;
+    flex: 0 0 auto;
+    user-select: text;
+  }
+
+  .ls-mermaid-canvas[data-wide="true"] > svg {
+    min-inline-size: 920px;
+  }
+
+  .ls-mermaid-loading {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-block-size: 96px;
+    padding: 16px;
+    background: var(--ls-mermaid-canvas);
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+  }
+
+  .ls-mermaid-error-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-waiting-soft);
+    color: var(--ls-waiting);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+  }
+
   /* Markdown GFM Table: restrained hairline container, tinted header, top-aligned cells,
      and balanced column wrapping so 2–4 column tables fit cleanly inside the reading column
      while 5+ column tables remain legible and horizontally scrollable. */

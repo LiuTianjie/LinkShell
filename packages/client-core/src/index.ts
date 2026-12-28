@@ -29,6 +29,7 @@ export * from "./tasks.js";
 export * from "./projects.js";
 export * from "./file-links.js";
 export * from "./math.js";
+export * from "./mermaid.js";
 export { isHtmlPath, staticHtmlPreview } from "./html-preview.js";
 export * from "./action-errors.js";
 export * from "./capabilities.js";

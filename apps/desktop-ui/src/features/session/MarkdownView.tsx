@@ -14,7 +14,12 @@ import {
 import { useStore } from "zustand";
 import renderMarkdown, { type Components, type Options as MarkdownOptions } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { HostImageCache, normalizeMarkdownForDisplay, normalizeMathDelimiters } from "@linkshell/client-core";
+import {
+  HostImageCache,
+  isMermaidLanguage,
+  normalizeMarkdownForDisplay,
+  normalizeMathDelimiters,
+} from "@linkshell/client-core";
 import { openExternalUrl } from "@/bridge/desktop-bridge";
 import { remarkSafeBreaks } from "@/core/remark-safe-breaks";
 import { repairSvgDataUri } from "@/core/svg-repair";
@@ -39,6 +44,7 @@ import {
 } from "../inspector/inspector-tabs-store";
 import { useSwarmDiscovery } from "../inspector/swarm-discovery";
 import { CopyImageButton, downloadImageFile } from "./ImageLightboxDialog";
+import { MermaidBlock } from "./MermaidBlock";
 import { supportsCustomHighlights } from "./session-search";
 import {
   basenameOfPath,
@@ -675,6 +681,15 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
         const langMatch = /language-([^\s]+)/.exec(className ?? "");
         const isBlock = Boolean(langMatch) || rawText.includes("\n");
         if (isBlock) {
+          if (isMermaidLanguage(langMatch?.[1])) {
+            return (
+              <MermaidBlock
+                code={rawText}
+                streaming={streaming}
+                onOpenImage={onOpenImage}
+              />
+            );
+          }
           return (
             <CodeFence
               code={rawText}

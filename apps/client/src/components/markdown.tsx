@@ -3,6 +3,7 @@ import {
   replaceInlineMathWithUnicode,
   splitMarkdownDisplayMath,
   splitMarkdownImages,
+  splitMarkdownMermaid,
   type MarkdownSegment,
 } from "@linkshell/client-core";
 import { memo, use, useMemo, type ComponentProps } from "react";
@@ -18,6 +19,7 @@ import { EnrichedMarkdownText, type MarkdownStyle, type TextContextMenuItem, typ
 import { colors as themeColors, palette, type Palette } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 import { MathBlock } from "./math-block";
+import { MermaidBlock } from "./mermaid-block";
 import { MarkdownImage } from "./timeline/attachments";
 
 function markdownStyle(p: Palette, variant: "chat" | "thought", dark: boolean): MarkdownStyle {
@@ -112,6 +114,7 @@ const STANDALONE_SWARM_LINK_RE =
 type RichMarkdownSegment =
   | MarkdownSegment
   | { kind: "math"; tex: string }
+  | { kind: "mermaid"; code: string }
   | { kind: "swarm-pill"; label: string; url: string };
 
 function splitSwarmSidecarPills(markdown: string): RichMarkdownSegment[] {
@@ -160,15 +163,22 @@ const MarkdownBody = memo(function MarkdownBody({
   const style = useMemo(() => markdownStyle(colors, variant, dark), [colors, variant, dark]);
   const segments = useMemo((): RichMarkdownSegment[] => {
     const normalized = normalizeMarkdownForDisplay(text);
-    const mathSegments = splitMarkdownDisplayMath(normalized);
+    const mermaidSegments = splitMarkdownMermaid(normalized);
     const out: RichMarkdownSegment[] = [];
-    for (const seg of mathSegments) {
-      if (seg.kind === "math") {
-        out.push(seg);
-      } else {
-        for (const piece of splitMarkdownImages(replaceInlineMathWithUnicode(seg.text))) {
-          if (piece.kind === "markdown") out.push(...splitSwarmSidecarPills(piece.text));
-          else out.push(piece);
+    for (const mSeg of mermaidSegments) {
+      if (mSeg.kind === "mermaid") {
+        out.push(mSeg);
+        continue;
+      }
+      const mathSegments = splitMarkdownDisplayMath(mSeg.text);
+      for (const seg of mathSegments) {
+        if (seg.kind === "math") {
+          out.push(seg);
+        } else {
+          for (const piece of splitMarkdownImages(replaceInlineMathWithUnicode(seg.text))) {
+            if (piece.kind === "markdown") out.push(...splitSwarmSidecarPills(piece.text));
+            else out.push(piece);
+          }
         }
       }
     }
@@ -230,6 +240,15 @@ const MarkdownBody = memo(function MarkdownBody({
               {segment.label}
             </Text>
           )
+        ) : segment.kind === "mermaid" ? (
+          <ContentBoundary
+            key={`mermaid:${index}`}
+            source="mermaid"
+            resetKey={segment.code}
+            fallback={<Text selectable style={{ fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.codeText }}>{segment.code}</Text>}
+          >
+            <MermaidBlock code={segment.code} colors={colors} dark={dark} />
+          </ContentBoundary>
         ) : segment.kind === "math" ? (
           <ContentBoundary
             key={`math:${index}`}
