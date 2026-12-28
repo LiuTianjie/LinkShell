@@ -2587,6 +2587,7 @@ const AgentTurnRow = memo(function AgentTurnRow({
         <MarkdownView
           text={cleaned.text}
           streaming={item.streaming}
+          runnableCommands
           computerKey={connection.computer.key}
           connection={connection}
           sessionId={sessionId}

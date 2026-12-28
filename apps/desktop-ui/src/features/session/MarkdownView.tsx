@@ -39,6 +39,7 @@ import {
 } from "../inspector/inspector-tabs-store";
 import { useSwarmDiscovery } from "../inspector/swarm-discovery";
 import { CopyImageButton, downloadImageFile } from "./ImageLightboxDialog";
+import { RunCommandButton } from "./RunCommandButton";
 import { supportsCustomHighlights } from "./session-search";
 import {
   basenameOfPath,
@@ -383,6 +384,8 @@ interface CodeFenceProps {
   language?: string;
   streaming?: boolean;
   searchQuery?: string;
+  /** Offers this block's command to run, ahead of the block's other actions. */
+  runAction?: ReactNode;
 }
 
 export const CodeFence = memo(function CodeFence({
@@ -390,6 +393,7 @@ export const CodeFence = memo(function CodeFence({
   language,
   streaming = false,
   searchQuery,
+  runAction,
 }: CodeFenceProps) {
   const labels = usePrimitiveLabels();
   const [wrapped, setWrapped] = useState(false);
@@ -425,6 +429,7 @@ export const CodeFence = memo(function CodeFence({
       <div className="ls-code-header">
         <span className="ls-code-lang">{language || "text"}</span>
         <div className="ls-code-actions">
+          {runAction}
           <button
             type="button"
             className="ls-code-wrap-btn"
@@ -646,6 +651,8 @@ interface MarkdownBlockProps {
   cwd?: string;
   searchQuery?: string;
   onOpenImage?: (src: string, alt: string) => void;
+  /** An agent's answer: its shell code blocks get a button that runs them in a terminal. */
+  runnableCommands?: boolean;
 }
 
 const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
@@ -658,6 +665,7 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
   cwd,
   searchQuery,
   onOpenImage,
+  runnableCommands = false,
 }: MarkdownBlockProps) {
   // When `CSS.highlights` is available, `TimelineView` paints search matches on text nodes without
   // mutating the DOM or invalidating the Markdown parse cache. Legacy / JSDOM environments keep
@@ -681,6 +689,18 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
               language={langMatch?.[1]}
               streaming={streaming}
               searchQuery={domMarkQuery}
+              runAction={
+                runnableCommands && computerKey && !streaming ? (
+                  <RunCommandButton
+                    code={rawText}
+                    language={langMatch?.[1]}
+                    computerKey={computerKey}
+                    connection={connection}
+                    sessionId={sessionId}
+                    cwd={cwd}
+                  />
+                ) : undefined
+              }
             />
           );
         }
@@ -833,7 +853,7 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
         );
       },
     }),
-    [computerKey, connection, cwd, domMarkQuery, onOpenImage, sessionId, streaming],
+    [computerKey, connection, cwd, domMarkQuery, onOpenImage, runnableCommands, sessionId, streaming],
   );
 
   const useMath = Boolean(mathPlugins && block.includes("$$"));
@@ -852,9 +872,9 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
         // changes on every delta and is never looked up again.
         streaming
           ? null
-          : [computerKey, connection, cwd, onOpenImage, domMarkQuery, sessionId, useMath ? mathPlugins : null],
+          : [computerKey, connection, cwd, onOpenImage, domMarkQuery, runnableCommands, sessionId, useMath ? mathPlugins : null],
       ),
-    [block, components, computerKey, connection, cwd, domMarkQuery, mathPlugins, onOpenImage, sessionId, streaming, useMath],
+    [block, components, computerKey, connection, cwd, domMarkQuery, mathPlugins, onOpenImage, runnableCommands, sessionId, streaming, useMath],
   );
 });
 
@@ -867,6 +887,8 @@ interface MarkdownViewProps {
   cwd?: string;
   searchQuery?: string;
   onOpenImage?: (src: string, alt: string) => void;
+  /** An agent's answer: its shell code blocks get a button that runs them in a terminal. */
+  runnableCommands?: boolean;
 }
 
 export const MarkdownView = memo(function MarkdownView({
@@ -878,6 +900,7 @@ export const MarkdownView = memo(function MarkdownView({
   cwd,
   searchQuery,
   onOpenImage,
+  runnableCommands = false,
 }: MarkdownViewProps) {
   const smoothed = useSmoothText(text, streaming);
   const normalized = useMemo(() => {
@@ -908,6 +931,7 @@ export const MarkdownView = memo(function MarkdownView({
             cwd={cwd}
             searchQuery={searchQuery}
             onOpenImage={onOpenImage}
+            runnableCommands={runnableCommands}
           />
         );
       })}

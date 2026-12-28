@@ -445,6 +445,8 @@ export interface ConfirmOptions {
   confirmLabel?: string;
   cancelLabel?: string;
   destructive?: boolean;
+  /** Shown verbatim under the text: what exactly is being agreed to. */
+  code?: string;
 }
 
 export interface PromptOptions {
@@ -475,6 +477,7 @@ type QueuedDialogSpec =
       confirmLabel: string;
       cancelLabel: string;
       destructive: boolean;
+      code?: string;
     }
   | {
       kind: "choice";
@@ -542,6 +545,7 @@ export function useDialogs(): DialogsController {
           confirmLabel: options?.confirmLabel ?? getPrimitiveLabels().confirm,
           cancelLabel: options?.cancelLabel ?? getPrimitiveLabels().cancel,
           destructive: options?.destructive ?? true,
+          code: options?.code,
         }).then((result) => result !== null),
       choose: (text, choices, options) =>
         enqueue({
@@ -679,6 +683,14 @@ export function DialogProvider({ children }: { children: ReactNode }) {
               </DialogDescription>
             )}
           </DialogHeader>
+
+          {active.spec.kind === "confirm" && active.spec.code ? (
+            <DialogBody>
+              <pre className="ls-dialog__code" tabIndex={0}>
+                {active.spec.code}
+              </pre>
+            </DialogBody>
+          ) : null}
 
           {active.spec.kind === "prompt" ? (
             <form

@@ -1658,6 +1658,13 @@
     color: var(--ls-fg);
   }
 
+  .ls-code-run-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+    background: transparent;
+    color: var(--ls-fg-3);
+  }
+
   .ls-code-wrap-btn[data-active="true"] {
     color: var(--ls-accent);
     background-color: var(--ls-accent-soft);

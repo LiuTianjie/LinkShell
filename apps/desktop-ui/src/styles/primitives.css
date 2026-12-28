@@ -683,6 +683,22 @@
     padding: 4px 18px 16px;
   }
 
+  .ls-dialog__code {
+    max-block-size: 40vh;
+    margin: 0;
+    padding: 10px 12px;
+    overflow: auto;
+    border: 1px solid var(--ls-border-subtle);
+    border-radius: var(--ls-radius-sm);
+    background: var(--ls-fill);
+    color: var(--ls-fg);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   .ls-dialog__footer {
     display: flex;
     flex-wrap: wrap;
