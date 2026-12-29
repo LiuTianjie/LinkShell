@@ -545,6 +545,7 @@ pub struct LinuxInputInjector {
 
 impl LinuxInputInjector {
     pub fn new(display: DisplayInfo, portal: Option<(Arc<dyn NativePortalInput>, u32)>) -> Self {
+        let is_wayland = crate::capture::detect_display_server() == crate::capture::DisplayServer::Wayland;
         let backend = if let Some((handle, node_id)) = portal {
             Backend::Portal {
                 handle,
@@ -552,8 +553,14 @@ impl LinuxInputInjector {
                 held_keys: HashSet::new(),
                 held_buttons: HashSet::new(),
             }
-        } else if let Some(xtest) = XTestInjector::open() {
-            Backend::XTest(xtest)
+        } else if !is_wayland {
+            if let Some(xtest) = XTestInjector::open() {
+                Backend::XTest(xtest)
+            } else if let Some(uinput) = UinputInjector::open() {
+                Backend::Uinput(uinput)
+            } else {
+                Backend::HostFallback
+            }
         } else if let Some(uinput) = UinputInjector::open() {
             Backend::Uinput(uinput)
         } else {
@@ -708,11 +715,12 @@ impl LinuxInputInjector {
 
 /// Probes whether native in-process input injection (`XTest` or `/dev/uinput`) is available right now.
 pub fn probe_native_input_backend() -> &'static str {
-    if XTestInjector::open().is_some() {
+    let is_wayland = crate::capture::detect_display_server() == crate::capture::DisplayServer::Wayland;
+    if !is_wayland && XTestInjector::open().is_some() {
         "x11-xtest"
     } else if std::fs::OpenOptions::new().write(true).open("/dev/uinput").is_ok() {
         "uinput"
-    } else if std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.trim().is_empty()) {
+    } else if is_wayland {
         "portal-or-host"
     } else {
         "host"

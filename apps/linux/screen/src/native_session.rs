@@ -582,7 +582,12 @@ fn input_thread_main(shared: Arc<SharedState>, initial_display: DisplayInfo) {
         #[cfg(target_os = "linux")]
         {
             if let Some(portal) = shared.portal_slot.lock().unwrap().take() {
+                let node_id = portal.1;
                 injector.set_portal(Some(portal));
+                shared.emit_msg(json!({
+                    "t": "log",
+                    "message": format!("input backend active: portal-remote-desktop (node={node_id})"),
+                }));
             }
             let cur_disp = shared.cfg.lock().unwrap().display.clone();
             injector.set_display(cur_disp);
@@ -669,6 +674,7 @@ fn capture_thread_main(
             last_frame = None;
             match crate::capture::open_capture(&snap.display, snap.max_fps, &log_fn) {
                 Ok(cap) => {
+                    shared.cfg.lock().unwrap().display = cap.display().clone();
                     if let Some(p) = cap.portal_input() {
                         *shared.portal_slot.lock().unwrap() = Some(p);
                     }
@@ -721,6 +727,9 @@ fn capture_thread_main(
         }
 
         let disp = cap.display().clone();
+        if disp.w != snap.display.w || disp.h != snap.display.h {
+            shared.cfg.lock().unwrap().display = disp.clone();
+        }
         let ceiling_fps = snap.max_fps.min(disp.hz.max(30)).clamp(1, 120);
         if enc_fps == 0 || snap.reinit_needed {
             fps_policy.configure(ceiling_fps);

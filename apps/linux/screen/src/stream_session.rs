@@ -435,6 +435,7 @@ fn stream_video_loop(
             last_frame = None;
             match crate::capture::open_capture(&snap.display, snap.fps, &log_fn) {
                 Ok(cap) => {
+                    shared.cfg.lock().unwrap().display = cap.display().clone();
                     if let Some(p) = cap.portal_input() {
                         *shared.portal_slot.lock().unwrap() = Some(p);
                     }

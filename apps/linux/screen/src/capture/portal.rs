@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -185,6 +185,7 @@ impl Drop for PortalKeepalive {
 struct PortalRemoteDesktopInput {
     conn: Mutex<Connection>,
     session_path: OwnedObjectPath,
+    logged_error: AtomicBool,
 }
 
 impl PortalRemoteDesktopInput {
@@ -192,10 +193,24 @@ impl PortalRemoteDesktopInput {
         let Ok(conn) = self.conn.lock() else {
             return false;
         };
-        let Ok(proxy) = Proxy::new(&*conn, PORTAL_DEST, PORTAL_PATH, PORTAL_REMOTE_DESKTOP) else {
-            return false;
+        let proxy = match Proxy::new(&*conn, PORTAL_DEST, PORTAL_PATH, PORTAL_REMOTE_DESKTOP) {
+            Ok(p) => p,
+            Err(err) => {
+                if !self.logged_error.swap(true, Ordering::Relaxed) {
+                    eprintln!("Portal RemoteDesktop proxy init failed: {err}");
+                }
+                return false;
+            }
         };
-        proxy.call::<_, _, ()>(method, body).is_ok()
+        match proxy.call::<_, _, ()>(method, body) {
+            Ok(()) => true,
+            Err(err) => {
+                if !self.logged_error.swap(true, Ordering::Relaxed) {
+                    eprintln!("Portal RemoteDesktop.{method} failed: {err}");
+                }
+                false
+            }
+        }
     }
 }
 
@@ -215,7 +230,8 @@ impl NativePortalInput for PortalRemoteDesktopInput {
     }
 
     fn notify_pointer_axis(&self, dx: f64, dy: f64) -> bool {
-        let opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+        opts.insert("finish", Value::from(true));
         self.call_void("NotifyPointerAxis", &(&self.session_path, opts, dx, dy))
     }
 
@@ -343,16 +359,25 @@ pub fn open_portal_screencast(
         return Err("OpenPipeWireRemote returned invalid fd".to_owned());
     }
 
+    // Reuse the SAME D-Bus connection (`conn.clone()`) that created `session_path`:
+    // xdg-desktop-portal strictly enforces that `Notify*` callers share the exact unique bus
+    // sender name that owns the Portal session. Opening a fresh `Connection::session()` causes
+    // every pointer and keyboard event to be silently rejected with AccessDenied.
     let remote_desktop: Option<Arc<dyn NativePortalInput>> = if use_remote_desktop {
-        Connection::session().ok().map(|input_conn| {
-            Arc::new(PortalRemoteDesktopInput {
-                conn: Mutex::new(input_conn),
-                session_path: session_path.clone(),
-            }) as Arc<dyn NativePortalInput>
-        })
+        Some(Arc::new(PortalRemoteDesktopInput {
+            conn: Mutex::new(conn.clone()),
+            session_path: session_path.clone(),
+            logged_error: AtomicBool::new(false),
+        }) as Arc<dyn NativePortalInput>)
     } else {
         None
     };
+
+    log(&format!(
+        "Portal {} active on PipeWire node {node_id}{}",
+        if use_remote_desktop { "RemoteDesktop + ScreenCast" } else { "ScreenCast" },
+        size.map(|(w, h)| format!(" ({w}x{h})")).unwrap_or_default(),
+    ));
 
     Ok(PortalScreenCastSession {
         node_id,
