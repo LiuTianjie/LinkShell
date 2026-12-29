@@ -1,14 +1,14 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { readFile, readdir, realpath } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { extname, isAbsolute, join, sep } from "node:path";
 import { homedir, uptime } from "node:os";
 import type { Readable } from "node:stream";
 import type { Socket } from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
 import { localWebSocket } from "@linkshell/host/local-transport";
-import { gatewayStatusSchema, isMethodName, machineInfoSchema, rpcMessageSchema, type GatewayStatus, type MachineEntry, type MachineInfo } from "@linkshell/wire";
+import { gatewayStatusSchema, isMethodName, machineInfoSchema, type GatewayStatus, type MachineEntry, type MachineInfo } from "@linkshell/wire";
 import { ACCOUNT_ANON_KEY, ACCOUNT_URL, drainAccountRefreshOnExit, getValidToken, loadAuth } from "../auth.js";
 import { cachedMembership, cacheMembership } from "../pro-membership.js";
 import { standaloneBundle } from "../utils/standalone.js";
@@ -115,19 +115,63 @@ interface PendingLogin {
   url?: string;
 }
 
-async function loadAssets(directory: string): Promise<Map<string, Buffer>> {
+interface AssetStore {
+  get(urlPath: string): Promise<Buffer | undefined>;
+}
+
+async function openAssetStore(directory: string): Promise<AssetStore> {
   if (!isAbsolute(directory)) throw new Error("桌面工作台资源目录必须使用绝对路径");
-  const assets = new Map<string, Buffer>();
   const root = await realpath(directory);
-  const walk = async (path: string, prefix = "") => {
-    for (const entry of await readdir(path, { withFileTypes: true })) {
-      if (entry.isDirectory()) await walk(join(path, entry.name), `${prefix}/${entry.name}`);
-      else if (entry.isFile()) assets.set(`${prefix}/${entry.name}`, await readFile(join(path, entry.name)));
+  const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  const indexStat = await lstat(join(root, "index.html")).catch(() => undefined);
+  if (!indexStat || !indexStat.isFile() || indexStat.isSymbolicLink()) {
+    throw new Error("桌面工作台资源缺失，请重新安装 LinkShell");
+  }
+  const cache = new Map<string, Buffer>();
+  const inflight = new Map<string, Promise<Buffer | undefined>>();
+
+  const loadOne = async (urlPath: string): Promise<Buffer | undefined> => {
+    if (!urlPath.startsWith("/") || urlPath.length > 512 || urlPath.includes("\0") || urlPath.includes("\\")) {
+      return undefined;
     }
+    const segments = urlPath.slice(1).split("/");
+    if (segments.length === 0) return undefined;
+    for (const seg of segments) {
+      if (!seg || seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\")) {
+        return undefined;
+      }
+    }
+    let current = root;
+    for (let i = 0; i < segments.length - 1; i++) {
+      current = join(current, segments[i]!);
+      if (!current.startsWith(rootPrefix)) return undefined;
+      const dirStat = await lstat(current).catch(() => undefined);
+      if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink()) return undefined;
+    }
+    const target = join(current, segments[segments.length - 1]!);
+    if (!target.startsWith(rootPrefix)) return undefined;
+    const fileStat = await lstat(target).catch(() => undefined);
+    if (!fileStat || !fileStat.isFile() || fileStat.isSymbolicLink()) return undefined;
+    const realTarget = await realpath(target).catch(() => undefined);
+    if (!realTarget || !realTarget.startsWith(rootPrefix)) return undefined;
+    const buf = await readFile(realTarget);
+    cache.set(urlPath, buf);
+    return buf;
   };
-  await walk(root);
-  if (!assets.has("/index.html")) throw new Error("桌面工作台资源缺失，请重新安装 LinkShell");
-  return assets;
+
+  return {
+    get(urlPath: string): Promise<Buffer | undefined> {
+      const hit = cache.get(urlPath);
+      if (hit !== undefined) return Promise.resolve(hit);
+      const pending = inflight.get(urlPath);
+      if (pending) return pending;
+      const loading = loadOne(urlPath).finally(() => {
+        if (inflight.get(urlPath) === loading) inflight.delete(urlPath);
+      });
+      inflight.set(urlPath, loading);
+      return loading;
+    },
+  };
 }
 
 /**
@@ -245,28 +289,41 @@ async function accountChanged(plan?: "pro" | "free"): Promise<void> {
 function proxyHost(client: WebSocket, target: string, upstreams: Set<WebSocket>): void {
   const host = localWebSocket(target, 3_000, { maxPayload: MAX_PROXY_BYTES });
   upstreams.add(host);
-  let pending: string[] = [];
+  let pending: { text: string; bytes: number }[] = [];
   let pendingBytes = 0;
   const fail = (code: number, reason: string) => {
     if (client.readyState === WebSocket.OPEN) client.close(code, reason);
     host.terminate();
     pending = [];
+    pendingBytes = 0;
   };
-  const forward = (text: string) => {
-    if (host.bufferedAmount + Buffer.byteLength(text) > MAX_PROXY_BYTES) {
+  const forward = (text: string, bytes: number) => {
+    if (host.bufferedAmount + bytes > MAX_PROXY_BYTES) {
       fail(1013, "连接繁忙，请重试");
     } else host.send(text, (error) => { if (error) fail(1011, "本机连接已断开"); });
   };
   client.on("message", (raw, binary) => {
     if (binary) { fail(1008, "不支持此消息格式"); return; }
+    const byteLength = Array.isArray(raw) ? raw.reduce((sum, part) => sum + part.length, 0) : raw.byteLength;
+    if (byteLength === 0 || byteLength > MAX_PROXY_BYTES) {
+      fail(byteLength === 0 ? 1008 : 1009, byteLength === 0 ? "无效的 RPC 请求" : "请求内容过长");
+      return;
+    }
     const text = raw.toString();
-    let message;
-    try { message = rpcMessageSchema.safeParse(JSON.parse(text)); }
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); }
     catch { fail(1008, "无效的 RPC 请求"); return; }
-    if (!message.success || typeof message.data.method !== "string") {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       fail(1008, "无效的 RPC 请求"); return;
     }
-    const { method, id } = message.data;
+    const { jsonrpc, method, id } = parsed as { jsonrpc?: unknown; method?: unknown; id?: unknown };
+    if (
+      jsonrpc !== "2.0" ||
+      typeof method !== "string" ||
+      (id !== undefined && typeof id !== "string" && typeof id !== "number")
+    ) {
+      fail(1008, "无效的 RPC 请求"); return;
+    }
     // Unix clients include privileged native-agent shims; this browser is only a normal client
     // (plus `desktop.openPath`, which is local-only and enforces explicit app targets on the host).
     const allowedNotification = method === "$/cancelRequest" && id === undefined;
@@ -277,16 +334,16 @@ function proxyHost(client: WebSocket, target: string, upstreams: Set<WebSocket>)
       return;
     }
     if (host.readyState === WebSocket.CONNECTING) {
-      pendingBytes += Buffer.byteLength(text);
+      pendingBytes += byteLength;
       if (pendingBytes > MAX_PROXY_BYTES) { fail(1013, "连接繁忙，请重试"); return; }
-      pending.push(text);
-    } else if (host.readyState === WebSocket.OPEN) forward(text);
+      pending.push({ text, bytes: byteLength });
+    } else if (host.readyState === WebSocket.OPEN) forward(text, byteLength);
   });
   host.on("open", () => {
     if (client.readyState !== WebSocket.OPEN) { host.terminate(); return; }
-    for (const text of pending) {
+    for (const entry of pending) {
       if (host.readyState !== WebSocket.OPEN) break;
-      forward(text);
+      forward(entry.text, entry.bytes);
     }
     pending = [];
     pendingBytes = 0;
@@ -485,8 +542,7 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
   silenceSqliteWarning();
   const home = options.home ?? process.env.LINKSHELL_HOME ?? join(homedir(), ".linkshell");
   const version = options.version ?? "";
-  const assets = await loadAssets(options.assets);
-  const state = await DesktopClientState.open(home);
+  const [assets, state] = await Promise.all([openAssetStore(options.assets), DesktopClientState.open(home)]);
   const hostSocket = options.hostSocket ?? (await import("@linkshell/host")).hostPaths(home).hostSocket;
   const capability = randomBytes(32).toString("base64url");
   const secret = Buffer.from(capability);
@@ -864,7 +920,9 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
     }
     if (!["GET", "HEAD"].includes(request.method ?? "")) throw new HttpError(405, "不支持此请求方法");
     const assetPath = path === "/" ? "/index.html" : path;
-    const content = path === "/config.js" ? Buffer.from(`window.__LINKSHELL_CONFIG__ = ${JSON.stringify({ desktop: true, desktopPlatform: process.platform, deployment: "official", previewOrigin })};\n`) : assets.get(assetPath);
+    const content = path === "/config.js"
+      ? Buffer.from(`window.__LINKSHELL_CONFIG__ = ${JSON.stringify({ desktop: true, desktopPlatform: process.platform, deployment: "official", previewOrigin })};\n`)
+      : await assets.get(assetPath);
     if (!content) throw new HttpError(404, "未找到资源");
     response.writeHead(200, {
       "content-type": MIME[extname(assetPath)] ?? "application/octet-stream", "content-length": content.byteLength,

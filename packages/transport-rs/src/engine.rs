@@ -28,6 +28,9 @@ use crate::protocol::{
     TURN_SHARD_DATA_CHUNK, WAN_SHARD_DATA_CHUNK,
 };
 use crate::stun::{self, DualStunTracker};
+use crate::stream::{
+    StreamError, StreamEvent, StreamMux, PKT_STREAM_ACK, PKT_STREAM_DATA,
+};
 use crate::turn::{self, ResolvedTurnServer, TurnClient, TurnEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +121,9 @@ pub trait EngineCallbacks: Send + Sync + 'static {
     fn on_audio_packet(&self, _channel: u8, _data: &[u8]) {}
     fn on_control_message(&self, _data: &[u8]) {}
     fn on_local_candidate(&self, _json: &str) {}
+    fn on_stream_data(&self, _stream_id: u32, _data: &[u8]) {}
+    fn on_stream_closed(&self, _stream_id: u32, _error: Option<&str>) {}
+    fn on_stream_writable(&self, _stream_id: u32) {}
 }
 
 struct CachedShard {
@@ -1456,6 +1462,8 @@ struct SharedState {
     ctrl_rx_pending: HashMap<u32, ControlReassembly>,
     ctrl_rx_ready: BTreeMap<u32, Vec<u8>>,
     pending_ctrl_ack: Option<u32>,
+    streams: StreamMux,
+    last_stream_burst_us: u64,
 
     // Stats counters
     packets_sent: u64,
@@ -3253,6 +3261,8 @@ impl TransportEngine {
             ctrl_rx_pending: HashMap::new(),
             ctrl_rx_ready: BTreeMap::new(),
             pending_ctrl_ack: None,
+            streams: StreamMux::new(cfg.role == Role::Receiver),
+            last_stream_burst_us: 0,
 
             packets_sent: 0,
             packets_received: 0,
@@ -4051,6 +4061,42 @@ impl TransportEngine {
         Ok(())
     }
 
+    pub fn stream_open(&self, requested_stream_id: u32) -> Result<u32, StreamError> {
+        let id = {
+            let mut s = self.shared.lock().map_err(|_| StreamError::StreamClosed)?;
+            s.streams.open(requested_stream_id)?
+        };
+        self.wake_io();
+        Ok(id)
+    }
+
+    pub fn stream_write(&self, stream_id: u32, data: &[u8]) -> Result<(), StreamError> {
+        {
+            let mut s = self.shared.lock().map_err(|_| StreamError::StreamClosed)?;
+            s.streams.write(stream_id, data)?;
+        }
+        self.wake_io();
+        Ok(())
+    }
+
+    pub fn stream_close(&self, stream_id: u32, error: Option<&str>) -> Result<(), StreamError> {
+        {
+            let mut s = self.shared.lock().map_err(|_| StreamError::StreamClosed)?;
+            s.streams.close(stream_id, error)?;
+        }
+        self.wake_io();
+        Ok(())
+    }
+
+    pub fn stream_is_backed_up(&self, stream_id: u32) -> Result<bool, String> {
+        let s = self.shared.lock().map_err(|_| "lock poisoned")?;
+        Ok(if stream_id == 0 {
+            s.streams.is_backed_up()
+        } else {
+            s.streams.is_stream_backed_up(stream_id)
+        })
+    }
+
     pub fn set_input_generation(&self, generation: u32, enabled: bool) -> Result<(), String> {
         let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
         s.input_rx.set_generation(generation, enabled);
@@ -4597,6 +4643,7 @@ fn io_loop(
                     let mut delivered_cursor = None;
                     let mut delivered_audio = None;
                     let mut delivered_controls: Vec<Vec<u8>> = Vec::new();
+                    let mut delivered_stream_events: Vec<StreamEvent> = Vec::new();
                     let mut emit_advice = None;
 
                     {
@@ -5215,6 +5262,33 @@ fn io_loop(
                                                 );
                                             }
                                         }
+                                        PKT_STREAM_DATA => {
+                                            if s.role == Role::Receiver
+                                                && s.state == TransportState::Connecting
+                                            {
+                                                s.hello_packet_bytes = None;
+                                                s.last_keepalive_tx_us = 0;
+                                                s.rx_loss.reset_at(if is_probe_pkt {
+                                                    0
+                                                } else {
+                                                    hdr.packet_seq
+                                                });
+                                                state_event =
+                                                    s.transition_state(TransportState::Connected);
+                                            }
+                                            if let Ok(evs) =
+                                                s.streams.on_data_packet(&plain_buf, now_us)
+                                            {
+                                                delivered_stream_events.extend(evs);
+                                            }
+                                        }
+                                        PKT_STREAM_ACK => {
+                                            if let Ok(evs) =
+                                                s.streams.on_ack_packet(&plain_buf, now_us)
+                                            {
+                                                delivered_stream_events.extend(evs);
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -5250,6 +5324,19 @@ fn io_loop(
                     for ctrl in delivered_controls {
                         callbacks.on_control_message(&ctrl);
                     }
+                    for sev in delivered_stream_events {
+                        match sev {
+                            StreamEvent::Data { stream_id, data } => {
+                                callbacks.on_stream_data(stream_id, &data);
+                            }
+                            StreamEvent::Closed { stream_id, error } => {
+                                callbacks.on_stream_closed(stream_id, error.as_deref());
+                            }
+                            StreamEvent::Writable { stream_id } => {
+                                callbacks.on_stream_writable(stream_id);
+                            }
+                        }
+                    }
                     if let Some(advice) = emit_advice {
                         callbacks.on_encoder_advice(advice);
                     }
@@ -5271,6 +5358,7 @@ fn io_loop(
         let mut loop_state_event = None;
         let mut loop_advice = None;
         let mut loop_local_candidates: Vec<String> = Vec::new();
+        let mut loop_stream_events: Vec<StreamEvent> = Vec::new();
         let mut loop_turn_failed = false;
         let mut loop_turn_outbound: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
         {
@@ -5369,6 +5457,9 @@ fn io_loop(
                     && now_us.saturating_sub(s.handshake_started_us) > s.handshake_timeout_us
                 {
                     loop_state_event = s.transition_state(TransportState::Failed);
+                    if loop_state_event.is_some() {
+                        loop_stream_events.extend(s.streams.on_transport_closed());
+                    }
                 }
             }
 
@@ -5378,6 +5469,9 @@ fn io_loop(
                     && now_us.saturating_sub(s.last_rx_us) > TRANSPORT_SILENCE_DISCONNECT_US
                 {
                     loop_state_event = s.transition_state(TransportState::Disconnected);
+                    if loop_state_event.is_some() {
+                        loop_stream_events.extend(s.streams.on_transport_closed());
+                    }
                 } else {
                     // Tick-driven stale-path failover: if the active path has been silent >= 2.5s
                     // while a warm standby path (e.g. IPv6 / IPv4 / Tailscale / TURN) is already
@@ -5650,6 +5744,31 @@ fn io_loop(
                             );
                             did_work = true;
                         }
+                    }
+
+                    // Priority 0: Multiplexed byte-stream SACKs (`PKT_STREAM_ACK`).
+                    for _ in 0..4 {
+                        let Some(ack_ids) = s.streams.take_ack_packet(&mut body_buf) else {
+                            break;
+                        };
+                        if send_sealed(
+                            &socket,
+                            socket_is_v6,
+                            &mut s,
+                            PKT_STREAM_ACK,
+                            0,
+                            &body_buf,
+                            true,
+                            now_us,
+                            &mut wire_buf,
+                            &mut turn_scratch,
+                        ) == SendOutcome::WouldBlock
+                        {
+                            s.streams.restore_dirty_acks(ack_ids);
+                            sleep_us = sleep_us.min(250);
+                            break;
+                        }
+                        did_work = true;
                     }
 
                     // Priority 0: Reliable control ACK & chunks (e.g. cursor shape PNGs).
@@ -6077,6 +6196,80 @@ fn io_loop(
                             sleep_us = wait.clamp(50, 1_000);
                         }
                     }
+
+                    // Priority 3.5: Full-duplex reliable ordered multiplexed byte streams (`PKT_STREAM_DATA`).
+                    {
+                        let is_relayed = s.is_active_relayed();
+                        let rtt_us = s.cc.rtt_us();
+                        let burst_cap = if is_relayed {
+                            4usize
+                        } else if s.cc.is_lan() {
+                            16usize
+                        } else {
+                            8usize
+                        };
+                        let burst_gap_us = if is_relayed {
+                            4_000u64
+                        } else if s.cc.is_lan() {
+                            400u64
+                        } else {
+                            1_500u64
+                        };
+                        if s.streams.next_timeout_us(now_us, rtt_us, is_relayed) == Some(0) {
+                            let since_burst = now_us.saturating_sub(s.last_stream_burst_us);
+                            if s.last_stream_burst_us > 0 && since_burst < burst_gap_us {
+                                sleep_us =
+                                    sleep_us.min(burst_gap_us.saturating_sub(since_burst).max(150));
+                            } else {
+                                let mut sent_any = 0usize;
+                                let mut stream_blocked = false;
+                                for _ in 0..burst_cap {
+                                    let Some(token) = s.streams.next_data_packet(
+                                        now_us,
+                                        rtt_us,
+                                        is_relayed,
+                                        &mut body_buf,
+                                    ) else {
+                                        break;
+                                    };
+                                    match send_sealed(
+                                        &socket,
+                                        socket_is_v6,
+                                        &mut s,
+                                        PKT_STREAM_DATA,
+                                        0,
+                                        &body_buf,
+                                        true,
+                                        now_us,
+                                        &mut wire_buf,
+                                        &mut turn_scratch,
+                                    ) {
+                                        SendOutcome::Sent => {
+                                            sent_any += 1;
+                                            did_work = true;
+                                        }
+                                        SendOutcome::WouldBlock => {
+                                            s.streams.rollback_data_packet(token);
+                                            stream_blocked = true;
+                                            sleep_us = sleep_us.min(250);
+                                            break;
+                                        }
+                                        SendOutcome::MsgTooLong | SendOutcome::Failed => break,
+                                    }
+                                }
+                                if !stream_blocked && sent_any >= burst_cap {
+                                    s.last_stream_burst_us = now_us.max(1);
+                                    sleep_us = sleep_us.min(burst_gap_us);
+                                }
+                            }
+                        }
+                        if let Some(wait_us) = s.streams.next_timeout_us(now_us, rtt_us, is_relayed)
+                        {
+                            if wait_us > 0 {
+                                sleep_us = sleep_us.min(wait_us.max(200));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6093,6 +6286,19 @@ fn io_loop(
         }
         for cand in loop_local_candidates {
             callbacks.on_local_candidate(&cand);
+        }
+        for sev in loop_stream_events {
+            match sev {
+                StreamEvent::Data { stream_id, data } => {
+                    callbacks.on_stream_data(stream_id, &data);
+                }
+                StreamEvent::Closed { stream_id, error } => {
+                    callbacks.on_stream_closed(stream_id, error.as_deref());
+                }
+                StreamEvent::Writable { stream_id } => {
+                    callbacks.on_stream_writable(stream_id);
+                }
+            }
         }
         if let Some((st, rtt, is_lan)) = loop_state_event {
             callbacks.on_state_changed(st, rtt, is_lan);
@@ -12289,6 +12495,8 @@ mod tests {
             ctrl_rx_pending: HashMap::new(),
             ctrl_rx_ready: BTreeMap::new(),
             pending_ctrl_ack: None,
+            streams: StreamMux::new(false),
+            last_stream_burst_us: 0,
             packets_sent: 0,
             packets_received: 0,
             bytes_sent: 0,

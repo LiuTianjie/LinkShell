@@ -1155,7 +1155,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         earlierRequests.set(sessionId, request);
         set((state) => ({ loadingEarlier: { ...state.loadingEarlier, [sessionId]: true } }));
         try {
-          const page = await link.call("sessions.history", { sessionId, beforeSeq: from + 1, lazyImages: options.lazyImages });
+          const page = await link.call("sessions.history", { sessionId, beforeSeq: from + 1, lazyImages: options.lazyImages, supportsRetract: true });
           if (earlierRequests.get(sessionId) !== request) return false;
           flushEvents();
           // The view may have started over meanwhile (a reconnect after a long absence).
@@ -1201,7 +1201,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         const meanwhile: SessionEvent[] = [];
         loadingSubagents.set(key, meanwhile);
         try {
-          const { events } = await link.call("sessions.subagent", { sessionId, toolCallId, lazyImages: options.lazyImages }, 30_000);
+          const { events } = await link.call("sessions.subagent", { sessionId, toolCallId, lazyImages: options.lazyImages, supportsRetract: true }, 30_000);
           flushEvents();
           const knownTools = new Set<string>([toolCallId]);
           const ownEvents: SessionEvent[] = [];

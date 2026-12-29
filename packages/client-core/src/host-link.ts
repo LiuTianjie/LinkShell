@@ -525,6 +525,16 @@ export class HostLink {
         });
       }, heartbeat);
     }
+    // Pipeline saved-token `access.unlock` alongside `machine.info` in the same RTT so reconnecting
+    // to a password-protected host completes in 1 RTT instead of 2 serial RTTs, while keeping strict
+    // `locked: true` gating whenever the token is absent, expired, or rejected.
+    const savedToken = this.loadToken();
+    const pipelinedUnlock = savedToken
+      ? this.peer?.request<{ token: string }>("access.unlock", { token: savedToken }, 10_000).then(
+          (result) => result,
+          () => undefined,
+        )
+      : undefined;
     // Hosts without a password (and older hosts) don't say `locked`: nothing changes for them.
     let info: (Partial<MachineInfo> & { locked?: boolean }) | undefined;
     try {
@@ -549,11 +559,12 @@ export class HostLink {
     this.rejected = undefined;
     this.rejectedRetries = 0;
     if (info?.locked) {
-      const token = this.loadToken();
-      const unlocked = token ? await this.peer?.request<{ token: string }>("access.unlock", { token }, 10_000).then((result) => result, () => undefined) : undefined;
+      const unlocked = pipelinedUnlock
+        ? await pipelinedUnlock
+        : undefined;
       if (this.socket !== socket) return;
       if (!unlocked) {
-        if (token) this.saveToken(undefined);
+        if (savedToken) this.saveToken(undefined);
         this.setStatus("locked", "这台电脑设置了访问密码");
         for (const wake of [...this.waiters]) wake();
         return;
@@ -561,6 +572,13 @@ export class HostLink {
       this.saveToken(unlocked.token);
       this.goOnline(socket);
       return;
+    }
+    if (pipelinedUnlock) {
+      void pipelinedUnlock.then((res) => {
+        if (this.socket === socket && res) {
+          this.saveToken(typeof res.token === "string" && res.token ? res.token : undefined);
+        }
+      });
     }
     const readyInfo = info && typeof info.machineId === "string" && Array.isArray(info.agents) ? (info as MachineInfo) : undefined;
     this.goOnline(socket, readyInfo);
@@ -653,6 +671,7 @@ export class HostLink {
         lazyImages: this.options.lazyImages,
         latest: latest || undefined,
         batchEvents: true,
+        supportsRetract: true,
       })
       // A closed and reopened conversation owns a new subscription: an older response
       // must not make its unfinished history appear ready.
@@ -726,6 +745,9 @@ export class HostLink {
       const summary = (params as { session?: SessionSummary }).session;
       if (summary) for (const listener of this.summaryListeners) listener(summary);
     }
-    for (const listener of this.notificationListeners.get(method) ?? []) listener(params);
+    const namedListeners = this.notificationListeners.get(method);
+    if (namedListeners) {
+      for (const listener of namedListeners) listener(params);
+    }
   }
 }

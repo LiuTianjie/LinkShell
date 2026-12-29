@@ -355,6 +355,8 @@ export const sessionSummarySchema = z.object({
    * client can open the sender. Absent from older hosts.
    */
   appId: z.string().optional(),
+  /** Official pull request URL linked to this session, when reported by the agent. */
+  prUrl: z.string().optional(),
   /** Live only, for sessions that started sub-agents: how many, and how many are working now (`sessions.subagents` lists them). */
   subagents: z.object({ total: z.number().int(), running: z.number().int() }).optional(),
   /** Live only, for sessions that left commands running: how many, and how many still run (`sessions.tasks` lists them). */

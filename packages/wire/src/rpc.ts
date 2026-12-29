@@ -353,6 +353,10 @@ const coreMethods = {
        * `session.event`; older clients omit it and continue receiving `session.event`.
        */
       batchEvents: z.boolean().optional(),
+      /**
+       * Indicates the client can safely parse ls_retracted events without crashing.
+       */
+      supportsRetract: z.boolean().optional(),
     }),
     /**
      * A fresh subscription starts at the session's latest turns, not at its
@@ -367,6 +371,7 @@ const coreMethods = {
       sessionId: z.string().min(1),
       beforeSeq: z.number().int().positive(),
       lazyImages: z.boolean().optional(),
+      supportsRetract: z.boolean().optional(),
     }),
     result: z.object({ events: z.array(sessionEventSchema), startSeq: z.number().int().nonnegative() }),
   },
@@ -385,7 +390,12 @@ const coreMethods = {
    * session's own subscription, with this call as `parentToolCallId`.
    */
   "sessions.subagent": {
-    params: z.object({ sessionId: z.string().min(1), toolCallId: z.string().min(1), lazyImages: z.boolean().optional() }),
+    params: z.object({
+      sessionId: z.string().min(1),
+      toolCallId: z.string().min(1),
+      lazyImages: z.boolean().optional(),
+      supportsRetract: z.boolean().optional(),
+    }),
     result: z.object({ events: z.array(sessionEventSchema) }),
   },
   /** Antigravity Swarm Board snapshot, optional full untruncated post lookup, and scoped screenshot loader. */
@@ -665,6 +675,15 @@ const coreMethods = {
     params: z.object({ cwd: z.string().min(1), path: z.string().min(1) }),
     result: z.object({ ok: z.boolean() }),
   },
+  /** Reverts a single unified-diff hunk strictly inside `cwd`'s repository via `git apply -R --unidiff-zero`. */
+  "git.revertHunk": {
+    params: z.object({
+      cwd: z.string().min(1),
+      path: z.string().min(1),
+      patch: z.string().min(1).max(2_000_000),
+    }),
+    result: z.object({ ok: z.boolean() }),
+  },
   /** Commits staged or specified paths inside `cwd`'s repository. */
   "git.commit": {
     params: z.object({
@@ -676,6 +695,19 @@ const coreMethods = {
     result: z.object({
       sha: z.string(),
       branch: z.string().optional(),
+      summary: z.string(),
+    }),
+  },
+  /** Pushes the current branch to its upstream (or sets upstream on `origin` when none is configured). */
+  "git.push": {
+    params: z.object({
+      cwd: z.string().min(1),
+    }),
+    result: z.object({
+      ok: z.boolean(),
+      branch: z.string().optional(),
+      remote: z.string().optional(),
+      setUpstream: z.boolean().optional(),
       summary: z.string(),
     }),
   },

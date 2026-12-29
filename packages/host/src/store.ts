@@ -18,6 +18,9 @@ PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
+PRAGMA cache_size = -32000;
+PRAGMA temp_store = MEMORY;
+PRAGMA mmap_size = 268435456;
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   agent TEXT NOT NULL,
@@ -364,6 +367,14 @@ interface PreparedStatements {
   pageStartBatch: StatementSync;
   markItemLogged: StatementSync;
   isItemLogged: StatementSync;
+  hasLoggedItems: StatementSync;
+  hasTurnEvents: StatementSync;
+  compactMaxEndedSeq: StatementSync;
+  compactScanRows: StatementSync;
+  compactDeleteEventsRange: StatementSync;
+  compactDeleteMetaRange: StatementSync;
+  compactUpdateEvent: StatementSync;
+  compactUpdateMeta: StatementSync;
   claimClientMessage: StatementSync;
   getClientMessageStatus: StatementSync;
   insertClientMessage: StatementSync;
@@ -549,6 +560,25 @@ export class HostStore {
       ),
       markItemLogged: this.db.prepare("INSERT OR IGNORE INTO logged_items (session_id, item_id) VALUES (?, ?)"),
       isItemLogged: this.db.prepare("SELECT 1 FROM logged_items WHERE session_id = ? AND item_id = ?"),
+      hasLoggedItems: this.db.prepare("SELECT 1 FROM logged_items WHERE session_id = ? LIMIT 1"),
+      hasTurnEvents: this.db.prepare("SELECT 1 FROM event_meta WHERE session_id = ? AND opens_turn = 1 ORDER BY seq ASC LIMIT 1"),
+      compactMaxEndedSeq: this.db.prepare(
+        `SELECT MAX(m.seq) AS seq FROM event_meta m
+         JOIN events e ON e.session_id = m.session_id AND e.seq = m.seq
+         WHERE m.session_id = ? AND m.kind = 'ls_turn' AND m.parent IS NULL AND json_extract(e.body, '$.state') = 'ended'`,
+      ),
+      compactScanRows: this.db.prepare(
+        `SELECT m.seq, m.kind, m.parent, e.body
+         FROM event_meta m
+         JOIN events e ON e.session_id = m.session_id AND e.seq = m.seq
+         WHERE m.session_id = ? AND m.seq > ? AND m.seq <= ?
+         ORDER BY m.seq ASC
+         LIMIT ?`,
+      ),
+      compactDeleteEventsRange: this.db.prepare("DELETE FROM events WHERE session_id = ? AND seq BETWEEN ? AND ?"),
+      compactDeleteMetaRange: this.db.prepare("DELETE FROM event_meta WHERE session_id = ? AND seq BETWEEN ? AND ?"),
+      compactUpdateEvent: this.db.prepare("UPDATE events SET body = ? WHERE session_id = ? AND seq = ?"),
+      compactUpdateMeta: this.db.prepare("UPDATE event_meta SET bytes = ? WHERE session_id = ? AND seq = ?"),
       claimClientMessage: this.db.prepare("INSERT OR IGNORE INTO client_messages (session_id, client_message_id, ts, status) VALUES (?, ?, ?, 'delivered')"),
       getClientMessageStatus: this.db.prepare("SELECT status FROM client_messages WHERE session_id = ? AND client_message_id = ?"),
       insertClientMessage: this.db.prepare("INSERT INTO client_messages (session_id, client_message_id, ts, status) VALUES (?, ?, ?, ?)"),
@@ -1165,6 +1195,104 @@ export class HostStore {
     }
   }
 
+  /**
+   * Appends a burst of updates to a session's log inside a single SQLite write transaction,
+   * querying and updating `sessions.last_seq` once for the entire batch.
+   */
+  appendEventsBatch(
+    sessionId: string,
+    entries: readonly { update: SessionUpdate; ts?: number; activity?: boolean; itemId?: string }[],
+  ): SessionEvent[] {
+    if (entries.length === 0) return [];
+    if (this.closed) {
+      const now = Date.now();
+      return entries.map((entry, index) => ({
+        sessionId,
+        seq: index + 1,
+        ts: entry.ts ?? now,
+        update: entry.update,
+      }));
+    }
+    if (entries.length === 1) {
+      const only = entries[0]!;
+      return this.transaction(() => {
+        const event = this.appendEvent(sessionId, only.update, only.ts, only.activity ?? true);
+        if (only.itemId) this.markItemLogged(sessionId, only.itemId);
+        return [event];
+      });
+    }
+    const defaultNow = Date.now();
+    const prepared = entries.map((entry) => {
+      const update = entry.update;
+      const plainSmallChunk =
+        (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
+        update.content.type === "text" &&
+        update.content.text.length <= 16_384;
+      const stored = plainSmallChunk
+        ? update
+        : attachBlobStore(capStoredUpdate(this.blobs.externalizeUpdate(update)), this.blobs);
+      return {
+        stored,
+        body: JSON.stringify(stored),
+        ts: entry.ts ?? defaultNow,
+        activity: entry.activity ?? true,
+        itemId: entry.itemId,
+      };
+    });
+
+    return this.transaction(() => {
+      const row = this.stmts.selectLastSeq.get(sessionId) as { last_seq: number } | undefined;
+      if (!row) throw new Error(`unknown session ${sessionId}`);
+      let seq = row.last_seq;
+      let maxActivityTs = 0;
+      const out: SessionEvent[] = new Array(prepared.length);
+      for (let i = 0; i < prepared.length; i++) {
+        const item = prepared[i]!;
+        const stored = item.stored;
+        seq += 1;
+        this.stmts.insertEvent.run(sessionId, seq, item.ts, item.body);
+        const fields = stored as { toolCallId?: string; parentToolCallId?: string };
+        const userMessage =
+          stored.sessionUpdate === "user_message_chunk" ||
+          (stored.sessionUpdate === "ls_message" && stored.role === "user" && !stored.parentToolCallId);
+        const messageKey = userMessage && stored.messageId ? `ls:user-present:${stored.messageId}` : undefined;
+        const newUser =
+          userMessage &&
+          (stored.sessionUpdate === "user_message_chunk" || !messageKey || !this.isItemLogged(sessionId, messageKey));
+        const opensTurn =
+          newUser || (stored.sessionUpdate === "ls_turn" && stored.state === "started" && !fields.parentToolCallId);
+        if (messageKey) this.markItemLogged(sessionId, messageKey);
+        const spawns =
+          stored.sessionUpdate === "tool_call" &&
+          stored.detail?.type === "subagent" &&
+          (stored.detail.action ?? "spawn") === "spawn";
+        this.stmts.insertEventMeta.run(
+          sessionId,
+          seq,
+          stored.sessionUpdate,
+          Buffer.byteLength(item.body),
+          opensTurn ? 1 : 0,
+          fields.toolCallId ?? null,
+          fields.parentToolCallId ?? null,
+          spawns ? 1 : 0,
+        );
+        if (item.itemId) this.markItemLogged(sessionId, item.itemId);
+        if (item.activity && item.ts > maxActivityTs) maxActivityTs = item.ts;
+        out[i] = { sessionId, seq, ts: item.ts, update: stored };
+      }
+      this.stmts.updateSessionSeq.run(seq, maxActivityTs, sessionId);
+      const cached = this.sessionsCache.get(sessionId);
+      if (cached) {
+        this.sessionsCache.set(sessionId, {
+          ...cached,
+          lastSeq: seq,
+          updatedAt: maxActivityTs > 0 ? Math.max(cached.updatedAt, maxActivityTs) : cached.updatedAt,
+        });
+      }
+      return out;
+    });
+  }
+
   /** Events after `afterSeq`, up to and including `upToSeq` when given. */
   readEvents(sessionId: string, afterSeq: number, limit = 5000, upToSeq = Number.MAX_SAFE_INTEGER): SessionEvent[] {
     if (this.closed) return [];
@@ -1362,6 +1490,18 @@ export class HostStore {
   isItemLogged(sessionId: string, itemId: string): boolean {
     if (this.closed) return false;
     return this.stmts.isItemLogged.get(sessionId, itemId) !== undefined;
+  }
+
+  /** Fast O(1) index probe: true when any native history or live item was logged for `sessionId`. */
+  hasLoggedItems(sessionId: string): boolean {
+    if (this.closed) return false;
+    return this.stmts.hasLoggedItems.get(sessionId) !== undefined;
+  }
+
+  /** Fast index probe: true when `sessionId` already has at least one persisted user prompt or started turn. */
+  hasTurnEvents(sessionId: string): boolean {
+    if (this.closed) return false;
+    return this.stmts.hasTurnEvents.get(sessionId) !== undefined;
   }
 
   /** Records a client message id. Returns false when it was already delivered or queued. */
@@ -1620,13 +1760,7 @@ export class HostStore {
     sessionId: string,
     maxScanRows: number,
   ): { coalescedRuns: number; removedRows: number; more: boolean } {
-    const ended = this.db
-      .prepare(
-        `SELECT MAX(m.seq) AS seq FROM event_meta m
-         JOIN events e ON e.session_id = m.session_id AND e.seq = m.seq
-         WHERE m.session_id = ? AND m.kind = 'ls_turn' AND m.parent IS NULL AND json_extract(e.body, '$.state') = 'ended'`,
-      )
-      .get(sessionId) as { seq: number | null } | undefined;
+    const ended = this.stmts.compactMaxEndedSeq.get(sessionId) as { seq: number | null } | undefined;
     const maxEndedSeq = ended?.seq ?? 0;
     const savedCursor = Number(this.getDriverState(sessionId, "compacted-seq") ?? 0);
     const afterSeq = Number.isSafeInteger(savedCursor) && savedCursor >= 0 ? savedCursor : 0;
@@ -1634,16 +1768,12 @@ export class HostStore {
       return { coalescedRuns: 0, removedRows: 0, more: false };
     }
 
-    const rows = this.db
-      .prepare(
-        `SELECT m.seq, m.kind, m.parent, e.body
-         FROM event_meta m
-         JOIN events e ON e.session_id = m.session_id AND e.seq = m.seq
-         WHERE m.session_id = ? AND m.seq > ? AND m.seq <= ?
-         ORDER BY m.seq ASC
-         LIMIT ?`,
-      )
-      .all(sessionId, afterSeq, maxEndedSeq, maxScanRows) as { seq: number; kind: string; parent: string | null; body: string }[];
+    const rows = this.stmts.compactScanRows.all(sessionId, afterSeq, maxEndedSeq, maxScanRows) as {
+      seq: number;
+      kind: string;
+      parent: string | null;
+      body: string;
+    }[];
     if (rows.length === 0) {
       this.setDriverState(sessionId, "compacted-seq", String(maxEndedSeq));
       return { coalescedRuns: 0, removedRows: 0, more: false };
@@ -1764,15 +1894,23 @@ export class HostStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (plans.length > 0) {
-        const delEvent = this.db.prepare("DELETE FROM events WHERE session_id = ? AND seq = ?");
-        const delMeta = this.db.prepare("DELETE FROM event_meta WHERE session_id = ? AND seq = ?");
-        const updEvent = this.db.prepare("UPDATE events SET body = ? WHERE session_id = ? AND seq = ?");
-        const updMeta = this.db.prepare("UPDATE event_meta SET bytes = ? WHERE session_id = ? AND seq = ?");
+        const delEventRange = this.stmts.compactDeleteEventsRange;
+        const delMetaRange = this.stmts.compactDeleteMetaRange;
+        const updEvent = this.stmts.compactUpdateEvent;
+        const updMeta = this.stmts.compactUpdateMeta;
         for (const plan of plans) {
-          for (const seq of plan.toDelete) {
-            delEvent.run(sessionId, seq);
-            delMeta.run(sessionId, seq);
-            removedRows++;
+          let idx = 0;
+          while (idx < plan.toDelete.length) {
+            const rangeStart = plan.toDelete[idx]!;
+            let rangeEnd = rangeStart;
+            while (idx + 1 < plan.toDelete.length && plan.toDelete[idx + 1] === rangeEnd + 1) {
+              idx += 1;
+              rangeEnd = plan.toDelete[idx]!;
+            }
+            delEventRange.run(sessionId, rangeStart, rangeEnd);
+            delMetaRange.run(sessionId, rangeStart, rangeEnd);
+            removedRows += rangeEnd - rangeStart + 1;
+            idx += 1;
           }
           updEvent.run(plan.mergedBody, sessionId, plan.keptSeq);
           updMeta.run(plan.mergedBytes, sessionId, plan.keptSeq);

@@ -5,5 +5,6 @@ pub mod fec;
 pub mod ffi;
 pub mod nat_map;
 pub mod protocol;
+pub mod stream;
 pub mod stun;
 pub mod turn;

@@ -6,7 +6,7 @@ import {
   splitMarkdownMermaid,
   type MarkdownSegment,
 } from "@linkshell/client-core";
-import { memo, use, useMemo, type ComponentProps } from "react";
+import { memo, use, useCallback, useMemo, useRef, type ComponentProps } from "react";
 import { Platform, Pressable, View, useColorScheme } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { Icon } from "@/components/icon";
@@ -142,6 +142,246 @@ function splitSwarmSidecarPills(markdown: string): RichMarkdownSegment[] {
   return out;
 }
 
+function parseRichMarkdownSegments(raw: string): RichMarkdownSegment[] {
+  if (!raw) return [];
+  const normalized = normalizeMarkdownForDisplay(raw);
+  const mermaidSegments = splitMarkdownMermaid(normalized);
+  const out: RichMarkdownSegment[] = [];
+  for (const mSeg of mermaidSegments) {
+    if (mSeg.kind === "mermaid") {
+      out.push(mSeg);
+      continue;
+    }
+    const mathSegments = splitMarkdownDisplayMath(mSeg.text);
+    for (const seg of mathSegments) {
+      if (seg.kind === "math") {
+        out.push(seg);
+      } else {
+        for (const piece of splitMarkdownImages(replaceInlineMathWithUnicode(seg.text))) {
+          if (piece.kind === "markdown") out.push(...splitSwarmSidecarPills(piece.text));
+          else out.push(piece);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const MOBILE_JOINED_LINE_RE =
+  /^(\s{2,}|\t|\s{0,3}([-*+]|\d{1,9}[.)])(\s|$)|\s{0,3}>|\s*\|)/;
+const MOBILE_LINK_REF_DEF_RE = /^ {0,3}\[[^\]]+\]:\s*\S/m;
+
+function isEscapedChar(source: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && source[i] === "\\"; i -= 1) backslashes += 1;
+  return backslashes % 2 === 1;
+}
+
+/**
+ * Finds the furthest top-level blank-line block boundary in `tail` that is permanently complete
+ * (outside code fences and display math, non-joined before/after lines, and `after` has completed
+ * its `\n`), so completed streaming blocks freeze in O(1) without re-running regexes or GFM AST
+ * parsing over 40 KB+ of finished Markdown at 20 Hz.
+ */
+function findMobileFrozenBoundary(
+  tail: string,
+): { cutOffset: number; guardOffset: number } | null {
+  if (!tail.includes("\n\n") && !/\n[ \t\r]+\n/.test(tail)) return null;
+  const lines: { text: string; endOffset: number }[] = [];
+  let pos = 0;
+  while (pos <= tail.length) {
+    const nl = tail.indexOf("\n", pos);
+    if (nl === -1) {
+      lines.push({ text: tail.slice(pos), endOffset: tail.length });
+      break;
+    }
+    lines.push({ text: tail.slice(pos, nl), endOffset: nl + 1 });
+    pos = nl + 1;
+    if (pos === tail.length) {
+      lines.push({ text: "", endOffset: tail.length });
+      break;
+    }
+  }
+
+  let fence: { char: string; length: number } | undefined;
+  let mathBlock: "$$" | "\\[" | undefined;
+  let beforeLine: string | undefined;
+  let cutOffset = 0;
+  let guardOffset = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!.text;
+    const trimmed = line.trim();
+
+    if (!mathBlock) {
+      const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (marker) {
+        if (!fence) {
+          fence = { char: marker[0]!, length: marker.length };
+        } else if (
+          marker[0] === fence.char &&
+          marker.length >= fence.length &&
+          /^ {0,3}[`~]+\s*$/.test(line)
+        ) {
+          fence = undefined;
+        }
+      }
+    }
+
+    if (!fence) {
+      if (!mathBlock) {
+        if (
+          trimmed === "$$" ||
+          (trimmed.startsWith("$$") &&
+            !(
+              trimmed.endsWith("$$") &&
+              trimmed.length > 4 &&
+              !isEscapedChar(trimmed, trimmed.length - 2)
+            ) &&
+            !trimmed.slice(2).includes("$$"))
+        ) {
+          mathBlock = "$$";
+        } else if (trimmed.startsWith("\\[")) {
+          const closeIdx = trimmed.indexOf("\\]", 2);
+          if (closeIdx < 0 || isEscapedChar(trimmed, closeIdx)) {
+            mathBlock = "\\[";
+          }
+        }
+      } else if (
+        mathBlock === "$$" &&
+        (trimmed === "$$" || (trimmed.endsWith("$$") && !isEscapedChar(trimmed, trimmed.length - 2)))
+      ) {
+        mathBlock = undefined;
+      } else if (mathBlock === "\\[") {
+        const closeIdx = line.indexOf("\\]");
+        if (closeIdx >= 0 && !isEscapedChar(line, closeIdx)) {
+          mathBlock = undefined;
+        }
+      }
+    }
+
+    if (trimmed !== "") {
+      beforeLine = line;
+      continue;
+    }
+
+    if (fence || mathBlock || i === lines.length - 1 || !beforeLine) continue;
+    if (MOBILE_JOINED_LINE_RE.test(beforeLine)) continue;
+
+    let afterIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (lines[j]!.text.trim() !== "") {
+        afterIdx = j;
+        break;
+      }
+    }
+    if (afterIdx < 0 || afterIdx >= lines.length - 1) continue;
+    if (MOBILE_JOINED_LINE_RE.test(lines[afterIdx]!.text)) continue;
+
+    cutOffset = lines[i]!.endOffset;
+    guardOffset = lines[afterIdx]!.endOffset;
+    beforeLine = undefined;
+  }
+
+  return cutOffset > 0 ? { cutOffset, guardOffset } : null;
+}
+
+const MarkdownSegmentItem = memo(function MarkdownSegmentItem({
+  segment,
+  streaming,
+  variant,
+  style,
+  colors,
+  dark,
+  sessionId,
+  locale,
+  menu,
+  onLinkPress,
+}: {
+  segment: RichMarkdownSegment;
+  streaming: boolean;
+  variant: "chat" | "thought";
+  style: MarkdownStyle;
+  colors: Palette;
+  dark: boolean;
+  sessionId: string | undefined;
+  locale: Locale;
+  menu?: TextContextMenuItem[];
+  onLinkPress: (event: { url: string }) => void;
+}) {
+  if (segment.kind === "image") {
+    return <MarkdownImage url={segment.url} alt={segment.alt} />;
+  }
+  if (segment.kind === "swarm-pill") {
+    return sessionId ? (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={segment.label}
+        onPress={() => openSwarmBoard(sessionId)}
+        style={({ pressed }) => ({
+          alignSelf: "flex-start",
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          height: 32,
+          paddingHorizontal: 12,
+          borderRadius: 999,
+          borderWidth: 1,
+          borderColor: colors.separator,
+          backgroundColor: pressed ? themeColors.fill : themeColors.inset,
+        })}
+      >
+        <Icon sf="hexagon" md="hub" size={14} color={colors.secondaryLabel} />
+        <Text style={[type.footnote, { color: colors.label, fontWeight: "500" }]}>
+          {segment.label}
+        </Text>
+        <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} />
+      </Pressable>
+    ) : (
+      <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
+        {segment.label}
+      </Text>
+    );
+  }
+  if (segment.kind === "mermaid") {
+    return (
+      <ContentBoundary
+        source="mermaid"
+        resetKey={segment.code}
+        fallback={<Text selectable style={{ fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.codeText }}>{segment.code}</Text>}
+      >
+        <MermaidBlock code={segment.code} colors={colors} dark={dark} />
+      </ContentBoundary>
+    );
+  }
+  if (segment.kind === "math") {
+    return (
+      <ContentBoundary
+        source="math"
+        resetKey={segment.tex}
+        fallback={<Text selectable style={{ fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.codeText }}>{segment.tex}</Text>}
+      >
+        <MathBlock tex={segment.tex} colors={colors} compact={variant === "thought"} />
+      </ContentBoundary>
+    );
+  }
+  return (
+    <EnrichedMarkdownText
+      allowFontScaling={false}
+      maxFontSizeMultiplier={1}
+      markdown={segment.text}
+      flavor="github"
+      markdownStyle={style}
+      streamingAnimation={streaming}
+      enableTaskListItemToggle={false}
+      selectionColor={colors.accent}
+      onLinkPress={onLinkPress}
+      contextMenuItems={menu}
+      selectionMenuConfig={SELECTION_MENU[locale]}
+    />
+  );
+});
+
 /** Agent markdown, rendered natively; the tail fades in while it streams. */
 const MarkdownBody = memo(function MarkdownBody({
   text,
@@ -161,30 +401,70 @@ const MarkdownBody = memo(function MarkdownBody({
   const sessionId = use(TimelineSession);
   const { locale } = useLocale();
   const style = useMemo(() => markdownStyle(colors, variant, dark), [colors, variant, dark]);
+  const handleLinkPress = useCallback(
+    ({ url }: { url: string }) => openLink(url, base, sessionId),
+    [base, sessionId],
+  );
+
+  const frozenRef = useRef<{
+    guardText: string;
+    frozenEnd: number;
+    frozenSegments: RichMarkdownSegment[];
+    hasLinkDefs: boolean;
+  }>({
+    guardText: "",
+    frozenEnd: 0,
+    frozenSegments: [],
+    hasLinkDefs: false,
+  });
+
   const segments = useMemo((): RichMarkdownSegment[] => {
-    const normalized = normalizeMarkdownForDisplay(text);
-    const mermaidSegments = splitMarkdownMermaid(normalized);
-    const out: RichMarkdownSegment[] = [];
-    for (const mSeg of mermaidSegments) {
-      if (mSeg.kind === "mermaid") {
-        out.push(mSeg);
-        continue;
+    const cache = frozenRef.current;
+    if (!streaming) {
+      if (cache.frozenEnd > 0) {
+        cache.guardText = "";
+        cache.frozenEnd = 0;
+        cache.frozenSegments = [];
+        cache.hasLinkDefs = false;
       }
-      const mathSegments = splitMarkdownDisplayMath(mSeg.text);
-      for (const seg of mathSegments) {
-        if (seg.kind === "math") {
-          out.push(seg);
-        } else {
-          for (const piece of splitMarkdownImages(replaceInlineMathWithUnicode(seg.text))) {
-            if (piece.kind === "markdown") out.push(...splitSwarmSidecarPills(piece.text));
-            else out.push(piece);
-          }
+      return parseRichMarkdownSegments(text);
+    }
+
+    if (
+      cache.frozenEnd > 0 &&
+      (text.length < cache.guardText.length || !text.startsWith(cache.guardText))
+    ) {
+      cache.guardText = "";
+      cache.frozenEnd = 0;
+      cache.frozenSegments = [];
+      cache.hasLinkDefs = false;
+    }
+
+    if (!cache.hasLinkDefs) {
+      const tailRaw = cache.frozenEnd > 0 ? text.slice(cache.frozenEnd) : text;
+      if (MOBILE_LINK_REF_DEF_RE.test(tailRaw)) {
+        cache.hasLinkDefs = true;
+      } else {
+        const boundary = findMobileFrozenBoundary(tailRaw);
+        let activeTailRaw = tailRaw;
+        if (boundary) {
+          const completedChunk = tailRaw.slice(0, boundary.cutOffset);
+          const addedSegments = parseRichMarkdownSegments(completedChunk);
+          for (const seg of addedSegments) cache.frozenSegments.push(seg);
+          const nextGuardEnd = cache.frozenEnd + boundary.guardOffset;
+          cache.frozenEnd += boundary.cutOffset;
+          cache.guardText = text.slice(0, nextGuardEnd);
+          activeTailRaw = tailRaw.slice(boundary.cutOffset);
         }
+        const tailSegments = activeTailRaw.trim() ? parseRichMarkdownSegments(activeTailRaw) : [];
+        if (cache.frozenSegments.length === 0) return tailSegments;
+        if (tailSegments.length === 0) return cache.frozenSegments.slice();
+        return [...cache.frozenSegments, ...tailSegments];
       }
     }
-    return out;
-  }, [text]);
-  const selectionColor = colors.accent;
+
+    return parseRichMarkdownSegments(text);
+  }, [streaming, text]);
 
   if (segments.length === 1 && segments[0]!.kind === "markdown") {
     return (
@@ -196,8 +476,8 @@ const MarkdownBody = memo(function MarkdownBody({
         markdownStyle={style}
         streamingAnimation={streaming}
         enableTaskListItemToggle={false}
-        selectionColor={selectionColor}
-        onLinkPress={({ url }) => openLink(url, base, sessionId)}
+        selectionColor={colors.accent}
+        onLinkPress={handleLinkPress}
         contextMenuItems={menu}
         selectionMenuConfig={SELECTION_MENU[locale]}
       />
@@ -206,75 +486,27 @@ const MarkdownBody = memo(function MarkdownBody({
 
   return (
     <View style={{ gap: 8 }}>
-      {segments.map((segment, index) =>
-        segment.kind === "image" ? (
-          <MarkdownImage key={`img:${index}:${segment.url}`} url={segment.url} alt={segment.alt} />
-        ) : segment.kind === "swarm-pill" ? (
-          sessionId ? (
-            <Pressable
-              key={`swarm:${index}:${segment.url}`}
-              accessibilityRole="button"
-              accessibilityLabel={segment.label}
-              onPress={() => openSwarmBoard(sessionId)}
-              style={({ pressed }) => ({
-                alignSelf: "flex-start",
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                height: 32,
-                paddingHorizontal: 12,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: colors.separator,
-                backgroundColor: pressed ? themeColors.fill : themeColors.inset,
-              })}
-            >
-              <Icon sf="hexagon" md="hub" size={14} color={colors.secondaryLabel} />
-              <Text style={[type.footnote, { color: colors.label, fontWeight: "500" }]}>
-                {segment.label}
-              </Text>
-              <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} />
-            </Pressable>
-          ) : (
-            <Text key={`swarm:${index}`} style={[type.footnote, { color: colors.secondaryLabel }]}>
-              {segment.label}
-            </Text>
-          )
-        ) : segment.kind === "mermaid" ? (
-          <ContentBoundary
-            key={`mermaid:${index}`}
-            source="mermaid"
-            resetKey={segment.code}
-            fallback={<Text selectable style={{ fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.codeText }}>{segment.code}</Text>}
-          >
-            <MermaidBlock code={segment.code} colors={colors} dark={dark} />
-          </ContentBoundary>
-        ) : segment.kind === "math" ? (
-          <ContentBoundary
-            key={`math:${index}`}
-            source="math"
-            resetKey={segment.tex}
-            fallback={<Text selectable style={{ fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.codeText }}>{segment.tex}</Text>}
-          >
-            <MathBlock tex={segment.tex} colors={colors} compact={variant === "thought"} />
-          </ContentBoundary>
-        ) : (
-          <EnrichedMarkdownText
-            key={`md:${index}`}
-            allowFontScaling={false}
-            maxFontSizeMultiplier={1}
-            markdown={segment.text}
-            flavor="github"
-            markdownStyle={style}
-            streamingAnimation={streaming && index === segments.length - 1}
-            enableTaskListItemToggle={false}
-            selectionColor={selectionColor}
-            onLinkPress={({ url }) => openLink(url, base, sessionId)}
-            contextMenuItems={menu}
-            selectionMenuConfig={SELECTION_MENU[locale]}
-          />
-        ),
-      )}
+      {segments.map((segment, index) => (
+        <MarkdownSegmentItem
+          key={
+            segment.kind === "image"
+              ? `img:${index}:${segment.url}`
+              : segment.kind === "swarm-pill"
+                ? `swarm:${index}:${segment.url}`
+                : `${segment.kind}:${index}`
+          }
+          segment={segment}
+          streaming={streaming && index === segments.length - 1}
+          variant={variant}
+          style={style}
+          colors={colors}
+          dark={dark}
+          sessionId={sessionId}
+          locale={locale}
+          menu={menu}
+          onLinkPress={handleLinkPress}
+        />
+      ))}
     </View>
   );
 });

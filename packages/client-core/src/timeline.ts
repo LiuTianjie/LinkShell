@@ -206,11 +206,12 @@ export interface SessionView {
 }
 
 export function emptyView(sessionId: string): SessionView {
-  return {
+  const items: TimelineItem[] = [];
+  const view: SessionView = {
     sessionId,
     lastSeq: 0,
     startSeq: 0,
-    items: [],
+    items,
     index: {},
     permissions: [],
     config: [],
@@ -218,6 +219,18 @@ export function emptyView(sessionId: string): SessionView {
     state: "idle",
     turnActive: false,
   };
+  const meta: CommittedViewMeta = {
+    itemsRef: items,
+    streaming: EMPTY_NUM_SET,
+    subs: EMPTY_NUM_SET,
+    liveSubs: EMPTY_NUM_SET,
+    runningTools: EMPTY_NUM_SET,
+    subToolPaths: EMPTY_STR_MAP,
+    allToolIds: EMPTY_STR_SET,
+  };
+  itemsMetaCache.set(items, meta);
+  viewMetaCache.set(view, meta);
+  return view;
 }
 
 // ── helpers ──────────────────────────────────────────────────────────
@@ -255,6 +268,284 @@ function lastServerItem(items: readonly TimelineItem[]): TimelineItem | undefine
   return undefined;
 }
 
+const EMPTY_NUM_SET: ReadonlySet<number> = new Set<number>();
+const EMPTY_STR_SET: ReadonlySet<string> = new Set<string>();
+const EMPTY_STR_MAP: ReadonlyMap<string, string> = new Map<string, string>();
+
+interface CommittedViewMeta {
+  readonly itemsRef: readonly TimelineItem[];
+  readonly streaming: ReadonlySet<number>;
+  readonly subs: ReadonlySet<number>;
+  /** Subset of `subs` whose nested timeline currently has active `streaming` or `liveSubs`. */
+  readonly liveSubs: ReadonlySet<number>;
+  readonly runningTools: ReadonlySet<number>;
+  /** Descendant tool call id (at any sub-agent depth) -> direct owning tool id in `view.items`. */
+  readonly subToolPaths: ReadonlyMap<string, string>;
+  /** Every tool id present in `view` (own `tool` items + all `subToolPaths` keys). */
+  readonly allToolIds: ReadonlySet<string>;
+}
+
+interface BatchItemsMeta {
+  streaming: Set<number>;
+  ownedStreaming: boolean;
+  subs: Set<number>;
+  ownedSubs: boolean;
+  liveSubs: Set<number>;
+  ownedLiveSubs: boolean;
+  runningTools: Set<number>;
+  ownedRunningTools: boolean;
+  subToolPaths: Map<string, string>;
+  ownedSubToolPaths: boolean;
+  allToolIds: ReadonlySet<string>;
+  baseItems: readonly TimelineItem[];
+  minTouchedIdx: number;
+}
+
+/**
+ * Cross-batch O(1) metadata cache keyed by `SessionView` (and `view.items` for shallow view spreads)
+ * so consecutive 16ms `applyEvents` ticks seed `streaming`, `subs`, `runningTools`, and nested
+ * sub-agent `subToolPaths` in O(1) without scanning all N historical items, while keeping earlier
+ * `SessionView` snapshots 100% immutable via copy-on-write sets/maps.
+ */
+const viewMetaCache = new WeakMap<SessionView, CommittedViewMeta>();
+const itemsMetaCache = new WeakMap<readonly TimelineItem[], CommittedViewMeta>();
+const addedToolChain = new WeakMap<ReadonlySet<string>, { prev: ReadonlySet<string>; added: string }>();
+const itemsDeltaCache = new WeakMap<
+  readonly TimelineItem[],
+  { prev: readonly TimelineItem[]; untouchedPrefixLen: number }
+>();
+const itemSeqCache = new WeakMap<TimelineItem, { firstSeq: number; lastSeq: number }>();
+
+/**
+ * Returns true in O(1) (up to 12 consecutive batch steps, falling back to reference scan otherwise)
+ * when `prev[0 .. prefixLen - 1]` and `next[0 .. prefixLen - 1]` are reference-identical.
+ */
+export function unchangedTimelinePrefix(
+  prev: readonly TimelineItem[],
+  next: readonly TimelineItem[],
+  prefixLen: number,
+): boolean {
+  if (prefixLen <= 0 || prev === next) return prev.length >= prefixLen && next.length >= prefixLen;
+  if (prev.length < prefixLen || next.length < prefixLen) return false;
+  let cursor: readonly TimelineItem[] | undefined = next;
+  for (let hop = 0; hop < 12 && cursor; hop += 1) {
+    const step = itemsDeltaCache.get(cursor);
+    if (!step) break;
+    if (step.untouchedPrefixLen < prefixLen) return false;
+    if (step.prev === prev) return true;
+    cursor = step.prev;
+  }
+  for (let i = 0; i < prefixLen; i += 1) {
+    if (prev[i] !== next[i]) return false;
+  }
+  return true;
+}
+
+function getCommittedMeta(view: SessionView): CommittedViewMeta {
+  const byView = viewMetaCache.get(view);
+  if (byView && byView.itemsRef === view.items) return byView;
+  const byItems = itemsMetaCache.get(view.items);
+  if (byItems) {
+    viewMetaCache.set(view, byItems);
+    return byItems;
+  }
+  const streaming = new Set<number>();
+  const subs = new Set<number>();
+  const liveSubs = new Set<number>();
+  const runningTools = new Set<number>();
+  const subToolPaths = new Map<string, string>();
+  const allToolIds = new Set<string>();
+  for (let i = 0; i < view.items.length; i += 1) {
+    const entry = view.items[i]!;
+    if ((entry.kind === "agent" || entry.kind === "thought") && entry.streaming) streaming.add(i);
+    if (entry.kind === "tool") {
+      allToolIds.add(entry.id);
+      if (reportedRunning(entry.status)) runningTools.add(i);
+      if (entry.sub) {
+        subs.add(i);
+        const subMeta = getCommittedMeta(entry.sub);
+        if (subMeta.streaming.size > 0 || subMeta.liveSubs.size > 0) liveSubs.add(i);
+        for (const tid of subMeta.allToolIds) {
+          subToolPaths.set(tid, entry.id);
+          allToolIds.add(tid);
+        }
+      }
+    }
+  }
+  const built: CommittedViewMeta = {
+    itemsRef: view.items,
+    streaming: streaming.size > 0 ? streaming : EMPTY_NUM_SET,
+    subs: subs.size > 0 ? subs : EMPTY_NUM_SET,
+    liveSubs: liveSubs.size > 0 ? liveSubs : EMPTY_NUM_SET,
+    runningTools: runningTools.size > 0 ? runningTools : EMPTY_NUM_SET,
+    subToolPaths: subToolPaths.size > 0 ? subToolPaths : EMPTY_STR_MAP,
+    allToolIds: allToolIds.size > 0 ? allToolIds : EMPTY_STR_SET,
+  };
+  itemsMetaCache.set(view.items, built);
+  viewMetaCache.set(view, built);
+  return built;
+}
+
+function snapshotBatchMeta(items: readonly TimelineItem[], meta: BatchItemsMeta): CommittedViewMeta {
+  return {
+    itemsRef: items,
+    streaming: meta.streaming,
+    subs: meta.subs,
+    liveSubs: meta.liveSubs,
+    runningTools: meta.runningTools,
+    subToolPaths: meta.subToolPaths,
+    allToolIds: meta.allToolIds,
+  };
+}
+
+function syncBatchMeta(items: TimelineItem[], meta: BatchItemsMeta): void {
+  itemsMetaCache.set(items, snapshotBatchMeta(items, meta));
+  if (meta.baseItems !== items) {
+    itemsDeltaCache.set(items, { prev: meta.baseItems, untouchedPrefixLen: meta.minTouchedIdx });
+  }
+}
+
+function noteTouchedIndex(meta: BatchItemsMeta, idx: number): void {
+  if (idx < meta.minTouchedIdx) meta.minTouchedIdx = idx;
+}
+
+function mutStreaming(meta: BatchItemsMeta): Set<number> {
+  if (!meta.ownedStreaming) {
+    meta.streaming = new Set(meta.streaming);
+    meta.ownedStreaming = true;
+  }
+  return meta.streaming;
+}
+
+function mutSubs(meta: BatchItemsMeta): Set<number> {
+  if (!meta.ownedSubs) {
+    meta.subs = new Set(meta.subs);
+    meta.ownedSubs = true;
+  }
+  return meta.subs;
+}
+
+function mutLiveSubs(meta: BatchItemsMeta): Set<number> {
+  if (!meta.ownedLiveSubs) {
+    meta.liveSubs = new Set(meta.liveSubs);
+    meta.ownedLiveSubs = true;
+  }
+  return meta.liveSubs;
+}
+
+function mutRunningTools(meta: BatchItemsMeta): Set<number> {
+  if (!meta.ownedRunningTools) {
+    meta.runningTools = new Set(meta.runningTools);
+    meta.ownedRunningTools = true;
+  }
+  return meta.runningTools;
+}
+
+function mutSubToolPaths(meta: BatchItemsMeta): Map<string, string> {
+  if (!meta.ownedSubToolPaths) {
+    meta.subToolPaths = new Map(meta.subToolPaths);
+    meta.ownedSubToolPaths = true;
+  }
+  return meta.subToolPaths;
+}
+
+function addAllToolId(meta: BatchItemsMeta, id: string): void {
+  if (meta.allToolIds.has(id)) return;
+  const prev = meta.allToolIds;
+  const next = new Set(prev);
+  next.add(id);
+  addedToolChain.set(next, { prev, added: id });
+  meta.allToolIds = next;
+}
+
+function deleteAllToolIds(meta: BatchItemsMeta, ids: Iterable<string>, items: readonly TimelineItem[], index?: Record<string, number>): void {
+  let next: Set<string> | undefined;
+  for (const id of ids) {
+    if (!meta.allToolIds.has(id)) continue;
+    // Keep the id if it is still an own tool or still routed through another subagent.
+    const ownAt = index ? index[id] : items.findIndex((it) => it.id === id);
+    if (ownAt !== undefined && ownAt >= 0 && items[ownAt]?.kind === "tool") continue;
+    if (meta.subToolPaths.has(id)) continue;
+    next ??= new Set(meta.allToolIds);
+    next.delete(id);
+  }
+  if (next) meta.allToolIds = next;
+}
+
+function collectAddedToolsFast(prev: ReadonlySet<string>, next: ReadonlySet<string>): string[] | null {
+  if (prev === next) return [];
+  if (prev.size === 0) return [...next];
+  const added: string[] = [];
+  let cursor: ReadonlySet<string> | undefined = next;
+  for (let steps = 0; steps < 24 && cursor; steps += 1) {
+    if (cursor === prev) return added;
+    const link = addedToolChain.get(cursor);
+    if (!link) return null;
+    added.push(link.added);
+    cursor = link.prev;
+  }
+  return null;
+}
+
+function findAlternateSubOwner(
+  items: readonly TimelineItem[],
+  subs: ReadonlySet<number>,
+  excludeOwnerId: string,
+  toolId: string,
+  batch?: BatchState,
+): string | undefined {
+  for (const idx of subs) {
+    const entry = items[idx];
+    if (!entry || entry.kind !== "tool" || entry.id === excludeOwnerId || !entry.sub) continue;
+    if (getActiveMeta(entry.sub, batch).allToolIds.has(toolId)) return entry.id;
+  }
+  return undefined;
+}
+
+function syncOwnerSubTools(
+  meta: BatchItemsMeta,
+  ownerId: string,
+  prevSubTools: ReadonlySet<string>,
+  nextSubTools: ReadonlySet<string>,
+  items: TimelineItem[],
+  index?: Record<string, number>,
+  batch?: BatchState,
+): void {
+  if (prevSubTools === nextSubTools) return;
+  const fastAdded = collectAddedToolsFast(prevSubTools, nextSubTools);
+  if (fastAdded !== null) {
+    if (fastAdded.length === 0) return;
+    const paths = mutSubToolPaths(meta);
+    for (let i = fastAdded.length - 1; i >= 0; i -= 1) {
+      const tid = fastAdded[i]!;
+      paths.set(tid, ownerId);
+      addAllToolId(meta, tid);
+    }
+    syncBatchMeta(items, meta);
+    return;
+  }
+  const paths = mutSubToolPaths(meta);
+  const removed: string[] = [];
+  for (const tid of prevSubTools) {
+    if (!nextSubTools.has(tid) && paths.get(tid) === ownerId) {
+      const alt = findAlternateSubOwner(items, meta.subs, ownerId, tid, batch);
+      if (alt) paths.set(tid, alt);
+      else {
+        paths.delete(tid);
+        removed.push(tid);
+      }
+    }
+  }
+  for (const tid of nextSubTools) {
+    if (!prevSubTools.has(tid) || !paths.has(tid)) {
+      paths.set(tid, ownerId);
+      addAllToolId(meta, tid);
+    }
+  }
+  if (removed.length > 0) deleteAllToolIds(meta, removed, items, index);
+  syncBatchMeta(items, meta);
+}
+
 /**
  * Per-batch ownership tracker: lets `applyEvents` and `prependEvents` clone
  * `items`/`index`/`turnBreaks` at most once per batch instead of O(N²) per event,
@@ -268,11 +559,11 @@ interface BatchState {
   turnDurations: WeakSet<Record<string, number>>;
   pageMetas: WeakSet<SessionPageMeta>;
   metaRecords: WeakSet<object>;
-  streaming: WeakMap<TimelineItem[], Set<number>>;
-  subs: WeakMap<TimelineItem[], Set<number>>;
+  meta: WeakMap<TimelineItem[], BatchItemsMeta>;
+  currentSeq?: number;
 }
 
-function createBatch(): BatchState {
+function createBatch(seq?: number): BatchState {
   return {
     views: new WeakSet(),
     items: new WeakSet(),
@@ -281,42 +572,141 @@ function createBatch(): BatchState {
     turnDurations: new WeakSet(),
     pageMetas: new WeakSet(),
     metaRecords: new WeakSet(),
-    streaming: new WeakMap(),
-    subs: new WeakMap(),
+    meta: new WeakMap(),
+    currentSeq: seq,
   };
 }
 
-function rebuildBatchSets(batch: BatchState, items: TimelineItem[]): void {
-  const streaming = new Set<number>();
-  const subs = new Set<number>();
-  for (let i = 0; i < items.length; i += 1) {
-    const entry = items[i]!;
-    if ((entry.kind === "agent" || entry.kind === "thought") && entry.streaming) streaming.add(i);
-    if (entry.kind === "tool" && entry.sub) subs.add(i);
+function getActiveMeta(
+  view: SessionView,
+  batch?: BatchState,
+): Pick<CommittedViewMeta, "streaming" | "subs" | "liveSubs" | "runningTools" | "subToolPaths" | "allToolIds"> {
+  if (batch && batch.items.has(view.items)) {
+    const active = batch.meta.get(view.items);
+    if (active) return active;
   }
-  batch.streaming.set(items, streaming);
-  batch.subs.set(items, subs);
+  return getCommittedMeta(view);
 }
 
-function trackBatchItem(batch: BatchState, items: TimelineItem[], idx: number, item: TimelineItem): void {
-  const streaming = batch.streaming.get(items);
-  if (streaming) {
-    if ((item.kind === "agent" || item.kind === "thought") && item.streaming) streaming.add(idx);
-    else streaming.delete(idx);
+function subHasLiveStreaming(sub: SessionView, batch?: BatchState): boolean {
+  const m = getActiveMeta(sub, batch);
+  return m.streaming.size > 0 || m.liveSubs.size > 0;
+}
+
+function shiftIndexSetOnInsert(set: ReadonlySet<number>, pos: number): Set<number> {
+  const out = new Set<number>();
+  for (const idx of set) out.add(idx >= pos ? idx + 1 : idx);
+  return out;
+}
+
+function shiftIndexSetOnRemove(set: ReadonlySet<number>, removedIdx: number): Set<number> {
+  const out = new Set<number>();
+  for (const idx of set) {
+    if (idx === removedIdx) continue;
+    out.add(idx > removedIdx ? idx - 1 : idx);
   }
-  const subs = batch.subs.get(items);
-  if (subs) {
-    if (item.kind === "tool" && item.sub) subs.add(idx);
-    else subs.delete(idx);
+  return out;
+}
+
+function noteItemSeq(item: TimelineItem, prev: TimelineItem | undefined, seq: number | undefined): void {
+  if (seq && seq > 0) {
+    const earlier = prev ? itemSeqCache.get(prev) : undefined;
+    const firstSeq = earlier ? Math.min(earlier.firstSeq, seq) : seq;
+    const lastSeq = earlier ? Math.max(earlier.lastSeq, seq) : seq;
+    itemSeqCache.set(item, { firstSeq, lastSeq });
+  } else if (prev) {
+    const earlier = itemSeqCache.get(prev);
+    if (earlier) itemSeqCache.set(item, earlier);
   }
+}
+
+function trackBatchItem(
+  batch: BatchState,
+  items: TimelineItem[],
+  idx: number,
+  item: TimelineItem,
+  prev?: TimelineItem,
+  explicitPrevSubTools?: ReadonlySet<string>,
+  index?: Record<string, number>,
+): void {
+  noteItemSeq(item, prev, batch.currentSeq);
+  const meta = batch.meta.get(items);
+  if (!meta) return;
+  noteTouchedIndex(meta, idx);
+
+  const isStream = (item.kind === "agent" || item.kind === "thought") && item.streaming;
+  if (isStream !== meta.streaming.has(idx)) {
+    const s = mutStreaming(meta);
+    if (isStream) s.add(idx);
+    else s.delete(idx);
+  }
+
+  const hasSub = item.kind === "tool" && item.sub !== undefined;
+  if (hasSub !== meta.subs.has(idx)) {
+    const s = mutSubs(meta);
+    if (hasSub) s.add(idx);
+    else s.delete(idx);
+  }
+
+  const hasLiveSub = hasSub && subHasLiveStreaming(item.sub!, batch);
+  if (hasLiveSub !== meta.liveSubs.has(idx)) {
+    const ls = mutLiveSubs(meta);
+    if (hasLiveSub) ls.add(idx);
+    else ls.delete(idx);
+  }
+
+  const isRunningTool = item.kind === "tool" && reportedRunning(item.status);
+  if (isRunningTool !== meta.runningTools.has(idx)) {
+    const r = mutRunningTools(meta);
+    if (isRunningTool) r.add(idx);
+    else r.delete(idx);
+  }
+
+  if (item.kind === "tool") {
+    addAllToolId(meta, item.id);
+    const prevSubTools =
+      explicitPrevSubTools ??
+      (prev?.kind === "tool" && prev.sub ? getActiveMeta(prev.sub, batch).allToolIds : EMPTY_STR_SET);
+    const nextSubTools = item.sub ? getActiveMeta(item.sub, batch).allToolIds : EMPTY_STR_SET;
+    if (prevSubTools !== nextSubTools) {
+      syncOwnerSubTools(meta, item.id, prevSubTools, nextSubTools, items, index, batch);
+      return;
+    }
+  } else if (prev?.kind === "tool") {
+    const prevSubTools =
+      explicitPrevSubTools ?? (prev.sub ? getActiveMeta(prev.sub, batch).allToolIds : EMPTY_STR_SET);
+    if (prevSubTools.size > 0) {
+      syncOwnerSubTools(meta, prev.id, prevSubTools, EMPTY_STR_SET, items, index, batch);
+    }
+    deleteAllToolIds(meta, [prev.id], items, index);
+  }
+
+  syncBatchMeta(items, meta);
 }
 
 function mutableItems(view: SessionView, batch?: BatchState): TimelineItem[] {
   if (!batch) return view.items.slice();
   if (batch.items.has(view.items)) return view.items;
+  const base = getCommittedMeta(view);
   const copy = view.items.slice();
   batch.items.add(copy);
-  rebuildBatchSets(batch, copy);
+  const meta: BatchItemsMeta = {
+    streaming: base.streaming as Set<number>,
+    ownedStreaming: false,
+    subs: base.subs as Set<number>,
+    ownedSubs: false,
+    liveSubs: base.liveSubs as Set<number>,
+    ownedLiveSubs: false,
+    runningTools: base.runningTools as Set<number>,
+    ownedRunningTools: false,
+    subToolPaths: base.subToolPaths as Map<string, string>,
+    ownedSubToolPaths: false,
+    allToolIds: base.allToolIds,
+    baseItems: view.items,
+    minTouchedIdx: view.items.length,
+  };
+  batch.meta.set(copy, meta);
+  syncBatchMeta(copy, meta);
   return copy;
 }
 
@@ -328,25 +718,47 @@ function mutableIndex(view: SessionView, batch?: BatchState): Record<string, num
   return copy;
 }
 
+function attachViewMeta(view: SessionView, fallbackSource?: SessionView): SessionView {
+  const byItems = itemsMetaCache.get(view.items);
+  if (byItems) {
+    viewMetaCache.set(view, byItems);
+    return view;
+  }
+  if (fallbackSource && fallbackSource.items === view.items) {
+    const existing = viewMetaCache.get(fallbackSource);
+    if (existing && existing.itemsRef === view.items) {
+      viewMetaCache.set(view, existing);
+    }
+  }
+  return view;
+}
+
 function patchView(view: SessionView, patch: Partial<SessionView>, batch?: BatchState): SessionView {
   if (batch && batch.views.has(view)) {
     Object.assign(view, patch);
     if ("pageMeta" in patch && patch.pageMeta === undefined) delete view.pageMeta;
-    return view;
+    return attachViewMeta(view);
   }
   const next: SessionView = { ...view, ...patch };
   if ("pageMeta" in patch && patch.pageMeta === undefined) delete next.pageMeta;
   batch?.views.add(next);
-  return next;
+  return attachViewMeta(next, view);
 }
 
-function upsert(view: SessionView, item: TimelineItem, batch?: BatchState, insertAt?: number): SessionView {
+function upsert(
+  view: SessionView,
+  item: TimelineItem,
+  batch?: BatchState,
+  insertAt?: number,
+  explicitPrevSubTools?: ReadonlySet<string>,
+): SessionView {
   const at = view.index[item.id];
   const items = mutableItems(view, batch);
   if (at !== undefined) {
+    const prev = items[at];
     // Failure, acknowledgement, streamed chunks and a matching host echo update the same row.
     items[at] = item;
-    if (batch) trackBatchItem(batch, items, at, item);
+    if (batch) trackBatchItem(batch, items, at, item, prev, explicitPrevSubTools, view.index);
     return patchView(view, { items }, batch);
   }
 
@@ -368,11 +780,33 @@ function upsert(view: SessionView, item: TimelineItem, batch?: BatchState, inser
   if (pos === items.length) {
     items.push(item);
     index[item.id] = pos;
-    if (batch) trackBatchItem(batch, items, pos, item);
+    if (batch) trackBatchItem(batch, items, pos, item, undefined, explicitPrevSubTools, index);
   } else {
     items.splice(pos, 0, item);
     for (let i = pos; i < items.length; i++) index[items[i]!.id] = i;
-    if (batch) rebuildBatchSets(batch, items);
+    if (batch) {
+      const meta = batch.meta.get(items);
+      if (meta) {
+        noteTouchedIndex(meta, pos);
+        if (meta.streaming.size > 0) {
+          meta.streaming = shiftIndexSetOnInsert(meta.streaming, pos);
+          meta.ownedStreaming = true;
+        }
+        if (meta.subs.size > 0) {
+          meta.subs = shiftIndexSetOnInsert(meta.subs, pos);
+          meta.ownedSubs = true;
+        }
+        if (meta.liveSubs.size > 0) {
+          meta.liveSubs = shiftIndexSetOnInsert(meta.liveSubs, pos);
+          meta.ownedLiveSubs = true;
+        }
+        if (meta.runningTools.size > 0) {
+          meta.runningTools = shiftIndexSetOnInsert(meta.runningTools, pos);
+          meta.ownedRunningTools = true;
+        }
+      }
+      trackBatchItem(batch, items, pos, item, undefined, explicitPrevSubTools, index);
+    }
   }
   return patchView(view, { items, index }, batch);
 }
@@ -387,7 +821,7 @@ export function restoreLocalMessage(view: SessionView, item: LocalUserItem): Ses
   else if (item.localAfterSeq !== undefined && view.lastSeq > 0 && view.lastSeq <= item.localAfterSeq) pos = view.items.length;
   else pos = positionByTime(view.items, item.ts);
   while (pos < view.items.length && isLocalBubble(view.items[pos]!) && view.items[pos]!.ts <= item.ts) pos++;
-  return upsert(view, item, undefined, pos);
+  return upsert(view, item, createBatch(), pos);
 }
 
 function get<K extends TimelineItem["kind"]>(view: SessionView, id: string, kind: K): Extract<TimelineItem, { kind: K }> | undefined {
@@ -481,60 +915,46 @@ function copyItemFlags(from: SessionPageMeta | undefined, to: SessionPageMeta, i
 
 /** Stops every streaming message (turn ended, or a message boundary). */
 function settleStreaming(view: SessionView, ts: number, batch?: BatchState): SessionView {
-  if (batch && batch.items.has(view.items)) {
-    const active = batch.streaming.get(view.items);
-    if (!active || active.size === 0) return view;
-    for (const i of active) {
-      const item = view.items[i]!;
-      if ((item.kind === "agent" || item.kind === "thought") && item.streaming) {
-        view.items[i] =
-          item.kind === "thought"
-            ? { ...item, streaming: false, endedTs: item.endedTs ?? ts }
-            : { ...item, streaming: false, incomplete: true };
-      }
-    }
-    active.clear();
-    return view;
+  const active = getActiveMeta(view, batch).streaming;
+  if (active.size === 0) return view;
+  const indices = [...active];
+  const items = mutableItems(view, batch);
+  for (const i of indices) {
+    const item = items[i];
+    if (!item || !((item.kind === "agent" || item.kind === "thought") && item.streaming)) continue;
+    const next: TimelineItem =
+      item.kind === "thought"
+        ? { ...item, streaming: false, endedTs: item.endedTs ?? ts }
+        : { ...item, streaming: false, incomplete: true };
+    items[i] = next;
+    if (batch) trackBatchItem(batch, items, i, next, item, undefined, view.index);
   }
-  let items: TimelineItem[] | undefined;
-  for (let i = 0; i < view.items.length; i += 1) {
-    const item = view.items[i]!;
-    if ((item.kind === "agent" || item.kind === "thought") && item.streaming) {
-      items ??= mutableItems(view, batch);
-      items[i] =
-        item.kind === "thought"
-          ? { ...item, streaming: false, endedTs: item.endedTs ?? ts }
-          : { ...item, streaming: false, incomplete: true };
-      batch?.streaming.get(items)?.delete(i);
-    }
-  }
-  return items ? patchView(view, { items }, batch) : view;
+  return patchView(view, { items }, batch);
 }
 
 /** Stops streaming inside every sub-agent timeline too (the whole turn ended). */
 function settleAll(view: SessionView, ts: number, batch?: BatchState): SessionView {
   const settled = settleStreaming(view, ts, batch);
-  if (batch && batch.items.has(settled.items)) {
-    const subs = batch.subs.get(settled.items);
-    if (!subs || subs.size === 0) return settled;
-    for (const i of subs) {
-      const item = settled.items[i]!;
-      if (item.kind !== "tool" || !item.sub) continue;
-      const sub = settleAll(item.sub, ts, batch);
-      if (sub !== item.sub) {
-        settled.items[i] = { ...item, sub };
-      }
-    }
-    return settled;
-  }
+  const liveSubs = getActiveMeta(settled, batch).liveSubs;
+  if (liveSubs.size === 0) return settled;
   let items: TimelineItem[] | undefined;
-  for (let i = 0; i < settled.items.length; i += 1) {
-    const item = settled.items[i]!;
-    if (item.kind !== "tool" || !item.sub) continue;
+  for (const i of [...liveSubs]) {
+    const item = (items ?? settled.items)[i];
+    if (!item || item.kind !== "tool" || !item.sub) continue;
+    const subMeta = getActiveMeta(item.sub, batch);
+    if (subMeta.streaming.size === 0 && subMeta.liveSubs.size === 0) continue;
     const sub = settleAll(item.sub, ts, batch);
     if (sub !== item.sub) {
       items ??= mutableItems(settled, batch);
-      items[i] = { ...item, sub };
+      const next: ToolItem = { ...item, sub };
+      items[i] = next;
+      if (batch) trackBatchItem(batch, items, i, next, item, subMeta.allToolIds, settled.index);
+    } else if (batch && batch.items.has(settled.items)) {
+      const activeMeta = batch.meta.get(settled.items);
+      if (activeMeta && activeMeta.liveSubs.has(i)) {
+        mutLiveSubs(activeMeta).delete(i);
+        syncBatchMeta(settled.items, activeMeta);
+      }
     }
   }
   return items ? patchView(settled, { items }, batch) : settled;
@@ -569,14 +989,16 @@ function settledCall(item: ToolItem, ts: number): ToolItem {
  * Only this timeline's own calls: a sub-agent's are settled by its own turn's end.
  */
 function settleCalls(view: SessionView, ts: number, batch?: BatchState): SessionView {
+  const running = getActiveMeta(view, batch).runningTools;
+  if (running.size === 0) return view;
   let items: TimelineItem[] | undefined;
-  for (let i = 0; i < view.items.length; i += 1) {
-    const item = (items ?? view.items)[i]!;
-    if (item.kind !== "tool" || !reportedRunning(item.status) || outlivesTurn(item)) continue;
+  for (const i of [...running]) {
+    const item = (items ?? view.items)[i];
+    if (!item || item.kind !== "tool" || !reportedRunning(item.status) || outlivesTurn(item)) continue;
     items ??= mutableItems(view, batch);
     const next = settledCall(item, ts);
     items[i] = next;
-    if (batch) trackBatchItem(batch, items, i, next);
+    if (batch) trackBatchItem(batch, items, i, next, item, undefined, view.index);
   }
   return items ? patchView(view, { items }, batch) : view;
 }
@@ -625,16 +1047,66 @@ function answered(questions: Question[], answers: QuestionAnswer[]): { question:
   });
 }
 
-/** Routes a sub-agent's update into its spawning tool call's own timeline. */
-function applyToChild(view: SessionView, parentId: string, update: SessionUpdate, ts: number, key: string, batch?: BatchState): SessionView {
-  if (!get(view, parentId, "tool")) {
-    for (const item of view.items) {
-      if (item.kind !== "tool" || !item.sub || !findTool(item.sub, parentId)) continue;
-      const nextSub = applyToChild(item.sub, parentId, update, ts, key, batch);
-      return nextSub === item.sub ? view : upsert(view, { ...item, sub: nextSub }, batch);
+function syncInPlaceChildMeta(
+  view: SessionView,
+  ownerId: string,
+  sub: SessionView,
+  prevTools: ReadonlySet<string>,
+  nextTools: ReadonlySet<string>,
+  batch?: BatchState,
+): SessionView {
+  if (!batch) return view;
+  const idx = view.index[ownerId];
+  const curMeta = getActiveMeta(view, batch);
+  const isLive = subHasLiveStreaming(sub, batch);
+  const liveChanged = idx !== undefined && isLive !== curMeta.liveSubs.has(idx);
+  const toolsChanged = prevTools !== nextTools;
+  if (!toolsChanged && !liveChanged) return view;
+  const items = mutableItems(view, batch);
+  const activeMeta = batch.meta.get(items);
+  if (activeMeta) {
+    if (liveChanged && idx !== undefined) {
+      const ls = mutLiveSubs(activeMeta);
+      if (isLive) ls.add(idx);
+      else ls.delete(idx);
+    }
+    if (toolsChanged) {
+      syncOwnerSubTools(activeMeta, ownerId, prevTools, nextTools, items, view.index, batch);
+    } else {
+      syncBatchMeta(items, activeMeta);
     }
   }
-  const parent: Extract<TimelineItem, { kind: "tool" }> = get(view, parentId, "tool") ?? {
+  return patchView(view, { items }, batch);
+}
+
+/** Routes a sub-agent's update into its spawning tool call's own timeline. */
+function applyToChild(view: SessionView, parentId: string, update: SessionUpdate, ts: number, key: string, batch?: BatchState): SessionView {
+  const ownParent = get(view, parentId, "tool");
+  if (!ownParent) {
+    const meta = getActiveMeta(view, batch);
+    const holderId = meta.subToolPaths.get(parentId);
+    if (holderId !== undefined) {
+      const item = get(view, holderId, "tool");
+      if (item?.sub && findTool(item.sub, parentId)) {
+        const prevTools = getActiveMeta(item.sub, batch).allToolIds;
+        const nextSub = applyToChild(item.sub, parentId, update, ts, key, batch);
+        const nextTools = getActiveMeta(nextSub, batch).allToolIds;
+        if (nextSub === item.sub) {
+          return syncInPlaceChildMeta(view, item.id, nextSub, prevTools, nextTools, batch);
+        }
+        return upsert(view, { ...item, sub: nextSub }, batch, undefined, prevTools);
+      }
+    } else if (meta.allToolIds.has(parentId)) {
+      for (const idx of meta.subs) {
+        const item = view.items[idx];
+        if (!item || item.kind !== "tool" || !item.sub || !findTool(item.sub, parentId)) continue;
+        const prevTools = getActiveMeta(item.sub, batch).allToolIds;
+        const nextSub = applyToChild(item.sub, parentId, update, ts, key, batch);
+        return nextSub === item.sub ? view : upsert(view, { ...item, sub: nextSub }, batch, undefined, prevTools);
+      }
+    }
+  }
+  const parent: Extract<TimelineItem, { kind: "tool" }> = ownParent ?? {
     kind: "tool",
     id: parentId,
     title: "Sub-agent",
@@ -646,12 +1118,18 @@ function applyToChild(view: SessionView, parentId: string, update: SessionUpdate
     ts,
     placeholder: true,
   };
+  const prevTools = parent.sub ? getActiveMeta(parent.sub, batch).allToolIds : EMPTY_STR_SET;
   const inner = { ...update, parentToolCallId: undefined } as SessionUpdate;
   const baseSub = parent.sub ?? emptyView(view.sessionId);
+  const wasActive = baseSub.turnActive;
   if (!parent.sub && batch) batch.views.add(baseSub);
   const sub = applyUpdateInternal(baseSub, inner, ts, key, batch);
-  if (sub === parent.sub) return view;
-  return upsert(view, { ...followOwnTimeline(parent, baseSub.turnActive, sub, ts), sub }, batch);
+  const nextTools = getActiveMeta(sub, batch).allToolIds;
+  const nextParent = followOwnTimeline(parent, wasActive, sub, ts);
+  if (sub === parent.sub && nextParent === parent) {
+    return syncInPlaceChildMeta(view, parent.id, sub, prevTools, nextTools, batch);
+  }
+  return upsert(view, { ...nextParent, sub }, batch, undefined, prevTools);
 }
 
 /**
@@ -689,10 +1167,30 @@ function adoptPlaceholder(view: SessionView, update: Extract<SessionUpdate, { se
 /** Replaces a call wherever it is in the tree of timelines. */
 function withTool(view: SessionView, id: string, change: (item: ToolItem) => ToolItem, batch?: BatchState): SessionView {
   const own = get(view, id, "tool");
-  if (own) return upsert(view, change(own), batch);
-  for (const item of view.items) {
-    if (item.kind !== "tool" || !item.sub || !findTool(item.sub, id)) continue;
-    return upsert(view, { ...item, sub: withTool(item.sub, id, change, batch) }, batch);
+  if (own) {
+    const prevTools = own.sub ? getActiveMeta(own.sub, batch).allToolIds : EMPTY_STR_SET;
+    return upsert(view, change(own), batch, undefined, prevTools);
+  }
+  const meta = getActiveMeta(view, batch);
+  const holderId = meta.subToolPaths.get(id);
+  if (holderId !== undefined) {
+    const item = get(view, holderId, "tool");
+    if (item?.sub && findTool(item.sub, id)) {
+      const prevTools = getActiveMeta(item.sub, batch).allToolIds;
+      const nextSub = withTool(item.sub, id, change, batch);
+      const nextTools = getActiveMeta(nextSub, batch).allToolIds;
+      if (nextSub === item.sub) {
+        return syncInPlaceChildMeta(view, item.id, nextSub, prevTools, nextTools, batch);
+      }
+      return upsert(view, { ...item, sub: nextSub }, batch, undefined, prevTools);
+    }
+  }
+  if (!meta.allToolIds.has(id)) return view;
+  for (const idx of meta.subs) {
+    const item = view.items[idx];
+    if (!item || item.kind !== "tool" || !item.sub || !findTool(item.sub, id)) continue;
+    const prevTools = getActiveMeta(item.sub, batch).allToolIds;
+    return upsert(view, { ...item, sub: withTool(item.sub, id, change, batch) }, batch, undefined, prevTools);
   }
   return view;
 }
@@ -770,8 +1268,19 @@ export function openWrapUp(items: readonly TimelineItem[]): string | undefined {
 export function findTool(view: SessionView, id: string): Extract<TimelineItem, { kind: "tool" }> | undefined {
   const own = get(view, id, "tool");
   if (own) return own;
-  for (const item of view.items) {
-    if (item.kind !== "tool" || !item.sub) continue;
+  const meta = getActiveMeta(view);
+  const holderId = meta.subToolPaths.get(id);
+  if (holderId !== undefined) {
+    const holder = get(view, holderId, "tool");
+    if (holder?.sub) {
+      const found = findTool(holder.sub, id);
+      if (found) return found;
+    }
+  }
+  if (!meta.allToolIds.has(id)) return undefined;
+  for (const idx of meta.subs) {
+    const item = view.items[idx];
+    if (!item || item.kind !== "tool" || !item.sub) continue;
     const found = findTool(item.sub, id);
     if (found) return found;
   }
@@ -781,7 +1290,7 @@ export function findTool(view: SessionView, id: string): Extract<TimelineItem, {
 // ── reducer ──────────────────────────────────────────────────────────
 
 export function applyUpdate(view: SessionView, update: SessionUpdate, ts: number, key: string): SessionView {
-  return applyUpdateInternal(view, update, ts, key);
+  return applyUpdateInternal(view, update, ts, key, createBatch());
 }
 
 function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: number, key: string, batch?: BatchState): SessionView {
@@ -1237,9 +1746,382 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       const id = last?.kind === "notice" && reconnectOf(update.title) && reconnectOf(last.title) ? last.id : `notice-${key}`;
       return upsert(view, { kind: "notice", id, level: update.level, title: update.title, detail: update.detail, ts }, batch);
     }
+    case "ls_retracted":
+      return retractTurns(view, update, batch);
     default:
       return view;
   }
+}
+
+function filterIndexSetBelow(
+  set: ReadonlySet<number>,
+  limit: number,
+): { set: Set<number>; owned: boolean } {
+  if (set.size === 0) return { set: EMPTY_NUM_SET as Set<number>, owned: false };
+  let hasAbove = false;
+  for (const idx of set) {
+    if (idx >= limit) {
+      hasAbove = true;
+      break;
+    }
+  }
+  if (!hasAbove) return { set: set as Set<number>, owned: false };
+  const next = new Set<number>();
+  for (const idx of set) {
+    if (idx < limit) next.add(idx);
+  }
+  return { set: next, owned: true };
+}
+
+function promptTurnEndsInRange(items: readonly TimelineItem[], startIdx: number, endIdx: number): number[] {
+  const ends: number[] = [];
+  let inTurn = false;
+  let sawNonUser = false;
+  let lastServerIdx = -1;
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const item = items[i]!;
+    if (isUnsentLocal(item)) continue;
+    if (inTurn && sawNonUser && saidByPerson(item)) {
+      ends.push(lastServerIdx);
+      inTurn = true;
+      sawNonUser = false;
+      lastServerIdx = i;
+      continue;
+    }
+    inTurn = true;
+    lastServerIdx = i;
+    if (item.kind === "turn-end") {
+      ends.push(i);
+      inTurn = false;
+      sawNonUser = false;
+      continue;
+    }
+    if (!saidByPerson(item)) sawNonUser = true;
+  }
+  if (inTurn && lastServerIdx >= startIdx) ends.push(lastServerIdx);
+  return ends;
+}
+
+function serverTurnEnds(
+  view: SessionView,
+  targetTurnCount: number | undefined,
+  dropTurns: number | undefined,
+): number[] {
+  const items = view.items;
+  let lastServerIdx = -1;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (!isUnsentLocal(items[i]!)) {
+      lastServerIdx = i;
+      break;
+    }
+  }
+  if (lastServerIdx < 0) return [];
+
+  const breakIndices: number[] = [];
+  if (view.turnBreaks && view.turnBreaks.length > 0) {
+    for (const id of view.turnBreaks) {
+      const idx = view.index[id];
+      if (idx !== undefined && idx >= 0 && idx <= lastServerIdx) {
+        if (breakIndices.length === 0 || idx > breakIndices[breakIndices.length - 1]!) {
+          breakIndices.push(idx);
+        }
+      }
+    }
+  }
+
+  if (breakIndices.length === 0) {
+    return promptTurnEndsInRange(items, 0, lastServerIdx);
+  }
+
+  const breakEnds = [...breakIndices];
+  let lastBreakEnd = breakEnds[breakEnds.length - 1]!;
+  if (lastBreakEnd + 1 <= lastServerIdx && items[lastBreakEnd + 1]!.kind === "turn-end") {
+    lastBreakEnd += 1;
+    breakEnds[breakEnds.length - 1] = lastBreakEnd;
+  }
+  for (let i = lastBreakEnd + 1; i <= lastServerIdx; i += 1) {
+    if (!isUnsentLocal(items[i]!)) {
+      breakEnds.push(lastServerIdx);
+      break;
+    }
+  }
+
+  const expectedBefore =
+    view.startSeq === 0 && targetTurnCount !== undefined && dropTurns !== undefined
+      ? targetTurnCount + dropTurns
+      : undefined;
+  const needsPrefixSplit =
+    (expectedBefore !== undefined && breakEnds.length < expectedBefore) ||
+    (dropTurns !== undefined && breakEnds.length < dropTurns);
+  if (needsPrefixSplit) {
+    let firstBreakEnd = breakEnds[0]!;
+    if (firstBreakEnd + 1 <= lastServerIdx && items[firstBreakEnd + 1]!.kind === "turn-end") {
+      firstBreakEnd += 1;
+    }
+    const prefixEnds = promptTurnEndsInRange(items, 0, firstBreakEnd);
+    if (prefixEnds.length > 1) {
+      prefixEnds[prefixEnds.length - 1] = firstBreakEnd;
+      return [...prefixEnds, ...breakEnds.slice(1)];
+    }
+  }
+  return breakEnds;
+}
+
+function retractTurns(
+  view: SessionView,
+  update: Extract<SessionUpdate, { sessionUpdate: "ls_retracted" }>,
+  batch?: BatchState,
+): SessionView {
+  if (update.mode === "code") return view;
+  const targetTurnCount =
+    typeof update.targetTurnCount === "number" && Number.isInteger(update.targetTurnCount) && update.targetTurnCount >= 0
+      ? update.targetTurnCount
+      : undefined;
+  const dropTurns =
+    typeof update.dropTurns === "number" && Number.isInteger(update.dropTurns) && update.dropTurns >= 0
+      ? update.dropTurns
+      : undefined;
+  if (targetTurnCount === undefined && (dropTurns === undefined || dropTurns === 0)) return view;
+
+  const turnEnds = serverTurnEnds(view, targetTurnCount, dropTurns);
+  const totalLoadedTurns = turnEnds.length;
+
+  let keepTurns: number;
+  if (targetTurnCount === 0) {
+    keepTurns = 0;
+  } else if (view.startSeq > 0) {
+    if (dropTurns !== undefined) {
+      if (dropTurns === 0) return view;
+      keepTurns = Math.max(0, totalLoadedTurns - dropTurns);
+    } else if (targetTurnCount !== undefined && totalLoadedTurns > targetTurnCount) {
+      keepTurns = targetTurnCount;
+    } else {
+      return view;
+    }
+  } else if (targetTurnCount !== undefined) {
+    keepTurns = Math.min(totalLoadedTurns, targetTurnCount);
+  } else {
+    keepTurns = Math.max(0, totalLoadedTurns - dropTurns!);
+  }
+
+  const droppingLoadedTurns = keepTurns < totalLoadedTurns;
+  const retractingActiveTurn =
+    droppingLoadedTurns ||
+    (view.turnActive &&
+      ((dropTurns !== undefined && dropTurns > 0) ||
+        (targetTurnCount !== undefined && view.startSeq === 0 && targetTurnCount <= totalLoadedTurns)));
+
+  let cutIdx = view.items.length;
+  if (droppingLoadedTurns) {
+    if (keepTurns <= 0) {
+      cutIdx = 0;
+    } else {
+      let endIdx = turnEnds[keepTurns - 1]!;
+      if (endIdx + 1 < view.items.length && view.items[endIdx + 1]!.kind === "turn-end") {
+        endIdx += 1;
+      }
+      cutIdx = endIdx + 1;
+    }
+  }
+
+  const droppedItems: TimelineItem[] = [];
+  const retainedTailDrafts: LocalUserItem[] = [];
+  if (cutIdx < view.items.length) {
+    for (let i = cutIdx; i < view.items.length; i += 1) {
+      const item = view.items[i]!;
+      if (isUnsentLocal(item)) retainedTailDrafts.push(item as LocalUserItem);
+      else droppedItems.push(item);
+    }
+  }
+
+  const nextStartSeq = targetTurnCount === 0 ? 0 : view.startSeq;
+  if (droppedItems.length === 0 && !retractingActiveTurn && nextStartSeq === view.startSeq) {
+    return view;
+  }
+
+  if (droppedItems.length === 0) {
+    const {
+      planId: _pid,
+      turnId: _tid,
+      turnStartedAt: _tsa,
+      turnMode: _tmode,
+      ...restEmpty
+    } = view;
+    const settledEmpty: SessionView = {
+      ...restEmpty,
+      startSeq: nextStartSeq,
+      turnActive: false,
+      state: "idle",
+      permissions: [],
+    };
+    batch?.views.add(settledEmpty);
+    return attachViewMeta(settledEmpty, view);
+  }
+
+  const prevBatchMeta = batch ? batch.meta.get(view.items) : undefined;
+  const keptPrefix = cutIdx > 0 ? view.items.slice(0, cutIdx) : [];
+  const lastRetainedServer = cutIdx > 0 ? lastServerItem(keptPrefix) : undefined;
+
+  let nextIndex: Record<string, number>;
+  if (cutIdx === 0) {
+    nextIndex = {};
+  } else {
+    nextIndex = mutableIndex(view, batch);
+    for (const dropped of droppedItems) {
+      delete nextIndex[dropped.id];
+    }
+  }
+
+  const nextItems = keptPrefix;
+  for (const draft of retainedTailDrafts) {
+    const anchorGone = draft.localAfterId !== undefined && nextIndex[draft.localAfterId] === undefined;
+    let reanchored = draft;
+    if (anchorGone) {
+      const { localAfterId: _oldAnchor, ...draftRest } = draft;
+      reanchored = lastRetainedServer
+        ? { ...draftRest, localAfterId: lastRetainedServer.id }
+        : draftRest;
+    }
+    nextIndex[reanchored.id] = nextItems.length;
+    nextItems.push(reanchored);
+  }
+
+  let nextBatchMeta: BatchItemsMeta;
+  if (cutIdx === 0) {
+    nextBatchMeta = {
+      streaming: EMPTY_NUM_SET as Set<number>,
+      ownedStreaming: false,
+      subs: EMPTY_NUM_SET as Set<number>,
+      ownedSubs: false,
+      liveSubs: EMPTY_NUM_SET as Set<number>,
+      ownedLiveSubs: false,
+      runningTools: EMPTY_NUM_SET as Set<number>,
+      ownedRunningTools: false,
+      subToolPaths: EMPTY_STR_MAP as Map<string, string>,
+      ownedSubToolPaths: false,
+      allToolIds: EMPTY_STR_SET,
+      baseItems: prevBatchMeta ? prevBatchMeta.baseItems : view.items,
+      minTouchedIdx: 0,
+    };
+  } else {
+    const baseMeta = getActiveMeta(view, batch);
+    const streamingFiltered = filterIndexSetBelow(baseMeta.streaming, cutIdx);
+    const subsFiltered = filterIndexSetBelow(baseMeta.subs, cutIdx);
+    const liveSubsFiltered = filterIndexSetBelow(baseMeta.liveSubs, cutIdx);
+    const runningFiltered = filterIndexSetBelow(baseMeta.runningTools, cutIdx);
+    nextBatchMeta = {
+      streaming: streamingFiltered.set,
+      ownedStreaming: streamingFiltered.owned,
+      subs: subsFiltered.set,
+      ownedSubs: subsFiltered.owned,
+      liveSubs: liveSubsFiltered.set,
+      ownedLiveSubs: liveSubsFiltered.owned,
+      runningTools: runningFiltered.set,
+      ownedRunningTools: runningFiltered.owned,
+      subToolPaths: baseMeta.subToolPaths as Map<string, string>,
+      ownedSubToolPaths: false,
+      allToolIds: baseMeta.allToolIds,
+      baseItems: prevBatchMeta ? prevBatchMeta.baseItems : view.items,
+      minTouchedIdx: prevBatchMeta ? Math.min(prevBatchMeta.minTouchedIdx, cutIdx) : cutIdx,
+    };
+    for (const dropped of droppedItems) {
+      if (dropped.kind === "tool") {
+        if (dropped.sub) {
+          const subTools = getActiveMeta(dropped.sub, batch).allToolIds;
+          if (subTools.size > 0) {
+            syncOwnerSubTools(nextBatchMeta, dropped.id, subTools, EMPTY_STR_SET, nextItems, nextIndex, batch);
+          }
+        }
+        deleteAllToolIds(nextBatchMeta, [dropped.id], nextItems, nextIndex);
+      }
+    }
+  }
+
+  syncBatchMeta(nextItems, nextBatchMeta);
+  if (batch) {
+    batch.items.add(nextItems);
+    batch.indexes.add(nextIndex);
+    batch.meta.set(nextItems, nextBatchMeta);
+  }
+
+  const turnBreaks = view.turnBreaks?.filter((id) => nextIndex[id] !== undefined);
+  let turnDurations: Record<string, number> | undefined;
+  if (view.turnDurations) {
+    for (const [id, ms] of Object.entries(view.turnDurations)) {
+      if (nextIndex[id] !== undefined) (turnDurations ??= {})[id] = ms;
+    }
+  }
+  let turnModes: Record<string, string> | undefined;
+  if (view.turnModes) {
+    for (const [id, mode] of Object.entries(view.turnModes)) {
+      if (nextIndex[id] !== undefined) (turnModes ??= {})[id] = mode;
+    }
+  }
+
+  let pageMeta = view.pageMeta;
+  if (pageMeta) {
+    const filtered: SessionPageMeta = {};
+    for (const flag of ["replacedText", "replacedOutput", "appendedContent"] as const) {
+      const rec = pageMeta[flag];
+      if (!rec) continue;
+      for (const id of Object.keys(rec)) {
+        if (nextIndex[id] !== undefined) setOutMetaFlag(filtered, flag, id);
+      }
+    }
+    if (nextStartSeq > 0 && pageMeta.orphanMessageEnds) {
+      filtered.orphanMessageEnds = pageMeta.orphanMessageEnds;
+    }
+    pageMeta = compactPageMeta(filtered);
+  }
+
+  const nextPlanId = !retractingActiveTurn && view.planId && nextIndex[view.planId] !== undefined ? view.planId : undefined;
+  const nextPermissions = retractingActiveTurn
+    ? []
+    : view.permissions.filter((p) => !p.toolCallId || nextBatchMeta.allToolIds.has(p.toolCallId));
+  const nextTurnActive = retractingActiveTurn ? false : view.turnActive;
+  const nextState: SessionState = nextTurnActive
+    ? nextPermissions.length > 0
+      ? "waiting"
+      : view.state
+    : nextPermissions.length > 0
+      ? "waiting"
+      : "idle";
+
+  const {
+    turnBreaks: _tb,
+    turnDurations: _td,
+    turnModes: _tm,
+    pageMeta: _pm,
+    planId: _pid,
+    turnId: _tid,
+    turnStartedAt: _tsa,
+    turnMode: _tmode,
+    ...rest
+  } = view;
+
+  const nextView: SessionView = {
+    ...rest,
+    startSeq: nextStartSeq,
+    items: nextItems,
+    index: nextIndex,
+    permissions: nextPermissions,
+    state: nextState,
+    turnActive: nextTurnActive,
+    ...(nextTurnActive && view.turnId !== undefined ? { turnId: view.turnId } : {}),
+    ...(nextTurnActive && view.turnStartedAt !== undefined ? { turnStartedAt: view.turnStartedAt } : {}),
+    ...(nextTurnActive && view.turnMode !== undefined ? { turnMode: view.turnMode } : {}),
+    ...(nextPlanId !== undefined ? { planId: nextPlanId } : {}),
+    ...(turnBreaks?.length ? { turnBreaks } : {}),
+    ...(turnDurations ? { turnDurations } : {}),
+    ...(turnModes ? { turnModes } : {}),
+    ...(pageMeta ? { pageMeta } : {}),
+  };
+  if (batch) {
+    if (turnBreaks?.length) batch.turnBreaks.add(turnBreaks);
+    if (turnDurations) batch.turnDurations.add(turnDurations);
+    batch.views.add(nextView);
+  }
+  return attachViewMeta(nextView);
 }
 
 /** The person's message that started the running turn: the first since the last turn ended. */
@@ -1268,8 +2150,9 @@ function mergeText(blocks: ContentBlock[]): ContentBlock[] {
 /** Applies one logged event; events at or below the view's seq are ignored (replays). */
 export function applyEvent(view: SessionView, event: SessionEvent): SessionView {
   if (event.seq <= view.lastSeq) return view;
-  const next = applyUpdate(view, event.update, event.ts, String(event.seq));
-  return next === view ? { ...view, lastSeq: event.seq } : { ...next, lastSeq: event.seq };
+  const batch = createBatch(event.seq);
+  const next = applyUpdateInternal(view, event.update, event.ts, String(event.seq), batch);
+  return patchView(next, { lastSeq: event.seq }, batch);
 }
 
 export function applyEvents(view: SessionView, events: SessionEvent[]): SessionView {
@@ -1286,6 +2169,7 @@ export function applyEvents(view: SessionView, events: SessionEvent[]): SessionV
   for (let i = first; i < events.length; i += 1) {
     const event = events[i]!;
     if (event.seq <= current.lastSeq) continue;
+    batch.currentSeq = event.seq;
     const next = applyUpdateInternal(current, event.update, event.ts, String(event.seq), batch);
     current = patchView(next, { lastSeq: event.seq }, batch);
   }
@@ -1323,6 +2207,20 @@ function upsertUser(view: SessionView, existing: TimelineItem | undefined, item:
   return upsert(view, item, batch);
 }
 
+function propagateJoinedSeq(earlier: TimelineItem, later: TimelineItem, joined: TimelineItem): TimelineItem {
+  const sA = itemSeqCache.get(earlier);
+  const sB = itemSeqCache.get(later);
+  if (sA && sB) {
+    itemSeqCache.set(joined, {
+      firstSeq: Math.min(sA.firstSeq, sB.firstSeq),
+      lastSeq: Math.max(sA.lastSeq, sB.lastSeq),
+    });
+  } else if (sA || sB) {
+    itemSeqCache.set(joined, (sA ?? sB)!);
+  }
+  return joined;
+}
+
 /** One item seen in two pages: `earlier` has how it began, `later` how it went on. */
 function joinItem(
   earlier: TimelineItem,
@@ -1337,26 +2235,26 @@ function joinItem(
     if (replaced || hasMetaFlag(earlierMeta, "replacedText", earlier.id)) {
       setOutMetaFlag(outMeta, "replacedText", later.id);
     }
-    return {
+    return propagateJoinedSeq(earlier, later, {
       ...later,
       phase: later.phase ?? earlier.phase,
       text: replaced ? later.text : earlier.text + later.text,
       attachments: attachments.length ? attachments : undefined,
       ts: earlier.ts,
-    };
+    });
   }
   if (earlier.kind === "thought" && later.kind === "thought") {
     const replaced = hasMetaFlag(laterMeta, "replacedText", later.id);
     if (replaced || hasMetaFlag(earlierMeta, "replacedText", earlier.id)) {
       setOutMetaFlag(outMeta, "replacedText", later.id);
     }
-    return { ...later, text: replaced ? later.text : earlier.text + later.text, ts: earlier.ts };
+    return propagateJoinedSeq(earlier, later, { ...later, text: replaced ? later.text : earlier.text + later.text, ts: earlier.ts });
   }
   if (earlier.kind === "user" && later.kind === "user") {
     // Paging may discover that a locally failed delivery really did reach the host.
     if (later.pending || later.failed) return earlier;
     const blocks = mergeText([...earlier.blocks, ...later.blocks]);
-    return { ...later, blocks, agentMessages: agentInboxMessages(blocks), ts: earlier.ts };
+    return propagateJoinedSeq(earlier, later, { ...later, blocks, agentMessages: agentInboxMessages(blocks), ts: earlier.ts });
   }
   if (earlier.kind === "tool" && later.kind === "tool") {
     const outputReplaced = hasMetaFlag(laterMeta, "replacedOutput", later.id);
@@ -1373,7 +2271,7 @@ function joinItem(
     if (laterAppended && earlierAppended) {
       setOutMetaFlag(outMeta, "appendedContent", later.id);
     }
-    return {
+    return propagateJoinedSeq(earlier, later, {
       ...later,
       title: STUB_TITLES.has(later.title) ? earlier.title : later.title,
       toolKind: earlier.toolKind,
@@ -1388,7 +2286,7 @@ function joinItem(
       endedTs: later.endedTs ?? earlier.endedTs,
       // The earlier page holds the call that started it: it is no longer made up.
       placeholder: earlier.placeholder && later.placeholder ? true : undefined,
-    };
+    });
   }
   return later;
 }
@@ -1509,6 +2407,7 @@ export function prependEvents(view: SessionView, events: SessionEvent[], startSe
   let earlier = emptyView(view.sessionId);
   batch.views.add(earlier);
   for (const event of events) {
+    batch.currentSeq = event.seq;
     earlier = applyUpdateInternal(earlier, event.update, event.ts, String(event.seq), batch);
   }
   // Whatever was still streaming where the page ends is continued by the later items, or was cut off.
@@ -1518,7 +2417,9 @@ export function prependEvents(view: SessionView, events: SessionEvent[], startSe
   // when native IDs prove it belongs to the same turn, not just another active one.
   const sameTurn = view.turnId !== undefined && view.turnId === earlier.turnId;
   const turnStartedAt = view.turnStartedAt ?? (view.turnActive && earlier.turnActive && sameTurn ? earlier.turnStartedAt : undefined);
-  return { ...joined, startSeq, ...(turnStartedAt !== undefined ? { turnStartedAt } : {}) };
+  const out: SessionView = { ...joined, startSeq, ...(turnStartedAt !== undefined ? { turnStartedAt } : {}) };
+  getCommittedMeta(out);
+  return out;
 }
 
 /**
@@ -1531,7 +2432,7 @@ export function addOptimisticMessage(view: SessionView, clientMessageId: string,
   const base = current?.failed ? removeItem(view, id) : view;
   return upsert(base, { kind: "user", id, blocks, ts, pending: true,
     ...localMessagePosition(base), ...(accepted ? { accepted: true } : {}),
-  }, undefined, base.items.length);
+  }, createBatch(), base.items.length);
 }
 
 export function markMessageFailed(view: SessionView, clientMessageId: string, failureReason?: string, failureCode?: string): SessionView {
@@ -1543,13 +2444,13 @@ export function markMessageFailed(view: SessionView, clientMessageId: string, fa
         failed: true,
         ...(failureReason ? { failureReason } : {}),
         ...(failureCode ? { failureCode } : {}),
-      })
+      }, createBatch())
     : view;
 }
 
 export function markMessageAccepted(view: SessionView, clientMessageId: string): SessionView {
   const item = get(view, `local-${clientMessageId}`, "user");
-  return item && item.pending && !item.accepted ? upsert(view, { ...item, accepted: true }) : view;
+  return item && item.pending && !item.accepted ? upsert(view, { ...item, accepted: true }, createBatch()) : view;
 }
 
 /**
@@ -1583,6 +2484,8 @@ function moveOut(view: SessionView, id: string, batch?: BatchState): SessionView
 function removeItemInternal(view: SessionView, id: string, batch?: BatchState): SessionView {
   const at = view.index[id];
   if (at === undefined) return view;
+  const removedItem = view.items[at]!;
+  const baseMeta = getActiveMeta(view, batch);
   const items = view.items.filter((_, i) => i !== at);
   const index: Record<string, number> = {};
   items.forEach((item, i) => {
@@ -1591,13 +2494,142 @@ function removeItemInternal(view: SessionView, id: string, batch?: BatchState): 
   if (batch) {
     batch.items.add(items);
     batch.indexes.add(index);
-    rebuildBatchSets(batch, items);
+    const streaming = baseMeta.streaming.size > 0 ? shiftIndexSetOnRemove(baseMeta.streaming, at) : new Set<number>();
+    const subs = baseMeta.subs.size > 0 ? shiftIndexSetOnRemove(baseMeta.subs, at) : new Set<number>();
+    const liveSubs = baseMeta.liveSubs.size > 0 ? shiftIndexSetOnRemove(baseMeta.liveSubs, at) : new Set<number>();
+    const runningTools =
+      baseMeta.runningTools.size > 0 ? shiftIndexSetOnRemove(baseMeta.runningTools, at) : new Set<number>();
+    const meta: BatchItemsMeta = {
+      streaming,
+      ownedStreaming: true,
+      subs,
+      ownedSubs: true,
+      liveSubs,
+      ownedLiveSubs: true,
+      runningTools,
+      ownedRunningTools: true,
+      subToolPaths: baseMeta.subToolPaths as Map<string, string>,
+      ownedSubToolPaths: false,
+      allToolIds: baseMeta.allToolIds,
+      baseItems: view.items,
+      minTouchedIdx: at,
+    };
+    batch.meta.set(items, meta);
+    if (removedItem.kind === "tool") {
+      if (removedItem.sub) {
+        const subTools = getActiveMeta(removedItem.sub, batch).allToolIds;
+        if (subTools.size > 0) {
+          syncOwnerSubTools(meta, removedItem.id, subTools, EMPTY_STR_SET, items, index, batch);
+        }
+      }
+      deleteAllToolIds(meta, [removedItem.id], items, index);
+    }
+    syncBatchMeta(items, meta);
   }
   return clearItemMetaFlags(patchView(view, { items, index }, batch), id, batch);
 }
 
 export function removeItem(view: SessionView, id: string): SessionView {
-  return removeItemInternal(view, id);
+  return removeItemInternal(view, id, createBatch());
+}
+
+function parseEmbeddedItemSeq(id: string): number | undefined {
+  const match = /^(?:user|turn-end|error|notice|driver|plan)-(\d+)$/.exec(id);
+  if (!match) return undefined;
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Slices a `SessionView` down to its latest `maxItems` timeline items for bounded snapshot
+ * persistence while advancing `startSeq > 0` whenever earlier items were dropped, so cold-restored
+ * views still recognize unloaded history and fetch earlier pages via `loadEarlier` on scroll-up.
+ */
+export function trimViewForSnapshot(view: SessionView, maxItems: number): SessionView {
+  if (!view || !Array.isArray(view.items)) return view;
+  const cap = Math.max(0, Math.trunc(maxItems));
+  if (view.items.length <= cap) return view;
+
+  const cutIdx = view.items.length - cap;
+  const dropped = view.items.slice(0, cutIdx);
+  const kept = cap > 0 ? view.items.slice(cutIdx) : [];
+  const index: Record<string, number> = {};
+  for (let i = 0; i < kept.length; i += 1) {
+    index[kept[i]!.id] = i;
+  }
+
+  let maxDroppedLastSeq = 0;
+  for (const item of dropped) {
+    const tracked = itemSeqCache.get(item);
+    const seq = tracked?.lastSeq ?? parseEmbeddedItemSeq(item.id);
+    if (seq !== undefined && seq > maxDroppedLastSeq) maxDroppedLastSeq = seq;
+  }
+  let minKeptFirstSeq = Number.POSITIVE_INFINITY;
+  for (const item of kept) {
+    const tracked = itemSeqCache.get(item);
+    const seq = tracked?.firstSeq ?? parseEmbeddedItemSeq(item.id);
+    if (seq !== undefined && seq < minKeptFirstSeq) minKeptFirstSeq = seq;
+  }
+
+  let nextStartSeq = view.startSeq;
+  if (Number.isFinite(minKeptFirstSeq) && maxDroppedLastSeq > 0) {
+    nextStartSeq =
+      maxDroppedLastSeq < minKeptFirstSeq
+        ? Math.max(view.startSeq, maxDroppedLastSeq)
+        : Math.max(view.startSeq, minKeptFirstSeq - 1);
+  } else if (Number.isFinite(minKeptFirstSeq)) {
+    nextStartSeq = Math.max(view.startSeq, minKeptFirstSeq - 1);
+  } else if (maxDroppedLastSeq > 0) {
+    nextStartSeq = Math.max(view.startSeq, maxDroppedLastSeq);
+  } else if (view.lastSeq > view.startSeq) {
+    const span = view.lastSeq - view.startSeq;
+    const proportional = view.startSeq + Math.max(1, Math.floor((span * cutIdx) / view.items.length));
+    nextStartSeq = Math.min(view.lastSeq, Math.max(1, proportional));
+  }
+  // Never leave `startSeq === 0` after dropping earlier items (`0` means "beginning of session loaded").
+  if (nextStartSeq <= 0) {
+    nextStartSeq = view.lastSeq > 0 ? Math.min(view.lastSeq, 1) : 1;
+  }
+
+  const turnBreaks = view.turnBreaks?.filter((id) => index[id] !== undefined);
+  let turnDurations: Record<string, number> | undefined;
+  if (view.turnDurations) {
+    for (const [id, ms] of Object.entries(view.turnDurations)) {
+      if (index[id] !== undefined) (turnDurations ??= {})[id] = ms;
+    }
+  }
+  let turnModes: Record<string, string> | undefined;
+  if (view.turnModes) {
+    for (const [id, mode] of Object.entries(view.turnModes)) {
+      if (index[id] !== undefined) (turnModes ??= {})[id] = mode;
+    }
+  }
+
+  let pageMeta = view.pageMeta;
+  if (pageMeta) {
+    const filtered: SessionPageMeta = {};
+    for (const item of kept) copyItemFlags(pageMeta, filtered, item.id);
+    if (pageMeta.orphanMessageEnds) filtered.orphanMessageEnds = pageMeta.orphanMessageEnds;
+    pageMeta = compactPageMeta(filtered);
+  }
+
+  const {
+    turnBreaks: _tb,
+    turnDurations: _td,
+    turnModes: _tm,
+    pageMeta: _pm,
+    ...rest
+  } = view;
+  return {
+    ...rest,
+    startSeq: nextStartSeq,
+    items: kept,
+    index,
+    ...(turnBreaks?.length ? { turnBreaks } : {}),
+    ...(turnDurations ? { turnDurations } : {}),
+    ...(turnModes ? { turnModes } : {}),
+    ...(pageMeta ? { pageMeta } : {}),
+  };
 }
 
 /**

@@ -103,7 +103,10 @@ export const permissionResolutionReasonSchema = z.enum([
 ]);
 export type PermissionResolutionReason = z.infer<typeof permissionResolutionReasonSchema>;
 
-export const sessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
+export const retractionModeSchema = z.enum(["both", "conversation", "code"]);
+export type RetractionMode = z.infer<typeof retractionModeSchema>;
+
+const strictSessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
   z.object({
     sessionUpdate: z.literal("ls_message"),
     messageId: z.string(), role: z.enum(["user", "agent", "thought", "session"]),
@@ -201,6 +204,7 @@ export const sessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
     title: z.string().nullable().optional(),
     updatedAt: z.string().nullable().optional(),
     model: z.string().optional(),
+    prUrl: z.string().nullable().optional(),
   }),
   z.object({
     sessionUpdate: z.literal("usage_update"),
@@ -305,8 +309,28 @@ export const sessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
     hint: z.string().optional(),
     retryable: z.boolean().optional(),
   }),
+  /** Retracts reverted turns from the client's rendered timeline view when an agent rolls back history. */
+  z.object({
+    sessionUpdate: z.literal("ls_retracted"),
+    targetTurnCount: z.number().int().nonnegative().optional(),
+    dropTurns: z.number().int().nonnegative().optional(),
+    mode: retractionModeSchema.optional(),
+    reason: z.string().optional(),
+  }),
 ]);
-export type SessionUpdate = z.infer<typeof sessionUpdateSchema>;
+const KNOWN_SESSION_UPDATES = new Set<string>(
+  strictSessionUpdateSchema.options.map((opt) => opt.shape.sessionUpdate.value),
+);
+export type SessionUpdate = z.infer<typeof strictSessionUpdateSchema>;
+export const sessionUpdateSchema = z.union([
+  strictSessionUpdateSchema,
+  z
+    .looseObject({ sessionUpdate: z.string().min(1) })
+    .refine((u) => !KNOWN_SESSION_UPDATES.has(u.sessionUpdate), {
+      message: "Invalid known sessionUpdate payload",
+    })
+    .transform((u) => u as SessionUpdate),
+]);
 export type SessionUpdateKind = SessionUpdate["sessionUpdate"];
 
 /** Live ACP notices are not session history and never change execution state. */

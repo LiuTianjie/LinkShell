@@ -278,6 +278,8 @@ export interface LiveSession {
   attached: boolean;
   /** True whenever `driver.attach()` succeeded, even for archived sessions where `attached` stays false. */
   driverAttached?: boolean;
+  /** True when a warm running driver explicitly released its session attachment (`driverHost.detached`). */
+  driverDetached?: boolean;
   attaching?: Promise<void>;
   /** Being detached because nobody had it open (see `detachWhenIdle`); attaching waits for it. */
   detaching?: Promise<void>;
@@ -326,6 +328,8 @@ export const CREATE_DEDUP_LIMIT = 500;
 
 export const PREVIEW_LENGTH = 160;
 export const TITLE_LENGTH = 60;
+/** Caps streaming preview buffer accumulation so 60 KB responses avoid O(L^2) string copying. */
+export const MESSAGE_TEXT_CAP = 512;
 
 export function compact(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -585,10 +589,13 @@ export function computeSummaryPatch(
     case "agent_message_chunk":
       if (update.parentToolCallId) break;
       if (update.content.type === "text") {
-        live.messageText.set(
-          update.messageId,
-          (update.replace ? "" : (live.messageText.get(update.messageId) ?? "")) + update.content.text,
-        );
+        const prev = update.replace ? "" : (live.messageText.get(update.messageId) ?? "");
+        if (update.replace || prev.length < MESSAGE_TEXT_CAP) {
+          const text = prev.length === 0 ? update.content.text.trimStart() : update.content.text;
+          const remaining = MESSAGE_TEXT_CAP - prev.length;
+          const addition = text.length > remaining ? text.slice(0, remaining) : text;
+          live.messageText.set(update.messageId, prev + addition);
+        }
       }
       if (live.turnActive) setActivity({ kind: "responding" });
       break;

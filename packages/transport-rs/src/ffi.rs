@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::cc::CcConfig;
 use crate::crypto::IdentityKeys;
@@ -10,6 +10,7 @@ use crate::engine::{
     TransportStats,
 };
 use crate::protocol::{CompactPointerState, ReliableInputEvent, VideoFrameMeta};
+use crate::stream::StreamError;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -115,9 +116,18 @@ pub struct LsTransportCallbacks {
     pub on_local_candidate: Option<extern "C" fn(*const c_char, usize, *mut c_void)>,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LsStreamCallbacks {
+    pub on_stream_data: Option<extern "C" fn(u32, *const u8, usize, *mut c_void)>,
+    pub on_stream_closed: Option<extern "C" fn(u32, *const c_char, usize, *mut c_void)>,
+    pub on_stream_writable: Option<extern "C" fn(u32, *mut c_void)>,
+}
+
 struct FfiCallbacks {
     raw: LsTransportCallbacks,
     user_data: usize,
+    stream_cbs: Arc<Mutex<Option<(LsStreamCallbacks, usize)>>>,
 }
 
 unsafe impl Send for FfiCallbacks {}
@@ -212,10 +222,53 @@ impl EngineCallbacks for FfiCallbacks {
             }
         }
     }
+
+    fn on_stream_data(&self, stream_id: u32, data: &[u8]) {
+        let snap = self.stream_cbs.lock().ok().and_then(|g| *g);
+        if let Some((cbs, udata)) = snap {
+            if let Some(f) = cbs.on_stream_data {
+                f(stream_id, data.as_ptr(), data.len(), udata as *mut c_void);
+            }
+        }
+    }
+
+    fn on_stream_closed(&self, stream_id: u32, error: Option<&str>) {
+        let snap = self.stream_cbs.lock().ok().and_then(|g| *g);
+        if let Some((cbs, udata)) = snap {
+            if let Some(f) = cbs.on_stream_closed {
+                match error {
+                    Some(err) if !err.is_empty() => {
+                        let cleaned = err.replace('\0', " ");
+                        if let Ok(cstr) = std::ffi::CString::new(cleaned.as_str()) {
+                            f(
+                                stream_id,
+                                cstr.as_ptr(),
+                                cleaned.len(),
+                                udata as *mut c_void,
+                            );
+                        }
+                    }
+                    _ => {
+                        f(stream_id, std::ptr::null(), 0, udata as *mut c_void);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_stream_writable(&self, stream_id: u32) {
+        let snap = self.stream_cbs.lock().ok().and_then(|g| *g);
+        if let Some((cbs, udata)) = snap {
+            if let Some(f) = cbs.on_stream_writable {
+                f(stream_id, udata as *mut c_void);
+            }
+        }
+    }
 }
 
 pub struct LsTransport {
     engine: TransportEngine,
+    stream_cbs: Arc<Mutex<Option<(LsStreamCallbacks, usize)>>>,
 }
 
 fn advice_to_c(a: EncoderAdvice) -> LsEncoderAdvice {
@@ -424,12 +477,14 @@ unsafe fn create_with_role(
         } else {
             *callbacks
         };
+        let stream_cbs = Arc::new(Mutex::new(None));
         let cbs = Arc::new(FfiCallbacks {
             raw: cb_raw,
             user_data: user_data as usize,
+            stream_cbs: Arc::clone(&stream_cbs),
         });
         match TransportEngine::start(cfg, cbs) {
-            Ok(engine) => Box::into_raw(Box::new(LsTransport { engine })),
+            Ok(engine) => Box::into_raw(Box::new(LsTransport { engine, stream_cbs })),
             Err(_) => std::ptr::null_mut(),
         }
     }))
@@ -809,6 +864,131 @@ pub unsafe extern "C" fn ls_transport_add_remote_candidate_json(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ls_transport_set_stream_callbacks(
+    handle: *mut LsTransport,
+    callbacks: *const LsStreamCallbacks,
+    user_data: *mut c_void,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut guard = match (*handle).stream_cbs.lock() {
+            Ok(g) => g,
+            Err(_) => return -3,
+        };
+        if callbacks.is_null() {
+            *guard = None;
+        } else {
+            *guard = Some((*callbacks, user_data as usize));
+        }
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+fn map_stream_err(err: StreamError) -> i32 {
+    match err {
+        StreamError::InvalidStreamId | StreamError::ErrorTooLong | StreamError::MalformedPacket => -1,
+        StreamError::AlreadyExists => -2,
+        StreamError::StreamClosed => -3,
+        StreamError::BufferFull => -4,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_stream_open(
+    handle: *mut LsTransport,
+    requested_stream_id: u32,
+    out_stream_id: *mut u32,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match (*handle).engine.stream_open(requested_stream_id) {
+            Ok(id) => {
+                if !out_stream_id.is_null() {
+                    *out_stream_id = id;
+                }
+                0
+            }
+            Err(e) => map_stream_err(e),
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_stream_write(
+    handle: *mut LsTransport,
+    stream_id: u32,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || stream_id == 0 || (len > 0 && data.is_null()) {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = if len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(data, len)
+        };
+        match (*handle).engine.stream_write(stream_id, bytes) {
+            Ok(()) => 0,
+            Err(e) => map_stream_err(e),
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_stream_close(
+    handle: *mut LsTransport,
+    stream_id: u32,
+    error_utf8: *const c_char,
+    error_len: usize,
+) -> i32 {
+    if handle.is_null() || stream_id == 0 || (error_len > 0 && error_utf8.is_null()) {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let err_opt = if error_utf8.is_null() || error_len == 0 {
+            None
+        } else {
+            let bytes = slice::from_raw_parts(error_utf8.cast::<u8>(), error_len);
+            let Ok(s) = std::str::from_utf8(bytes) else {
+                return -2;
+            };
+            Some(s)
+        };
+        match (*handle).engine.stream_close(stream_id, err_opt) {
+            Ok(()) => 0,
+            Err(e) => map_stream_err(e),
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_stream_is_backed_up(
+    handle: *const LsTransport,
+    stream_id: u32,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match (*handle).engine.stream_is_backed_up(stream_id) {
+            Ok(backed_up) => i32::from(backed_up),
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ls_transport_destroy(handle: *mut LsTransport) {
     if handle.is_null() {
         return;
@@ -1067,6 +1247,104 @@ mod tests {
             assert!(peer_len > 0);
             let peer_str = CStr::from_ptr(peer_buf.as_ptr()).to_str().unwrap();
             assert!(peer_str.starts_with("127.0.0.1:"), "unexpected peer addr: {peer_str}");
+
+            // Verify full-duplex multiplexed reliable byte streams over real encrypted LSU2 UDP via C ABI.
+            #[derive(Default)]
+            struct StreamFfiBox {
+                data: std::sync::Mutex< std::collections::HashMap<u32, Vec<u8>> >,
+                closed: std::sync::Mutex< std::collections::HashMap<u32, Option<String>> >,
+            }
+            extern "C" fn on_s_data(sid: u32, ptr: *const u8, len: usize, user: *mut c_void) {
+                let b = unsafe { &*(user as *const StreamFfiBox) };
+                let slice = unsafe { slice::from_raw_parts(ptr, len) };
+                b.data.lock().unwrap().entry(sid).or_default().extend_from_slice(slice);
+            }
+            extern "C" fn on_s_closed(sid: u32, err_ptr: *const c_char, err_len: usize, user: *mut c_void) {
+                let b = unsafe { &*(user as *const StreamFfiBox) };
+                let err = if err_ptr.is_null() || err_len == 0 {
+                    None
+                } else {
+                    let bytes = unsafe { slice::from_raw_parts(err_ptr.cast::<u8>(), err_len) };
+                    Some(std::str::from_utf8(bytes).unwrap().to_string())
+                };
+                b.closed.lock().unwrap().insert(sid, err);
+            }
+            let s_stream_box = Box::new(StreamFfiBox::default());
+            let r_stream_box = Box::new(StreamFfiBox::default());
+            let scbs = LsStreamCallbacks {
+                on_stream_data: Some(on_s_data),
+                on_stream_closed: Some(on_s_closed),
+                on_stream_writable: None,
+            };
+            assert_eq!(
+                ls_transport_set_stream_callbacks(
+                    sender,
+                    &scbs,
+                    (&*s_stream_box as *const StreamFfiBox) as *mut c_void
+                ),
+                0
+            );
+            assert_eq!(
+                ls_transport_set_stream_callbacks(
+                    receiver,
+                    &scbs,
+                    (&*r_stream_box as *const StreamFfiBox) as *mut c_void
+                ),
+                0
+            );
+
+            let mut down_id = 0u32;
+            let mut up_id = 0u32;
+            assert_eq!(ls_transport_stream_open(sender, 0, &mut down_id), 0);
+            assert_eq!(ls_transport_stream_open(receiver, 0, &mut up_id), 0);
+            assert_eq!((down_id, up_id), (1, 2));
+
+            let big_down: Vec<u8> = (0..65_536u32).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+            let big_up: Vec<u8> = (0..24_576u32).map(|i| ((i * 41 + 9) & 0xff) as u8).collect();
+            assert_eq!(
+                ls_transport_stream_write(sender, down_id, big_down.as_ptr(), big_down.len()),
+                0
+            );
+            assert_eq!(
+                ls_transport_stream_close(sender, down_id, std::ptr::null(), 0),
+                0
+            );
+            let err_msg = b"preview_aborted";
+            assert_eq!(
+                ls_transport_stream_write(receiver, up_id, big_up.as_ptr(), big_up.len()),
+                0
+            );
+            assert_eq!(
+                ls_transport_stream_close(
+                    receiver,
+                    up_id,
+                    err_msg.as_ptr() as *const c_char,
+                    err_msg.len()
+                ),
+                0
+            );
+
+            let swait = Instant::now();
+            while !r_stream_box.closed.lock().unwrap().contains_key(&down_id)
+                || !s_stream_box.closed.lock().unwrap().contains_key(&up_id)
+            {
+                assert!(swait.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            assert_eq!(
+                r_stream_box.data.lock().unwrap().get(&down_id).map(Vec::as_slice),
+                Some(big_down.as_slice())
+            );
+            assert_eq!(r_stream_box.closed.lock().unwrap().get(&down_id), Some(&None));
+            assert_eq!(
+                s_stream_box.data.lock().unwrap().get(&up_id).map(Vec::as_slice),
+                Some(big_up.as_slice())
+            );
+            assert_eq!(
+                s_stream_box.closed.lock().unwrap().get(&up_id),
+                Some(&Some("preview_aborted".to_string()))
+            );
+            assert_eq!(ls_transport_stream_is_backed_up(sender, down_id), 0);
 
             ls_transport_destroy(sender);
             ls_transport_destroy(receiver);

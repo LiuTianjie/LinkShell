@@ -15,8 +15,61 @@ const MAX_QUEUE_BYTES = 2 * 1024 * 1024;
 const DRAIN_POLL_MS = 25;
 /** How long to look for addresses before answering with the ones found. */
 const GATHER_MS = 2500;
+const GATHER_LAN_ONLY_MAX_MS = 600;
 const GATHER_BOTH_GRACE_MS = 50;
+const GATHER_LAN_ONLY_GRACE_MS = 350;
 const GATHER_HOST_ONLY_GRACE_MS = 1200;
+
+function normalizeIceServers(iceServers: readonly string[]): string[] {
+  return iceServers
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s.toLowerCase() !== "off");
+}
+
+function isPrivateOrLocalCandidateAddress(addr: string): boolean {
+  const lower = addr.toLowerCase();
+  if (lower.endsWith(".local")) return true;
+  if (lower.includes(":")) {
+    // IPv6 loopback (::1), link-local (fe80::/10), ULA (fc00::/7), or IPv4-mapped private.
+    if (lower === "::1" || lower === "::") return true;
+    if (/^fe[89ab][0-9a-f]:/.test(lower)) return true;
+    if (/^f[cd][0-9a-f]{2}:/.test(lower)) return true;
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
+    if (mapped) return isPrivateOrLocalCandidateAddress(mapped[1]!);
+    return false;
+  }
+  const parts = lower.split(".");
+  if (parts.length !== 4) return true;
+  const [a, b] = parts.map(Number);
+  if (a === undefined || b === undefined || !Number.isFinite(a) || !Number.isFinite(b)) return true;
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // RFC 6598 CGNAT / Tailscale
+  return false;
+}
+
+/**
+ * True when the remote offer SDP embeds at least one private/local `typ host` candidate and zero
+ * WAN reflexive/relay candidates (`srflx` / `prflx` / `relay`) or public-IP host candidates.
+ */
+export function isRemoteHostOnlySdp(sdp: string): boolean {
+  let sawHost = false;
+  for (const rawLine of sdp.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("a=candidate:") && !line.startsWith("candidate:")) continue;
+    if (/\btyp\s+(?:srflx|prflx|relay)\b/i.test(line)) return false;
+    if (/\btyp\s+host\b/i.test(line)) {
+      const value = line.replace(/^a=/, "").replace(/^candidate:/, "");
+      const fields = value.split(/\s+/);
+      const addr = fields[4];
+      if (addr && !isPrivateOrLocalCandidateAddress(addr)) return false;
+      sawHost = true;
+    }
+  }
+  return sawHost;
+}
 
 export interface DirectStreamHandler {
   data(bytes: Uint8Array): void;
@@ -34,10 +87,14 @@ export class DirectPeer {
   private drainTimer?: ReturnType<typeof setInterval>;
   private nextStream = 1;
 
+  private readonly iceServers: string[];
+
   constructor(
-    private readonly iceServers: string[],
+    iceServers: string[],
     private readonly log: (message: string) => void,
-  ) {}
+  ) {
+    this.iceServers = normalizeIceServers(iceServers);
+  }
 
   /** Whether streams can go on the channel right now. */
   get open(): boolean {
@@ -70,7 +127,7 @@ export class DirectPeer {
     try {
       await connection.setRemoteDescription({ type: "offer", sdp });
       await connection.setLocalDescription(await connection.createAnswer());
-      await gathered(connection, this.iceServers.length > 0);
+      await gathered(connection, this.iceServers.length > 0, isRemoteHostOnlySdp(sdp));
       if (this.connection !== connection) throw new Error("direct connection superseded");
       const answer = connection.localDescription?.sdp;
       if (!answer) throw new Error("no answer could be made");
@@ -99,7 +156,8 @@ export class DirectPeer {
    */
   send(frame: DirectFrame): boolean {
     if (!this.open || !this.channel) return false;
-    const encoded = Buffer.from(encodeDirectFrame(frame));
+    const raw = encodeDirectFrame(frame);
+    const encoded = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
     if (this.pending.length > 0 || (this.channel.bufferedAmount ?? 0) > HIGH_WATER) {
       if (this.pendingBytes + encoded.byteLength > MAX_QUEUE_BYTES) {
         // Ordered multiplexed streams cannot tolerate silently dropped mid-stream frames; tear down
@@ -256,7 +314,11 @@ export class DirectPeer {
  * Resolves once the connection has gathered its addresses, or early once usable host/srflx
  * candidates have arrived instead of stalling 1.5-2.5 s on unreachable STUN/IPv6 servers.
  */
-function gathered(connection: RTCPeerConnection, hasIceServers: boolean): Promise<void> {
+function gathered(
+  connection: RTCPeerConnection,
+  hasIceServers: boolean,
+  remoteHostOnly = false,
+): Promise<void> {
   if (connection.iceGatheringState === "complete") return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
@@ -279,18 +341,23 @@ function gathered(connection: RTCPeerConnection, hasIceServers: boolean): Promis
       settleTimer = setTimeout(finish, delayMs);
       settleTimer.unref?.();
     };
-    const hostOnlyGraceMs = hasIceServers ? GATHER_HOST_ONLY_GRACE_MS : GATHER_BOTH_GRACE_MS;
+    const hostOnlyGraceMs = !hasIceServers
+      ? GATHER_BOTH_GRACE_MS
+      : remoteHostOnly
+        ? GATHER_LAN_ONLY_GRACE_MS
+        : GATHER_HOST_ONLY_GRACE_MS;
+    const maxGatherMs = !hasIceServers || remoteHostOnly ? GATHER_LAN_ONLY_MAX_MS : GATHER_MS;
     const observeLine = (line: string | undefined) => {
       if (!line) return;
       if (line.includes(" typ host")) hasHost = true;
-      if (line.includes(" typ srflx")) hasSrflx = true;
+      if (line.includes(" typ srflx") || line.includes(" typ relay")) hasSrflx = true;
       if (hasHost && hasSrflx) {
         armSettle(GATHER_BOTH_GRACE_MS);
       } else if (hasHost && !settleTimer) {
         armSettle(hostOnlyGraceMs);
       }
     };
-    const hardTimer = setTimeout(finish, GATHER_MS);
+    const hardTimer = setTimeout(finish, maxGatherMs);
     hardTimer.unref?.();
     stateSub = connection.iceGatheringStateChange.subscribe((state) => {
       if (state === "complete") finish();

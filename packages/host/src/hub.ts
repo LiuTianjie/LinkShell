@@ -192,6 +192,7 @@ export class SessionHub {
       if (!live) return;
       live.attached = false;
       live.driverAttached = false;
+      live.driverDetached = true;
       if (live.subscribers.size === 0) this.detachWhenIdle(sessionId);
     },
     queue: (agent, nativeId, items) => {
@@ -1166,23 +1167,32 @@ export class SessionHub {
   async subscribe(sessionId: string, fromSeq: number, subscriber: Subscriber, options: { latest?: boolean } = {}): Promise<{ session: SessionSummary; startSeq: number }> {
     const summary = this.getSession(sessionId);
     const driver = this.drivers.get(summary.agent);
-    if (driver && driver.status().installed) {
-      this.reconcileNativeSession(driver, summary);
+    const canAttach = Boolean(driver && driver.status().installed);
+    if (canAttach) {
+      this.reconcileNativeSession(driver!, summary);
       this.getSession(sessionId);
+    }
+    const live = this.liveFor(sessionId);
+    const hadActiveSubscribers = live.subscribers.size > 0;
+    const hasMaterializedHistory =
+      live.attached ||
+      this.store.getDriverState(sessionId, "imported") === "1" ||
+      this.store.hasLoggedItems(sessionId) ||
+      this.store.hasTurnEvents(sessionId);
+    if (canAttach && !hasMaterializedHistory) {
       try {
         await this.ensureAttached(sessionId);
       } catch (error) {
         // Serve the log we have; not_ready sessions attach once they get a turn.
         if (!(error instanceof RpcError && error.appCode === "not_ready")) {
           this.log(`[hub] attach ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
-          this.reconcileNativeSession(driver, summary);
+          this.reconcileNativeSession(driver!, summary);
           this.getSession(sessionId);
           subscriber.notice?.({ severity: "warning", title: "暂时无法读取会话历史",
             description: `${error instanceof Error ? error.message : String(error)}\n已缓存的消息仍可查看，重新打开会话可重试。` });
         }
       }
     }
-    const live = this.liveFor(sessionId);
     if (driver?.behavior.desktop === "handoff") this.lendCommands(this.getSession(sessionId));
     // Old clients may still hold the synthetic error cards in memory; replay a clean window.
     if (fromSeq > 0 && this.store.hasHistoryLoadErrors(sessionId)) {
@@ -1280,6 +1290,38 @@ export class SessionHub {
     clearTimeout(this.compactionTimers.get(sessionId));
     this.compactionTimers.delete(sessionId);
     if (live.subscribers.size === 1) driver?.watched?.(summary.nativeId, true);
+    if (canAttach && hasMaterializedHistory && !live.attached) {
+      const bgAttach = this.ensureAttached(sessionId).catch((error: unknown) => {
+        if (!(error instanceof RpcError && error.appCode === "not_ready")) {
+          this.log(`[hub] attach ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
+          this.reconcileNativeSession(driver!, summary);
+          if (!this.store.isNativeMissing(sessionId) && live.subscribers.has(subscriber)) {
+            subscriber.notice?.({
+              severity: "warning",
+              title: "暂时无法读取会话历史",
+              description: `${error instanceof Error ? error.message : String(error)}\n已缓存的消息仍可查看，重新打开会话可重试。`,
+            });
+          }
+        }
+      });
+      const latestStored = this.store.getSession(sessionId);
+      const needsLiveReconcile =
+        hadActiveSubscribers ||
+        Boolean(live.driverDetached) ||
+        driver?.behavior.desktop === "handoff" ||
+        latestStored?.state === "running" ||
+        latestStored?.state === "waiting" ||
+        latestStored?.driver === "desktop";
+      if (needsLiveReconcile) {
+        await bgAttach;
+      } else {
+        // Let warm in-memory drivers settle within the current microtask turn without delaying cold spawns (<1ms).
+        await Promise.race([
+          bgAttach,
+          Promise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve()),
+        ]);
+      }
+    }
     return { session: this.getSession(sessionId), startSeq };
   }
 
@@ -2200,6 +2242,7 @@ export class SessionHub {
               for (const update of item.updates) this.commit(sessionId, update, undefined, ts);
               this.store.markItemLogged(sessionId, item.itemId);
             }
+            this.store.setDriverState(sessionId, "imported", "1");
           });
         } finally {
           live.importing = false;
@@ -2210,9 +2253,10 @@ export class SessionHub {
         const archived = Boolean(this.store.getSession(sessionId)?.archived);
         live.attached = !archived;
         live.driverAttached = true;
+        live.driverDetached = false;
         attached = true;
-        if (archived && live.subscribers.size === 0 && driver.detachWhenIdle) {
-          this.detachWhenIdle(sessionId, 0);
+        if (live.subscribers.size === 0 && driver.detachWhenIdle && (archived || !this.idleTimers.has(sessionId))) {
+          this.detachWhenIdle(sessionId, archived ? 0 : IDLE_DETACH_MS);
         }
       } finally {
         const buffered = live.buffer ?? [];

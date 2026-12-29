@@ -30,7 +30,7 @@ import type { DesktopYieldOutcome } from "../drivers/types.js";
 import type { SessionHub, Subscriber } from "../hub.js";
 import { coalesceWireEvents, isImmediateWireEvent } from "../hub-helpers.js";
 import { deletePath, downloadFile, listDirectory, listProjectFiles, makeDirectory, readFile, renamePath, searchDirectories, uploadFile, writeTextFile } from "../fs.js";
-import { gitCommit, gitDiff, gitRevertFile } from "../git-diff.js";
+import { gitCommit, gitDiff, gitPush, gitRevertFile, gitRevertHunk } from "../git-diff.js";
 import { isNamedPipe } from "../local-transport.js";
 import { readClipboard, writeClipboard } from "../clipboard.js";
 import type { KeepAwakeManager } from "../keep-awake.js";
@@ -547,7 +547,9 @@ export class HostRpcServer {
       "git.info": async (params: P<"git.info">) => ({ git: await hub.gitInfo(params.path) }),
       "git.diff": (params: P<"git.diff">) => gitDiff(params),
       "git.revertFile": (params: P<"git.revertFile">) => gitRevertFile(params),
+      "git.revertHunk": (params: P<"git.revertHunk">) => gitRevertHunk(params),
       "git.commit": (params: P<"git.commit">) => gitCommit(params),
+      "git.push": (params: P<"git.push">) => gitPush(params),
       "worktrees.list": async () => ({ worktrees: await hub.listWorktrees() }),
       "worktrees.remove": async (params: P<"worktrees.remove">) => {
         await hub.removeWorktree(params.path, params.force);
@@ -569,7 +571,9 @@ export class HostRpcServer {
 
           const sendBatched = (rawEvents: readonly import("@linkshell/wire").SessionEvent[]) => {
             if (!current() || rawEvents.length === 0) return;
-            const coalesced = coalesceWireEvents(rawEvents.map((event) => slimEvent(event, slim)));
+            const filtered = rawEvents.filter((event) => params.supportsRetract || event.update.sessionUpdate !== "ls_retracted");
+            if (filtered.length === 0) return;
+            const coalesced = coalesceWireEvents(filtered.map((event) => slimEvent(event, slim)));
             for (let i = 0; i < coalesced.length; i += MAX_BATCH_EVENTS) {
               if (!current()) return;
               context.peer.notify("session.events", {
@@ -607,6 +611,7 @@ export class HostRpcServer {
             },
             event: (event) => {
               if (!current()) return;
+              if (!params.supportsRetract && event.update.sessionUpdate === "ls_retracted") return;
               const immediate = isImmediateWireEvent(event.update);
               const now = Date.now();
               // Leading-edge immediate flush keeps idle first-token latency at 0 ms,
@@ -636,9 +641,10 @@ export class HostRpcServer {
             bufferedAmount: context.bufferedAmount,
           };
         } else {
+          const acceptsEvent = (event: import("@linkshell/wire").SessionEvent) => params.supportsRetract || event.update.sessionUpdate !== "ls_retracted";
           subscriber = {
             notice: (notice) => { if (current()) context.peer.notify("session.notice", { sessionId: params.sessionId, notice }); },
-            event: (event) => { if (current()) context.peer.notify("session.event", slimEvent(event, slim)); },
+            event: (event) => { if (current() && acceptsEvent(event)) context.peer.notify("session.event", slimEvent(event, slim)); },
             window: (startSeq) => { if (current()) context.peer.notify("session.window", { sessionId: params.sessionId, startSeq }); },
             bufferedAmount: context.bufferedAmount,
           };
@@ -658,7 +664,7 @@ export class HostRpcServer {
       },
       "sessions.history": (params: P<"sessions.history">) => {
         const page = hub.history(params.sessionId, params.beforeSeq);
-        return { startSeq: page.startSeq, events: page.events.map((event) => slimEvent(event, { lazyImages: params.lazyImages })) };
+        return { startSeq: page.startSeq, events: page.events.filter(e => params.supportsRetract || e.update.sessionUpdate !== "ls_retracted").map((event) => slimEvent(event, { lazyImages: params.lazyImages })) };
       },
       "sessions.tasks": (params: P<"sessions.tasks">) => ({ tasks: hub.tasks(params.sessionId) }),
       "sessions.taskOutput": (params: P<"sessions.taskOutput">) => hub.taskOutput(params.sessionId, params.taskId, params.before, params.limit),
@@ -666,7 +672,7 @@ export class HostRpcServer {
       "sessions.subagents": (params: P<"sessions.subagents">) => ({ subagents: hub.subagents(params.sessionId) }),
       "sessions.cancelSubagent": async (params: P<"sessions.cancelSubagent">) => { await hub.cancelSubagent(params.sessionId, params.nativeSessionId); return {}; },
       "sessions.subagent": (params: P<"sessions.subagent">) => ({
-        events: hub.subagent(params.sessionId, params.toolCallId).map((event) => slimEvent(event, { lazyImages: params.lazyImages })),
+        events: hub.subagent(params.sessionId, params.toolCallId).filter(e => params.supportsRetract || e.update.sessionUpdate !== "ls_retracted").map((event) => slimEvent(event, { lazyImages: params.lazyImages })),
       }),
       "sessions.swarm": (params: P<"sessions.swarm">) => hub.swarm(params.sessionId, params),
       "sessions.side": (params: P<"sessions.side">) => ({ side: hub.side(params.sessionId, params.sideId, params.text) }),

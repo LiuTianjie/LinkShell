@@ -513,9 +513,11 @@ async function startOrJoinHost(env?: NodeJS.ProcessEnv): Promise<string> {
   // already in progress rather than overwriting its pid with a losing second daemon.
   if (!daemon.readPid("host")) daemon.spawnDaemon("host", ["host", "--_foreground-host"], env);
   const deadline = Date.now() + 40_000;
+  let waitMs = 25;
   while (Date.now() < deadline) {
     if (await host.isHostRunning(hostSocket)) return hostSocket;
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    waitMs = Math.min(150, Math.round(waitMs * 1.5));
   }
   throw new Error(`LinkShell host did not start; see ${daemon.getLogFile("host")}`);
 }
@@ -765,17 +767,19 @@ export async function printHostStatus(options: {
   const client = await host.connectHost(hostSocket);
   try {
     const style = stdoutStyle();
-    const info = await client.call("machine.info", {});
-    const { sessions } = await client.call("sessions.list", { limit: 200 });
-    const terminalsRes = await client.call("terminals.list", {}, 3000).catch(() => undefined);
-    const terminalsCount = terminalsRes?.terminals?.length;
-    const gateway = await client.call("gateway.status", {});
-    const metrics = await client.call("machine.metrics", {}, 5000).catch(() => undefined);
-    const powerLine = describePowerAndKeepAwake(metrics);
     const { describeScreen } = await import("./screen.js");
-    const rawScreen = await client
-      .call("screen.access", {}, 20_000)
-      .catch((error: Error) => (/method not found|unknown method/i.test(error.message) ? ("old" as const) : undefined));
+    const [info, { sessions }, terminalsRes, gateway, metrics, rawScreen] = await Promise.all([
+      client.call("machine.info", {}),
+      client.call("sessions.list", { limit: 200 }),
+      client.call("terminals.list", {}, 3000).catch(() => undefined),
+      client.call("gateway.status", {}),
+      client.call("machine.metrics", {}, 5000).catch(() => undefined),
+      client
+        .call("screen.access", {}, 20_000)
+        .catch((error: Error) => (/method not found|unknown method/i.test(error.message) ? ("old" as const) : undefined)),
+    ]);
+    const terminalsCount = terminalsRes?.terminals?.length;
+    const powerLine = describePowerAndKeepAwake(metrics);
     const screenLine = describeScreen(rawScreen);
     const pid = daemon.readPid("host") ?? serviceStatus?.pid ?? undefined;
     const uptimeSeconds = daemon.readDaemonUptimeSeconds("host", pid);

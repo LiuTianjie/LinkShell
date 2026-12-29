@@ -1,8 +1,9 @@
-import type {
-  ClientSnapshot,
-  ClientStoreOptions,
-  OutboxItem,
-  SnapshotStorage,
+import {
+  trimViewForSnapshot,
+  type ClientSnapshot,
+  type ClientStoreOptions,
+  type OutboxItem,
+  type SnapshotStorage,
 } from "@linkshell/client-core";
 import { STORAGE_KEYS, readLocal, saveLocal } from "./storage";
 
@@ -184,7 +185,7 @@ function deleteSnapshotFromDb(db: IDBDatabase, key: string): Promise<void> {
 
 const MAX_PERSISTED_VIEW_ITEMS = 80;
 
-function trimSnapshotForStorage(snapshot: ClientSnapshot): ClientSnapshot {
+export function trimSnapshotForStorage(snapshot: ClientSnapshot): ClientSnapshot {
   const views = snapshot.views;
   if (!Array.isArray(views) || views.length === 0) return snapshot;
   let changed = false;
@@ -192,13 +193,9 @@ function trimSnapshotForStorage(snapshot: ClientSnapshot): ClientSnapshot {
     if (!view || !Array.isArray(view.items) || view.items.length <= MAX_PERSISTED_VIEW_ITEMS) {
       return view;
     }
-    changed = true;
-    const kept = view.items.slice(-MAX_PERSISTED_VIEW_ITEMS);
-    const index: Record<string, number> = {};
-    for (let i = 0; i < kept.length; i += 1) {
-      index[kept[i]!.id] = i;
-    }
-    return { ...view, items: kept, index };
+    const trimmed = trimViewForSnapshot(view, MAX_PERSISTED_VIEW_ITEMS);
+    if (trimmed !== view) changed = true;
+    return trimmed;
   });
   return changed ? { ...snapshot, views: trimmedViews } : snapshot;
 }

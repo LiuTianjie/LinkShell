@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { RpcError, type GitInfo, type WorktreeState } from "@linkshell/wire";
 
@@ -80,6 +80,233 @@ export function slug(label: string): string {
   return cleaned ? `${cleaned}-${digest}` : `s-${digest}`;
 }
 
+export interface WorktreeSetupConfig {
+  symlinks?: string[];
+  copy?: string[];
+}
+
+const MAX_WORKTREE_CONFIG_BYTES = 256 * 1024;
+const MAX_WORKTREE_CONFIG_ENTRIES = 200;
+
+function isStrictChildPath(realRoot: string, candidate: string): boolean {
+  const rel = relative(realRoot, candidate);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function resolveSafeWorktreeEntryPath(realRoot: string, rawPath: string): { fullPath: string; relPath: string } {
+  if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
+    throw RpcError.app("invalid_params", `.linkshell/worktree.json 包含无效路径：${String(rawPath)}`);
+  }
+  const normalizedInput = rawPath.trim().replace(/\\/g, "/");
+  if (normalizedInput.startsWith("/") || /^[a-zA-Z]:/.test(normalizedInput)) {
+    throw RpcError.app("invalid_params", `.linkshell/worktree.json 不允许使用绝对路径：${rawPath}`);
+  }
+  const stripped = normalizedInput.replace(/\/+$/, "");
+  const segments = stripped.split("/");
+  if (
+    !stripped ||
+    segments.length === 0 ||
+    segments.some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
+  ) {
+    throw RpcError.app("invalid_params", `.linkshell/worktree.json 路径超出仓库范围：${rawPath}`);
+  }
+  const fullPath = resolve(realRoot, ...segments);
+  if (!isStrictChildPath(realRoot, fullPath)) {
+    throw RpcError.app("invalid_params", `.linkshell/worktree.json 路径超出仓库范围：${rawPath}`);
+  }
+  let ancestor = dirname(fullPath);
+  while (!existsSync(ancestor) && ancestor !== realRoot) {
+    const parent = dirname(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
+  }
+  if (existsSync(ancestor)) {
+    const realAncestor = realpathSync(ancestor);
+    if (realAncestor !== realRoot && !realAncestor.startsWith(`${realRoot}${sep}`)) {
+      throw RpcError.app("invalid_params", `.linkshell/worktree.json 路径通过软链接越界：${rawPath}`);
+    }
+  }
+  return { fullPath, relPath: segments.join("/") };
+}
+
+function copySafeWorktreeEntry(realSourceRoot: string, realWorktreeRoot: string, srcPath: string, dstPath: string): void {
+  let srcLstat;
+  try {
+    srcLstat = lstatSync(srcPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  const realSrc = realpathSync(srcPath);
+  if (!isStrictChildPath(realSourceRoot, realSrc)) {
+    throw RpcError.app("invalid_params", `.linkshell/worktree.json 复制源超出源仓库范围：${relative(realSourceRoot, srcPath)}`);
+  }
+  const targetStat = srcLstat.isSymbolicLink() ? statSync(realSrc) : srcLstat;
+  if (targetStat.isDirectory()) {
+    if (existsSync(dstPath)) {
+      const dstLstat = lstatSync(dstPath);
+      if (dstLstat.isSymbolicLink() || !dstLstat.isDirectory()) return;
+      const realDst = realpathSync(dstPath);
+      if (!isStrictChildPath(realWorktreeRoot, realDst)) {
+        throw RpcError.app("invalid_params", `.linkshell/worktree.json 复制目标超出 worktree 范围`);
+      }
+    } else {
+      mkdirSync(dstPath, { recursive: true });
+    }
+    for (const child of readdirSync(realSrc)) {
+      if (child.toLowerCase() === ".git") continue;
+      copySafeWorktreeEntry(realSourceRoot, realWorktreeRoot, join(realSrc, child), join(dstPath, child));
+    }
+    return;
+  }
+  if (!targetStat.isFile()) return;
+  try {
+    lstatSync(dstPath);
+    // Never clobber files git already checked out in the worktree.
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  mkdirSync(dirname(dstPath), { recursive: true });
+  const realDstParent = realpathSync(dirname(dstPath));
+  if (realDstParent !== realWorktreeRoot && !realDstParent.startsWith(`${realWorktreeRoot}${sep}`)) {
+    throw RpcError.app("invalid_params", `.linkshell/worktree.json 复制目标超出 worktree 范围`);
+  }
+  copyFileSync(realSrc, dstPath);
+}
+
+/**
+ * Applies optional declarative `.linkshell/worktree.json` (`{ symlinks, copy }`)
+ * from `sourceRoot` into `worktreeRoot`, validating that every relative path and
+ * resolved symlink stays strictly inside `sourceRoot` and `worktreeRoot`.
+ */
+export function applyWorktreeSetupConfig(sourceRoot: string, worktreeRoot: string): void {
+  const realSourceRoot = realpathSync(sourceRoot);
+  const realWorktreeRoot = realpathSync(worktreeRoot);
+  const configDir = join(realSourceRoot, ".linkshell");
+  let configDirStat;
+  try {
+    configDirStat = lstatSync(configDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  const realConfigDir = realpathSync(configDir);
+  if (!isStrictChildPath(realSourceRoot, realConfigDir) || !statSync(realConfigDir).isDirectory()) {
+    if (configDirStat.isSymbolicLink()) {
+      throw RpcError.app("invalid_params", ".linkshell 目录不能指向仓库外部");
+    }
+    return;
+  }
+  const configPath = join(realConfigDir, "worktree.json");
+  let configFileStat;
+  try {
+    configFileStat = lstatSync(configPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  const realConfigPath = realpathSync(configPath);
+  if (!isStrictChildPath(realSourceRoot, realConfigPath) || !statSync(realConfigPath).isFile()) {
+    throw RpcError.app("invalid_params", ".linkshell/worktree.json 文件路径无效");
+  }
+  if (configFileStat.size > MAX_WORKTREE_CONFIG_BYTES) {
+    throw RpcError.app("too_large", ".linkshell/worktree.json 文件过大");
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(realConfigPath, "utf8"));
+  } catch (error) {
+    throw RpcError.app(
+      "invalid_params",
+      `.linkshell/worktree.json JSON 解析失败：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw RpcError.app("invalid_params", ".linkshell/worktree.json 必须是 JSON 对象");
+  }
+  const record = parsed as Record<string, unknown>;
+  const parseList = (field: "symlinks" | "copy"): string[] => {
+    const raw = record[field];
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw) || raw.length > MAX_WORKTREE_CONFIG_ENTRIES || raw.some((item) => typeof item !== "string")) {
+      throw RpcError.app("invalid_params", `.linkshell/worktree.json 的 ${field} 必须是字符串数组`);
+    }
+    return raw as string[];
+  };
+
+  const rawSymlinks = parseList("symlinks");
+  const rawCopies = parseList("copy");
+
+  // Pre-validate every configured path before performing any filesystem writes.
+  const preparedSymlinks = rawSymlinks.map((entry) => {
+    const src = resolveSafeWorktreeEntryPath(realSourceRoot, entry);
+    const dst = resolveSafeWorktreeEntryPath(realWorktreeRoot, entry);
+    if (existsSync(src.fullPath) || (() => { try { lstatSync(src.fullPath); return true; } catch { return false; } })()) {
+      let realSrc: string;
+      try {
+        realSrc = realpathSync(src.fullPath);
+      } catch {
+        throw RpcError.app("invalid_params", `.linkshell/worktree.json 软链接目标不存在或已损坏：${entry}`);
+      }
+      if (!isStrictChildPath(realSourceRoot, realSrc)) {
+        throw RpcError.app("invalid_params", `.linkshell/worktree.json 软链接源超出仓库范围：${entry}`);
+      }
+    }
+    return { entry, src, dst };
+  });
+
+  const preparedCopies = rawCopies.map((entry) => {
+    const src = resolveSafeWorktreeEntryPath(realSourceRoot, entry);
+    const dst = resolveSafeWorktreeEntryPath(realWorktreeRoot, entry);
+    if (existsSync(src.fullPath) || (() => { try { lstatSync(src.fullPath); return true; } catch { return false; } })()) {
+      let realSrc: string;
+      try {
+        realSrc = realpathSync(src.fullPath);
+      } catch {
+        throw RpcError.app("invalid_params", `.linkshell/worktree.json 复制源软链接已损坏：${entry}`);
+      }
+      if (!isStrictChildPath(realSourceRoot, realSrc)) {
+        throw RpcError.app("invalid_params", `.linkshell/worktree.json 复制源超出仓库范围：${entry}`);
+      }
+    }
+    return { entry, src, dst };
+  });
+
+  for (const { src, dst } of preparedSymlinks) {
+    let realSrc: string;
+    try {
+      lstatSync(src.fullPath);
+      realSrc = realpathSync(src.fullPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (!isStrictChildPath(realSourceRoot, realSrc)) {
+      throw RpcError.app("invalid_params", `.linkshell/worktree.json 软链接源超出仓库范围：${src.relPath}`);
+    }
+    try {
+      lstatSync(dst.fullPath);
+      // Skip paths already present in the worktree checkout.
+      continue;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    mkdirSync(dirname(dst.fullPath), { recursive: true });
+    const realDstParent = realpathSync(dirname(dst.fullPath));
+    if (realDstParent !== realWorktreeRoot && !realDstParent.startsWith(`${realWorktreeRoot}${sep}`)) {
+      throw RpcError.app("invalid_params", `.linkshell/worktree.json 软链接目标超出 worktree 范围：${dst.relPath}`);
+    }
+    const isDir = statSync(realSrc).isDirectory();
+    symlinkSync(realSrc, dst.fullPath, process.platform === "win32" ? (isDir ? "junction" : "file") : undefined);
+  }
+
+  for (const { src, dst } of preparedCopies) {
+    copySafeWorktreeEntry(realSourceRoot, realWorktreeRoot, src.fullPath, dst.fullPath);
+  }
+}
+
 /**
  * Copies local `.env*` files from `sourceDir` into `targetDir` when git didn't
  * check them out, so agents in a new worktree don't fail on missing env vars.
@@ -125,6 +352,12 @@ export async function createWorktree(cwd: string, home: string, label: string): 
   const subCwd = join(path, relative(realpathSync(info.root), realpathSync(cwd)));
   copyEnvFiles(info.root, path);
   if (subCwd !== path) copyEnvFiles(cwd, subCwd);
+  try {
+    applyWorktreeSetupConfig(info.root, path);
+  } catch (error) {
+    await removeWorktree({ path, branch, source: info.root, base }, { force: true, home }).catch(() => {});
+    throw error;
+  }
   return { path, cwd: subCwd, branch, source: info.root, base };
 }
 

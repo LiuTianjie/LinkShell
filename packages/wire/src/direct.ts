@@ -1,3 +1,5 @@
+import { fromUtf8, utf8 } from "./crypto.js";
+
 // The direct channel: bulk streams (the screen, port previews) go from the
 // computer to the device peer to peer, over a WebRTC data channel, instead of
 // through the gateway. The offer and answer travel over the end-to-end
@@ -33,21 +35,26 @@ export type DirectFrame =
 
 const DATA = 1;
 const CLOSE = 2;
+const EMPTY_BYTES = new Uint8Array(0);
 
 export function encodeDirectFrame(frame: DirectFrame): Uint8Array {
-  const payload = frame.type === "data" ? frame.data : new TextEncoder().encode(frame.error ?? "");
-  const bytes = new Uint8Array(5 + payload.length);
+  const payload = frame.type === "data" ? frame.data : frame.error ? utf8(frame.error) : EMPTY_BYTES;
+  const bytes = new Uint8Array(5 + payload.byteLength);
+  const stream = frame.stream >>> 0;
   bytes[0] = frame.type === "data" ? DATA : CLOSE;
-  new DataView(bytes.buffer).setUint32(1, frame.stream);
-  bytes.set(payload, 5);
+  bytes[1] = (stream >>> 24) & 0xff;
+  bytes[2] = (stream >>> 16) & 0xff;
+  bytes[3] = (stream >>> 8) & 0xff;
+  bytes[4] = stream & 0xff;
+  if (payload.byteLength > 0) bytes.set(payload, 5);
   return bytes;
 }
 
 export function decodeDirectFrame(bytes: Uint8Array): DirectFrame | undefined {
-  if (bytes.length < 5 || bytes.length > DIRECT_MAX_FRAME_BYTES) return undefined;
-  const stream = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1);
+  if (bytes.byteLength < 5 || bytes.byteLength > DIRECT_MAX_FRAME_BYTES) return undefined;
+  const stream = ((bytes[1]! << 24) | (bytes[2]! << 16) | (bytes[3]! << 8) | bytes[4]!) >>> 0;
   const payload = bytes.subarray(5);
   if (bytes[0] === DATA) return { type: "data", stream, data: payload };
-  if (bytes[0] === CLOSE) return { type: "close", stream, error: payload.length ? new TextDecoder().decode(payload) : undefined };
+  if (bytes[0] === CLOSE) return { type: "close", stream, error: payload.byteLength ? fromUtf8(payload) : undefined };
   return undefined;
 }

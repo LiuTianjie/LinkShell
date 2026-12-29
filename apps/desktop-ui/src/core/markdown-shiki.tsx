@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { normalizeMarkdownForDisplay, normalizeMathDelimiters } from "@linkshell/client-core";
 import {
   grammarFor,
   grammarForPath,
@@ -286,7 +287,7 @@ const nowSeconds = () => nowMs() / 1000;
 // A hidden Electron window keeps `document.hidden` false: ask the window too, so text is not paced out to no one.
 const isDocHidden = () => !isWindowVisible() || (typeof document !== "undefined" && document.hidden);
 
-export function useSmoothText(text: string, streaming: boolean): string {
+function useSmoothLength(text: string, streaming: boolean): number {
   const release = useRef<SmoothRelease | null>(null);
   release.current ??= new SmoothRelease(text.length);
   const [, publish] = useState(0);
@@ -344,9 +345,255 @@ export function useSmoothText(text: string, streaming: boolean): string {
     [],
   );
 
-  if (!streaming) return text;
-  return text.slice(0, safeUtf16SliceEnd(text, release.current.length));
+  if (!streaming) return text.length;
+  return safeUtf16SliceEnd(text, release.current.length);
 }
+
+export function useSmoothText(text: string, streaming: boolean): string {
+  const shownEnd = useSmoothLength(text, streaming);
+  if (!streaming || shownEnd >= text.length) return text;
+  return text.slice(0, shownEnd);
+}
+
+const JOINED_BLOCK_LINE_RE =
+  /^(\s{2,}|\t|\s{0,3}([-*+]|\d{1,9}[.)])(\s|$)|\s{0,3}>|\s*\|)/;
+const LINK_REF_DEF_RE = /^ {0,3}\[[^\]]+\]:\s*\S/m;
+
+function isEscapedAt(source: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && source[i] === "\\"; i -= 1) backslashes += 1;
+  return backslashes % 2 === 1;
+}
+
+/**
+ * Finds the furthest top-level blank-line block separator in `tail` that is permanently closed:
+ * outside any code fence or display math block, neither `before` nor `after` is a list/quote/table
+ * continuation, and `after` has already completed its own `\n` so no future streamed token can
+ * retroactively join `after` onto the preceding block.
+ */
+function findFrozenMarkdownBoundary(
+  tail: string,
+): { cutOffset: number; guardOffset: number } | null {
+  if (!tail.includes("\n\n") && !/\n[ \t\r]+\n/.test(tail)) return null;
+  const lines: { text: string; endOffset: number }[] = [];
+  let pos = 0;
+  while (pos <= tail.length) {
+    const nl = tail.indexOf("\n", pos);
+    if (nl === -1) {
+      lines.push({ text: tail.slice(pos), endOffset: tail.length });
+      break;
+    }
+    lines.push({ text: tail.slice(pos, nl), endOffset: nl + 1 });
+    pos = nl + 1;
+    if (pos === tail.length) {
+      lines.push({ text: "", endOffset: tail.length });
+      break;
+    }
+  }
+
+  let fence: { char: string; length: number } | undefined;
+  let mathBlock: "$$" | "\\[" | undefined;
+  let beforeLine: string | undefined;
+  let cutOffset = 0;
+  let guardOffset = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!.text;
+    const trimmed = line.trim();
+
+    if (!mathBlock) {
+      const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (marker) {
+        if (!fence) {
+          fence = { char: marker[0]!, length: marker.length };
+        } else if (
+          marker[0] === fence.char &&
+          marker.length >= fence.length &&
+          /^ {0,3}[`~]+\s*$/.test(line)
+        ) {
+          fence = undefined;
+        }
+      }
+    }
+
+    if (!fence) {
+      if (!mathBlock) {
+        if (
+          trimmed === "$$" ||
+          (trimmed.startsWith("$$") &&
+            !(
+              trimmed.endsWith("$$") &&
+              trimmed.length > 4 &&
+              !isEscapedAt(trimmed, trimmed.length - 2)
+            ) &&
+            !trimmed.slice(2).includes("$$"))
+        ) {
+          mathBlock = "$$";
+        } else if (trimmed.startsWith("\\[")) {
+          const closeIdx = trimmed.indexOf("\\]", 2);
+          if (closeIdx < 0 || isEscapedAt(trimmed, closeIdx)) {
+            mathBlock = "\\[";
+          }
+        }
+      } else if (
+        mathBlock === "$$" &&
+        (trimmed === "$$" || (trimmed.endsWith("$$") && !isEscapedAt(trimmed, trimmed.length - 2)))
+      ) {
+        mathBlock = undefined;
+      } else if (mathBlock === "\\[") {
+        const closeIdx = line.indexOf("\\]");
+        if (closeIdx >= 0 && !isEscapedAt(line, closeIdx)) {
+          mathBlock = undefined;
+        }
+      }
+    }
+
+    if (trimmed !== "") {
+      beforeLine = line;
+      continue;
+    }
+
+    if (fence || mathBlock || i === lines.length - 1 || !beforeLine) continue;
+    if (JOINED_BLOCK_LINE_RE.test(beforeLine)) continue;
+
+    let afterIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (lines[j]!.text.trim() !== "") {
+        afterIdx = j;
+        break;
+      }
+    }
+    if (afterIdx < 0 || afterIdx >= lines.length - 1) continue;
+    if (JOINED_BLOCK_LINE_RE.test(lines[afterIdx]!.text)) continue;
+
+    cutOffset = lines[i]!.endOffset;
+    guardOffset = lines[afterIdx]!.endOffset;
+    beforeLine = undefined;
+  }
+
+  return cutOffset > 0 ? { cutOffset, guardOffset } : null;
+}
+
+function normalizeDisplayAndMath(raw: string): string {
+  const display = normalizeMarkdownForDisplay(raw);
+  if (!display.includes("$") && !display.includes("\\")) return display;
+  return normalizeMathDelimiters(display);
+}
+
+interface FrozenStreamingMarkdownCache {
+  rawSource: string;
+  guardText: string;
+  frozenEnd: number;
+  frozenBlocks: string[];
+  frozenHasMath: boolean;
+  hasLinkDefs: boolean;
+  lastShownEnd: number;
+  lastBlocks: string[];
+  lastHasMath: boolean;
+}
+
+/**
+ * Freezes completed top-level Markdown blocks while streaming at 30 Hz so display normalization,
+ * math delimiter scanning, and `markdownBlocks` splitting run ONLY on the active trailing block
+ * instead of re-processing 40 KB+ of completed prose/code on every smooth-release tick.
+ */
+export function useStreamingMarkdownBlocks(
+  text: string,
+  streaming: boolean,
+): { blocks: string[]; hasMath: boolean; empty: boolean } {
+  const shownEnd = useSmoothLength(text, streaming);
+  const cacheRef = useRef<FrozenStreamingMarkdownCache>({
+    rawSource: "",
+    guardText: "",
+    frozenEnd: 0,
+    frozenBlocks: [],
+    frozenHasMath: false,
+    hasLinkDefs: false,
+    lastShownEnd: -1,
+    lastBlocks: [],
+    lastHasMath: false,
+  });
+
+  return useMemo(() => {
+    if (shownEnd <= 0 || !text) {
+      return { blocks: [], hasMath: false, empty: true };
+    }
+    const cache = cacheRef.current;
+
+    if (
+      cache.frozenEnd > 0 &&
+      (shownEnd < cache.guardText.length ||
+        (cache.rawSource !== text &&
+          (text.length < cache.guardText.length || !text.startsWith(cache.guardText))))
+    ) {
+      cache.rawSource = "";
+      cache.guardText = "";
+      cache.frozenEnd = 0;
+      cache.frozenBlocks = [];
+      cache.frozenHasMath = false;
+      cache.hasLinkDefs = false;
+      cache.lastShownEnd = -1;
+    }
+
+    if (cache.rawSource === text && cache.lastShownEnd === shownEnd) {
+      return { blocks: cache.lastBlocks, hasMath: cache.lastHasMath, empty: false };
+    }
+    cache.rawSource = text;
+
+    if (!cache.hasLinkDefs) {
+      const tailRaw = text.slice(cache.frozenEnd, shownEnd);
+      if (LINK_REF_DEF_RE.test(tailRaw)) {
+        cache.hasLinkDefs = true;
+      } else {
+        const boundary = findFrozenMarkdownBoundary(tailRaw);
+        let activeTailRaw = tailRaw;
+        if (boundary) {
+          const newlyCompletedRaw = tailRaw.slice(0, boundary.cutOffset);
+          const normCompleted = normalizeDisplayAndMath(newlyCompletedRaw);
+          const newBlocks = markdownBlocksRaw(normCompleted);
+          for (const b of newBlocks) {
+            cache.frozenBlocks.push(b);
+            if (!cache.frozenHasMath && b.includes("$$")) cache.frozenHasMath = true;
+          }
+          const nextFrozenEnd = cache.frozenEnd + boundary.cutOffset;
+          const nextGuardEnd = cache.frozenEnd + boundary.guardOffset;
+          cache.frozenEnd = nextFrozenEnd;
+          cache.guardText = text.slice(0, nextGuardEnd);
+          activeTailRaw = tailRaw.slice(boundary.cutOffset);
+        }
+        const normTail = activeTailRaw ? normalizeDisplayAndMath(activeTailRaw) : "";
+        const tailBlocks = normTail ? markdownBlocksRaw(normTail) : [];
+        const tailHasMath = tailBlocks.some((b) => b.includes("$$"));
+        const blocks =
+          cache.frozenBlocks.length === 0
+            ? tailBlocks
+            : tailBlocks.length === 0
+              ? cache.frozenBlocks.slice()
+              : [...cache.frozenBlocks, ...tailBlocks];
+        const hasMath = cache.frozenHasMath || tailHasMath;
+        cache.lastShownEnd = shownEnd;
+        cache.lastBlocks = blocks;
+        cache.lastHasMath = hasMath;
+        return { blocks, hasMath, empty: false };
+      }
+    }
+
+    const fullShown = shownEnd >= text.length ? text : text.slice(0, shownEnd);
+    const normalized = normalizeDisplayAndMath(fullShown);
+    const blocks = markdownBlocksRaw(normalized);
+    const hasMath = normalized.includes("$$");
+    cache.lastShownEnd = shownEnd;
+    cache.lastBlocks = blocks;
+    cache.lastHasMath = hasMath;
+    return { blocks, hasMath, empty: false };
+  }, [shownEnd, text]);
+}
+
+let lastBlocksCache: {
+  guardText: string;
+  frozenEnd: number;
+  frozenBlocks: string[];
+} | null = null;
 
 /**
  * Splits Markdown at top-level blank-line boundaries outside fences/lists/quotes/tables so
@@ -355,6 +602,37 @@ export function useSmoothText(text: string, streaming: boolean): string {
  * so a single link definition never collapses an entire long message into one re-parsed block.
  */
 export function markdownBlocks(text: string): string[] {
+  if (!text) return [];
+  if (!/^ {0,3}\[[^\]]+\]:/m.test(text)) {
+    const prev = lastBlocksCache;
+    let frozenEnd = 0;
+    let frozenBlocks: string[] = [];
+    if (prev && text.length >= prev.guardText.length && text.startsWith(prev.guardText)) {
+      frozenEnd = prev.frozenEnd;
+      frozenBlocks = prev.frozenBlocks;
+    }
+    const tail = frozenEnd > 0 ? text.slice(frozenEnd) : text;
+    const boundary = findFrozenMarkdownBoundary(tail);
+    let activeTail = tail;
+    if (boundary) {
+      const addedBlocks = markdownBlocksRaw(tail.slice(0, boundary.cutOffset));
+      frozenBlocks = frozenBlocks.length > 0 ? [...frozenBlocks, ...addedBlocks] : addedBlocks;
+      const nextGuardEnd = frozenEnd + boundary.guardOffset;
+      frozenEnd += boundary.cutOffset;
+      activeTail = tail.slice(boundary.cutOffset);
+      lastBlocksCache = { guardText: text.slice(0, nextGuardEnd), frozenEnd, frozenBlocks };
+    }
+    const tailBlocks = activeTail ? markdownBlocksRaw(activeTail) : [];
+    return frozenBlocks.length === 0
+      ? tailBlocks
+      : tailBlocks.length === 0
+        ? frozenBlocks.slice()
+        : [...frozenBlocks, ...tailBlocks];
+  }
+  return markdownBlocksRaw(text);
+}
+
+function markdownBlocksRaw(text: string): string[] {
   const linkDefs: string[] = [];
   let source = text;
   if (/^ {0,3}\[[^\]]+\]:/m.test(text)) {

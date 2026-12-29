@@ -276,8 +276,16 @@ export function ChangesContent({
   const [gitTruncated, setGitTruncated] = useState(false);
   const [gitLoading, setGitLoading] = useState(false);
   const [gitSupported, setGitSupported] = useState(true);
+  const [gitPushSupported, setGitPushSupported] = useState(true);
   const [revertingPath, setRevertingPath] = useState<string | null>(null);
   const [wrapUpBusy, setWrapUpBusy] = useState<"commit" | "tests" | null>(null);
+  const [commitModalOpen, setCommitModalOpen] = useState(false);
+  const [commitMessageDraft, setCommitMessageDraft] = useState("");
+  const [commitAndPush, setCommitAndPush] = useState(false);
+  const [uncheckedCommitPaths, setUncheckedCommitPaths] = useState<Record<string, boolean>>({});
+  const [committingNative, setCommittingNative] = useState(false);
+  const [pushingNative, setPushingNative] = useState(false);
+  const [gitShipNotice, setGitShipNotice] = useState<string | null>(null);
 
   const needsSessionEdits = active && (mode === "session" || !gitSupported);
   const items = useItems(sessionId, needsSessionEdits);
@@ -361,6 +369,151 @@ export function ChangesContent({
   const files = mode === "git" && gitSupported ? gitFiles : sessionFiles;
   const added = files.reduce((sum, file) => sum + file.added, 0);
   const removed = files.reduce((sum, file) => sum + file.removed, 0);
+
+  useEffect(() => {
+    setUncheckedCommitPaths({});
+    setGitShipNotice(null);
+    setGitPushSupported(true);
+  }, [cwd]);
+
+  const selectedCommitFiles = useMemo(
+    () => gitFiles.filter((file) => !uncheckedCommitPaths[file.path]),
+    [gitFiles, uncheckedCommitPaths],
+  );
+  const allGitCommitSelected =
+    gitFiles.length === 0 || selectedCommitFiles.length === gitFiles.length;
+
+  const toggleCommitFilePath = useCallback((filePath: string) => {
+    haptics.selection();
+    setUncheckedCommitPaths((prev) => {
+      const next = { ...prev };
+      if (next[filePath]) delete next[filePath];
+      else next[filePath] = true;
+      return next;
+    });
+  }, []);
+
+  const openNativeCommitModal = useCallback(() => {
+    if (!online || !cwd) return;
+    haptics.selection();
+    if (mode !== "git" && gitSupported && gitFiles.length === 0) {
+      void loadGitDiff();
+    }
+    setCommitModalOpen(true);
+  }, [cwd, gitFiles.length, gitSupported, loadGitDiff, mode, online]);
+
+  const submitNativeCommit = async () => {
+    const trimmed = commitMessageDraft.trim();
+    if (!trimmed || !cwd || !online || committingNative) return;
+    if (gitFiles.length > 0 && selectedCommitFiles.length === 0) return;
+    setCommittingNative(true);
+    setGitShipNotice(null);
+    haptics.medium();
+    let committedSha: string | undefined;
+    try {
+      const commitRes = await link.call(
+        "git.commit",
+        allGitCommitSelected
+          ? { cwd, message: trimmed, stageAll: true }
+          : { cwd, message: trimmed, paths: selectedCommitFiles.map((item) => item.path) },
+      );
+      committedSha = commitRes.sha.slice(0, 7);
+      if (commitAndPush) {
+        const pushRes = await link.call("git.push", { cwd });
+        const target =
+          pushRes.remote && pushRes.branch
+            ? `${pushRes.remote}/${pushRes.branch}`
+            : (pushRes.branch ?? pushRes.remote ?? "");
+        setGitShipNotice(
+          pick({
+            zh: target ? `已提交 ${committedSha} 并推送至 ${target}` : `已提交 ${committedSha} 并推送到远端`,
+            en: target ? `Committed ${committedSha} and pushed to ${target}` : `Committed ${committedSha} and pushed`,
+            ja: target ? `${committedSha} をコミットして ${target} にプッシュしました` : `${committedSha} をコミットしてプッシュしました`,
+          }),
+        );
+      } else {
+        setGitShipNotice(
+          pick({
+            zh: `已提交 ${committedSha}`,
+            en: `Committed ${committedSha}`,
+            ja: `${committedSha} をコミットしました`,
+          }),
+        );
+      }
+      haptics.success();
+      setCommitMessageDraft("");
+      setUncheckedCommitPaths({});
+      setCommitModalOpen(false);
+      await loadGitDiff();
+    } catch (error) {
+      haptics.error();
+      const message = error instanceof Error ? error.message : String(error);
+      if (committedSha) {
+        if (errorCode(error) === "host_outdated") {
+          setGitPushSupported(false);
+          setCommitAndPush(false);
+        }
+        setCommitMessageDraft("");
+        setUncheckedCommitPaths({});
+        setCommitModalOpen(false);
+        setGitShipNotice(
+          pick({
+            zh: `已提交 ${committedSha}（推送未完成）`,
+            en: `Committed ${committedSha} (push failed)`,
+            ja: `${committedSha} をコミットしました（プッシュ未完了）`,
+          }),
+        );
+        await loadGitDiff();
+        Alert.alert(
+          pick({ zh: "已提交，但推送失败", en: "Committed, push failed", ja: "コミット完了・プッシュ失敗" }),
+          message,
+        );
+      } else {
+        if (errorCode(error) === "host_outdated") setGitSupported(false);
+        Alert.alert(
+          pick({ zh: "提交失败", en: "Commit failed", ja: "コミットに失敗しました" }),
+          message,
+        );
+      }
+    } finally {
+      setCommittingNative(false);
+    }
+  };
+
+  const runNativePush = async () => {
+    if (!cwd || !online || pushingNative || committingNative) return;
+    setPushingNative(true);
+    setGitShipNotice(null);
+    haptics.medium();
+    try {
+      const pushRes = await link.call("git.push", { cwd });
+      const target =
+        pushRes.remote && pushRes.branch
+          ? `${pushRes.remote}/${pushRes.branch}`
+          : (pushRes.branch ?? pushRes.remote ?? "");
+      haptics.success();
+      setGitShipNotice(
+        pick({
+          zh: target ? `已推送至 ${target}` : "已推送到远端仓库",
+          en: target ? `Pushed to ${target}` : "Pushed to remote",
+          ja: target ? `${target} にプッシュしました` : "リモートへプッシュしました",
+        }),
+      );
+      await loadGitDiff();
+    } catch (error) {
+      haptics.error();
+      if (errorCode(error) === "host_outdated") {
+        setGitPushSupported(false);
+        setCommitAndPush(false);
+      }
+      Alert.alert(
+        pick({ zh: "推送失败", en: "Push failed", ja: "プッシュに失敗しました" }),
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      setPushingNative(false);
+    }
+  };
 
   const [commentsByKey, setCommentsByKey] = useState<Record<string, DiffReviewComment>>({});
   const [editingTarget, setEditingTarget] = useState<{
@@ -592,27 +745,83 @@ export function ChangesContent({
           ) : null}
         </View>
 
-        {/* 1-Tap Wrap-Up Actions Bar */}
-        {online && (files.length > 0 || sessionFiles.length > 0) ? (
+        {/* 1-Tap Native Git Commit / Push + Optional Agent Wrap-Up Actions Bar */}
+        {online && (Boolean(cwd && gitSupported) || files.length > 0 || sessionFiles.length > 0) ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Button
-              title={t("changes.askCommitPr")}
-              variant="primary"
-              size="small"
-              icon={{ sf: "arrow.triangle.pull", md: "commit" }}
-              busy={wrapUpBusy === "commit"}
-              disabled={wrapUpBusy !== null}
-              onPress={() => void dispatchWrapUpAction("commit")}
-            />
-            <Button
-              title={t("changes.askRunTests")}
-              variant="tonal"
-              size="small"
-              icon={{ sf: "checkmark.circle", md: "fact_check" }}
-              busy={wrapUpBusy === "tests"}
-              disabled={wrapUpBusy !== null}
-              onPress={() => void dispatchWrapUpAction("tests")}
-            />
+            {cwd && gitSupported && (gitFiles.length > 0 || files.length > 0) ? (
+              <Button
+                title={pick({ zh: "直接提交", en: "Commit", ja: "コミット" })}
+                variant="primary"
+                size="small"
+                icon={{ sf: "checkmark.seal", md: "commit" }}
+                disabled={committingNative || pushingNative || wrapUpBusy !== null}
+                onPress={openNativeCommitModal}
+              />
+            ) : null}
+            {cwd && gitSupported && gitPushSupported ? (
+              <Button
+                title={pick({ zh: "推送", en: "Push", ja: "プッシュ" })}
+                variant="tonal"
+                size="small"
+                icon={{ sf: "arrow.up.circle", md: "publish" }}
+                busy={pushingNative}
+                disabled={committingNative || pushingNative || wrapUpBusy !== null}
+                onPress={() => void runNativePush()}
+              />
+            ) : null}
+            {files.length > 0 || sessionFiles.length > 0 ? (
+              <>
+                <Button
+                  title={t("changes.askCommitPr")}
+                  variant={cwd && gitSupported ? "tonal" : "primary"}
+                  size="small"
+                  icon={{ sf: "arrow.triangle.pull", md: "commit" }}
+                  busy={wrapUpBusy === "commit"}
+                  disabled={wrapUpBusy !== null || committingNative || pushingNative}
+                  onPress={() => void dispatchWrapUpAction("commit")}
+                />
+                <Button
+                  title={t("changes.askRunTests")}
+                  variant="tonal"
+                  size="small"
+                  icon={{ sf: "checkmark.circle", md: "fact_check" }}
+                  busy={wrapUpBusy === "tests"}
+                  disabled={wrapUpBusy !== null || committingNative || pushingNative}
+                  onPress={() => void dispatchWrapUpAction("tests")}
+                />
+              </>
+            ) : null}
+          </View>
+        ) : null}
+
+        {gitShipNotice ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              backgroundColor: colors.accentSoft,
+              borderRadius: radius.control,
+              borderCurve: "continuous",
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+              <Icon sf="checkmark.circle.fill" md="check_circle" size={15} color={colors.accent} />
+              <Text numberOfLines={2} style={[type.footnote, { color: colors.label, fontWeight: "600", flex: 1 }]}>
+                {gitShipNotice}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("common.cancel")}
+              hitSlop={8}
+              onPress={() => setGitShipNotice(null)}
+            >
+              <Icon sf="xmark" md="close" size={13} color={colors.secondaryLabel} />
+            </Pressable>
           </View>
         ) : null}
 
@@ -760,6 +969,215 @@ export function ChangesContent({
               ) : null}
               <Button title={t("changes.cancelComment")} variant="tonal" size="small" onPress={() => setEditingTarget(null)} />
               <Button title={t("changes.saveComment")} variant="primary" size="small" onPress={() => saveLineComment()} />
+            </View>
+          </Pressable>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      <Modal
+        visible={commitModalOpen}
+        transparent
+        statusBarTranslucent
+        navigationBarTranslucent
+        supportedOrientations={["portrait", "portrait-upside-down", "landscape", "landscape-left", "landscape-right"]}
+        animationType="fade"
+        onRequestClose={() => {
+          if (!committingNative) setCommitModalOpen(false);
+        }}
+      >
+        <KeyboardAvoidingView
+          behavior="padding"
+          style={{
+            flex: 1,
+            backgroundColor: colors.scrim,
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+        >
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => {
+              if (!committingNative) setCommitModalOpen(false);
+            }}
+          />
+          <Pressable
+            onPress={() => {}}
+            style={{
+              width: "100%",
+              maxWidth: 400,
+              backgroundColor: colors.card,
+              borderRadius: radius.panel,
+              borderCurve: "continuous",
+              padding: 18,
+              gap: 12,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={[type.headline, { color: colors.label, flex: 1 }]}>
+                {pick({ zh: "提交 Git 改动", en: "Commit Changes", ja: "変更をコミット" })}
+              </Text>
+              {gitBranch ? (
+                <View style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.chip, backgroundColor: colors.fill }}>
+                  <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontFamily: mono }]}>
+                    {gitBranch}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            <TextInput
+              value={commitMessageDraft}
+              onChangeText={setCommitMessageDraft}
+              placeholder={pick({
+                zh: "输入提交说明（直接执行 git commit，零 Token 消耗）",
+                en: "Commit message (runs git commit directly)",
+                ja: "コミットメッセージを入力",
+              })}
+              placeholderTextColor={colors.placeholder as string}
+              editable={!committingNative}
+              multiline
+              autoFocus
+              style={{
+                fontSize: type.subhead.fontSize,
+                color: colors.label,
+                backgroundColor: colors.fill,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                minHeight: 72,
+              }}
+            />
+
+            {gitFiles.length > 1 ? (
+              <View style={{ gap: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                    {pick({
+                      zh: `包含文件（${selectedCommitFiles.length}/${gitFiles.length}）`,
+                      en: `Files (${selectedCommitFiles.length}/${gitFiles.length})`,
+                      ja: `対象ファイル（${selectedCommitFiles.length}/${gitFiles.length}）`,
+                    })}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={committingNative}
+                    hitSlop={6}
+                    onPress={() => {
+                      haptics.selection();
+                      if (allGitCommitSelected) {
+                        const none: Record<string, boolean> = {};
+                        for (const f of gitFiles) none[f.path] = true;
+                        setUncheckedCommitPaths(none);
+                      } else {
+                        setUncheckedCommitPaths({});
+                      }
+                    }}
+                  >
+                    <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>
+                      {allGitCommitSelected
+                        ? pick({ zh: "取消全选", en: "Deselect all", ja: "すべて解除" })
+                        : pick({ zh: "全选", en: "Select all", ja: "すべて選択" })}
+                    </Text>
+                  </Pressable>
+                </View>
+                <ScrollView
+                  style={{ maxHeight: 140, backgroundColor: colors.fill, borderRadius: radius.control }}
+                  contentContainerStyle={{ paddingVertical: 4 }}
+                >
+                  {gitFiles.map((file) => {
+                    const checked = !uncheckedCommitPaths[file.path];
+                    return (
+                      <Pressable
+                        key={file.path}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked }}
+                        disabled={committingNative}
+                        onPress={() => toggleCommitFilePath(file.path)}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 8,
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                        }}
+                      >
+                        <Icon
+                          sf={checked ? "checkmark.circle.fill" : "circle"}
+                          md={checked ? "check_box" : "check_box_outline_blank"}
+                          size={16}
+                          color={checked ? colors.accent : colors.tertiaryLabel}
+                        />
+                        <Text numberOfLines={1} style={[type.caption, { color: colors.label, flex: 1 }]}>
+                          {relativePath(file.path, cwd)}
+                        </Text>
+                        <Text style={[type.caption2, { fontVariant: ["tabular-nums"] }]}>
+                          <DiffStat added={file.added} removed={file.removed} />
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            ) : null}
+
+            {gitPushSupported ? (
+              <Pressable
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: commitAndPush }}
+                disabled={committingNative}
+                onPress={() => {
+                  haptics.selection();
+                  setCommitAndPush((prev) => !prev);
+                }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingVertical: 4,
+                }}
+              >
+                <Icon
+                  sf={commitAndPush ? "checkmark.square.fill" : "square"}
+                  md={commitAndPush ? "check_box" : "check_box_outline_blank"}
+                  size={18}
+                  color={commitAndPush ? colors.accent : colors.secondaryLabel}
+                />
+                <Text style={[type.footnote, { color: colors.label, fontWeight: "500" }]}>
+                  {pick({
+                    zh: "提交后立即推送到远端 (git push)",
+                    en: "Push to remote after commit (git push)",
+                    ja: "コミット後にリモートへプッシュ (git push)",
+                  })}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <Button
+                title={t("common.cancel")}
+                variant="tonal"
+                size="small"
+                disabled={committingNative}
+                onPress={() => setCommitModalOpen(false)}
+              />
+              <Button
+                title={
+                  commitAndPush
+                    ? pick({ zh: "提交并推送", en: "Commit & Push", ja: "コミット＆プッシュ" })
+                    : pick({ zh: "提交", en: "Commit", ja: "コミット" })
+                }
+                variant="primary"
+                size="small"
+                busy={committingNative}
+                disabled={
+                  committingNative ||
+                  !commitMessageDraft.trim() ||
+                  (gitFiles.length > 0 && selectedCommitFiles.length === 0)
+                }
+                onPress={() => void submitNativeCommit()}
+              />
             </View>
           </Pressable>
         </KeyboardAvoidingView>

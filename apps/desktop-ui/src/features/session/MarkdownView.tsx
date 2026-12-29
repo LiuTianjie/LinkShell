@@ -17,20 +17,17 @@ import remarkGfm from "remark-gfm";
 import {
   HostImageCache,
   isMermaidLanguage,
-  normalizeMarkdownForDisplay,
-  normalizeMathDelimiters,
 } from "@linkshell/client-core";
 import { openExternalUrl } from "@/bridge/desktop-bridge";
 import { remarkSafeBreaks } from "@/core/remark-safe-breaks";
 import { repairSvgDataUri } from "@/core/svg-repair";
 import {
   engine,
-  markdownBlocks,
   renderHighlightedTokens,
   routerStore,
   useHighlight,
   useMathPlugins,
-  useSmoothText,
+  useStreamingMarkdownBlocks,
   type Connection,
   type MathPluginBundle,
 } from "@/core";
@@ -923,18 +920,10 @@ export const MarkdownView = memo(function MarkdownView({
   searchQuery,
   onOpenImage,
 }: MarkdownViewProps) {
-  const smoothed = useSmoothText(text, streaming);
-  const normalized = useMemo(() => {
-    const display = normalizeMarkdownForDisplay(smoothed);
-    // Fast-path: skip math delimiter scanner when the text has no `$` or `\` delimiters.
-    if (!display.includes("$") && !display.includes("\\")) return display;
-    return normalizeMathDelimiters(display);
-  }, [smoothed]);
-  const hasMath = normalized.includes("$$");
+  const { blocks, hasMath, empty } = useStreamingMarkdownBlocks(text, streaming);
   const mathPlugins = useMathPlugins(hasMath);
-  const blocks = useMemo(() => markdownBlocks(normalized), [normalized]);
 
-  if (!smoothed) return null;
+  if (empty) return null;
 
   return (
     <div className="ls-markdown">

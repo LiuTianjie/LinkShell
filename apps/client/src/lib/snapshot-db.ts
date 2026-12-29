@@ -1,12 +1,27 @@
-import type { ClientSnapshot, SnapshotStorage } from "@linkshell/client-core";
+import { trimViewForSnapshot, type ClientSnapshot, type SnapshotStorage } from "@linkshell/client-core";
 import { Platform } from "react-native";
 
 const SNAPSHOT_DB_NAME = "linkshell-snapshots.db";
 
 /** Cap individual serialized SessionViews so huge tool outputs never bloat startup hydration. */
 const MAX_VIEW_JSON_CHARS = 512 * 1024;
+/** Progressive tail windows tried when a heavy session exceeds `MAX_VIEW_JSON_CHARS`. */
+const HEAVY_VIEW_TAIL_WINDOWS = [60, 24, 10] as const;
 /** Retain snapshots for at most the 8 most recently used computers. */
 const MAX_CACHED_COMPUTERS = 8;
+
+function serializeBoundedView(view: ClientSnapshot["views"][number]): string | undefined {
+  const json = JSON.stringify(view);
+  if (json.length <= MAX_VIEW_JSON_CHARS) return json;
+  if (view.items.length <= 1) return undefined;
+  for (const cap of HEAVY_VIEW_TAIL_WINDOWS) {
+    if (view.items.length <= cap) continue;
+    const trimmed = trimViewForSnapshot(view, cap);
+    const candidate = JSON.stringify(trimmed);
+    if (candidate.length <= MAX_VIEW_JSON_CHARS) return candidate;
+  }
+  return undefined;
+}
 
 export interface SnapshotSQLiteDatabase {
   execSync(source: string): void;
@@ -256,8 +271,8 @@ export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | nul
         for (const view of rawViews) {
           if (!view?.sessionId || !Array.isArray(view.items)) continue;
           try {
-            const json = JSON.stringify(view);
-            if (json.length <= MAX_VIEW_JSON_CHARS) {
+            const json = serializeBoundedView(view);
+            if (json !== undefined) {
               serializedViews.push({ sessionId: view.sessionId, json });
             }
           } catch {
@@ -289,8 +304,8 @@ export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | nul
           continue;
         }
         try {
-          const json = JSON.stringify(view);
-          if (json.length <= MAX_VIEW_JSON_CHARS) {
+          const json = serializeBoundedView(view);
+          if (json !== undefined) {
             upserts.push({ sessionId: view.sessionId, ord, json });
             nextMeta.set(view.sessionId, { ref: view, ord, skipped: false });
             ord += 1;
@@ -380,8 +395,8 @@ export function createSnapshotStorage(openDb: () => SnapshotSQLiteDatabase | nul
         for (const view of rawViews) {
           if (!view?.sessionId || !Array.isArray(view.items)) continue;
           try {
-            const json = JSON.stringify(view);
-            if (json.length <= MAX_VIEW_JSON_CHARS) serializedViews.push({ sessionId: view.sessionId, json });
+            const json = serializeBoundedView(view);
+            if (json !== undefined) serializedViews.push({ sessionId: view.sessionId, json });
           } catch {}
         }
         storeInMemoryFallback(key, machineJson, sessionsJson, nextBefore, nextBeforeId, projectsJson, serializedViews, savedAt);

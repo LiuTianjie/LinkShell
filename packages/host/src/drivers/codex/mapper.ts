@@ -25,6 +25,12 @@ import { arr, obj, str, type Json } from "../../json.js";
 // generate-ts`). Only the fields LinkShell reads are typed; everything else is
 // ignored so newer Codex versions keep working.
 
+export interface CodexGitInfo {
+  sha?: string | null;
+  branch?: string | null;
+  originUrl?: string | null;
+}
+
 export interface CodexThread {
   source?: unknown;
   originator?: string | null;
@@ -42,9 +48,21 @@ export interface CodexThread {
   path?: string | null;
   /** The thread this one was forked from (Codex's own fork, wherever it was made). */
   forkedFromId?: string | null;
+  /** Optional Git metadata captured by Codex when the thread was created/updated. */
+  gitInfo?: CodexGitInfo | null;
   /** Whether the thread uses legacy or paginated rollout history. */
   historyMode?: "legacy" | "paginated";
   turns?: CodexTurn[];
+}
+
+export function threadGitInfoOf(thread: Pick<CodexThread, "gitInfo">): CodexGitInfo | undefined {
+  const raw = thread.gitInfo;
+  if (!raw || typeof raw !== "object") return undefined;
+  const sha = typeof raw.sha === "string" && raw.sha.trim() ? raw.sha.trim() : null;
+  const branch = typeof raw.branch === "string" && raw.branch.trim() ? raw.branch.trim() : null;
+  const originUrl = typeof raw.originUrl === "string" && raw.originUrl.trim() ? raw.originUrl.trim() : null;
+  if (!sha && !branch && !originUrl) return undefined;
+  return { sha, branch, originUrl };
 }
 
 export interface CodexTurn {

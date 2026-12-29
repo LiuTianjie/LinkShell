@@ -38,7 +38,7 @@ import {
 import { nestHistory, nestUnder } from "../nesting.js";
 import { settledCalls } from "../settle.js";
 import { inOrder } from "../queue.js";
-import { applyOverrides, configOptions, effective, newThreadModels, pendingOverrides, settingsFrom, settingsFromConfig, settingsFromTurnContext, turnOverrides, type CodexModel, type CodexOverrides, type CodexSettings } from "./settings.js";
+import { applyOverrides, configOptions, effective, newThreadModels, pendingOverrides, serviceTiersOf, settingsFrom, settingsFromConfig, settingsFromTurnContext, turnOverrides, type CodexModel, type CodexOverrides, type CodexSettings } from "./settings.js";
 import { COMMANDS, INIT_PROMPT, commandOf, type CodexSkill } from "./commands.js";
 import { CodexMcpApps } from "./mcp-apps.js";
 import { unheldThreads, type OpenFiles } from "./holders.js";
@@ -406,6 +406,12 @@ export class CodexDriver implements AgentDriver {
   private readonly knownActivityAt = new Map<string, number>();
   /** Holds pre-resume timestamps for older Codex builds whose `thread/resume` bumps `updatedAt` without `recencyAt`. */
   private readonly resumeTimestampHold = new Map<string, { before: number; bumped: number }>();
+  /** Known turn count per thread so `thread/reverted` computes exact turn retraction deltas. */
+  private readonly knownTurnCounts = new Map<string, number>();
+  /** Turn IDs already counted in `knownTurnCounts` so duplicate notifications never double-count. */
+  private readonly countedTurnIds = new Map<string, Set<string>>();
+  /** Serialized `thread/reverted` reads per thread so rapid reverts apply in order. */
+  private readonly revertReports = new Map<string, Promise<void>>();
   private readonly observeIntervalMs: number;
   private readonly releaseDelayMs: number;
   private readonly installCheckIntervalMs: number;
@@ -971,6 +977,7 @@ export class CodexDriver implements AgentDriver {
       this.fresh.add(result.thread.id);
       this.cwds.set(result.thread.id, result.thread.cwd ?? options.cwd);
       this.settings.set(result.thread.id, settingsFrom(result as unknown as Record<string, unknown>));
+      this.recordThreadTurns(result.thread.id, result.thread.turns);
       return result;
     });
     this.startsInFlight.add(starting);
@@ -1023,6 +1030,7 @@ export class CodexDriver implements AgentDriver {
     }
     this.stopObserving(nativeId);
     const history = await this.withSubAgents(nativeId, joined.thread, threadToHistory(joined.thread, this.mcpApps.lookup(nativeId), true), true);
+    this.recordThreadTurns(nativeId, joined.thread.turns);
     this.settleLogged(nativeId, history);
     this.goLive(nativeId, joined);
     this.reportHeld(nativeId, false);
@@ -1290,6 +1298,7 @@ export class CodexDriver implements AgentDriver {
   /** Reads the thread from disk, and keeps reading while a device has it open. */
   private async observe(threadId: string): Promise<HistoryItem[]> {
     const thread = await this.readThread(threadId);
+    this.recordThreadTurns(threadId, thread.turns);
     const history = await this.withSubAgents(threadId, thread, threadToHistory(thread, this.mcpApps.lookup(threadId)));
     this.settleLogged(threadId, history);
     this.stopObserving(threadId);
@@ -1358,6 +1367,7 @@ export class CodexDriver implements AgentDriver {
       const history = await this.withSubAgents(threadId, thread, threadToHistory(thread, this.mcpApps.lookup(threadId)));
       // Joined, or let go, while it was being read.
       if (this.observed.get(threadId) !== watch) return;
+      this.recordThreadTurns(threadId, thread.turns);
       watch.stamp = stamp;
       watch.path = thread.path ?? undefined;
       await this.readHeldSettings(threadId, thread);
@@ -1998,6 +2008,9 @@ export class CodexDriver implements AgentDriver {
     this.goalRevision.delete(nativeId);
     this.taskRevisions.delete(nativeId);
     this.waiting.delete(nativeId);
+    this.knownTurnCounts.delete(nativeId);
+    this.countedTurnIds.delete(nativeId);
+    this.revertReports.delete(nativeId);
     const suffix = `:${nativeId}`;
     for (const key of this.announced.keys()) {
       if (key.endsWith(suffix)) this.announced.delete(key);
@@ -2247,15 +2260,25 @@ export class CodexDriver implements AgentDriver {
         throw RpcError.app("invalid_params", `未知模型：${value}`);
       }
       next.model = value;
-      // Keep the effort only if the new model supports it.
-      const info = models.find((m) => m.model === value);
+      // Keep the effort and service tier only if the new model supports them.
+      const info = models.find((m) => m.model === value || m.id === value);
       const supported = info?.supportedReasoningEfforts?.map((e) => e.reasoningEffort) ?? [];
       if (next.effort && !supported.includes(next.effort)) delete next.effort;
+      const supportedTiers = serviceTiersOf(info).map((tier) => tier.value);
+      if (next.serviceTier && (supportedTiers.length === 0 || !supportedTiers.includes(next.serviceTier))) {
+        delete next.serviceTier;
+      }
     } else if (optionId === "effort") {
       if (current.info?.supportedReasoningEfforts && !current.info.supportedReasoningEfforts.some((e) => e.reasoningEffort === value)) {
         throw RpcError.app("invalid_params", `不支持的思考强度：${value}`);
       }
       next.effort = value;
+    } else if (optionId === "service_tier") {
+      const tiers = serviceTiersOf(current.info);
+      if (tiers.length === 0 || !tiers.some((tier) => tier.value === value)) {
+        throw RpcError.app("invalid_params", `不支持的服务档位：${value}`);
+      }
+      next.serviceTier = value;
     } else if (optionId === "permissions") {
       const option = configOptions(base, this.overridesOf(nativeId), models).find((entry) => entry.id === "permissions");
       if (!option?.values.some((entry) => entry.value === value)) throw RpcError.app("invalid_params", `未知的权限模式：${value}`);
@@ -2548,7 +2571,12 @@ export class CodexDriver implements AgentDriver {
     const [models, configured] = await Promise.all([this.loadModels(true, true), this.configuredSettings(cwd)]);
     const listed = newThreadModels(models, configured.model);
     const selected = model && listed.models.some((entry) => entry.value === model) ? model : undefined;
-    return { ...listed, config: configOptions(configured, selected ? { model: selected } : {}, models).filter((option) => option.category === "mode" || option.category === "effort") };
+    return {
+      ...listed,
+      config: configOptions(configured, selected ? { model: selected } : {}, models).filter(
+        (option) => option.category === "mode" || option.category === "effort" || option.category === "model_config",
+      ),
+    };
   }
 
   /** The model config.toml (with the project's own layers, for `cwd`) gives a new thread; undefined: Codex's default. */
@@ -3006,6 +3034,9 @@ export class CodexDriver implements AgentDriver {
         const resume = this.permissionResumes.get(event.threadId);
         resume?.seenTurns.add(event.turn.id);
         if (method === "turn/completed") resume?.finishedTurns.set(event.turn.id, event.turn.status ?? "unknown");
+        if (method === "turn/started" && !this.children.has(event.threadId) && !this.sideThreads.has(event.threadId)) {
+          this.noteTurnStarted(event.threadId, event.turn.id);
+        }
       }
     }
     if (method === "account/updated") {
@@ -3025,6 +3056,11 @@ export class CodexDriver implements AgentDriver {
             : ts.reasoningEffort !== undefined
               ? { effort: typeof ts.reasoningEffort === "string" ? ts.reasoningEffort : null }
               : {}),
+          ...(ts.serviceTier !== undefined
+            ? { serviceTier: typeof ts.serviceTier === "string" ? ts.serviceTier : null }
+            : ts.service_tier !== undefined
+              ? { serviceTier: typeof ts.service_tier === "string" ? ts.service_tier : null }
+              : {}),
           ...(ts.approvalPolicy !== undefined ? { approvalPolicy: ts.approvalPolicy } : {}),
           ...(ts.sandboxPolicy && typeof ts.sandboxPolicy === "object"
             ? { sandbox: ts.sandboxPolicy as CodexSettings["sandbox"] }
@@ -3037,6 +3073,10 @@ export class CodexDriver implements AgentDriver {
         let changed = false;
         if (typeof ts.model === "string" && overrides.model !== undefined) { delete overrides.model; changed = true; }
         if ((ts.effort !== undefined || ts.reasoningEffort !== undefined) && overrides.effort !== undefined) { delete overrides.effort; changed = true; }
+        if ((ts.serviceTier !== undefined || ts.service_tier !== undefined) && overrides.serviceTier !== undefined) {
+          delete overrides.serviceTier;
+          changed = true;
+        }
         if ((ts.approvalPolicy !== undefined || ts.sandboxPolicy !== undefined || ts.sandbox !== undefined) && overrides.permissions !== undefined) {
           delete overrides.permissions;
           changed = true;
@@ -3105,17 +3145,18 @@ export class CodexDriver implements AgentDriver {
       return;
     }
     if (method === "thread/reverted") {
-      const threadId = (params as { threadId?: unknown } | undefined)?.threadId;
+      const event = params as { threadId?: unknown; targetTurnCount?: unknown; dropTurns?: unknown } | undefined;
+      const threadId = event?.threadId;
       if (typeof threadId !== "string") return;
       const sessionId = this.children.get(threadId)?.threadId ?? threadId;
-      // The host's log only grows: the turns another client took back can't be removed from it here.
-      this.host?.log(`[codex] ${threadId} was reverted in another client: the history imported before still shows the turns it removed`);
+      this.host?.log(`[codex] ${threadId} was reverted in another client: syncing remaining turn count`);
       if (this.attached.has(sessionId) || this.observed.has(sessionId)) {
         this.host?.notice?.(this.id, sessionId, {
           severity: "warning",
           title: "这个会话的历史在别处被回退了",
-          description: "这里仍显示回退前的内容，被撤销的回合不会自动消失；之后的新消息照常接在后面。",
+          description: "已同步被撤销的回合；之后的新消息照常接在后面。",
         });
+        this.reportReverted(threadId, sessionId, event);
       }
       return;
     }
@@ -3238,6 +3279,101 @@ export class CodexDriver implements AgentDriver {
   }
 
   private readonly archiveReports = new Map<string, Promise<void>>();
+
+  private recordThreadTurns(threadId: string, turns: readonly CodexTurn[] | undefined): void {
+    if (!Array.isArray(turns)) return;
+    const ids = new Set<string>();
+    for (const turn of turns) {
+      if (typeof turn?.id === "string" && turn.id) ids.add(turn.id);
+    }
+    this.countedTurnIds.set(threadId, ids);
+    this.knownTurnCounts.set(threadId, turns.length);
+  }
+
+  private noteTurnStarted(threadId: string, turnId: string): void {
+    let ids = this.countedTurnIds.get(threadId);
+    if (!ids) {
+      ids = new Set<string>();
+      this.countedTurnIds.set(threadId, ids);
+    }
+    if (ids.has(turnId)) return;
+    ids.add(turnId);
+    this.knownTurnCounts.set(threadId, (this.knownTurnCounts.get(threadId) ?? 0) + 1);
+  }
+
+  private reportReverted(
+    threadId: string,
+    sessionId: string,
+    event?: { targetTurnCount?: unknown; dropTurns?: unknown },
+  ): void {
+    const explicitTarget =
+      typeof event?.targetTurnCount === "number" && Number.isInteger(event.targetTurnCount) && event.targetTurnCount >= 0
+        ? event.targetTurnCount
+        : undefined;
+    const explicitDrop =
+      typeof event?.dropTurns === "number" && Number.isInteger(event.dropTurns) && event.dropTurns > 0
+        ? event.dropTurns
+        : undefined;
+    if (explicitTarget !== undefined || explicitDrop !== undefined) {
+      const previous = this.knownTurnCounts.get(threadId);
+      const nextCount =
+        explicitTarget !== undefined
+          ? explicitTarget
+          : previous !== undefined && explicitDrop !== undefined
+            ? Math.max(0, previous - explicitDrop)
+            : undefined;
+      if (nextCount !== undefined) this.knownTurnCounts.set(threadId, nextCount);
+      this.host?.update(this.id, sessionId, {
+        sessionUpdate: "ls_retracted",
+        ...(nextCount !== undefined ? { targetTurnCount: nextCount } : {}),
+        ...(explicitDrop !== undefined
+          ? { dropTurns: explicitDrop }
+          : previous !== undefined && nextCount !== undefined && previous > nextCount
+            ? { dropTurns: previous - nextCount }
+            : {}),
+        mode: "conversation",
+        reason: "thread_reverted",
+      });
+      return;
+    }
+
+    const report = (this.revertReports.get(threadId) ?? Promise.resolve())
+      .then(async () => {
+        if (this.stopped) return;
+        if (!this.attached.has(sessionId) && !this.observed.has(sessionId)) return;
+        const thread = await this.readThread(threadId, sessionId);
+        if (this.stopped || (!this.attached.has(sessionId) && !this.observed.has(sessionId))) return;
+        const remainingTurns = Array.isArray(thread.turns) ? thread.turns.length : undefined;
+        if (remainingTurns === undefined) return;
+        const previousTurns = this.knownTurnCounts.get(threadId);
+        this.recordThreadTurns(threadId, thread.turns);
+        const watch = this.observed.get(threadId);
+        if (watch) {
+          const retained = threadToHistory(thread, this.mcpApps.lookup(threadId));
+          watch.seen = new Set(retained.map((item) => item.itemId));
+        }
+        // Only emit ls_retracted when turns were actually removed (or prior turn count was unknown).
+        if (previousTurns !== undefined && remainingTurns >= previousTurns) return;
+        this.host?.update(this.id, sessionId, {
+          sessionUpdate: "ls_retracted",
+          targetTurnCount: remainingTurns,
+          ...(previousTurns !== undefined && previousTurns > remainingTurns
+            ? { dropTurns: previousTurns - remainingTurns }
+            : {}),
+          mode: "conversation",
+          reason: "thread_reverted",
+        });
+      })
+      .catch((error: unknown) => {
+        this.host?.log(
+          `[codex] could not read ${threadId} after thread/reverted: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      })
+      .finally(() => {
+        if (this.revertReports.get(threadId) === report) this.revertReports.delete(threadId);
+      });
+    this.revertReports.set(threadId, report);
+  }
 
   /**
    * A thread archived or restored in another client (or by this host: the notice is the same).

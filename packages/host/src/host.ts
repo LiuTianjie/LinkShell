@@ -41,6 +41,7 @@ import { writePrivateFileAtomic } from "./private-file.js";
 
 /** macOS sun_path is 104 bytes including the terminator. */
 const MAX_SOCKET_PATH = 100;
+const STARTUP_MAINTENANCE_DELAY_MS = 1_500;
 const MAINTENANCE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 const HOST_CAPABILITIES: HostFeatureCapabilities = {
@@ -140,6 +141,8 @@ export interface HostOptions {
   iceServers?: string[] | false;
   /** Desktop/daemon readiness is the local API, not the slowest optional agent. */
   backgroundAgentStartup?: boolean;
+  /** Delay after RPC socket bind before initial SQLite maintenance runs (default 1500ms). */
+  startupMaintenanceDelayMs?: number;
   onListening?(tcpPort?: number): void;
   codexCommand?: string;
   claudeCommand?: string;
@@ -371,7 +374,9 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
   let store: HostStore | undefined;
   let terminals: TerminalManager | undefined;
   let hub: SessionHub | undefined;
+  let startupMaintenanceTimer: ReturnType<typeof setTimeout> | undefined;
   let maintenanceTimer: ReturnType<typeof setInterval> | undefined;
+  let stopped = false;
   let keepAwake: KeepAwakeManager | undefined;
   let liveActivities: LiveActivityRelay | undefined;
   let server: HostRpcServer | undefined;
@@ -427,12 +432,8 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     });
     hub = sessionHub;
     const [hardware] = await Promise.all([readMachineHardware(), sessionHub.start({ discoveryIntervalMs: options.discoveryIntervalMs, background: options.backgroundAgentStartup })]);
-    try {
-      hostStore.runMaintenance();
-    } catch (error) {
-      log(`[store] startup maintenance failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
     maintenanceTimer = setInterval(() => {
+      if (stopped || hostStore.isClosed) return;
       try {
         const idle = !sessionHub.activeWorkDemand().sessionActive;
         if (idle) sessionHub.compactIdleSessions();
@@ -547,6 +548,17 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     });
     await rpcServer.start();
     options.onListening?.(rpcServer.tcpAddress());
+    startupMaintenanceTimer = setTimeout(() => {
+      startupMaintenanceTimer = undefined;
+      if (stopped || hostStore.isClosed) return;
+      try {
+        const idle = !sessionHub.activeWorkDemand().sessionActive;
+        hostStore.runMaintenance(Date.now(), { idle });
+      } catch (error) {
+        log(`[store] startup maintenance failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }, Math.max(0, options.startupMaintenanceDelayMs ?? STARTUP_MAINTENANCE_DELAY_MS));
+    startupMaintenanceTimer.unref?.();
     keepAwakeManager.start();
     rpcServer.refreshKeepAwakeMetrics();
 
@@ -624,6 +636,11 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       machineInfo,
       stop() {
         stopping ??= (async () => {
+          stopped = true;
+          if (startupMaintenanceTimer) {
+            clearTimeout(startupMaintenanceTimer);
+            startupMaintenanceTimer = undefined;
+          }
           if (maintenanceTimer) clearInterval(maintenanceTimer);
           stopWorkListener?.();
           stopDemandListener?.();
@@ -642,6 +659,11 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       },
     };
   } catch (error) {
+    stopped = true;
+    if (startupMaintenanceTimer) {
+      clearTimeout(startupMaintenanceTimer);
+      startupMaintenanceTimer = undefined;
+    }
     if (maintenanceTimer) clearInterval(maintenanceTimer);
     stopWorkListener?.();
     stopDemandListener?.();

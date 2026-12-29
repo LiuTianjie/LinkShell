@@ -219,14 +219,34 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
     sha1(&outer)
 }
 
+const fn build_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320u32;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = build_crc32_table();
+
+#[inline]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
-        }
+        let idx = ((crc as u8) ^ byte) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -2564,6 +2584,43 @@ mod tests {
         // Verify channel table stays 1:1 with peer table with zero channel collisions.
         for (addr, b) in &client.peers_by_addr {
             assert_eq!(client.peers_by_channel.get(&b.channel), Some(addr));
+        }
+    }
+
+    #[test]
+    fn crc32_ieee_lookup_table_matches_rfc_vectors_and_bitwise_reference() {
+        fn bitwise_ref(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &byte in data {
+                crc ^= byte as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+                }
+            }
+            !crc
+        }
+
+        // Standard IEEE 802.3 / ITU-T V.42 / RFC 5389 CRC-32 test vectors.
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+        assert_eq!(crc32_ieee(b"a"), 0xe8b7_be43);
+        assert_eq!(crc32_ieee(b"abc"), 0x3524_41c2);
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32_ieee(&[0x00u8; 32]), 0x190a_55ad);
+        assert_eq!(crc32_ieee(&[0xffu8; 32]), 0xff6c_ab0b);
+
+        // Exhaustive single-byte & multi-kilobyte parity against bitwise reference.
+        for b in 0..=255u8 {
+            assert_eq!(crc32_ieee(&[b]), bitwise_ref(&[b]));
+        }
+        let mut buf = vec![0u8; 4096];
+        let mut state = 0x9e37_79b9u32;
+        for slot in &mut buf {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *slot = (state >> 24) as u8;
+        }
+        for len in [0, 1, 3, 4, 7, 15, 20, 63, 64, 127, 512, 1228, 4096] {
+            assert_eq!(crc32_ieee(&buf[..len]), bitwise_ref(&buf[..len]));
         }
     }
 }

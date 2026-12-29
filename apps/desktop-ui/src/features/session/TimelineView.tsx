@@ -45,6 +45,7 @@ import {
   toolPath,
   turnModeLabel,
   turnModeOf,
+  unchangedTimelinePrefix,
   userEventLabel,
   userMessageText,
   userMessageView,
@@ -55,8 +56,9 @@ import {
   type TimelineItem,
   type ToolItem,
   type TurnTimelineRow,
+  type WorkflowRecords,
 } from "@linkshell/client-core";
-import { RpcError, type AppErrorCode, type ContentBlock, type SessionSummary } from "@linkshell/wire";
+import { RpcError, type AppErrorCode, type ContentBlock, type SessionSummary, type SubagentInfo } from "@linkshell/wire";
 import {
   openExternalUrl,
   requestComposerFocus,
@@ -358,6 +360,327 @@ function entryContainsItemId(entry: DisplayEntry, itemId: string): boolean {
   return entry.row.steps.some((step) => step.id === itemId);
 }
 
+interface EntryIndexLookup {
+  get(key: string): number | undefined;
+}
+
+function isPersonPromptItem(item: TimelineItem): boolean {
+  if (item.kind !== "user" || item.agentMessages?.length) return false;
+  const parsed = userMessageView(item.blocks);
+  return !parsed.hidden && !parsed.event;
+}
+
+function isCardAtTurnEndCandidate(item: TimelineItem): boolean {
+  return item.kind === "plan" || (item.kind === "tool" && toolAction(item) === "wrap_up");
+}
+
+function sameTurnRow(a: TurnTimelineRow, b: TurnTimelineRow): boolean {
+  if (a === b) return true;
+  if (a.type === "item" && b.type === "item") {
+    return a.item === b.item && Boolean(a.nested) === Boolean(b.nested);
+  }
+  return false;
+}
+
+function sameDisplayEntry(a: DisplayEntry, b: DisplayEntry): boolean {
+  if (a === b) return true;
+  if (a.kind === "row" && b.kind === "row") {
+    return a.index === b.index && a.row === b.row;
+  }
+  if (a.kind === "time" && b.kind === "time") {
+    return a.key === b.key && a.ts === b.ts && a.label === b.label;
+  }
+  return false;
+}
+
+function buildDisplayEntriesSlice(
+  rows: readonly TurnTimelineRow[],
+  effectiveOpenSteps: ReadonlySet<string>,
+  locale: Locale,
+  yesterdayLabel: string,
+  clockNow: number,
+  rowIndexOffset = 0,
+  initialPreviousTs = 0,
+): DisplayEntry[] {
+  const entries: DisplayEntry[] = [];
+  let nestedGroup: { row: TurnTimelineRow; index: number }[] = [];
+  let subagentGroup: { item: ToolItem; index: number }[] = [];
+  let previousTs = initialPreviousTs;
+
+  const flushNested = () => {
+    if (nestedGroup.length === 0) return;
+    const first = nestedGroup[0]!.row;
+    const groupKey =
+      first.type === "item" ? `nested-${first.item.id}` : `nested-${first.key}`;
+    entries.push({ kind: "nested-group", key: groupKey, rows: nestedGroup });
+    nestedGroup = [];
+  };
+
+  const flushSubagents = () => {
+    if (subagentGroup.length === 0) return;
+    if (subagentGroup.length === 1) {
+      const only = subagentGroup[0]!;
+      entries.push({ kind: "row", row: { type: "item", item: only.item }, index: only.index });
+    } else {
+      entries.push({
+        kind: "subagent-group",
+        key: `subagents-${subagentGroup[0]!.item.id}`,
+        items: subagentGroup.map((entry) => entry.item),
+        lastIndex: subagentGroup[subagentGroup.length - 1]!.index,
+      });
+    }
+    subagentGroup = [];
+  };
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const index = rowIndexOffset + i;
+    // Single-layer tool stream (M3): when a TurnWorkRow is expanded, unpack any inner folded
+    // `steps` directly into individual rows inside `.ls-timeline-nested-group` instead of
+    // re-folding them behind a second StepSummaryRow click.
+    if (row.type === "steps" && row.nested) {
+      flushSubagents();
+      if (!effectiveOpenSteps.has(row.key)) {
+        for (const step of row.steps) {
+          nestedGroup.push({ row: { type: "item", item: step, nested: true }, index });
+        }
+      }
+      continue;
+    }
+    if ("nested" in row && row.nested) {
+      flushSubagents();
+      nestedGroup.push({ row, index });
+      continue;
+    }
+    flushNested();
+    if (row.type === "item" && isSubagentSpawnItem(row.item)) {
+      subagentGroup.push({ item: row.item, index });
+      if (row.item.ts > 0) previousTs = row.item.ts;
+      continue;
+    }
+    flushSubagents();
+    if (
+      row.type === "item" &&
+      row.item.kind === "user" &&
+      row.item.ts > 0 &&
+      previousTs > 0 &&
+      row.item.ts - previousTs > TIME_GAP_MS
+    ) {
+      entries.push({
+        kind: "time",
+        key: `time-${row.item.id}`,
+        ts: row.item.ts,
+        label: formatTimelineClock(row.item.ts, clockNow, locale, yesterdayLabel),
+      });
+    }
+    entries.push({ kind: "row", row, index });
+    if (row.type === "item" && row.item.ts > 0) {
+      previousTs = row.item.ts;
+    } else if (row.type === "work") {
+      const lastTs = row.items[row.items.length - 1]?.ts ?? 0;
+      if (lastTs > 0) previousTs = lastTs;
+    } else if (row.type === "steps") {
+      const lastTs = row.steps[row.steps.length - 1]?.ts ?? 0;
+      if (lastTs > 0) previousTs = lastTs;
+    }
+  }
+  flushNested();
+  flushSubagents();
+  return entries;
+}
+
+function lastRowTimestamp(rows: readonly TurnTimelineRow[]): number {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i]!;
+    if (row.type === "item" && row.item.ts > 0) return row.item.ts;
+    if (row.type === "work") {
+      const lastTs = row.items[row.items.length - 1]?.ts ?? 0;
+      if (lastTs > 0) return lastTs;
+    } else if (row.type === "steps") {
+      const lastTs = row.steps[row.steps.length - 1]?.ts ?? 0;
+      if (lastTs > 0) return lastTs;
+    }
+  }
+  return 0;
+}
+
+function computeEntryOffsetsInto(
+  entries: readonly DisplayEntry[],
+  startIdx: number,
+  cache: ReadonlyMap<string, number>,
+  offsets: Float64Array,
+): void {
+  for (let i = startIdx; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    const h = cache.get(displayEntryKey(entry)) ?? estimateDisplayEntryHeight(entry);
+    if (h <= 0) {
+      offsets[i + 1] = offsets[i]!;
+    } else {
+      offsets[i + 1] = offsets[i]! + h + (offsets[i]! > 0 ? VIRTUALIZE_GAP_PX : 0);
+    }
+  }
+}
+
+interface TimelineTailPrefixCache {
+  rawItems: TimelineItem[];
+  splitRawIdx: number;
+  turnBreaks: readonly string[] | undefined;
+  turnDurations: Readonly<Record<string, number>> | undefined;
+  turnActive: boolean;
+  agent: string;
+  seams: ReadonlySet<string>;
+  openStepKeys: ReadonlySet<string>;
+  workflows: WorkflowRecords | undefined;
+  subagents: SubagentInfo[] | undefined;
+  locale: Locale;
+  yesterdayLabel: string;
+  prefixOrderedItems: TimelineItem[];
+  prefixRows: TurnTimelineRow[];
+  prefixDisplayEntries: DisplayEntry[];
+  prefixPreviousTs: number;
+  prefixKeyMap: Map<string, number>;
+  prefixOffsets?: Float64Array;
+  prefixOffsetsHeightVersion?: number;
+  lastTailOrdered?: TimelineItem[];
+  lastOrderedItems?: TimelineItem[];
+  lastTailRows?: TurnTimelineRow[];
+  lastRows?: TurnTimelineRow[];
+  lastTailDisplayEntries?: DisplayEntry[];
+  lastDisplayEntries?: DisplayEntry[];
+  lastTailKeys?: string[];
+  lastKeyLookup?: EntryIndexLookup;
+  lastOffsets?: Float64Array;
+  lastOffsetsHeightVersion?: number;
+}
+
+function captureTimelinePrefixCache(
+  rawItems: TimelineItem[],
+  rawIndex: Record<string, number>,
+  orderedItems: TimelineItem[],
+  rows: TurnTimelineRow[],
+  displayEntries: DisplayEntry[],
+  fullKeyMap: Map<string, number>,
+  params: {
+    turnBreaks: readonly string[] | undefined;
+    turnDurations: Readonly<Record<string, number>> | undefined;
+    turnActive: boolean;
+    agent: string;
+    seams: ReadonlySet<string>;
+    openStepKeys: ReadonlySet<string>;
+    workflows: WorkflowRecords | undefined;
+    subagents: SubagentInfo[] | undefined;
+    locale: Locale;
+    yesterdayLabel: string;
+  },
+): TimelineTailPrefixCache | null {
+  if (rawItems.length < 4) return null;
+  let splitRawIdx = -1;
+  let sawNonUserAfter = false;
+  for (let i = rawItems.length - 1; i >= 1; i -= 1) {
+    const it = rawItems[i]!;
+    if (it.kind !== "user") {
+      sawNonUserAfter = true;
+      continue;
+    }
+    if (sawNonUserAfter && isPersonPromptItem(it)) {
+      splitRawIdx = i;
+      break;
+    }
+  }
+  if (splitRawIdx <= 0) return null;
+
+  if (params.turnBreaks && params.turnBreaks.length > 0) {
+    let maxBreakIdx = -1;
+    for (const id of params.turnBreaks) {
+      const idx = rawIndex[id];
+      if (idx === undefined) continue;
+      if (idx >= splitRawIdx) return null;
+      if (idx > maxBreakIdx) maxBreakIdx = idx;
+    }
+    let lastClosedIdx = maxBreakIdx;
+    for (let i = Math.max(0, maxBreakIdx + 1); i < splitRawIdx; i += 1) {
+      if (rawItems[i]!.kind === "turn-end") lastClosedIdx = i;
+    }
+    if (lastClosedIdx < 0 || rawItems[lastClosedIdx]!.kind === "thought") return null;
+    for (let i = lastClosedIdx + 1; i < splitRawIdx; i += 1) {
+      if (isCardAtTurnEndCandidate(rawItems[i]!)) return null;
+    }
+  }
+
+  const splitItem = rawItems[splitRawIdx]!;
+  let splitOrderedIdx = -1;
+  for (let i = orderedItems.length - 1; i >= 0; i -= 1) {
+    if (orderedItems[i] === splitItem) {
+      splitOrderedIdx = i;
+      break;
+    }
+  }
+  if (splitOrderedIdx <= 0) return null;
+  const tailIdSet = new Set<string>();
+  for (let i = splitRawIdx; i < rawItems.length; i += 1) tailIdSet.add(rawItems[i]!.id);
+  for (let i = splitOrderedIdx; i < orderedItems.length; i += 1) {
+    if (!tailIdSet.has(orderedItems[i]!.id)) return null;
+  }
+
+  let splitRowIdx = -1;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i]!;
+    if (r.type === "item" && !r.nested && r.item === splitItem) {
+      splitRowIdx = i;
+      break;
+    }
+  }
+  if (splitRowIdx <= 0) return null;
+
+  let splitEntryIdx = -1;
+  for (let i = displayEntries.length - 1; i >= 0; i -= 1) {
+    const e = displayEntries[i]!;
+    if (e.kind === "row" && e.index === splitRowIdx) {
+      splitEntryIdx = i;
+      break;
+    }
+  }
+  if (splitEntryIdx <= 0) return null;
+  const precedingEntry = splitEntryIdx > 0 ? displayEntries[splitEntryIdx - 1] : undefined;
+  if (precedingEntry?.kind === "time" && precedingEntry.key === `time-${splitItem.id}`) {
+    splitEntryIdx -= 1;
+  }
+  if (splitEntryIdx <= 0) return null;
+
+  const prefixOrderedItems = orderedItems.slice(0, splitOrderedIdx);
+  const prefixRows = rows.slice(0, splitRowIdx);
+  const prefixDisplayEntries = displayEntries.slice(0, splitEntryIdx);
+  const prefixPreviousTs = lastRowTimestamp(prefixRows);
+  const prefixKeyMap = new Map<string, number>();
+  for (let i = 0; i < splitEntryIdx; i += 1) {
+    prefixKeyMap.set(displayEntryKey(prefixDisplayEntries[i]!), i);
+  }
+
+  const tailOrdered = orderedItems.slice(splitOrderedIdx);
+  const tailRows = rows.slice(splitRowIdx);
+  const tailDisplayEntries = displayEntries.slice(splitEntryIdx);
+  const tailKeys = tailDisplayEntries.map(displayEntryKey);
+
+  return {
+    rawItems,
+    splitRawIdx,
+    ...params,
+    prefixOrderedItems,
+    prefixRows,
+    prefixDisplayEntries,
+    prefixPreviousTs,
+    prefixKeyMap,
+    lastTailOrdered: tailOrdered,
+    lastOrderedItems: orderedItems,
+    lastTailRows: tailRows,
+    lastRows: rows,
+    lastTailDisplayEntries: tailDisplayEntries,
+    lastDisplayEntries: displayEntries,
+    lastTailKeys: tailKeys,
+    lastKeyLookup: fullKeyMap,
+  };
+}
+
 export function TimelineView({
   connection,
   session,
@@ -540,11 +863,6 @@ export function TimelineView({
     setLightboxState({ image: { src, alt }, gallery });
   }, []);
 
-  const orderedItems = useMemo(
-    () => desktopTimelineItems(cardsAtTurnEnd(view.items, view.turnBreaks), workflows, subagents),
-    [subagents, view.items, view.turnBreaks, workflows],
-  );
-
   const openWrapUpId = useMemo(() => openWrapUp(view.items), [view.items]);
   const showItemQuestions = session.asyncQuestions === undefined;
   const turnActive = view.turnActive || session.state === "running";
@@ -559,6 +877,277 @@ export function TimelineView({
     () => view.config.some((opt) => opt.category === "model" && opt.values.length > 1),
     [view.config],
   );
+
+  const foldOptions = useMemo(
+    () => ({
+      turnBreaks: view.turnBreaks,
+      agent: session.agent,
+      turnDurations: view.turnDurations,
+      turnActive,
+      seams,
+    }),
+    [seams, session.agent, turnActive, view.turnBreaks, view.turnDurations],
+  );
+
+  const tailPrefixCacheRef = useRef<TimelineTailPrefixCache | null>(null);
+
+  // Incremental O(1) tail-streaming pipeline: when 60 Hz updates only modify or append items
+  // inside the active trailing turn, reuse the folded historical prefix (`prefixRows`,
+  // `prefixDisplayEntries`, `prefixKeyMap`) and re-fold ONLY the active tail turn.
+  const {
+    orderedItems,
+    effectiveOpenSteps,
+    rows,
+    displayEntries,
+    entryIndexByKey,
+    prefixEntryLen,
+  } = useMemo(() => {
+    const cache = tailPrefixCacheRef.current;
+    if (
+      !lowerSearchQuery &&
+      cache &&
+      cache.turnBreaks === view.turnBreaks &&
+      cache.turnDurations === view.turnDurations &&
+      cache.turnActive === turnActive &&
+      cache.agent === session.agent &&
+      cache.seams === seams &&
+      cache.openStepKeys === openStepKeys &&
+      cache.workflows === workflows &&
+      cache.subagents === subagents &&
+      cache.locale === locale &&
+      cache.yesterdayLabel === copy.yesterdayLabel &&
+      view.items.length > cache.splitRawIdx &&
+      unchangedTimelinePrefix(cache.rawItems, view.items, cache.splitRawIdx)
+    ) {
+      let hasNonUserInTail = false;
+      for (let i = cache.splitRawIdx + 1; i < view.items.length; i += 1) {
+        if (view.items[i]!.kind !== "user") {
+          hasNonUserInTail = true;
+          break;
+        }
+      }
+      let brokenByNewTurnBreak = false;
+      if (hasNonUserInTail && view.turnBreaks && view.turnBreaks.length > 0) {
+        for (let i = cache.splitRawIdx; i < view.items.length; i += 1) {
+          if (view.turnBreaks.includes(view.items[i]!.id)) {
+            brokenByNewTurnBreak = true;
+            break;
+          }
+        }
+      }
+
+      if (hasNonUserInTail && !brokenByNewTurnBreak) {
+        cache.rawItems = view.items;
+        const tailRaw = view.items.slice(cache.splitRawIdx);
+        const tailOrdered = desktopTimelineItems(
+          cardsAtTurnEnd(tailRaw, view.turnBreaks),
+          workflows,
+          subagents,
+        );
+
+        const prevTailOrdered = cache.lastTailOrdered;
+        const orderedSame =
+          prevTailOrdered !== undefined &&
+          prevTailOrdered.length === tailOrdered.length &&
+          tailOrdered.every((it, idx) => it === prevTailOrdered[idx]);
+        const nextOrderedItems =
+          orderedSame && cache.lastOrderedItems
+            ? cache.lastOrderedItems
+            : cache.prefixOrderedItems.concat(tailOrdered);
+
+        const rawTailRows = foldTurnTimeline(tailOrdered, openStepKeys, foldOptions);
+        const prevTailRows = cache.lastTailRows;
+        let tailRowsAllSame =
+          prevTailRows !== undefined && prevTailRows.length === rawTailRows.length;
+        const tailRows = prevTailRows
+          ? rawTailRows.map((r, idx) => {
+              const prevR = prevTailRows[idx];
+              if (prevR && sameTurnRow(r, prevR)) return prevR;
+              tailRowsAllSame = false;
+              return r;
+            })
+          : rawTailRows;
+
+        if (
+          tailRowsAllSame &&
+          cache.lastRows &&
+          cache.lastDisplayEntries &&
+          cache.lastKeyLookup
+        ) {
+          cache.lastTailOrdered = tailOrdered;
+          cache.lastOrderedItems = nextOrderedItems;
+          return {
+            orderedItems: nextOrderedItems,
+            effectiveOpenSteps: openStepKeys,
+            rows: cache.lastRows,
+            displayEntries: cache.lastDisplayEntries,
+            entryIndexByKey: cache.lastKeyLookup,
+            prefixEntryLen: cache.prefixDisplayEntries.length,
+          };
+        }
+
+        const rawTailEntries = buildDisplayEntriesSlice(
+          tailRows,
+          openStepKeys,
+          locale,
+          copy.yesterdayLabel,
+          clockNowRef.current,
+          cache.prefixRows.length,
+          cache.prefixPreviousTs,
+        );
+        const prevTailEntries = cache.lastTailDisplayEntries;
+        const tailEntries = prevTailEntries
+          ? rawTailEntries.map((e, idx) => {
+              const prevE = prevTailEntries[idx];
+              return prevE && sameDisplayEntry(e, prevE) ? prevE : e;
+            })
+          : rawTailEntries;
+
+        const nextRows = cache.prefixRows.concat(tailRows);
+        const nextDisplayEntries = cache.prefixDisplayEntries.concat(tailEntries);
+        const tailKeys = tailEntries.map(displayEntryKey);
+        const prevTailKeys = cache.lastTailKeys;
+        const keysSame =
+          prevTailKeys !== undefined &&
+          prevTailKeys.length === tailKeys.length &&
+          tailKeys.every((k, idx) => k === prevTailKeys[idx]);
+
+        let nextKeyLookup: EntryIndexLookup;
+        if (keysSame && cache.lastKeyLookup) {
+          nextKeyLookup = cache.lastKeyLookup;
+        } else {
+          const pLen = cache.prefixDisplayEntries.length;
+          const tailMap = new Map<string, number>();
+          for (let i = 0; i < tailKeys.length; i += 1) {
+            tailMap.set(tailKeys[i]!, pLen + i);
+          }
+          const prefixMap = cache.prefixKeyMap;
+          nextKeyLookup = {
+            get(key: string) {
+              return tailMap.get(key) ?? prefixMap.get(key);
+            },
+          };
+        }
+
+        cache.lastTailOrdered = tailOrdered;
+        cache.lastOrderedItems = nextOrderedItems;
+        cache.lastTailRows = tailRows;
+        cache.lastRows = nextRows;
+        cache.lastTailDisplayEntries = tailEntries;
+        cache.lastDisplayEntries = nextDisplayEntries;
+        cache.lastTailKeys = tailKeys;
+        cache.lastKeyLookup = nextKeyLookup;
+
+        return {
+          orderedItems: nextOrderedItems,
+          effectiveOpenSteps: openStepKeys,
+          rows: nextRows,
+          displayEntries: nextDisplayEntries,
+          entryIndexByKey: nextKeyLookup,
+          prefixEntryLen: cache.prefixDisplayEntries.length,
+        };
+      }
+    }
+
+    const fullOrdered = desktopTimelineItems(
+      cardsAtTurnEnd(view.items, view.turnBreaks),
+      workflows,
+      subagents,
+    );
+
+    // A search opens any folded turn-work block or top-level step run that holds a match.
+    // Expanded turn-work blocks render their individual items directly (single-layer), so one pass suffices.
+    let nextOpenSteps: ReadonlySet<string> = openStepKeys;
+    let initialFolded: TurnTimelineRow[] | undefined;
+    if (lowerSearchQuery) {
+      const matches = (item: TimelineItem) => timelineItemMatchesQuery(item, lowerSearchQuery);
+      let expanded: Set<string> | undefined;
+      initialFolded = foldTurnTimeline(fullOrdered, openStepKeys, foldOptions);
+      for (const row of initialFolded) {
+        if (row.type === "work" && !openStepKeys.has(row.key) && row.items.some(matches)) {
+          expanded ??= new Set(openStepKeys);
+          expanded.add(row.key);
+        } else if (
+          row.type === "steps" &&
+          !row.nested &&
+          !openStepKeys.has(row.key) &&
+          row.steps.some(matches)
+        ) {
+          expanded ??= new Set(openStepKeys);
+          expanded.add(row.key);
+        }
+      }
+      if (expanded) nextOpenSteps = expanded;
+    }
+
+    const fullRows =
+      initialFolded && nextOpenSteps === openStepKeys
+        ? initialFolded
+        : foldTurnTimeline(fullOrdered, nextOpenSteps, foldOptions);
+
+    const fullEntries = buildDisplayEntriesSlice(
+      fullRows,
+      nextOpenSteps,
+      locale,
+      copy.yesterdayLabel,
+      clockNowRef.current,
+    );
+
+    const fullKeyMap = new Map<string, number>();
+    for (let i = 0; i < fullEntries.length; i += 1) {
+      fullKeyMap.set(displayEntryKey(fullEntries[i]!), i);
+    }
+
+    if (!lowerSearchQuery) {
+      tailPrefixCacheRef.current = captureTimelinePrefixCache(
+        view.items,
+        view.index,
+        fullOrdered,
+        fullRows,
+        fullEntries,
+        fullKeyMap,
+        {
+          turnBreaks: view.turnBreaks,
+          turnDurations: view.turnDurations,
+          turnActive,
+          agent: session.agent,
+          seams,
+          openStepKeys,
+          workflows,
+          subagents,
+          locale,
+          yesterdayLabel: copy.yesterdayLabel,
+        },
+      );
+    } else {
+      tailPrefixCacheRef.current = null;
+    }
+
+    return {
+      orderedItems: fullOrdered,
+      effectiveOpenSteps: nextOpenSteps,
+      rows: fullRows,
+      displayEntries: fullEntries,
+      entryIndexByKey: fullKeyMap as EntryIndexLookup,
+      prefixEntryLen: tailPrefixCacheRef.current?.prefixDisplayEntries.length ?? 0,
+    };
+  }, [
+    copy.yesterdayLabel,
+    foldOptions,
+    locale,
+    lowerSearchQuery,
+    openStepKeys,
+    seams,
+    session.agent,
+    subagents,
+    turnActive,
+    view.index,
+    view.items,
+    view.turnBreaks,
+    view.turnDurations,
+    workflows,
+  ]);
+
   const tailErrorRecovery = useMemo(() => {
     let lastErrorId: string | undefined;
     let retryBlocks: ContentBlock[] | undefined;
@@ -600,159 +1189,57 @@ export function TimelineView({
     chip?.click();
   }, []);
 
-  const foldOptions = useMemo(
-    () => ({
-      turnBreaks: view.turnBreaks,
-      agent: session.agent,
-      turnDurations: view.turnDurations,
-      turnActive,
-      seams,
-    }),
-    [seams, session.agent, turnActive, view.turnBreaks, view.turnDurations],
-  );
-
-  // A search opens any folded turn-work block or top-level step run that holds a match.
-  // Expanded turn-work blocks render their individual items directly (single-layer), so one pass suffices.
-  const effectiveOpenSteps = useMemo(() => {
-    if (!lowerSearchQuery) return openStepKeys;
-    const matches = (item: TimelineItem) => timelineItemMatchesQuery(item, lowerSearchQuery);
-    let expanded: Set<string> | undefined;
-    for (const row of foldTurnTimeline(orderedItems, openStepKeys, foldOptions)) {
-      if (row.type === "work" && !openStepKeys.has(row.key) && row.items.some(matches)) {
-        expanded ??= new Set(openStepKeys);
-        expanded.add(row.key);
-      } else if (row.type === "steps" && !row.nested && !openStepKeys.has(row.key) && row.steps.some(matches)) {
-        expanded ??= new Set(openStepKeys);
-        expanded.add(row.key);
-      }
-    }
-    return expanded ?? openStepKeys;
-  }, [foldOptions, lowerSearchQuery, openStepKeys, orderedItems]);
-
-  const rows = useMemo(
-    () => foldTurnTimeline(orderedItems, effectiveOpenSteps, foldOptions),
-    [effectiveOpenSteps, foldOptions, orderedItems],
-  );
-
-  // Group consecutive nested rows (under an expanded work/steps toggle) and consecutive top-level
-  // subagent spawns (parallel workers), and insert quiet clock dividers on >15m turn gaps.
-  const displayEntries = useMemo<DisplayEntry[]>(() => {
-    const entries: DisplayEntry[] = [];
-    let nestedGroup: { row: TurnTimelineRow; index: number }[] = [];
-    let subagentGroup: { item: ToolItem; index: number }[] = [];
-    let previousTs = 0;
-
-    const flushNested = () => {
-      if (nestedGroup.length === 0) return;
-      const first = nestedGroup[0]!.row;
-      const groupKey =
-        first.type === "item" ? `nested-${first.item.id}` : `nested-${first.key}`;
-      entries.push({ kind: "nested-group", key: groupKey, rows: nestedGroup });
-      nestedGroup = [];
-    };
-
-    const flushSubagents = () => {
-      if (subagentGroup.length === 0) return;
-      if (subagentGroup.length === 1) {
-        const only = subagentGroup[0]!;
-        entries.push({ kind: "row", row: { type: "item", item: only.item }, index: only.index });
-      } else {
-        entries.push({
-          kind: "subagent-group",
-          key: `subagents-${subagentGroup[0]!.item.id}`,
-          items: subagentGroup.map((entry) => entry.item),
-          lastIndex: subagentGroup[subagentGroup.length - 1]!.index,
-        });
-      }
-      subagentGroup = [];
-    };
-
-    rows.forEach((row, index) => {
-      // Single-layer tool stream (M3): when a TurnWorkRow is expanded, unpack any inner folded
-      // `steps` directly into individual rows inside `.ls-timeline-nested-group` instead of
-      // re-folding them behind a second StepSummaryRow click.
-      if (row.type === "steps" && row.nested) {
-        flushSubagents();
-        if (!effectiveOpenSteps.has(row.key)) {
-          for (const step of row.steps) {
-            nestedGroup.push({ row: { type: "item", item: step, nested: true }, index });
-          }
-        }
-        return;
-      }
-      if ("nested" in row && row.nested) {
-        flushSubagents();
-        nestedGroup.push({ row, index });
-        return;
-      }
-      flushNested();
-      if (row.type === "item" && isSubagentSpawnItem(row.item)) {
-        subagentGroup.push({ item: row.item, index });
-        if (row.item.ts > 0) previousTs = row.item.ts;
-        return;
-      }
-      flushSubagents();
-      if (
-        row.type === "item" &&
-        row.item.kind === "user" &&
-        row.item.ts > 0 &&
-        previousTs > 0 &&
-        row.item.ts - previousTs > TIME_GAP_MS
-      ) {
-        entries.push({
-          kind: "time",
-          key: `time-${row.item.id}`,
-          ts: row.item.ts,
-          label: formatTimelineClock(
-            row.item.ts,
-            clockNowRef.current,
-            locale,
-            copy.yesterdayLabel,
-          ),
-        });
-      }
-      entries.push({ kind: "row", row, index });
-      if (row.type === "item" && row.item.ts > 0) {
-        previousTs = row.item.ts;
-      } else if (row.type === "work") {
-        const lastTs = row.items[row.items.length - 1]?.ts ?? 0;
-        if (lastTs > 0) previousTs = lastTs;
-      } else if (row.type === "steps") {
-        const lastTs = row.steps[row.steps.length - 1]?.ts ?? 0;
-        if (lastTs > 0) previousTs = lastTs;
-      }
-    });
-    flushNested();
-    flushSubagents();
-    return entries;
-  }, [copy.yesterdayLabel, effectiveOpenSteps, locale, rows]);
-
-  const entryIndexByKey = useMemo(() => {
-    const map = new Map<string, number>();
-    for (let i = 0; i < displayEntries.length; i++) {
-      map.set(displayEntryKey(displayEntries[i]!), i);
-    }
-    return map;
-  }, [displayEntries]);
-
   // Cumulative estimated/measured offsets for O(viewport) windowed virtualization on long sessions.
-  // Recomputes whenever `heightVersion` bumps so measured DOM heights stay aligned with scrollTop.
+  // Recomputes whenever `heightVersion` bumps so measured DOM heights stay aligned with scrollTop,
+  // reusing cached `prefixOffsets` in O(1) across 60 Hz tail-streaming ticks.
   const entryOffsets = useMemo(() => {
     const n = displayEntries.length;
-    const offsets = new Float64Array(n + 1);
-    const cache = heightCacheRef.current;
-    for (let i = 0; i < n; i++) {
-      const entry = displayEntries[i]!;
-      const h = cache.get(displayEntryKey(entry)) ?? estimateDisplayEntryHeight(entry);
-      if (h <= 0) {
-        offsets[i + 1] = offsets[i]!;
-      } else {
-        offsets[i + 1] = offsets[i]! + h + (offsets[i]! > 0 ? VIRTUALIZE_GAP_PX : 0);
+    const heightCache = heightCacheRef.current;
+    const prefixCache = tailPrefixCacheRef.current;
+
+    if (
+      prefixCache &&
+      prefixEntryLen > 0 &&
+      prefixCache.lastDisplayEntries === displayEntries &&
+      prefixCache.prefixDisplayEntries.length === prefixEntryLen
+    ) {
+      if (
+        !prefixCache.prefixOffsets ||
+        prefixCache.prefixOffsetsHeightVersion !== heightVersion
+      ) {
+        const pOffsets = new Float64Array(prefixEntryLen + 1);
+        computeEntryOffsetsInto(prefixCache.prefixDisplayEntries, 0, heightCache, pOffsets);
+        prefixCache.prefixOffsets = pOffsets;
+        prefixCache.prefixOffsetsHeightVersion = heightVersion;
       }
+      const offsets = new Float64Array(n + 1);
+      offsets.set(prefixCache.prefixOffsets);
+      computeEntryOffsetsInto(displayEntries, prefixEntryLen, heightCache, offsets);
+
+      const prevOffsets = prefixCache.lastOffsets;
+      if (
+        prevOffsets &&
+        prefixCache.lastOffsetsHeightVersion === heightVersion &&
+        prevOffsets.length === offsets.length
+      ) {
+        let sameTail = true;
+        for (let i = prefixEntryLen + 1; i <= n; i += 1) {
+          if (prevOffsets[i] !== offsets[i]) {
+            sameTail = false;
+            break;
+          }
+        }
+        if (sameTail) return prevOffsets;
+      }
+      prefixCache.lastOffsets = offsets;
+      prefixCache.lastOffsetsHeightVersion = heightVersion;
+      return offsets;
     }
+
+    const offsets = new Float64Array(n + 1);
+    computeEntryOffsetsInto(displayEntries, 0, heightCache, offsets);
     return offsets;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `heightVersion` signals heightCacheRef updates.
-  }, [displayEntries, heightVersion]);
+  }, [displayEntries, heightVersion, prefixEntryLen]);
 
   const isVirtualized =
     displayEntries.length >= VIRTUALIZE_MIN_ENTRIES && viewportMetrics.clientHeight > 0;

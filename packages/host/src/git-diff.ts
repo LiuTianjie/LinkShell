@@ -48,6 +48,24 @@ export interface GitCommitResult {
   summary: string;
 }
 
+export interface GitRevertHunkParams {
+  cwd: string;
+  path: string;
+  patch: string;
+}
+
+export interface GitPushParams {
+  cwd: string;
+}
+
+export interface GitPushResult {
+  ok: boolean;
+  branch?: string;
+  remote?: string;
+  setUpstream?: boolean;
+  summary: string;
+}
+
 const DEFAULT_MAX_BYTES = 512 * 1024;
 const MAX_ALLOWED_BYTES = 8 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES = 256 * 1024;
@@ -980,5 +998,274 @@ export async function gitCommit(params: GitCommitParams): Promise<GitCommitResul
     sha,
     ...(branch ? { branch } : {}),
     summary,
+  };
+}
+
+function parseSingleFileUnifiedPatch(
+  realRoot: string,
+  repoPath: string,
+  rawPatch: string,
+): { patchText: string; newIsDevNull: boolean } {
+  if (!rawPatch || !rawPatch.trim() || rawPatch.includes("\0")) {
+    throw RpcError.app("invalid_params", "补丁内容无效");
+  }
+  const normalized = rawPatch.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+
+  const validateHeaderPath = (rawSpec: string): "dev/null" | "file" => {
+    let token = rawSpec.split("\t")[0]!.trim();
+    if (token.startsWith('"') && token.endsWith('"') && token.length >= 2) {
+      try {
+        token = JSON.parse(token) as string;
+      } catch {
+        throw RpcError.app("invalid_params", "补丁头路径格式无效");
+      }
+    }
+    if (token === "/dev/null" || token === "dev/null") return "dev/null";
+    const stripped = /^[ab]\//.test(token) ? token.slice(2) : token;
+    const resolved = resolveRepoPath(realRoot, stripped);
+    if (resolved.repoPath !== repoPath) {
+      throw RpcError.app("invalid_params", "补丁头路径与目标文件不一致");
+    }
+    return "file";
+  };
+
+  let idx = 0;
+  let oldIsDevNull = false;
+  let newIsDevNull = false;
+  while (idx < lines.length && !lines[idx]!.startsWith("@@ ")) {
+    const line = lines[idx]!;
+    if (line.startsWith("--- ")) {
+      oldIsDevNull = validateHeaderPath(line.slice(4)) === "dev/null";
+    } else if (line.startsWith("+++ ")) {
+      newIsDevNull = validateHeaderPath(line.slice(4)) === "dev/null";
+    } else if (/^(?:diff --git |index |old mode |new mode |new file mode |deleted file mode )/.test(line)) {
+      // Allowed single-file unified diff metadata lines before the first hunk.
+    } else if (line.trim() === "") {
+      // Skip leading blank lines.
+    } else {
+      throw RpcError.app("invalid_params", "无效的 unified diff 头部");
+    }
+    idx++;
+  }
+
+  if (idx >= lines.length) {
+    throw RpcError.app("invalid_params", "补丁中缺少 unified diff hunk (@@ ... @@)");
+  }
+
+  const hunkLines: string[] = [];
+  while (idx < lines.length) {
+    const header = lines[idx]!;
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(header);
+    if (!match) {
+      throw RpcError.app("invalid_params", "无效的 unified diff hunk 头部");
+    }
+    const oldStart = Number(match[1]);
+    const oldCount = match[2] !== undefined ? Number(match[2]) : 1;
+    const newStart = Number(match[3]);
+    const newCount = match[4] !== undefined ? Number(match[4]) : 1;
+    if (
+      !Number.isSafeInteger(oldStart) ||
+      !Number.isSafeInteger(oldCount) ||
+      !Number.isSafeInteger(newStart) ||
+      !Number.isSafeInteger(newCount) ||
+      (oldCount === 0 && newCount === 0)
+    ) {
+      throw RpcError.app("invalid_params", "无效的 unified diff hunk 行号范围");
+    }
+    hunkLines.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${match[5] ?? ""}`);
+    idx++;
+
+    let seenOld = 0;
+    let seenNew = 0;
+    while (idx < lines.length && (seenOld < oldCount || seenNew < newCount)) {
+      const body = lines[idx]!;
+      if (body.startsWith(" ")) {
+        seenOld++;
+        seenNew++;
+        hunkLines.push(body);
+        idx++;
+      } else if (body === "" && seenOld < oldCount && seenNew < newCount) {
+        seenOld++;
+        seenNew++;
+        hunkLines.push(" ");
+        idx++;
+      } else if (body.startsWith("-")) {
+        seenOld++;
+        hunkLines.push(body);
+        idx++;
+      } else if (body.startsWith("+")) {
+        seenNew++;
+        hunkLines.push(body);
+        idx++;
+      } else if (body.startsWith("\\ No newline at end of file")) {
+        hunkLines.push("\\ No newline at end of file");
+        idx++;
+      } else {
+        throw RpcError.app("invalid_params", "无效的 unified diff hunk 内容行");
+      }
+    }
+    while (idx < lines.length && lines[idx]!.startsWith("\\ No newline at end of file")) {
+      hunkLines.push("\\ No newline at end of file");
+      idx++;
+    }
+    if (seenOld !== oldCount || seenNew !== newCount) {
+      throw RpcError.app("invalid_params", "diff hunk 实际行数与头部计数不一致");
+    }
+  }
+
+  const oldHeader = oldIsDevNull ? "--- /dev/null" : `--- a/${repoPath}`;
+  const newHeader = newIsDevNull ? "+++ /dev/null" : `+++ b/${repoPath}`;
+  return {
+    patchText: `${oldHeader}\n${newHeader}\n${hunkLines.join("\n")}\n`,
+    newIsDevNull,
+  };
+}
+
+export async function gitRevertHunk(params: GitRevertHunkParams): Promise<{ ok: boolean }> {
+  const realRoot = await resolveRepoRoot(params.cwd);
+  const { fullPath, repoPath } = resolveRepoPath(realRoot, params.path);
+  const { patchText, newIsDevNull } = parseSingleFileUnifiedPatch(realRoot, repoPath, params.patch);
+
+  if (!newIsDevNull) {
+    let info;
+    try {
+      info = lstatSync(fullPath);
+    } catch {
+      throw RpcError.app("not_found", `找不到文件：${repoPath}`);
+    }
+    if (info.isDirectory()) {
+      throw RpcError.app("invalid_params", "只能回滚单个文件的代码块，不能操作目录");
+    }
+    if (info.isSymbolicLink()) {
+      const targetReal = realpathSync(fullPath);
+      if (!isInsideRoot(realRoot, targetReal)) {
+        throw RpcError.app("invalid_params", "文件路径超出仓库范围");
+      }
+    }
+  }
+
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      "git",
+      ["-C", realRoot, "apply", "-R", "--unidiff-zero", "--whitespace=nowarn", "-"],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+    const stderrChunks: Buffer[] = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill("SIGKILL");
+        rejectPromise(RpcError.app("timeout", "git apply 回滚代码块超时"));
+      }
+    }, 15_000);
+    timer.unref();
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrChunks.length < 32) stderrChunks.push(chunk);
+    });
+    child.stdout.on("data", () => {});
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPromise(RpcError.app("git_failed", `回滚代码块失败：${formatGitError(error)}`));
+    });
+    child.once("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolvePromise();
+        return;
+      }
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+      const detail = stderrText ? stderrText.split("\n").slice(-2).join(" ").trim() : `git apply exited with ${code}`;
+      rejectPromise(RpcError.app("git_failed", `回滚代码块失败：${detail}`));
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(Buffer.from(patchText, "utf8"));
+  });
+
+  return { ok: true };
+}
+
+export async function gitPush(params: GitPushParams): Promise<GitPushResult> {
+  const realRoot = await resolveRepoRoot(params.cwd);
+  const branch = await gitText(realRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 5000).catch(() => "");
+  if (!branch) {
+    throw RpcError.app("git_failed", "当前处于游离 HEAD 状态，无法推送分支");
+  }
+
+  const upstream = await gitText(
+    realRoot,
+    ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    5000,
+  ).catch(() => "");
+
+  const nonInteractiveEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
+  };
+
+  const runPush = async (args: string[], timeoutMs = 60_000): Promise<string> => {
+    try {
+      const { stdout, stderr } = await execFileAsync("git", ["-C", realRoot, ...args], {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        env: nonInteractiveEnv,
+      });
+      const combined = `${stdout ?? ""}\n${stderr ?? ""}`
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      return combined.slice(-2).join(" ");
+    } catch (error) {
+      const errObj = error as { killed?: boolean; code?: string | number; signal?: string };
+      if (errObj?.killed || errObj?.code === "ETIMEDOUT" || errObj?.signal === "SIGTERM") {
+        throw RpcError.app("timeout", `推送超时：${formatGitError(error)}`);
+      }
+      throw RpcError.app("git_failed", `推送失败：${formatGitError(error)}`);
+    }
+  };
+
+  if (upstream) {
+    const slash = upstream.indexOf("/");
+    const remote = slash > 0 ? upstream.slice(0, slash) : "origin";
+    const out = await runPush(["push"]);
+    return {
+      ok: true,
+      branch,
+      remote,
+      setUpstream: false,
+      summary: out || `Pushed ${branch} to ${upstream}`,
+    };
+  }
+
+  const remotesRaw = await gitText(realRoot, ["remote"], 5000).catch(() => "");
+  const remotes = remotesRaw
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const remote = remotes.includes("origin") ? "origin" : remotes.length === 1 ? remotes[0]! : undefined;
+  if (!remote) {
+    throw RpcError.app("git_failed", "当前分支未设置上游，且仓库未配置 origin 远端");
+  }
+
+  const out = await runPush(["push", "-u", remote, "HEAD"]);
+  return {
+    ok: true,
+    branch,
+    remote,
+    setUpstream: true,
+    summary: out || `Pushed ${branch} to ${remote}/${branch}`,
   };
 }

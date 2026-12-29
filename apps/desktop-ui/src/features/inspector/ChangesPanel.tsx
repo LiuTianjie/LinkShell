@@ -92,6 +92,10 @@ interface UnifiedChangeEntry {
   removed: number;
   binary?: boolean;
   canRevert: boolean;
+  oldNoEol?: boolean;
+  newNoEol?: boolean;
+  oldLineCount?: number;
+  newLineCount?: number;
 }
 
 /**
@@ -308,6 +312,101 @@ export function useSessionChangeEntriesFromStore(
   }, [connection, cwd, sessionId, signature]);
 }
 
+function countRawLines(text: string): number {
+  if (text === "") return 0;
+  return text.replace(/\n$/, "").split("\n").length;
+}
+
+export function formatHunkUnifiedPatch(
+  entry: Pick<
+    UnifiedChangeEntry,
+    "rawPath" | "status" | "oldNoEol" | "newNoEol" | "oldLineCount" | "newLineCount"
+  >,
+  hunk: { lines: readonly DiffLine[] },
+): { header: string; patch: string } {
+  let oldCount = 0;
+  let newCount = 0;
+  let firstOld: number | undefined;
+  let firstNew: number | undefined;
+  for (const line of hunk.lines) {
+    if (line.kind !== "add") {
+      oldCount++;
+      if (firstOld === undefined && line.old !== undefined) firstOld = line.old;
+    }
+    if (line.kind !== "del") {
+      newCount++;
+      if (firstNew === undefined && line.new !== undefined) firstNew = line.new;
+    }
+  }
+  const oldStart =
+    oldCount > 0
+      ? (firstOld ?? 1)
+      : firstNew !== undefined
+        ? Math.max(0, firstNew - 1)
+        : 0;
+  const newStart =
+    newCount > 0
+      ? (firstNew ?? 1)
+      : firstOld !== undefined
+        ? Math.max(0, firstOld - 1)
+        : 0;
+  const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+
+  const body: string[] = [];
+  for (const line of hunk.lines) {
+    if (line.kind === "same") {
+      body.push(` ${line.text}`);
+      if (
+        entry.oldNoEol &&
+        entry.newNoEol &&
+        entry.oldLineCount !== undefined &&
+        entry.newLineCount !== undefined &&
+        line.old === entry.oldLineCount &&
+        line.new === entry.newLineCount
+      ) {
+        body.push("\\ No newline at end of file");
+      }
+    } else if (line.kind === "del") {
+      body.push(`-${line.text}`);
+      if (
+        entry.oldNoEol &&
+        entry.oldLineCount !== undefined &&
+        line.old === entry.oldLineCount
+      ) {
+        body.push("\\ No newline at end of file");
+      }
+    } else {
+      body.push(`+${line.text}`);
+      if (
+        entry.newNoEol &&
+        entry.newLineCount !== undefined &&
+        line.new === entry.newLineCount
+      ) {
+        body.push("\\ No newline at end of file");
+      }
+    }
+  }
+
+  const oldHeader =
+    entry.status === "added" ||
+    entry.status === "untracked" ||
+    (entry.oldLineCount === 0 && oldStart === 0 && oldCount === 0)
+      ? "--- /dev/null"
+      : `--- a/${entry.rawPath}`;
+  const newHeader =
+    entry.status === "deleted" &&
+    entry.newLineCount === 0 &&
+    newStart === 0 &&
+    newCount === 0
+      ? "+++ /dev/null"
+      : `+++ b/${entry.rawPath}`;
+
+  return {
+    header,
+    patch: `${oldHeader}\n${newHeader}\n${header}\n${body.join("\n")}\n`,
+  };
+}
+
 function mapGitDiffFiles(
   files: readonly GitDiffFile[],
   cwd?: string,
@@ -329,6 +428,10 @@ function mapGitDiffFiles(
       removed: file.deletions || computed.removed,
       binary: file.binary,
       canRevert: true,
+      oldNoEol: file.oldText.length > 0 && !file.oldText.endsWith("\n"),
+      newNoEol: file.newText.length > 0 && !file.newText.endsWith("\n"),
+      oldLineCount: file.binary ? 0 : countRawLines(file.oldText),
+      newLineCount: file.binary ? 0 : countRawLines(file.newText),
     };
   });
 }
@@ -420,11 +523,66 @@ interface ActiveCommentDraft {
   text: string;
 }
 
+const CHANGES_SHIPPING_COPY: Record<
+  Locale,
+  {
+    selectFileLabel: string;
+    selectAllFilesLabel: string;
+    selectedFilesBadge: string;
+    noSelectedFilesHint: string;
+    revertHunkAction: string;
+    revertHunkConfirmTitle: string;
+    revertHunkConfirmBody: string;
+    pushShort: string;
+    pushSuccess: string;
+    pushSuccessTarget: string;
+  }
+> = {
+  zh: {
+    selectFileLabel: "勾选以纳入本次提交：{path}",
+    selectAllFilesLabel: "全选或取消全选待提交文件",
+    selectedFilesBadge: "已选 {selected}/{total}",
+    noSelectedFilesHint: "请至少勾选一个要提交的文件",
+    revertHunkAction: "回滚此块",
+    revertHunkConfirmTitle: "回滚代码块",
+    revertHunkConfirmBody: "确定放弃「{path}」中 {header} 的修改吗？此操作无法撤销。",
+    pushShort: "推送",
+    pushSuccess: "已推送到远端仓库",
+    pushSuccessTarget: "已推送到 {target}",
+  },
+  en: {
+    selectFileLabel: "Select file for commit: {path}",
+    selectAllFilesLabel: "Select or deselect all changed files",
+    selectedFilesBadge: "{selected}/{total} selected",
+    noSelectedFilesHint: "Select at least one file to commit",
+    revertHunkAction: "Revert hunk",
+    revertHunkConfirmTitle: "Revert Hunk",
+    revertHunkConfirmBody: "Discard changes in {header} of \"{path}\"? This cannot be undone.",
+    pushShort: "Push",
+    pushSuccess: "Pushed to remote",
+    pushSuccessTarget: "Pushed to {target}",
+  },
+  ja: {
+    selectFileLabel: "コミット対象として選択：{path}",
+    selectAllFilesLabel: "変更ファイルをすべて選択または解除",
+    selectedFilesBadge: "{selected}/{total} 件選択中",
+    noSelectedFilesHint: "コミットするファイルを1つ以上選択してください",
+    revertHunkAction: "この差分を戻す",
+    revertHunkConfirmTitle: "差分ブロックを元に戻す",
+    revertHunkConfirmBody: "「{path}」の {header} の変更を破棄しますか？この操作は取り消せません。",
+    pushShort: "プッシュ",
+    pushSuccess: "リモートへプッシュしました",
+    pushSuccessTarget: "{target} へプッシュしました",
+  },
+};
+
 interface ChangesDirectoryTreeProps {
   nodes: readonly CompactTreeNode<UnifiedChangeEntry>[];
   selectedKey: string | null;
   onSelectFile: (entry: UnifiedChangeEntry) => void;
   onRevertFile?: (path: string) => void;
+  uncheckedPaths?: Readonly<Record<string, boolean>>;
+  onToggleCheckFile?: (rawPath: string) => void;
 }
 
 function ChangesDirectoryTree({
@@ -432,8 +590,11 @@ function ChangesDirectoryTree({
   selectedKey,
   onSelectFile,
   onRevertFile,
+  uncheckedPaths,
+  onToggleCheckFile,
 }: ChangesDirectoryTreeProps) {
-  const { t, ti } = useInspectorI18n();
+  const { locale, t, ti } = useInspectorI18n();
+  const shippingCopy = CHANGES_SHIPPING_COPY[locale] ?? CHANGES_SHIPPING_COPY.zh;
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>(
     {},
   );
@@ -487,6 +648,7 @@ function ChangesDirectoryTree({
 
       const isSelected = selectedKey === node.id;
       const entry = node.item;
+      const isChecked = !uncheckedPaths?.[entry.rawPath];
       return (
         <div
           key={node.id}
@@ -496,6 +658,22 @@ function ChangesDirectoryTree({
           className="inspector-change-tree-file-row"
           style={{ paddingInlineStart: `${8 + depth * 14}px` }}
         >
+          {entry.canRevert && onToggleCheckFile ? (
+            <input
+              type="checkbox"
+              checked={isChecked}
+              aria-label={shippingCopy.selectFileLabel.replace("{path}", entry.path)}
+              data-change-file-checkbox={entry.rawPath}
+              onClick={(e) => e.stopPropagation()}
+              onChange={() => onToggleCheckFile(entry.rawPath)}
+              style={{
+                margin: 0,
+                cursor: "pointer",
+                flexShrink: 0,
+                accentColor: "var(--ls-accent)",
+              }}
+            />
+          ) : null}
           <button
             type="button"
             className="inspector-change-tree-file"
@@ -563,6 +741,9 @@ interface DiffFileCardProps {
   onSaveDraft: (sendImmediately: boolean) => void;
   onRemoveComment: (id: string) => void;
   onRevertFile?: (path: string) => void;
+  onRevertHunk?: (path: string, patch: string, header: string) => void;
+  isChecked?: boolean;
+  onToggleCheckFile?: (rawPath: string) => void;
   onOpenFile?: (specOrPath: string) => void;
   canSendToAgent: boolean;
 }
@@ -583,11 +764,16 @@ const DiffFileCard = memo(function DiffFileCard({
   onSaveDraft,
   onRemoveComment,
   onRevertFile,
+  onRevertHunk,
+  isChecked = true,
+  onToggleCheckFile,
   onOpenFile,
   canSendToAgent,
 }: DiffFileCardProps) {
-  const { t, ti } = useInspectorI18n();
+  const { locale, t, ti } = useInspectorI18n();
+  const shippingCopy = CHANGES_SHIPPING_COPY[locale] ?? CHANGES_SHIPPING_COPY.zh;
   const entryKey = entry.key;
+  const canRevertHunk = Boolean(entry.canRevert && !entry.binary && onRevertHunk);
   const handleOpenChange = useCallback(
     (open: boolean) => onOpenChange(entryKey, open),
     [entryKey, onOpenChange],
@@ -605,27 +791,53 @@ const DiffFileCard = memo(function DiffFileCard({
     () => (isOpen && !entry.binary ? computeHunksInlineDiffs(visibleHunks) : new Map<DiffLine, readonly InlineDiffRange[]>()),
     [entry.binary, isOpen, visibleHunks],
   );
+  const hunkPatches = useMemo(
+    () =>
+      isOpen && !entry.binary
+        ? visibleHunks.map((hunk) => formatHunkUnifiedPatch(entry, hunk))
+        : [],
+    [entry, isOpen, visibleHunks],
+  );
+
   const flattenedLines = useMemo(() => {
     if (!isOpen || layout !== "unified") return [];
-    const out: Array<DiffLine | { kind: "skip"; count: number }> = [];
-    for (const hunk of visibleHunks) {
-      if (hunk.skipped > 0) {
-        out.push({ kind: "skip", count: hunk.skipped });
+    const out: Array<
+      | DiffLine
+      | {
+          kind: "skip";
+          count: number;
+          hunkIndex: number;
+          header: string;
+          patch: string;
+        }
+    > = [];
+    visibleHunks.forEach((hunk, hIdx) => {
+      const meta = hunkPatches[hIdx];
+      if (hunk.skipped > 0 || canRevertHunk) {
+        out.push({
+          kind: "skip",
+          count: hunk.skipped,
+          hunkIndex: hIdx,
+          header: meta?.header ?? "",
+          patch: meta?.patch ?? "",
+        });
       }
       out.push(...hunk.lines);
-    }
+    });
     return out;
-  }, [isOpen, layout, visibleHunks]);
+  }, [canRevertHunk, hunkPatches, isOpen, layout, visibleHunks]);
 
   const splitHunks = useMemo(
     () =>
       isOpen && layout === "split"
-        ? visibleHunks.map((hunk) => ({
+        ? visibleHunks.map((hunk, hIdx) => ({
             skipped: hunk.skipped,
+            header: hunkPatches[hIdx]?.header ?? "",
+            patch: hunkPatches[hIdx]?.patch ?? "",
             pairs: pairDiffLinesForSplit(hunk.lines),
           }))
         : [],
-    [isOpen, layout, visibleHunks],
+    [hunkPatches, isOpen, layout, visibleHunks],
   );
 
   // Tokenize old and new file views independently so deleted multi-line strings or comments
@@ -798,6 +1010,22 @@ const DiffFileCard = memo(function DiffFileCard({
         summaryClassName="inspector-diff-card__summary"
         title={
           <span className="inspector-diff-card__title">
+            {entry.canRevert && onToggleCheckFile ? (
+              <input
+                type="checkbox"
+                checked={isChecked}
+                aria-label={shippingCopy.selectFileLabel.replace("{path}", entry.path)}
+                data-card-file-checkbox={entry.rawPath}
+                onClick={(e) => e.stopPropagation()}
+                onChange={() => onToggleCheckFile(entry.rawPath)}
+                style={{
+                  margin: 0,
+                  cursor: "pointer",
+                  flexShrink: 0,
+                  accentColor: "var(--ls-accent)",
+                }}
+              />
+            ) : null}
             <FileExtBadge path={entry.path} />
             <span
               className="inspector-diff-card__path"
@@ -884,8 +1112,36 @@ const DiffFileCard = memo(function DiffFileCard({
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-sign">⋮</span>
-                      <span className="inspector-diff-code">
-                        {ti("unchangedLines", { count: row.count })}
+                      <span
+                        className="inspector-diff-code"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "8px",
+                          paddingInlineEnd: "8px",
+                        }}
+                      >
+                        <span>
+                          {row.count > 0
+                            ? canRevertHunk && row.header
+                              ? `${ti("unchangedLines", { count: row.count })} · ${row.header}`
+                              : ti("unchangedLines", { count: row.count })
+                            : row.header}
+                        </span>
+                        {canRevertHunk && row.patch ? (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            leadingIcon="archive-restore"
+                            data-revert-hunk={row.hunkIndex}
+                            onClick={() =>
+                              onRevertHunk?.(entry.rawPath, row.patch, row.header)
+                            }
+                          >
+                            {shippingCopy.revertHunkAction}
+                          </Button>
+                        ) : null}
                       </span>
                     </div>
                   );
@@ -941,14 +1197,42 @@ const DiffFileCard = memo(function DiffFileCard({
             <div className="inspector-diff-table">
               {splitHunks.map((hunk, hIdx) => (
                 <div key={`hunk-${hIdx}`}>
-                  {hunk.skipped > 0 ? (
+                  {hunk.skipped > 0 || canRevertHunk ? (
                     <div className="inspector-diff-row" data-kind="skip">
                       <span />
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-sign">⋮</span>
-                      <span className="inspector-diff-code">
-                        {ti("unchangedLines", { count: hunk.skipped })}
+                      <span
+                        className="inspector-diff-code"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "8px",
+                          paddingInlineEnd: "8px",
+                        }}
+                      >
+                        <span>
+                          {hunk.skipped > 0
+                            ? canRevertHunk && hunk.header
+                              ? `${ti("unchangedLines", { count: hunk.skipped })} · ${hunk.header}`
+                              : ti("unchangedLines", { count: hunk.skipped })
+                            : hunk.header}
+                        </span>
+                        {canRevertHunk && hunk.patch ? (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            leadingIcon="archive-restore"
+                            data-revert-hunk={hIdx}
+                            onClick={() =>
+                              onRevertHunk?.(entry.rawPath, hunk.patch, hunk.header)
+                            }
+                          >
+                            {shippingCopy.revertHunkAction}
+                          </Button>
+                        ) : null}
                       </span>
                     </div>
                   ) : null}
@@ -1179,7 +1463,17 @@ export function ChangesPanel({
   const [commitMessage, setCommitMessage] = useState("");
   const [commitTrayOpen, setCommitTrayOpen] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [pushing, setPushing] = useState(false);
+  const [gitPushSupported, setGitPushSupported] = useState(true);
+  const [revertHunkSupported, setRevertHunkSupported] = useState(true);
   const [commitFeedback, setCommitFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    setGitPushSupported(true);
+    setRevertHunkSupported(true);
+  }, [connection, cwd]);
+  const [uncheckedGitPaths, setUncheckedGitPaths] = useState<Record<string, boolean>>({});
+  const shippingCopy = CHANGES_SHIPPING_COPY[locale] ?? CHANGES_SHIPPING_COPY.zh;
   const [activeDraft, setActiveDraft] = useState<ActiveCommentDraft | null>(
     null,
   );
@@ -1277,6 +1571,7 @@ export function ChangesPanel({
     setGitError(null);
     setSelectedFileKey(null);
     setOpenOverrides({});
+    setUncheckedGitPaths({});
   }, [connection, cwd, gitCacheKey, online]);
 
   useEffect(() => {
@@ -1311,6 +1606,32 @@ export function ChangesPanel({
     () => mapGitDiffFiles(gitFiles, cwd),
     [gitFiles, cwd],
   );
+  const selectedGitEntries = useMemo(
+    () => gitEntries.filter((entry) => !uncheckedGitPaths[entry.rawPath]),
+    [gitEntries, uncheckedGitPaths],
+  );
+  const allGitSelected =
+    gitEntries.length > 0 && selectedGitEntries.length === gitEntries.length;
+
+  const handleToggleCheckFile = useCallback((rawPath: string) => {
+    setUncheckedGitPaths((prev) => {
+      const next = { ...prev };
+      if (next[rawPath]) delete next[rawPath];
+      else next[rawPath] = true;
+      return next;
+    });
+  }, []);
+
+  const handleToggleSelectAllGit = useCallback(() => {
+    if (allGitSelected) {
+      const allUnchecked: Record<string, boolean> = {};
+      for (const entry of gitEntries) allUnchecked[entry.rawPath] = true;
+      setUncheckedGitPaths(allUnchecked);
+    } else {
+      setUncheckedGitPaths({});
+    }
+  }, [allGitSelected, gitEntries]);
+
   const activeEntries =
     sourceMode === "git" || !sessionId ? gitEntries : sessionEntries;
 
@@ -1358,26 +1679,130 @@ export function ChangesPanel({
 
   const handleCommit = useCallback(async () => {
     const trimmed = commitMessage.trim();
-    if (!trimmed || !connection || !cwd || committing || !supportsGitDiff) return;
+    if (
+      !trimmed ||
+      !connection ||
+      !cwd ||
+      committing ||
+      !supportsGitDiff ||
+      selectedGitEntries.length === 0
+    ) {
+      return;
+    }
     setCommitting(true);
     setCommitFeedback(null);
     try {
-      const res = await connection.link.call("git.commit", {
-        cwd,
-        message: trimmed,
-        stageAll: true,
-      });
+      const selectedPaths = [
+        ...new Set(
+          selectedGitEntries.flatMap((entry) =>
+            entry.rawOldPath ? [entry.rawPath, entry.rawOldPath] : [entry.rawPath],
+          ),
+        ),
+      ];
+      const res = await connection.link.call(
+        "git.commit",
+        allGitSelected
+          ? { cwd, message: trimmed, stageAll: true }
+          : { cwd, message: trimmed, paths: selectedPaths },
+      );
       setCommitMessage("");
       setCommitTrayOpen(false);
+      setUncheckedGitPaths({});
       setCommitFeedback(ti("commitSuccess", { hash: res.sha.slice(0, 7) }));
       if (gitCacheKey) gitDiffCache.delete(gitCacheKey);
       await loadGitDiff();
     } catch (err) {
+      if (isFeatureUnsupportedError(err)) setGitPushSupported(false);
       await dialogs.alert(formatActionError(err, locale));
     } finally {
       setCommitting(false);
     }
-  }, [commitMessage, connection, cwd, committing, supportsGitDiff, ti, gitCacheKey, loadGitDiff, dialogs, locale]);
+  }, [
+    commitMessage,
+    connection,
+    cwd,
+    committing,
+    supportsGitDiff,
+    selectedGitEntries,
+    allGitSelected,
+    ti,
+    gitCacheKey,
+    loadGitDiff,
+    dialogs,
+    locale,
+  ]);
+
+  const handlePush = useCallback(async () => {
+    if (!connection || !cwd || pushing || !supportsGitDiff) return;
+    setPushing(true);
+    setCommitFeedback(null);
+    try {
+      const res = await connection.link.call("git.push", { cwd });
+      const target =
+        res.remote && res.branch
+          ? `${res.remote}/${res.branch}`
+          : (res.branch ?? res.remote ?? "");
+      setCommitFeedback(
+        target
+          ? shippingCopy.pushSuccessTarget.replace("{target}", target)
+          : shippingCopy.pushSuccess,
+      );
+      if (gitCacheKey) gitDiffCache.delete(gitCacheKey);
+      await loadGitDiff();
+    } catch (err) {
+      if (isFeatureUnsupportedError(err)) setGitPushSupported(false);
+      await dialogs.alert(formatActionError(err, locale));
+    } finally {
+      setPushing(false);
+    }
+  }, [
+    connection,
+    cwd,
+    pushing,
+    supportsGitDiff,
+    shippingCopy,
+    gitCacheKey,
+    loadGitDiff,
+    dialogs,
+    locale,
+  ]);
+
+  const handleRevertHunk = useCallback(
+    async (filePath: string, patch: string, header: string) => {
+      if (!connection || !cwd || !supportsGitDiff) return;
+      const confirmed = await dialogs.confirm(
+        shippingCopy.revertHunkConfirmBody
+          .replace("{path}", toRepoRelativePath(filePath, cwd))
+          .replace("{header}", header),
+        {
+          title: shippingCopy.revertHunkConfirmTitle,
+          confirmLabel: shippingCopy.revertHunkAction,
+          cancelLabel: ti("cancel"),
+          destructive: true,
+        },
+      );
+      if (!confirmed) return;
+      try {
+        await connection.link.call("git.revertHunk", { cwd, path: filePath, patch });
+        if (gitCacheKey) gitDiffCache.delete(gitCacheKey);
+        await loadGitDiff();
+      } catch (err) {
+        if (isFeatureUnsupportedError(err)) setRevertHunkSupported(false);
+        await dialogs.alert(formatActionError(err, locale));
+      }
+    },
+    [
+      connection,
+      cwd,
+      supportsGitDiff,
+      dialogs,
+      shippingCopy,
+      ti,
+      gitCacheKey,
+      loadGitDiff,
+      locale,
+    ],
+  );
 
   const handleRevertFile = useCallback(
     async (filePath: string) => {
@@ -1397,6 +1822,7 @@ export function ChangesPanel({
         if (gitCacheKey) gitDiffCache.delete(gitCacheKey);
         await loadGitDiff();
       } catch (err) {
+        if (isFeatureUnsupportedError(err)) setRevertHunkSupported(false);
         await dialogs.alert(formatActionError(err, locale));
       }
     },
@@ -1447,6 +1873,8 @@ export function ChangesPanel({
   handleSaveDraftRef.current = handleSaveDraft;
   const handleRevertFileRef = useRef(handleRevertFile);
   handleRevertFileRef.current = handleRevertFile;
+  const handleRevertHunkRef = useRef(handleRevertHunk);
+  handleRevertHunkRef.current = handleRevertHunk;
   const handleCardOpenChange = useCallback((key: string, nextOpen: boolean) => {
     setOpenOverrides((prev) => ({ ...prev, [key]: nextOpen }));
   }, []);
@@ -1468,6 +1896,12 @@ export function ChangesPanel({
   const handleCardRevert = useCallback((p: string) => {
     void handleRevertFileRef.current(p);
   }, []);
+  const handleCardRevertHunk = useCallback(
+    (p: string, patch: string, header: string) => {
+      void handleRevertHunkRef.current(p, patch, header);
+    },
+    [],
+  );
 
   return (
     <div className="inspector-panel-fill">
@@ -1591,6 +2025,29 @@ export function ChangesPanel({
               {ti("commitShort")}
             </Button>
           ) : null}
+
+          {cwd ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              leadingIcon="upload"
+              loading={pushing}
+              data-push-action="true"
+              disabled={!online || (Boolean(machine) && !supportsGitDiff) || !gitPushSupported}
+              disabledReason={
+                !online
+                  ? ti("offlineTitle")
+                  : (machine && !supportsGitDiff) || !gitPushSupported
+                    ? gitOutdatedCopy.desc
+                    : undefined
+              }
+              onClick={() => {
+                void handlePush();
+              }}
+            >
+              {shippingCopy.pushShort}
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -1598,6 +2055,39 @@ export function ChangesPanel({
       {cwd && commitTrayOpen ? (
         <div className="inspector-commit-tray">
           <div className="inspector-commit-bar">
+            {gitEntries.length > 0 && supportsGitDiff ? (
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "5px",
+                  flexShrink: 0,
+                  cursor: "pointer",
+                  color: "var(--ls-fg-2)",
+                  fontSize: "var(--ls-text-xs)",
+                  lineHeight: "var(--ls-leading-xs)",
+                  userSelect: "none",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={allGitSelected}
+                  aria-label={shippingCopy.selectAllFilesLabel}
+                  data-select-all-commit="true"
+                  onChange={handleToggleSelectAllGit}
+                  style={{
+                    margin: 0,
+                    cursor: "pointer",
+                    accentColor: "var(--ls-accent)",
+                  }}
+                />
+                <span data-tabular="">
+                  {shippingCopy.selectedFilesBadge
+                    .replace("{selected}", String(selectedGitEntries.length))
+                    .replace("{total}", String(gitEntries.length))}
+                </span>
+              </label>
+            ) : null}
             <Input
               size="sm"
               className="inspector-commit-input"
@@ -1620,7 +2110,7 @@ export function ChangesPanel({
                 !online ||
                 !supportsGitDiff ||
                 !commitMessage.trim() ||
-                gitEntries.length === 0
+                selectedGitEntries.length === 0
               }
               disabledReason={
                 !online
@@ -1629,7 +2119,9 @@ export function ChangesPanel({
                     ? gitOutdatedCopy.desc
                     : gitEntries.length === 0
                       ? ti("noGitChangesTitle")
-                      : undefined
+                      : selectedGitEntries.length === 0
+                        ? shippingCopy.noSelectedFilesHint
+                        : undefined
               }
               onClick={() => {
                 void handleCommit();
@@ -1783,6 +2275,16 @@ export function ChangesPanel({
                     ? handleCardRevert
                     : undefined
                 }
+                uncheckedPaths={
+                  sourceMode === "git" && supportsGitDiff
+                    ? uncheckedGitPaths
+                    : undefined
+                }
+                onToggleCheckFile={
+                  sourceMode === "git" && supportsGitDiff
+                    ? handleToggleCheckFile
+                    : undefined
+                }
               />
             ) : null}
 
@@ -1808,6 +2310,17 @@ export function ChangesPanel({
                   onRemoveComment={handleRemoveComment}
                   onRevertFile={
                     entry.canRevert && supportsGitDiff ? handleCardRevert : undefined
+                  }
+                  onRevertHunk={
+                    entry.canRevert && supportsGitDiff && revertHunkSupported
+                      ? handleCardRevertHunk
+                      : undefined
+                  }
+                  isChecked={!uncheckedGitPaths[entry.rawPath]}
+                  onToggleCheckFile={
+                    entry.canRevert && supportsGitDiff
+                      ? handleToggleCheckFile
+                      : undefined
                   }
                   onOpenFile={onOpenFile}
                   canSendToAgent={Boolean(actions)}

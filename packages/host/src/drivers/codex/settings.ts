@@ -4,6 +4,12 @@ import { displayModelName, type SessionConfigOption } from "@linkshell/wire";
 // config options. Codex applies overrides on `turn/start`, and they stick for
 // the rest of the thread, so a change takes effect from the next message.
 
+export interface CodexServiceTier {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
 export interface CodexModel {
   id: string;
   model: string;
@@ -13,6 +19,10 @@ export interface CodexModel {
   isDefault?: boolean;
   defaultReasoningEffort?: string;
   supportedReasoningEfforts?: { reasoningEffort: string; description?: string }[];
+  defaultServiceTier?: string | null;
+  serviceTiers?: CodexServiceTier[];
+  /** Legacy speed tiers list; superseded by `serviceTiers` when present. */
+  additionalSpeedTiers?: string[];
 }
 
 type SandboxPolicy = { type: string; [key: string]: unknown };
@@ -20,6 +30,7 @@ type SandboxPolicy = { type: string; [key: string]: unknown };
 export interface CodexSettings {
   model?: string;
   effort?: string | null;
+  serviceTier?: string | null;
   approvalPolicy?: unknown;
   sandbox?: SandboxPolicy;
   /** The thread's own collaboration mode is plan mode, as Codex last said. */
@@ -34,6 +45,7 @@ export interface CodexSettings {
 export interface CodexOverrides {
   model?: string;
   effort?: string;
+  serviceTier?: string;
   permissions?: string;
   /** Codex's plan mode: it discusses and plans (and asks questions) instead of making changes. */
   plan?: boolean;
@@ -59,6 +71,7 @@ export function applyOverrides(settings: CodexSettings, overrides: CodexOverride
     ...settings,
     ...(overrides.model ? { model: overrides.model } : {}),
     ...(overrides.effort ? { effort: overrides.effort } : {}),
+    ...(overrides.serviceTier ? { serviceTier: overrides.serviceTier } : {}),
     ...(preset ? { approvalPolicy: preset.approvalPolicy, sandbox: preset.sandboxPolicy } : {}),
     ...(overrides.plan !== undefined ? { plan: overrides.plan } : {}),
   };
@@ -116,10 +129,17 @@ export function settingsFrom(response: Record<string, unknown>): CodexSettings {
       : typeof thread?.model === "string"
         ? thread.model
         : undefined;
+  const serviceTier =
+    typeof response.serviceTier === "string"
+      ? response.serviceTier
+      : typeof thread?.serviceTier === "string"
+        ? thread.serviceTier
+        : undefined;
   const mode = (response.collaborationMode as { mode?: unknown } | null | undefined)?.mode;
   return {
     model,
     effort: typeof response.reasoningEffort === "string" ? response.reasoningEffort : null,
+    ...(serviceTier !== undefined ? { serviceTier } : response.serviceTier === null ? { serviceTier: null } : {}),
     approvalPolicy: response.approvalPolicy,
     sandbox: response.sandbox && typeof response.sandbox === "object" ? (response.sandbox as SandboxPolicy) : undefined,
     ...(mode === "plan" || mode === "default" ? { plan: mode === "plan" } : {}),
@@ -134,9 +154,16 @@ export function settingsFrom(response: Record<string, unknown>): CodexSettings {
  */
 export function settingsFromTurnContext(context: Record<string, unknown>): CodexSettings {
   const sandbox = context.sandbox_policy && typeof context.sandbox_policy === "object" ? (context.sandbox_policy as SandboxPolicy) : undefined;
+  const serviceTier =
+    typeof context.service_tier === "string"
+      ? context.service_tier
+      : typeof context.serviceTier === "string"
+        ? context.serviceTier
+        : undefined;
   return {
     model: typeof context.model === "string" ? context.model : undefined,
     effort: typeof context.effort === "string" ? context.effort : null,
+    ...(serviceTier ? { serviceTier } : {}),
     approvalPolicy: context.approval_policy,
     sandbox: sandbox ? { ...sandbox, type: sandbox.type.replace(/-(\w)/g, (_, letter: string) => letter.toUpperCase()) } : undefined,
   };
@@ -147,6 +174,49 @@ function findModel(models: CodexModel[], id: string | undefined): CodexModel | u
   return models.find((m) => m.model === id || m.id === id);
 }
 
+function formatServiceTierName(id: string): string {
+  const clean = id.trim();
+  if (!clean) return clean;
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+/**
+ * Normalized selectable service/speed tiers for `info` when the model declares
+ * more than one tier via `serviceTiers` or legacy `additionalSpeedTiers`.
+ */
+export function serviceTiersOf(info: CodexModel | undefined): { value: string; name: string; description?: string }[] {
+  if (!info) return [];
+  const explicit = info.serviceTiers ?? [];
+  const additional = info.additionalSpeedTiers ?? [];
+  if (explicit.length === 0 && additional.length === 0) return [];
+  const seen = new Set<string>();
+  const out: { value: string; name: string; description?: string }[] = [];
+  const push = (value: string, name?: string, description?: string) => {
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push({
+      value: trimmed,
+      name: name?.trim() || formatServiceTierName(trimmed),
+      ...(description?.trim() ? { description: description.trim() } : {}),
+    });
+  };
+  const defaultId = info.defaultServiceTier?.trim() || "default";
+  const explicitHasDefault = explicit.some(
+    (tier) => typeof tier.id === "string" && (tier.id.trim() === defaultId || tier.id.trim() === "default"),
+  );
+  if (!explicitHasDefault && (explicit.length <= 1 || additional.length > 0 || Boolean(info.defaultServiceTier?.trim()))) {
+    push(defaultId);
+  }
+  for (const tier of explicit) {
+    if (typeof tier.id === "string") push(tier.id, tier.name, tier.description);
+  }
+  for (const tierId of additional) {
+    if (typeof tierId === "string") push(tierId);
+  }
+  return out.length > 1 ? out : [];
+}
+
 /** The settings the thread will run with, overrides applied. */
 export function effective(settings: CodexSettings, overrides: CodexOverrides, models: CodexModel[]) {
   const model = overrides.model ?? settings.model ?? models.find((m) => m.isDefault)?.model;
@@ -154,9 +224,17 @@ export function effective(settings: CodexSettings, overrides: CodexOverrides, mo
   const supported = info?.supportedReasoningEfforts?.map((e) => e.reasoningEffort) ?? [];
   let effort = overrides.effort ?? settings.effort ?? info?.defaultReasoningEffort;
   if (effort && supported.length > 0 && !supported.includes(effort)) effort = info?.defaultReasoningEffort;
+  const tiers = serviceTiersOf(info);
+  const supportedTiers = tiers.map((t) => t.value);
+  const defaultTier = info?.defaultServiceTier?.trim() || supportedTiers[0];
+  let serviceTier = overrides.serviceTier ?? settings.serviceTier ?? defaultTier;
+  if (serviceTier && supportedTiers.length > 0 && !supportedTiers.includes(serviceTier)) {
+    serviceTier = defaultTier && supportedTiers.includes(defaultTier) ? defaultTier : supportedTiers[0];
+  }
+  if (tiers.length === 0) serviceTier = undefined;
   const permissions = overrides.permissions ?? presetOf(settings);
   const plan = overrides.plan ?? settings.plan ?? false;
-  return { model, info, effort, permissions, plan };
+  return { model, info, effort, serviceTier, permissions, plan };
 }
 
 /** The models to choose from while `current` is in use: hidden ones only when it is one, and `current` even if Codex doesn't list it. */
@@ -184,16 +262,23 @@ export function newThreadModels(models: CodexModel[], configured: string | undef
 export function settingsFromConfig(config: Record<string, unknown>): CodexSettings {
   const sandbox = config.sandbox_mode;
   const type = sandbox === "read-only" ? "readOnly" : sandbox === "workspace-write" ? "workspaceWrite" : sandbox === "danger-full-access" ? "dangerFullAccess" : undefined;
+  const serviceTier =
+    typeof config.service_tier === "string"
+      ? config.service_tier
+      : typeof config.serviceTier === "string"
+        ? config.serviceTier
+        : undefined;
   return {
     model: typeof config.model === "string" ? config.model : undefined,
     effort: typeof config.model_reasoning_effort === "string" ? config.model_reasoning_effort : undefined,
+    ...(serviceTier ? { serviceTier } : {}),
     approvalPolicy: config.approval_policy,
     ...(type ? { sandbox: { type } } : {}),
   };
 }
 
 export function configOptions(settings: CodexSettings, overrides: CodexOverrides, models: CodexModel[]): SessionConfigOption[] {
-  const { model, info, effort, permissions, plan } = effective(settings, overrides, models);
+  const { model, info, effort, serviceTier, permissions, plan } = effective(settings, overrides, models);
   const options: SessionConfigOption[] = [];
   const values = modelValues(models, model);
   if (model) {
@@ -208,6 +293,16 @@ export function configOptions(settings: CodexSettings, overrides: CodexOverrides
       category: "effort",
       current: effort,
       values: efforts.map((e) => ({ value: e.reasoningEffort, name: e.reasoningEffort, description: e.description || undefined })),
+    });
+  }
+  const tiers = serviceTiersOf(info);
+  if (serviceTier && tiers.length > 1) {
+    options.push({
+      id: "service_tier",
+      name: "Service tier",
+      category: "model_config",
+      current: serviceTier,
+      values: tiers,
     });
   }
   options.push({
@@ -247,6 +342,7 @@ export function turnOverrides(overrides: CodexOverrides, current: { model?: stri
   }
   if (overrides.model) params.model = overrides.model;
   if (overrides.effort) params.effort = overrides.effort;
+  if (overrides.serviceTier) params.serviceTier = overrides.serviceTier;
   const preset = PERMISSION_PRESETS.find((p) => p.id === overrides.permissions);
   if (preset) {
     params.approvalPolicy = preset.approvalPolicy;
