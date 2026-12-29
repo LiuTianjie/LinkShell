@@ -1,5 +1,9 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTrailingResize, RecentOutput, TERMINAL_RESIZE_SETTLE_MS } from "../src/lib/terminal-stream";
+
+const CLIENT_ROOT = resolve(__dirname, "..");
 
 describe("terminal resize while the keyboard animates", () => {
   afterEach(() => {
@@ -55,5 +59,66 @@ describe("recent terminal output", () => {
     expect(recent.text()).toBe("6789");
     recent.clear();
     expect(recent.text()).toBe("");
+  });
+});
+
+describe("mobile native terminal scrolling, gesture isolation & cold-attach invariants", () => {
+  it("overlaps terminals.attach RPC with native terminal view mount readiness", () => {
+    const screenSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/terminal-screen.tsx"), "utf8");
+    expect(screenSource).toContain('const attachPromise = link.call("terminals.attach"');
+    expect(screenSource.indexOf('link.call("terminals.attach"')).toBeLessThan(
+      screenSource.indexOf("await native.endReplay()"),
+    );
+
+    const moduleSource = readFileSync(resolve(CLIENT_ROOT, "modules/link-terminal/src/index.tsx"), "utf8");
+    expect(moduleSource).toContain("scheduleReadyFallback(48)");
+  });
+
+  it("guards iOS UITerminalView touch scroll against slow-drag 0>0 rejection, leading-edge back-swipe theft, and scrollback ring recycling", () => {
+    const iosScroll = readFileSync(
+      resolve(
+        CLIENT_ROOT,
+        "modules/link-terminal/ios/vendor/GhosttyTerminal/Platform/UIKit/UITerminalView+Scroll.swift",
+      ),
+      "utf8",
+    );
+    expect(iosScroll).toContain("showsVerticalScrollIndicator = true");
+    expect(iosScroll).toContain("abs(dy) >= abs(dx)");
+    expect(iosScroll).toContain("pan.location(in: terminal).x < 24");
+    expect(iosScroll).toContain("indicatorStyle =");
+
+    const iosInteraction = readFileSync(
+      resolve(
+        CLIENT_ROOT,
+        "modules/link-terminal/ios/vendor/GhosttyTerminal/Platform/UIKit/UITerminalView+Interaction.swift",
+      ),
+      "utf8",
+    );
+    expect(iosInteraction).toContain("pan.location(in: self).x < 24");
+    expect(iosInteraction).toContain("abs(dx) > abs(dy) * 1.25");
+  });
+
+  it("enables Android TUI/alternate-screen touch fling inertia, Choreographer immediateRender row sync, and zero-churn keyboard buffer reuse", () => {
+    const androidView = readFileSync(
+      resolve(
+        CLIENT_ROOT,
+        "modules/link-terminal/android/src/main/java/expo/modules/linkterminal/GhosttyTerminalView.kt",
+      ),
+      "utf8",
+    );
+    expect(androidView).toContain("GhosttyVt.nativeProgramHandlesScroll(handle)");
+    expect(androidView).toContain("scrollByPixels(dy, immediateRender = true)");
+    expect(androidView).toContain("disallowParentIntercept()");
+    expect(androidView).toContain("GhosttyVt.nativeScrollToRow(handle, (anchoredBottomRow - newRows).coerceAtLeast(0L))");
+    expect(androidView).toContain("cols <= allocatedCols &&");
+    expect(androidView).not.toContain("0xFF4C8DF5");
+
+    const androidJni = readFileSync(
+      resolve(CLIENT_ROOT, "modules/link-terminal/android/src/main/cpp/ghostty_jni.cpp"),
+      "utf8",
+    );
+    expect(androidJni).toContain("Java_expo_modules_linkterminal_GhosttyVt_nativeProgramHandlesScroll");
+    expect(androidJni).toContain("Java_expo_modules_linkterminal_GhosttyVt_nativeScrollToRow");
+    expect(androidJni).toContain("GHOSTTY_TERMINAL_SCREEN_ALTERNATE");
   });
 });

@@ -76,9 +76,15 @@ internal object GhosttyVt {
   /** Scroll the viewport by [deltaRows]; negative is up (into scrollback). */
   external fun nativeScroll(handle: Long, deltaRows: Int)
 
+  /** Scroll the viewport to an absolute row offset from top of scrollback. */
+  external fun nativeScrollToRow(handle: Long, row: Long)
+
   external fun nativeMouseCaptured(handle: Long): Boolean
 
-  /** Encode wheel steps using the program's active mouse protocol; positive is down. */
+  /** True when mouse tracking is active OR alternate-screen scroll (mode 1007) owns vertical swipe steps. */
+  external fun nativeProgramHandlesScroll(handle: Long): Boolean
+
+  /** Encode wheel/alternate-scroll steps using the program's active protocol; positive is down. */
   external fun nativeMouseScroll(handle: Long, deltaRows: Int, x: Float, y: Float): ByteArray?
 
   external fun nativeScrollToBottom(handle: Long)

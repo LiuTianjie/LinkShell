@@ -86,6 +86,8 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   // ── Grid state ──
   private var cols = INITIAL_COLS
   private var rows = INITIAL_ROWS
+  private var allocatedCols = 0
+  private var allocatedRows = 0
   private var backgroundRows = emptyArray<TerminalRowLayer>()
   private var textRows = emptyArray<TerminalRowLayer>()
   private val graphics = TerminalGraphics()
@@ -160,21 +162,34 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   private var mouseScrollAccum = 0f
   private var scrollX = 0f
   private var scrollY = 0f
+  private var touchDownX = 0f
+  private var touchDisallowedIntercept = false
   private var scrollingProgram = false
+
+  private fun disallowParentIntercept() {
+    if (!touchDisallowedIntercept) {
+      touchDisallowedIntercept = true
+      parent?.requestDisallowInterceptTouchEvent(true)
+    }
+  }
 
   // ── Scrollback state ──
   private val scroller = OverScroller(context)
   private var flingLastY = 0
-  internal fun scrollByPixels(delta: Float): Boolean {
+  internal fun scrollByPixels(delta: Float, immediateRender: Boolean = false): Boolean {
     if (handle == 0L) return false
-    val captured = GhosttyVt.nativeMouseCaptured(handle)
+    val captured = GhosttyVt.nativeProgramHandlesScroll(handle)
     if (captured != scrollingProgram) {
       scrollAccum = 0f
       mouseScrollAccum = 0f
       scrollingProgram = captured
+      if (!scroller.isFinished) {
+        scroller.abortAnimation()
+        removeCallbacks(flingRunnable)
+      }
     }
     if (captured) {
-      // TUI history belongs to the application. Retain fractional motion,
+      // TUI / alternate-screen history belongs to the application. Retain fractional motion,
       // but never translate its fixed header/prompt as local scrollback.
       mouseScrollAccum += delta
       val whole = (mouseScrollAccum / cellHeight).toInt()
@@ -199,7 +214,19 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     val hitBottom = after[1] + after[2] >= after[0] && scrollAccum > 0f
     if (hitTop || hitBottom) scrollAccum = 0f
     markScrollActivity()
-    if (whole != 0) scheduleFrame() else invalidate()
+    if (whole != 0) {
+      if (immediateRender) {
+        if (framePending) {
+          Choreographer.getInstance().removeFrameCallback(frameCallback)
+          framePending = false
+        }
+        renderFrame()
+      } else {
+        scheduleFrame()
+      }
+    } else {
+      invalidate()
+    }
     return !(hitTop || hitBottom) || movedRows != 0L
   }
   private var scrollbarTotal = 0L
@@ -212,14 +239,17 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   private val jumpChipArrow = Path()
   private val flingRunnable = object : Runnable {
     override fun run() {
-      if (handle == 0L || GhosttyVt.nativeMouseCaptured(handle) || !scroller.computeScrollOffset()) {
+      if (handle == 0L ||
+        GhosttyVt.nativeProgramHandlesScroll(handle) != scrollingProgram ||
+        !scroller.computeScrollOffset()
+      ) {
         scroller.abortAnimation()
         return
       }
       val y = scroller.currY
       val dy = (y - flingLastY).toFloat()
       flingLastY = y
-      if (dy != 0f && !scrollByPixels(dy)) {
+      if (dy != 0f && !scrollByPixels(dy, immediateRender = true)) {
         scroller.abortAnimation()
         return
       }
@@ -279,9 +309,19 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
         distanceY: Float
       ): Boolean {
         if (handle == 0L || scaleDetector.isInProgress) return false
+        val edgeMargin = EDGE_BACK_GESTURE_DP * resources.displayMetrics.density
+        val inEdgeZone = touchDownX < edgeMargin || touchDownX > width - edgeMargin
+        if (!touchDisallowedIntercept) {
+          if (inEdgeZone && kotlin.math.abs(distanceX) > kotlin.math.abs(distanceY)) {
+            return false
+          }
+          if (kotlin.math.abs(distanceY) >= kotlin.math.abs(distanceX)) {
+            disallowParentIntercept()
+          }
+        }
         scrollX = e2.x
         scrollY = e2.y
-        scrollByPixels(distanceY)
+        scrollByPixels(distanceY, immediateRender = true)
         return true
       }
 
@@ -291,7 +331,13 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
         velocityX: Float,
         velocityY: Float
       ): Boolean {
-        if (handle == 0L || scaleDetector.isInProgress || GhosttyVt.nativeMouseCaptured(handle)) return false
+        if (handle == 0L || scaleDetector.isInProgress) return false
+        val programScroll = GhosttyVt.nativeProgramHandlesScroll(handle)
+        if (!programScroll) {
+          val bar = GhosttyVt.nativeScrollbar(handle) ?: return false
+          if (bar[0] <= bar[2]) return false
+        }
+        scrollingProgram = programScroll
         // Cancel any prior fling runnable before posting a new one so two loops never stack.
         scroller.abortAnimation()
         removeCallbacks(flingRunnable)
@@ -570,33 +616,68 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     if (width <= 0 || height <= 0 || handle == 0L || restoring) return
     val newCols = max(2, floor(width / cellWidth).toInt())
     val newRows = max(2, height / cellHeight)
+    val oldCols = cols
     val changed = newCols != cols || newRows != rows
+    val beforeBar = if (changed) GhosttyVt.nativeScrollbar(handle) else null
+    val wasScrolledUp = beforeBar != null &&
+      beforeBar[0] > beforeBar[2] &&
+      beforeBar[1] + beforeBar[2] < beforeBar[0]
+    val anchoredBottomRow = if (wasScrolledUp && beforeBar != null) beforeBar[1] + beforeBar[2] else -1L
     cols = newCols
     rows = newRows
     if (changed || force || backgroundRows.isEmpty()) {
       GhosttyVt.nativeResize(handle, cols, rows, cellWidth.roundToInt(), cellHeight)
-      allocateGridBuffers()
+      if (wasScrolledUp && newCols == oldCols && anchoredBottomRow >= 0L) {
+        // Keyboard open/close height change while reading history: keep the bottom-most visible history row anchored above the keyboard.
+        GhosttyVt.nativeScrollToRow(handle, (anchoredBottomRow - newRows).coerceAtLeast(0L))
+      } else if (!wasScrolledUp) {
+        scrollAccum = 0f
+      }
+      allocateGridBuffers(force = force)
       onGridResize?.invoke(cols, rows)
     }
     scheduleFrame()
   }
 
-  private fun allocateGridBuffers() {
-    val widthPx = max(1, ceil(cols * cellWidth).toInt())
-    backgroundRows = Array(rows + 2) { TerminalRowLayer(widthPx, cellHeight) }
-    textRows = Array(rows + 2) { TerminalRowLayer(widthPx, cellHeight) }
+  private fun allocateGridBuffers(force: Boolean = false) {
+    if (!force &&
+      backgroundRows.isNotEmpty() &&
+      cols <= allocatedCols &&
+      rows <= allocatedRows
+    ) {
+      // Clear overscan boundary layers so a shrunk viewport never exposes a stale pre-resize row during sub-row scroll.
+      backgroundRows[0].record {}
+      textRows[0].record {}
+      if (rows + 1 < backgroundRows.size) {
+        backgroundRows[rows + 1].record {}
+        textRows[rows + 1].record {}
+      }
+      for (r in 0 until rows) {
+        rowSelStart[r] = -1
+        rowSelEnd[r] = -1
+        rowSelEndWide[r] = false
+      }
+      return
+    }
+    val capCols = if (force) cols else max(cols, allocatedCols)
+    val capRows = if (force) rows else max(rows, allocatedRows)
+    allocatedCols = capCols
+    allocatedRows = capRows
+    val widthPx = max(1, ceil(capCols * cellWidth).toInt())
+    backgroundRows = Array(capRows + 2) { TerminalRowLayer(widthPx, cellHeight) }
+    textRows = Array(capRows + 2) { TerminalRowLayer(widthPx, cellHeight) }
     val capacity = HEADER_BYTES +
-      (rows + 2) * (ROW_HEADER_BYTES + cols * CELL_RECORD_BYTES + cols * MAX_CELL_TEXT_UNITS * 2 + 4)
+      (capRows + 2) * (ROW_HEADER_BYTES + capCols * CELL_RECORD_BYTES + capCols * MAX_CELL_TEXT_UNITS * 2 + 4)
     snapshotBuf = ByteBuffer.allocateDirect(capacity).order(ByteOrder.LITTLE_ENDIAN)
-    rowChars = CharArray(cols * MAX_CELL_TEXT_UNITS)
-    cellFg = IntArray(cols)
-    cellBg = IntArray(cols)
-    cellTextOff = IntArray(cols)
-    cellTextLen = IntArray(cols)
-    cellFlags = IntArray(cols)
-    rowSelStart = IntArray(rows) { -1 }
-    rowSelEnd = IntArray(rows) { -1 }
-    rowSelEndWide = BooleanArray(rows)
+    rowChars = CharArray(capCols * MAX_CELL_TEXT_UNITS)
+    cellFg = IntArray(capCols)
+    cellBg = IntArray(capCols)
+    cellTextOff = IntArray(capCols)
+    cellTextLen = IntArray(capCols)
+    cellFlags = IntArray(capCols)
+    rowSelStart = IntArray(capRows) { -1 }
+    rowSelEnd = IntArray(capRows) { -1 }
+    rowSelEndWide = BooleanArray(capRows)
   }
 
   // ── Rendering ──
@@ -677,7 +758,8 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   private fun selectionBounds(): IntArray? {
     var top = -1
     var bottom = -1
-    for (row in rowSelStart.indices) {
+    val visibleRows = minOf(rows, rowSelStart.size)
+    for (row in 0 until visibleRows) {
       if (rowSelStart[row] >= 0) {
         if (top < 0) top = row
         bottom = row
@@ -862,7 +944,7 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     if (!selectionMode) return
     val bounds = selectionBounds() ?: return
     val (top, topCol, bottom, bottomCol) = bounds
-    handlePaint.color = HANDLE_COLOR
+    handlePaint.color = if (cursorColor != 0) (cursorColor or 0xFF000000.toInt()) else HANDLE_COLOR
     val stem = max(2f, resources.displayMetrics.density * 2)
     val startX = topCol * cellWidth
     val startTop = ((top + 1) * cellHeight).toFloat()
@@ -1058,10 +1140,15 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   override fun onDraw(canvas: Canvas) {
     canvas.drawColor(defaultBg)
     canvas.save(); canvas.translate(0f, -scrollAccum)
+    val layerLimit = minOf(rows + 2, backgroundRows.size, textRows.size)
     graphics.draw(canvas, 0, cellWidth, cellHeight)
-    backgroundRows.forEachIndexed { i, row -> row.draw(canvas, (i - 1) * cellHeight.toFloat()) }
+    for (i in 0 until layerLimit) {
+      backgroundRows[i].draw(canvas, (i - 1) * cellHeight.toFloat())
+    }
     graphics.draw(canvas, 1, cellWidth, cellHeight)
-    textRows.forEachIndexed { i, row -> row.draw(canvas, (i - 1) * cellHeight.toFloat()) }
+    for (i in 0 until layerLimit) {
+      textRows[i].draw(canvas, (i - 1) * cellHeight.toFloat())
+    }
     graphics.draw(canvas, 2, cellWidth, cellHeight)
     drawCursor(canvas)
     drawComposition(canvas)
@@ -1159,6 +1246,11 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
       mouseScrollAccum = 0f
       scrollX = event.x
       scrollY = event.y
+      touchDownX = event.x
+      touchDisallowedIntercept = false
+    }
+    if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+      touchDisallowedIntercept = false
     }
     if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
       scroller.abortAnimation()
@@ -1166,6 +1258,7 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     }
     scaleDetector.onTouchEvent(event)
     if (scaleDetector.isInProgress) {
+      disallowParentIntercept()
       if (draggingHandle != HANDLE_NONE) {
         draggingHandle = HANDLE_NONE
         magnifier?.dismiss()
@@ -1180,6 +1273,7 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
         MotionEvent.ACTION_DOWN -> {
           draggingHandle = hitTestHandle(event.x, event.y)
           if (draggingHandle != HANDLE_NONE) {
+            disallowParentIntercept()
             // Hide the toolbar while dragging; it comes back on release.
             actionMode?.finish()
             return true
@@ -1397,7 +1491,8 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     const val HANDLE_END = 2
     const val HANDLE_RADIUS_DP = 8f
     const val HANDLE_HIT_SLOP_DP = 24f
-    const val HANDLE_COLOR = 0xFF4C8DF5.toInt()
+    const val HANDLE_COLOR = 0xFFE38466.toInt()
+    const val EDGE_BACK_GESTURE_DP = 24f
 
     const val MENU_COPY = 1
     const val MENU_PASTE = 2

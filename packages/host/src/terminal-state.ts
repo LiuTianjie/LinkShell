@@ -1,7 +1,11 @@
 import { readFileSync } from "node:fs";
-import { deflateSync, gunzipSync } from "node:zlib";
+import { readFile } from "node:fs/promises";
+import { deflateSync, gunzip, gunzipSync } from "node:zlib";
+import { promisify } from "node:util";
 import { PNG } from "pngjs";
 import { createHash } from "node:crypto";
+
+const gunzipAsync = promisify(gunzip);
 
 interface Core {
   memory: WebAssembly.Memory;
@@ -24,6 +28,33 @@ interface Core {
   image_position(handle: number, id: number, axis: number): number;
 }
 let compiled: WebAssembly.Module | undefined;
+let preloadInFlight: Promise<void> | undefined;
+const WASM_URL = new URL("./terminal-state.wasm.gz", import.meta.url);
+
+/**
+ * Compiles the Ghostty VT snapshot WebAssembly module off the synchronous critical path
+ * so the first `terminals.create` RPC never stalls on gunzip + module compilation.
+ */
+export function preloadTerminalState(): void {
+  if (compiled || preloadInFlight) return;
+  const timer = setImmediate(() => {
+    if (compiled || preloadInFlight) return;
+    preloadInFlight = (async () => {
+      try {
+        const compressed = await readFile(WASM_URL);
+        if (compiled) return;
+        const bytes = await gunzipAsync(compressed);
+        if (compiled) return;
+        compiled = await WebAssembly.compile(bytes);
+      } catch {
+        // Fallback to lazy synchronous compile in TerminalState constructor if needed.
+      } finally {
+        preloadInFlight = undefined;
+      }
+    })();
+  });
+  timer.unref?.();
+}
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const IMAGE_BYTES = 32 * 1024 * 1024;

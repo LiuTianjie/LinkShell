@@ -96,21 +96,34 @@ export async function replayTerminal(
     if (!options) throw new Error("终端恢复状态不可用，请重试");
     const state = result.state;
     let completed = 0;
+    let pendingReset = true;
     options.onProgress?.(0, state.length);
     await restoreTerminalState(
       {
         beginReplay: async () => {
-          term.reset();
-          term.resize(state.cols, state.rows);
+          // Defer `term.reset()` until the first snapshot chunk arrives over the network so
+          // reconnecting / re-hydrating terminals never flash blank during WAN round-trips.
+          pendingReset = true;
         },
         replay: async (data) => {
           if (!current()) throw cancelled();
+          if (pendingReset) {
+            pendingReset = false;
+            term.reset();
+            term.resize(state.cols, state.rows);
+          }
           await writeTerminal(term, data);
           if (!current()) throw cancelled();
           completed += data.length;
           options.onProgress?.(completed, state.length);
         },
-        endReplay: async () => {},
+        endReplay: async () => {
+          if (pendingReset && current()) {
+            pendingReset = false;
+            term.reset();
+            term.resize(state.cols, state.rows);
+          }
+        },
       },
       state,
       (offset) => options.loadState(state.snapshotId, offset),

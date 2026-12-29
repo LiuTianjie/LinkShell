@@ -8,7 +8,7 @@ import xtermHeadless from "@xterm/headless";
 import { spawn, type IPty } from "node-pty";
 import { RpcError, type TerminalInfo } from "@linkshell/wire";
 import type { HostStore, TerminalRecord } from "./store.js";
-import { TerminalState } from "./terminal-state.js";
+import { TerminalState, preloadTerminalState } from "./terminal-state.js";
 import { trackPid } from "./children.js";
 import { resolveDefaultShell } from "./shell-env.js";
 
@@ -64,6 +64,13 @@ const MAX_TERMINALS = 24;
 const SUBSCRIBER_HIGH_WATER = 1024 * 1024;
 const SUBSCRIBER_LOW_WATER = 256 * 1024;
 const SUBSCRIBER_DRAIN_POLL_MS = 25;
+/**
+ * PTY master flow-control watermarks against async headless mirror parsing:
+ * pauses the PTY well below MAX_UNPARSED_BUFFER_BYTES so floods (`yes`, `cat`)
+ * apply kernel tty backpressure instead of ballooning memory or dropping mirror history.
+ */
+const PTY_HIGH_WATER_BYTES = 1024 * 1024;
+const PTY_LOW_WATER_BYTES = 256 * 1024;
 /** Full terminal reset, written before a snapshot when a lagging subscriber fell out of the history. */
 const RESYNC_PREFIX = "\x1bc";
 
@@ -119,6 +126,8 @@ class Terminal {
   private readonly serializer = new SerializeAddon();
   /** The last chunk the mirror has parsed (it parses asynchronously). */
   private parsedSeq = 0;
+  private unparsedMirrorBytes = 0;
+  private ptyPaused = false;
   /** The `seq` at the latest resize; clients behind this must receive a reset snapshot. */
   private resizeSeq = 0;
   private state?: TerminalState;
@@ -296,6 +305,8 @@ class Terminal {
     }
     const wasRunning = this.running;
     this.closed = true;
+    this.ptyPaused = false;
+    this.unparsedMirrorBytes = 0;
     for (const hook of this.closeHooks) {
       try { hook(); } catch {}
     }
@@ -341,11 +352,40 @@ class Terminal {
         console.warn("Terminal snapshot mirror unavailable:", error instanceof Error ? error.message : error);
         this.state?.dispose(); this.state = undefined; this.stateSnapshot = undefined;
       }
+      const chunkLen = chunk.data.length;
+      this.unparsedMirrorBytes += chunkLen;
+      if (
+        !this.ptyPaused &&
+        this.unparsedMirrorBytes >= PTY_HIGH_WATER_BYTES &&
+        this.running &&
+        typeof this.pty.pause === "function"
+      ) {
+        try {
+          this.pty.pause();
+          this.ptyPaused = true;
+        } catch {
+          // PTY may already be closing.
+        }
+      }
       this.mirror.write(chunk.data, () => {
+        this.unparsedMirrorBytes = Math.max(0, this.unparsedMirrorBytes - chunkLen);
         this.parsedSeq = chunk.seq;
         this.trimChunks();
+        if (
+          this.ptyPaused &&
+          this.unparsedMirrorBytes <= PTY_LOW_WATER_BYTES
+        ) {
+          this.ptyPaused = false;
+          if (!this.closed && typeof this.pty.resume === "function") {
+            try {
+              this.pty.resume();
+            } catch {
+              // PTY may have exited while draining.
+            }
+          }
+        }
       });
-      this.bytes += chunk.data.length;
+      this.bytes += chunkLen;
       this.trimChunks();
       for (const [listener, sub] of this.listeners) this.deliverLive(listener, sub, chunk);
     }
@@ -497,6 +537,7 @@ export class TerminalManager {
     private readonly env?: NodeJS.ProcessEnv,
     private readonly store?: HostStore,
   ) {
+    preloadTerminalState();
     for (const record of store?.listTerminals() ?? []) {
       // A session's terminal is a working shell, not a record to keep: once the host stopped
       // under it, it is gone (the session opens a fresh one in its directory).
@@ -633,9 +674,24 @@ export class TerminalManager {
       fallback.unref?.();
       terminal.onClose(cleanup);
     }
-    this.save(terminal);
-    this.emit(terminal.info());
-    return terminal.info();
+    // Persist lightweight metadata immediately without blocking creation on empty xterm/WASM snapshot serialization.
+    this.store?.saveTerminal({
+      id: terminal.id,
+      cwd: terminal.cwd,
+      title: terminal.title,
+      command: terminal.command,
+      cols: terminal.cols,
+      rows: terminal.rows,
+      createdAt: terminal.createdAt,
+      activeAt: terminal.activeAt,
+      exitCode: null,
+      ended: false,
+      buffer: "",
+      sessionId: terminal.sessionId,
+    });
+    const info = terminal.info();
+    this.emit(info);
+    return info;
   }
 
   attach(

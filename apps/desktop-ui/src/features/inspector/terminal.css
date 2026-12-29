@@ -1,0 +1,123 @@
+@layer features {
+  /*
+   * Precision xterm 6.0.0 surface overrides (WebGL2 + SmoothScrollableElement):
+   * 1. Stretch `.xterm` and `.xterm-scrollable-element` to 100% of `.inspector-xterm-mount`
+   *    so sub-cell leftover rows and the vertical scrollbar span the full terminal well.
+   * 2. Neutralize xterm.css's legacy `.xterm-viewport` (`background-color: #000; overflow-y: scroll`)
+   *    which otherwise paints a `#000` flash on warm stone/charcoal themes and reserves a dead native scrollbar.
+   * 3. Isolate wheel momentum via `overscroll-behavior: contain` and refine the custom scrollbar slider
+   *    and Jump-to-Bottom indicator to LinkShell's visual system.
+   */
+  .inspector-xterm-mount {
+    overscroll-behavior: contain;
+    background-color: var(--ls-terminal-bg);
+  }
+
+  .inspector-xterm-mount .xterm {
+    inline-size: 100%;
+    block-size: 100%;
+    background-color: var(--ls-terminal-bg);
+  }
+
+  .inspector-xterm-mount .xterm .xterm-viewport {
+    background-color: transparent !important;
+    overflow: hidden !important;
+    pointer-events: none;
+    scrollbar-width: none;
+  }
+
+  .inspector-xterm-mount .xterm .xterm-viewport::-webkit-scrollbar {
+    display: none;
+  }
+
+  .inspector-xterm-mount .xterm .xterm-scrollable-element {
+    inline-size: 100%;
+    block-size: 100%;
+    overflow: clip;
+    background-color: var(--ls-terminal-bg) !important;
+  }
+
+  .inspector-xterm-mount .xterm .xterm-screen {
+    will-change: transform;
+  }
+
+  .inspector-xterm-mount .xterm .xterm-scrollable-element > .scrollbar.vertical {
+    inline-size: 10px !important;
+    inset-inline-end: 2px !important;
+  }
+
+  .inspector-xterm-mount .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+    inline-size: 6px !important;
+    inset-inline-start: 2px !important;
+    border-radius: 999px;
+    min-block-size: 24px;
+    transition: background-color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .inspector-xterm-mount .xterm .xterm-scrollable-element > .scrollbar.vertical:hover > .slider,
+  .inspector-xterm-mount .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider.active {
+    inline-size: 8px !important;
+    inset-inline-start: 1px !important;
+  }
+
+  /* Scroll-lock floating Jump-to-Bottom control (6px control radius per visual-system.md, never a capsule button) */
+  .ls-terminal-jump-bottom {
+    position: absolute;
+    inset-block-end: 12px;
+    inset-inline-end: 16px;
+    z-index: 12;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    block-size: var(--ls-ctrl-sm);
+    padding-inline: 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-card);
+    color: var(--ls-fg-2);
+    box-shadow: var(--ls-shadow-island);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    user-select: none;
+    transition:
+      background-color var(--ls-dur-hover) var(--ls-ease-out),
+      color var(--ls-dur-hover) var(--ls-ease-out),
+      border-color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  :root[data-shell="browser"] .ls-terminal-jump-bottom {
+    cursor: pointer;
+  }
+
+  .ls-terminal-jump-bottom:hover {
+    background-color: var(--ls-control-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-terminal-jump-bottom:active {
+    background-color: var(--ls-active);
+  }
+
+  .inspector-terminal-shell:has(.inspector-terminal-restore) .ls-terminal-jump-bottom {
+    inset-block-end: 48px;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .ls-terminal-jump-bottom {
+      animation: ls-terminal-jump-enter var(--ls-dur-base) var(--ls-ease-enter) both;
+    }
+  }
+
+  @keyframes ls-terminal-jump-enter {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+}

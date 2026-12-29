@@ -256,12 +256,32 @@
         override open func gestureRecognizerShouldBegin(
             _ gestureRecognizer: UIGestureRecognizer,
         ) -> Bool {
-            if let systemScrollback, let pan = gestureRecognizer as? UIPanGestureRecognizer {
-                if pan === systemScrollback.panGestureRecognizer {
-                    return systemScrollback.accepts(pan)
+            if let pan = gestureRecognizer as? UIPanGestureRecognizer {
+                if let systemScrollback {
+                    if pan === systemScrollback.panGestureRecognizer {
+                        return systemScrollback.accepts(pan)
+                    }
+                    if pan === touchSelection.scrollGesture, systemScrollback.accepts(pan) {
+                        return false
+                    }
                 }
-                if pan === touchSelection.scrollGesture, systemScrollback.accepts(pan) {
-                    return false
+                if pan === touchSelection.scrollGesture {
+                    let isSelectionExtend = usesInlineTextSelection && touchSelection.range != nil && pan.numberOfTouches == 1
+                    if !isSelectionExtend {
+                        let translation = pan.translation(in: self)
+                        let velocity = pan.velocity(in: self)
+                        let hasTranslation = abs(translation.x) + abs(translation.y) > 0.5
+                        let dx = hasTranslation ? translation.x : velocity.x
+                        let dy = hasTranslation ? translation.y : velocity.y
+                        // Yield leading-edge horizontal rightward swipes to navigation back-swipe,
+                        // and reject predominantly horizontal drags when no mouse-tracking TUI owns horizontal wheel input.
+                        if pan.numberOfTouches == 1, pan.location(in: self).x < 24, dx > abs(dy) {
+                            return false
+                        }
+                        if surface?.isMouseCaptured != true, abs(dx) > abs(dy) * 1.25 {
+                            return false
+                        }
+                    }
                 }
             }
             if gestureRecognizer is UILongPressGestureRecognizer {

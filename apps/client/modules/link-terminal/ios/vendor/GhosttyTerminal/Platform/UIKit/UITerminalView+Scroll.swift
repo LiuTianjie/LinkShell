@@ -282,7 +282,7 @@
             bounces = false
             scrollsToTop = false
             showsHorizontalScrollIndicator = false
-            showsVerticalScrollIndicator = false
+            showsVerticalScrollIndicator = true
             isAccessibilityElement = false
             accessibilityElementsHidden = true
             panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -303,8 +303,16 @@
             let twoFingers = pan.numberOfTouches == 2 && terminal.usesInlineTextSelection
             if terminal.touchSelection.range != nil && !twoFingers { return false }
             if terminal.surface?.isMouseCaptured == true && !twoFingers { return false }
+            let translation = pan.translation(in: terminal)
             let velocity = pan.velocity(in: terminal)
-            return abs(velocity.y) > abs(velocity.x)
+            let hasTranslation = abs(translation.x) + abs(translation.y) > 0.5
+            let dx = hasTranslation ? translation.x : velocity.x
+            let dy = hasTranslation ? translation.y : velocity.y
+            // Yield leading-edge horizontal rightward swipes to UINavigationController's interactive pop gesture.
+            if !twoFingers, pan.location(in: terminal).x < 24, dx > abs(dy) {
+                return false
+            }
+            return abs(dy) >= abs(dx)
         }
 
         func stop() {
@@ -322,6 +330,7 @@
             synchronizing = true
             defer { synchronizing = false }
             if frame != terminal.bounds { frame = terminal.bounds }
+            indicatorStyle = terminal.traitCollection.userInterfaceStyle == .dark ? .white : .black
             cellHeight = height
             maximumRow = bar.total > bar.len ? bar.total - bar.len : 0
             let size = CGSize(width: bounds.width, height: bounds.height + CGFloat(maximumRow) * height)

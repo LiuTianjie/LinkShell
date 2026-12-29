@@ -199,15 +199,21 @@ export function TerminalContent({
         try {
           const native = view.current;
           if (!native) throw new Error(localText({ zh: "终端尚未就绪", en: "The terminal isn't ready yet", ja: "ターミナルの準備ができていません" }));
-          // Wait for the native terminal surface to mount so supportsReplay() is accurate.
+          // Overlap the network attach RPC with native Metal/Canvas surface mount so cold opens don't pay serial mount + RTT latency.
+          const attachPromise = link.call("terminals.attach", {
+            terminalId: id,
+            fromSeq: seq,
+            replayFormat: "frames-v1",
+            fromFrame: frame,
+            snapshot: true,
+          });
           await native.endReplay();
           const canReplayFrames = native.supportsReplay();
-          const result = await link.call(
-            "terminals.attach",
-            canReplayFrames
-              ? { terminalId: id, fromSeq: seq, replayFormat: "frames-v1", fromFrame: frame, snapshot: true }
-              : { terminalId: id, fromSeq: seq },
-          );
+          const result = canReplayFrames
+            ? await attachPromise
+            : await attachPromise.then(
+                (res) => (res.state || res.recording ? link.call("terminals.attach", { terminalId: id, fromSeq: seq }) : res),
+              );
           if (!active || attempt !== generation) return;
           if (canReplayFrames && result.state) {
             const state = result.state;

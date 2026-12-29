@@ -583,6 +583,17 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeScroll(
   ghostty_terminal_scroll_viewport(session->term, behavior);
 }
 
+JNIEXPORT void JNICALL
+Java_expo_modules_linkterminal_GhosttyVt_nativeScrollToRow(
+    JNIEnv*, jobject, jlong handle, jlong row) {
+  auto* session = fromHandle(handle);
+  if (session == nullptr) return;
+  GhosttyTerminalScrollViewport behavior{};
+  behavior.tag = GHOSTTY_SCROLL_VIEWPORT_ROW;
+  behavior.value.row = static_cast<size_t>(std::max<jlong>(0, row));
+  ghostty_terminal_scroll_viewport(session->term, behavior);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_expo_modules_linkterminal_GhosttyVt_nativeMouseCaptured(
     JNIEnv*, jobject, jlong handle) {
@@ -592,11 +603,48 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeMouseCaptured(
   return captured;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_expo_modules_linkterminal_GhosttyVt_nativeProgramHandlesScroll(
+    JNIEnv*, jobject, jlong handle) {
+  auto* session = fromHandle(handle);
+  if (!session) return JNI_FALSE;
+  bool captured = false;
+  ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &captured);
+  if (captured) return JNI_TRUE;
+  GhosttyTerminalScreen screen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+  ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
+  if (screen != GHOSTTY_TERMINAL_SCREEN_ALTERNATE) return JNI_FALSE;
+  bool altScroll = true;
+  ghostty_terminal_mode_get(session->term, GHOSTTY_MODE_ALT_SCROLL, &altScroll);
+  return altScroll ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_expo_modules_linkterminal_GhosttyVt_nativeMouseScroll(
     JNIEnv* env, jobject, jlong handle, jint deltaRows, jfloat x, jfloat y) {
   auto* session = fromHandle(handle);
   if (!session || deltaRows == 0) return nullptr;
+  bool captured = false;
+  ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &captured);
+  if (!captured) {
+    GhosttyTerminalScreen screen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+    ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
+    bool altScroll = true;
+    ghostty_terminal_mode_get(session->term, GHOSTTY_MODE_ALT_SCROLL, &altScroll);
+    if (screen != GHOSTTY_TERMINAL_SCREEN_ALTERNATE || !altScroll) return nullptr;
+    bool appCursor = false;
+    ghostty_terminal_mode_get(session->term, GHOSTTY_MODE_DECCKM, &appCursor);
+    const char* seq = deltaRows < 0
+        ? (appCursor ? "\x1bOA" : "\x1b[A")
+        : (appCursor ? "\x1bOB" : "\x1b[B");
+    const int count = std::min<int64_t>(64, deltaRows < 0 ? -int64_t(deltaRows) : deltaRows);
+    std::vector<uint8_t> output;
+    output.reserve(3 * count);
+    for (int i = 0; i < count; ++i) output.insert(output.end(), seq, seq + 3);
+    auto result = env->NewByteArray(static_cast<jsize>(output.size()));
+    if (result) env->SetByteArrayRegion(result, 0, output.size(), reinterpret_cast<const jbyte*>(output.data()));
+    return result;
+  }
   uint16_t cols = 0, rows = 0;
   ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_COLS, &cols);
   ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_ROWS, &rows);

@@ -141,7 +141,10 @@ export function TerminalStageHost({
   );
   const snap = useStore(controller.store);
   const activeTermId = forcedTerminalId ?? snap.activeId;
-  const activeRestore = snap.activeId ? snap.restore[snap.activeId] : undefined;
+  const activeRestore = activeTermId ? snap.restore[activeTermId] : undefined;
+  const activeScrollLocked = Boolean(
+    activeTermId && snap.scrollLocked[activeTermId],
+  );
 
   const showError = useCallback(
     (err: unknown) => {
@@ -151,7 +154,9 @@ export function TerminalStageHost({
   );
 
   const createTerminal = useCallback(() => {
-    controller.createTerminal({ cwd, sessionId }).catch(showError);
+    controller
+      .createTerminal({ cwd, sessionId, autoFocus: "force" })
+      .catch(showError);
   }, [controller, cwd, sessionId, showError]);
 
   useEffect(() => {
@@ -215,6 +220,31 @@ export function TerminalStageHost({
       controller.fitActive();
     }
   }, [controller, active, forcedTerminalId, snap.terminals.length, snap.activeId]);
+
+  // When the user explicitly activates a terminal tab or clicks a terminal trigger inside the
+  // workbench/standalone chrome, hand keyboard focus to the shell without ever stealing focus
+  // from the chat composer or another text input.
+  const prevActiveKeyRef = useRef<string>("");
+  useEffect(() => {
+    const nextKey = active && activeTermId ? activeTermId : "";
+    const prevKey = prevActiveKeyRef.current;
+    prevActiveKeyRef.current = nextKey;
+    if (!nextKey || nextKey === prevKey) return;
+    const focused = document.activeElement;
+    const clickedTerminalChrome =
+      !focused ||
+      focused === document.body ||
+      focused === document.documentElement ||
+      (focused instanceof HTMLButtonElement &&
+        Boolean(
+          focused.closest(
+            ".ls-inspector-tabstrip, .inspector-terminal-shell, .inspector-standalone",
+          ),
+        ));
+    if (clickedTerminalChrome) {
+      controller.requestAutoFocus(nextKey, "if-idle");
+    }
+  }, [active, activeTermId, controller]);
 
   // Once per opening: a shell that is still being created has no surface yet, so this waits for
   // the active terminal and then leaves focus alone (clicking elsewhere must stick).
@@ -706,7 +736,20 @@ export function TerminalStageHost({
         />
       </ContextMenu>
 
-      {activeRestore && snap.activeId ? (
+      {activeScrollLocked && activeTermId && snap.terminals.length > 0 ? (
+        <button
+          type="button"
+          className="ls-terminal-jump-bottom"
+          data-testid="terminal-jump-bottom"
+          aria-label={t("desktop.timeline.jumpToBottom")}
+          onClick={() => controller.scrollToBottom(activeTermId)}
+        >
+          <DesktopIcon name="arrow-down" size="xs" />
+          <span>{t("desktop.timeline.jumpToBottom")}</span>
+        </button>
+      ) : null}
+
+      {activeRestore && activeTermId ? (
         <div
           className="inspector-terminal-restore"
           data-state={activeRestore.status}
@@ -723,7 +766,7 @@ export function TerminalStageHost({
                 size="xs"
                 variant="secondary"
                 leadingIcon="refresh"
-                onClick={() => controller.retryRestore(snap.activeId!)}
+                onClick={() => controller.retryRestore(activeTermId)}
               >
                 {ti("retry")}
               </Button>

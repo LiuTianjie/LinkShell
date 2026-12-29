@@ -224,8 +224,8 @@ export const NativeTerminal = forwardRef<NativeTerminalHandle, NativeTerminalPro
     onLayout={(event) => {
       const { width, height } = event.nativeEvent.layout;
       if (width > 0 && height > 0 && !ready.current?.resolved) {
-        // Give native onResize first priority; resolve shortly after if initial grid size matched defaults.
-        scheduleReadyFallback(250);
+        // Give native onResize first priority; resolve within ~3 frames if initial grid size matched defaults.
+        scheduleReadyFallback(48);
       }
       onLayout?.(event);
     }}

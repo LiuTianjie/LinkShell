@@ -1,6 +1,8 @@
 import "@xterm/xterm/css/xterm.css";
+import "./terminal.css";
 import { FitAddon } from "@xterm/addon-fit";
-import { Terminal as Xterm } from "@xterm/xterm";
+import type { WebglAddon as WebglAddonInstance } from "@xterm/addon-webgl";
+import { Terminal as Xterm, type IDisposable } from "@xterm/xterm";
 import {
   MAX_ATTACHMENT_BYTES,
   hasHostFeature,
@@ -31,8 +33,62 @@ import {
 } from "../../core/terminal-replay";
 import { moveNodeAtomic } from "../../primitives/utils";
 import { getResolvedTheme, getTerminalAnsiPalette } from "../../theme";
+import {
+  attachXtermScrollController,
+  createRafWriteBatcher,
+  estimateTerminalGrid,
+  type RafWriteBatcher,
+} from "./terminal-scroll";
 
 const MAX_TERMINAL_QUEUE_BYTES = 4 * 1024 * 1024;
+const MAX_EAGER_INPUT_BYTES = 16 * 1024;
+const TERMINAL_SCROLLBACK_LINES = 10_000;
+const HOST_PAD_INLINE_PX = 16;
+const HOST_PAD_BLOCK_PX = 12;
+
+let webgl2GloballyUnsupported = false;
+let webgl2EverSucceeded = false;
+type WebglAddonCtor = new (preserveDrawingBuffer?: boolean) => WebglAddonInstance;
+let cachedWebglAddonCtor: WebglAddonCtor | undefined;
+let webglModulePromise: Promise<WebglAddonCtor | undefined> | undefined;
+
+function canAttemptWebgl2(): boolean {
+  if (webgl2GloballyUnsupported) return false;
+  if (typeof window === "undefined" || typeof document === "undefined") return false;
+  if (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent)) return false;
+  return typeof WebGL2RenderingContext !== "undefined";
+}
+
+function loadWebglAddonCtor(): Promise<WebglAddonCtor | undefined> {
+  if (cachedWebglAddonCtor) return Promise.resolve(cachedWebglAddonCtor);
+  if (!canAttemptWebgl2()) return Promise.resolve(undefined);
+  if (!webglModulePromise) {
+    webglModulePromise = import("@xterm/addon-webgl")
+      .then((mod) => {
+        cachedWebglAddonCtor = mod.WebglAddon;
+        return cachedWebglAddonCtor;
+      })
+      .catch(() => {
+        webgl2GloballyUnsupported = true;
+        return undefined;
+      });
+  }
+  return webglModulePromise;
+}
+
+function isFocusedTextEntryOutsideTerminal(): boolean {
+  if (typeof document === "undefined") return false;
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) {
+    return false;
+  }
+  if (active.closest(".xterm")) return false;
+  if (active instanceof HTMLInputElement) return true;
+  if (active instanceof HTMLTextAreaElement) return true;
+  if (active instanceof HTMLElement && active.isContentEditable) return true;
+  if (active.closest("dialog[open]")) return true;
+  return false;
+}
 
 const MIN_FIT_WIDTH_PX = 40;
 const MIN_FIT_HEIGHT_PX = 24;
@@ -184,6 +240,7 @@ interface MountedTerminalSurface {
   replayTarget: ReplayTerminal;
   getDims: () => { cols: number; rows: number };
   fit: () => { cols: number; rows: number } | null;
+  setActive: (active: boolean) => void;
   setFontSize: (fontSize: number) => void;
   setFontFamily: (fontFamily: string) => void;
   setInputEnabled: (enabled: boolean) => void;
@@ -194,6 +251,10 @@ interface MountedTerminalSurface {
   getBufferLines: () => string[];
   selectMatch: (row: number, col: number, length: number) => void;
   clearSelection: () => void;
+  isScrollLocked: () => boolean;
+  getLinesFromBottom: () => number;
+  restoreLinesFromBottom: (lines: number) => void;
+  scrollToBottom: () => void;
   dispose: () => void;
 }
 
@@ -201,6 +262,8 @@ interface SurfaceHooks {
   onUserInput: (data: string) => void;
   onOpenLink: (url: string) => void;
   onBell: () => void;
+  onScrollLockChange: (locked: boolean) => void;
+  onFontZoomStep: (delta: 1 | -1) => void;
 }
 
 function subscribeTerminalThemeSync(onSync: () => void): () => void {
@@ -239,6 +302,7 @@ function mountXtermOrHeadless(
   hostEl: HTMLDivElement,
   initialFontSize: number,
   initialFontFamily: string,
+  initialDims: { cols: number; rows: number },
   hooks: SurfaceHooks,
 ): MountedTerminalSurface {
   ensureMatchMediaShim();
@@ -253,17 +317,124 @@ function mountXtermOrHeadless(
     try {
       const term = new Xterm({
         allowProposedApi: true,
+        cols: Math.max(10, initialDims.cols || 80),
+        rows: Math.max(4, initialDims.rows || 24),
         cursorBlink: true,
+        customGlyphs: true,
+        rescaleOverlappingGlyphs: true,
+        macOptionClickForcesSelection: true,
         fontSize: initialFontSize,
         fontFamily: initialFontFamily,
         lineHeight: 1.25,
-        scrollback: 5000,
+        scrollback: TERMINAL_SCROLLBACK_LINES,
+        smoothScrollDuration: 0,
         theme: { ...getTerminalAnsiPalette(getResolvedTheme()) },
       });
       const fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
+
+      let webglAddon: WebglAddonInstance | undefined;
+      let webglLossSub: IDisposable | undefined;
+      let contextLostOnThisSurface = false;
+      let surfaceActive = true;
+      let surfaceDisposed = false;
+
+      const disableWebgl = () => {
+        webglLossSub?.dispose();
+        webglLossSub = undefined;
+        if (webglAddon) {
+          const current = webglAddon;
+          webglAddon = undefined;
+          try {
+            current.dispose();
+          } catch {
+            // Ignore disposal errors after context teardown.
+          }
+        }
+      };
+
+      const attachWebglInstance = (Ctor: WebglAddonCtor) => {
+        if (
+          surfaceDisposed ||
+          !surfaceActive ||
+          webglAddon ||
+          contextLostOnThisSurface ||
+          !canAttemptWebgl2()
+        ) {
+          return;
+        }
+        try {
+          const addon = new Ctor();
+          webglLossSub = addon.onContextLoss(() => {
+            contextLostOnThisSurface = true;
+            disableWebgl();
+            if (!surfaceDisposed && term.rows > 0) {
+              try {
+                term.refresh(0, term.rows - 1);
+              } catch {
+                // Ignore transient refresh errors if detached.
+              }
+            }
+          });
+          term.loadAddon(addon);
+          webglAddon = addon;
+          webgl2EverSucceeded = true;
+        } catch {
+          if (webgl2EverSucceeded) {
+            contextLostOnThisSurface = true;
+          } else {
+            webgl2GloballyUnsupported = true;
+          }
+          disableWebgl();
+        }
+      };
+
+      const enableWebgl = () => {
+        if (
+          surfaceDisposed ||
+          !surfaceActive ||
+          webglAddon ||
+          contextLostOnThisSurface ||
+          !canAttemptWebgl2()
+        ) {
+          return;
+        }
+        if (cachedWebglAddonCtor) {
+          attachWebglInstance(cachedWebglAddonCtor);
+          return;
+        }
+        void loadWebglAddonCtor().then((Ctor) => {
+          if (Ctor) attachWebglInstance(Ctor);
+        });
+      };
+
+      void loadWebglAddonCtor();
       term.open(mountEl);
-      const dataSub = term.onData(hooks.onUserInput);
+      enableWebgl();
+
+      const handleVisibilityChange = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "visible" && webglAddon) {
+          try {
+            term.clearTextureAtlas();
+          } catch {
+            // Ignore if renderer was swapped mid-resume.
+          }
+        }
+      };
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", handleVisibilityChange);
+      }
+
+      const scrollCtrl = attachXtermScrollController(term, mountEl, {
+        onSendInput: hooks.onUserInput,
+        onScrollLockChange: hooks.onScrollLockChange,
+        onFontZoomStep: hooks.onFontZoomStep,
+      });
+
+      const dataSub = term.onData((data) => {
+        scrollCtrl.notifyUserInput();
+        hooks.onUserInput(data);
+      });
       const bellSub = term.onBell(hooks.onBell);
       term.attachCustomKeyEventHandler((event) => {
         if (event.type !== "keydown") return true;
@@ -320,6 +491,13 @@ function mountXtermOrHeadless(
       });
       const unsubTheme = subscribeTerminalThemeSync(() => {
         term.options.theme = { ...getTerminalAnsiPalette(getResolvedTheme()) };
+        if (webglAddon) {
+          try {
+            term.clearTextureAtlas();
+          } catch {
+            // Ignore transient renderer errors.
+          }
+        }
         if (term.rows > 0) {
           try {
             term.refresh(0, term.rows - 1);
@@ -332,6 +510,7 @@ function mountXtermOrHeadless(
       if (canMeasureTerminalHost(mountEl)) {
         try {
           fitAddon.fit();
+          scrollCtrl.syncAfterLayout();
         } catch {
           // Container layout still settling.
         }
@@ -356,10 +535,13 @@ function mountXtermOrHeadless(
             return null;
           }
           try {
+            const prevCols = term.cols;
+            const prevRows = term.rows;
             fitAddon.fit();
-            if (term.rows > 0) {
+            if ((term.cols !== prevCols || term.rows !== prevRows) && term.rows > 0) {
               term.refresh(0, term.rows - 1);
             }
+            scrollCtrl.syncAfterLayout();
             return {
               cols: Math.max(10, term.cols || 80),
               rows: Math.max(4, term.rows || 24),
@@ -368,11 +550,28 @@ function mountXtermOrHeadless(
             return null;
           }
         },
+        setActive: (active) => {
+          surfaceActive = active;
+          if (active) {
+            enableWebgl();
+            if (term.rows > 0) {
+              try {
+                term.refresh(0, term.rows - 1);
+              } catch {
+                // Ignore if detached.
+              }
+            }
+          } else {
+            // Yield GPU WebGL2 context on hidden warm tabs so active tabs never hit browser WebGL caps.
+            disableWebgl();
+          }
+        },
         setFontSize: (size) => {
           term.options.fontSize = size;
           if (canMeasureTerminalHost(mountEl)) {
             try {
               fitAddon.fit();
+              scrollCtrl.syncAfterLayout();
             } catch {
               // Ignore when detached or hidden.
             }
@@ -380,9 +579,17 @@ function mountXtermOrHeadless(
         },
         setFontFamily: (family) => {
           term.options.fontFamily = family;
+          if (webglAddon) {
+            try {
+              term.clearTextureAtlas();
+            } catch {
+              // Ignore transient texture atlas clears.
+            }
+          }
           if (canMeasureTerminalHost(mountEl)) {
             try {
               fitAddon.fit();
+              scrollCtrl.syncAfterLayout();
             } catch {
               // Ignore when detached or hidden.
             }
@@ -399,7 +606,10 @@ function mountXtermOrHeadless(
             // Ignore focus error on hidden panels.
           }
         },
-        paste: (text) => term.paste(text),
+        paste: (text) => {
+          scrollCtrl.notifyUserInput();
+          term.paste(text);
+        },
         getSelection: () => term.getSelection(),
         clear: () => term.clear(),
         getBufferLines: () => {
@@ -416,11 +626,22 @@ function mountXtermOrHeadless(
           term.scrollToLine(Math.max(0, row - centerOffset));
         },
         clearSelection: () => term.clearSelection(),
+        isScrollLocked: () => scrollCtrl.isScrollLocked(),
+        getLinesFromBottom: () => scrollCtrl.getLinesFromBottom(),
+        restoreLinesFromBottom: (lines) => scrollCtrl.restoreLinesFromBottom(lines),
+        scrollToBottom: () => scrollCtrl.scrollToBottom(),
         dispose: () => {
+          surfaceDisposed = true;
+          surfaceActive = false;
+          if (typeof document !== "undefined") {
+            document.removeEventListener("visibilitychange", handleVisibilityChange);
+          }
+          scrollCtrl.dispose();
           unsubTheme();
           dataSub.dispose();
           bellSub.dispose();
           linkSub.dispose();
+          disableWebgl();
           term.dispose();
           mountEl.remove();
         },
@@ -449,14 +670,23 @@ function mountXtermOrHeadless(
   const unsubHeadlessTheme = subscribeTerminalThemeSync(applyHeadlessTheme);
   mountEl.replaceChildren(screenEl);
 
-  let cols = 80;
-  let rows = 24;
+  let cols = Math.max(10, initialDims.cols || 80);
+  let rows = Math.max(4, initialDims.rows || 24);
   let inputEnabled = true;
+  let headlessLinesFromBottom = 0;
   const onKeyDown = (event: KeyboardEvent) => {
     if (!inputEnabled) return;
     if (event.key.length === 1 && !event.metaKey && !event.ctrlKey) {
+      if (headlessLinesFromBottom > 0) {
+        headlessLinesFromBottom = 0;
+        hooks.onScrollLockChange(false);
+      }
       hooks.onUserInput(event.key);
     } else if (event.key === "Enter") {
+      if (headlessLinesFromBottom > 0) {
+        headlessLinesFromBottom = 0;
+        hooks.onScrollLockChange(false);
+      }
       hooks.onUserInput("\r");
     }
   };
@@ -481,6 +711,7 @@ function mountXtermOrHeadless(
     },
     getDims: () => ({ cols, rows }),
     fit: () => ({ cols, rows }),
+    setActive: () => undefined,
     setFontSize: (size) => {
       screenEl.style.fontSize = `${size}px`;
     },
@@ -492,7 +723,13 @@ function mountXtermOrHeadless(
     },
     focus: () => screenEl.focus(),
     paste: (text) => {
-      if (inputEnabled) hooks.onUserInput(text);
+      if (inputEnabled) {
+        if (headlessLinesFromBottom > 0) {
+          headlessLinesFromBottom = 0;
+          hooks.onScrollLockChange(false);
+        }
+        hooks.onUserInput(text);
+      }
     },
     getSelection: () => {
       const sel = typeof window !== "undefined" ? window.getSelection() : null;
@@ -515,6 +752,22 @@ function mountXtermOrHeadless(
     clearSelection: () => {
       delete screenEl.dataset.findMatch;
     },
+    isScrollLocked: () => headlessLinesFromBottom > 0,
+    getLinesFromBottom: () => headlessLinesFromBottom,
+    restoreLinesFromBottom: (lines) => {
+      const next = Math.max(0, Math.round(lines));
+      const wasLocked = headlessLinesFromBottom > 0;
+      headlessLinesFromBottom = next;
+      if (wasLocked !== (next > 0)) {
+        hooks.onScrollLockChange(next > 0);
+      }
+    },
+    scrollToBottom: () => {
+      if (headlessLinesFromBottom > 0) {
+        headlessLinesFromBottom = 0;
+        hooks.onScrollLockChange(false);
+      }
+    },
     dispose: () => {
       unsubHeadlessTheme();
       screenEl.removeEventListener("keydown", onKeyDown);
@@ -528,6 +781,7 @@ interface WarmTerminalSession {
   terminalId: string;
   hostEl: HTMLDivElement;
   surface: MountedTerminalSurface;
+  writeBatcher: RafWriteBatcher;
   lastSeq: number;
   /** Recording frame the screen is current through, so a re-attach replays only what is new. */
   lastFrame?: number;
@@ -535,6 +789,9 @@ interface WarmTerminalSession {
   lastSentRows: number;
   pendingResizeTimer?: ReturnType<typeof setTimeout>;
   replaying: boolean;
+  justCreated: boolean;
+  eagerInputQueue: string[];
+  eagerInputBytes: number;
   /** Output dropped while replaying: the screen is no base for live chunks, rebuild from a snapshot. */
   overflowed: boolean;
   generation: number;
@@ -557,6 +814,7 @@ interface TerminalStageSnapshot {
   loading: boolean;
   restore: Record<string, TerminalRestoreState>;
   alerts: Record<string, TerminalAlertTone>;
+  scrollLocked: Record<string, boolean>;
 }
 
 interface TerminalUploadResult {
@@ -588,6 +846,13 @@ class TerminalStageController {
   private lastSessionId?: string;
   private linkHandler?: (url: string) => void;
   private activeStageOwners = new Map<object, string | undefined>();
+  private justCreatedDims = new Map<string, { cols: number; rows: number }>();
+  private savedScrollOffsets = new Map<string, number>();
+  private pendingAutoFocus?: {
+    terminalId: string;
+    mode: "force" | "if-idle";
+    expiresAt: number;
+  };
 
   constructor(stageKey: string, computerKey: string) {
     this.stageKey = stageKey;
@@ -609,6 +874,7 @@ class TerminalStageController {
       loading: false,
       restore: {},
       alerts: {},
+      scrollLocked: {},
     }));
 
     this.codeFontUnsub = codeFontStore.subscribe((next, prev) => {
@@ -699,7 +965,109 @@ class TerminalStageController {
     this.activeStageOwners.set(owner, target);
     if (target) {
       this.setAlert(target, undefined);
+      this.consumePendingAutoFocus(target);
     }
+  }
+
+  private setScrollLocked(terminalId: string, locked: boolean): void {
+    const current = this.store.getState().scrollLocked;
+    if (Boolean(current[terminalId]) === locked) return;
+    const next = { ...current };
+    if (locked) next[terminalId] = true;
+    else delete next[terminalId];
+    this.store.setState({ scrollLocked: next });
+  }
+
+  scrollToBottom(terminalId?: string): void {
+    const id = terminalId ?? this.store.getState().activeId;
+    if (!id) return;
+    this.savedScrollOffsets.delete(id);
+    const warm = this.warmSessions.get(id);
+    if (warm && !warm.disposed) {
+      warm.surface.scrollToBottom();
+      warm.surface.focus();
+    }
+    this.setScrollLocked(id, false);
+  }
+
+  requestAutoFocus(terminalId: string, mode: "force" | "if-idle" = "force"): void {
+    this.pendingAutoFocus = {
+      terminalId,
+      mode,
+      expiresAt: Date.now() + 3000,
+    };
+    this.consumePendingAutoFocus(terminalId);
+  }
+
+  private consumePendingAutoFocus(terminalId: string): void {
+    const pending = this.pendingAutoFocus;
+    if (!pending || pending.terminalId !== terminalId) return;
+    if (Date.now() > pending.expiresAt) {
+      this.pendingAutoFocus = undefined;
+      return;
+    }
+    if (!this.isTerminalVisible(terminalId) || !this.stageEl.isConnected) {
+      return;
+    }
+    const warm = this.warmSessions.get(terminalId);
+    if (!warm || warm.disposed) return;
+
+    // Never steal focus away from a text input/composer textarea or an open modal dialog.
+    if (isFocusedTextEntryOutsideTerminal()) {
+      if (pending.mode === "if-idle") {
+        this.pendingAutoFocus = undefined;
+      }
+      return;
+    }
+
+    this.pendingAutoFocus = undefined;
+    warm.surface.focus();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (!warm.disposed && this.isTerminalVisible(terminalId) && !isFocusedTextEntryOutsideTerminal()) {
+          warm.surface.focus();
+        }
+      });
+    }
+  }
+
+  private measureInitialGridDims(): { cols: number; rows: number } {
+    const activeId = this.store.getState().activeId;
+    if (activeId) {
+      const activeWarm = this.warmSessions.get(activeId);
+      if (activeWarm && !activeWarm.disposed && this.stageEl.isConnected) {
+        const fitted = activeWarm.surface.fit();
+        if (fitted) return fitted;
+      }
+    }
+
+    const fontSize = this.store.getState().fontSize;
+    const fontFamily = codeFontStore.getState().fontFamily;
+
+    const tryBox = (el: HTMLElement | null): { cols: number; rows: number } | null => {
+      if (!el || !el.isConnected) return null;
+      const w = el.clientWidth - HOST_PAD_INLINE_PX;
+      const h = el.clientHeight - HOST_PAD_BLOCK_PX;
+      return estimateTerminalGrid({
+        widthPx: w,
+        heightPx: h,
+        fontSize,
+        fontFamily,
+      });
+    };
+
+    const fromStage = tryBox(this.stageEl);
+    if (fromStage) return fromStage;
+
+    if (typeof document !== "undefined") {
+      const fallbackContainer = document.querySelector<HTMLElement>(
+        '.desktop-bottom-dock[data-open="true"] .inspector-terminal-slot, aside.inspector-workbench .inspector-terminal-slot, aside.inspector-workbench .ls-inspector-panels, .inspector-standalone-body',
+      );
+      const fromContainer = tryBox(fallbackContainer);
+      if (fromContainer) return fromContainer;
+    }
+
+    return { cols: 80, rows: 24 };
   }
 
   clearTerminalAlert(terminalId: string): void {
@@ -781,7 +1149,7 @@ class TerminalStageController {
         if (payload.seq <= warm.lastSeq) return;
         warm.lastSeq = payload.seq;
         if (typeof payload.frame === "number") warm.lastFrame = payload.frame;
-        void writeTerminal(warm.surface.replayTarget, payload.data);
+        warm.writeBatcher.enqueue(payload.data);
       });
 
       // The host attaches a terminal to one connection; after a reconnect nothing streams
@@ -821,6 +1189,10 @@ class TerminalStageController {
     safeMoveOrAppend(slotEl, this.stageEl);
     this.syncHostVisibility();
     this.fitActive();
+    const activeId = this.store.getState().activeId;
+    if (activeId) {
+      this.consumePendingAutoFocus(activeId);
+    }
   }
 
   /**
@@ -902,6 +1274,7 @@ class TerminalStageController {
             await this.createTerminal({
               cwd: autoOpenOpts.cwd,
               sessionId: autoOpenOpts.sessionId,
+              autoFocus: "if-idle",
             }).catch(() => undefined);
           }
         }
@@ -925,21 +1298,35 @@ class TerminalStageController {
     cwd?: string;
     sessionId?: string;
     command?: string;
+    autoFocus?: "force" | "if-idle" | false;
   }): Promise<TerminalInfo | undefined> {
     const conn = this.connection;
     if (!conn) return undefined;
 
+    const initialDims = this.measureInitialGridDims();
     const machine = conn.store.getState().machine;
     const supportsSessionTerminals = hasHostFeature(machine, "sessionTerminals");
     const res = await conn.link.call("terminals.create", {
       cwd: opts?.cwd,
       sessionId: supportsSessionTerminals ? opts?.sessionId : undefined,
       command: opts?.command,
-      cols: 80,
-      rows: 24,
+      cols: initialDims.cols,
+      rows: initialDims.rows,
     });
 
     const created = res.terminal;
+    this.justCreatedDims.set(created.id, {
+      cols: created.cols || initialDims.cols,
+      rows: created.rows || initialDims.rows,
+    });
+    if (opts?.autoFocus !== false) {
+      this.pendingAutoFocus = {
+        terminalId: created.id,
+        mode: opts?.autoFocus ?? "force",
+        expiresAt: Date.now() + 3000,
+      };
+    }
+
     const prev = this.store.getState().terminals;
     const nextList = prev.some((t) => t.id === created.id)
       ? prev
@@ -949,6 +1336,7 @@ class TerminalStageController {
       activeId: created.id,
     });
     this.selectTerminal(created.id);
+    this.consumePendingAutoFocus(created.id);
     return created;
   }
 
@@ -1087,9 +1475,27 @@ class TerminalStageController {
     ) {
       if (warm.pendingResizeTimer !== undefined) {
         clearTimeout(warm.pendingResizeTimer);
+        warm.pendingResizeTimer = undefined;
       }
       const cols = dims.cols;
       const rows = dims.rows;
+      const isActiveDrag =
+        typeof document !== "undefined" &&
+        document.documentElement.hasAttribute("data-resizing");
+      // First real layout sync (when not actively dragging a split handle) fires immediately
+      // so newly mounted or switched terminals don't redraw their prompt 120ms later.
+      if (warm.lastSentCols === 0 && warm.lastSentRows === 0 && !isActiveDrag) {
+        warm.lastSentCols = cols;
+        warm.lastSentRows = rows;
+        void this.connection.link
+          .call("terminals.resize", {
+            terminalId: activeId,
+            cols,
+            rows,
+          })
+          .catch(() => undefined);
+        return;
+      }
       warm.pendingResizeTimer = setTimeout(() => {
         warm.pendingResizeTimer = undefined;
         if (warm.disposed || !this.connection) return;
@@ -1237,34 +1643,74 @@ class TerminalStageController {
     hostEl.dataset.active = "true";
     this.stageEl.appendChild(hostEl);
 
+    const createdDims = this.justCreatedDims.get(terminalId);
+    this.justCreatedDims.delete(terminalId);
+    const listedTerm = this.store
+      .getState()
+      .terminals.find((t) => t.id === terminalId);
+    const initialDims =
+      createdDims ??
+      (listedTerm?.cols && listedTerm?.rows
+        ? { cols: listedTerm.cols, rows: listedTerm.rows }
+        : this.measureInitialGridDims());
+
     const fontSize = this.store.getState().fontSize;
     const fontFamily = codeFontStore.getState().fontFamily;
-    const surface = mountXtermOrHeadless(hostEl, fontSize, fontFamily, {
-      onUserInput: (data) => {
-        if (!this.connection) return;
-        const warm = this.warmSessions.get(terminalId);
-        // Keystrokes typed over a half-restored screen would land in the wrong place.
-        if (warm?.replaying) return;
-        void this.connection.link
-          .call("terminals.input", { terminalId, data })
-          .catch(() => undefined);
+    const surface = mountXtermOrHeadless(
+      hostEl,
+      fontSize,
+      fontFamily,
+      initialDims,
+      {
+        onUserInput: (data) => {
+          if (!this.connection) return;
+          const warm = this.warmSessions.get(terminalId);
+          if (warm?.replaying) {
+            // Preserve eager first keystrokes on a newly created shell so instant typing never drops characters.
+            if (
+              warm.justCreated &&
+              warm.eagerInputBytes + data.length <= MAX_EAGER_INPUT_BYTES
+            ) {
+              warm.eagerInputQueue.push(data);
+              warm.eagerInputBytes += data.length;
+            }
+            return;
+          }
+          void this.connection.link
+            .call("terminals.input", { terminalId, data })
+            .catch(() => undefined);
+        },
+        onOpenLink: (url) => {
+          if (this.linkHandler) this.linkHandler(url);
+        },
+        onBell: () => {
+          this.notifyTerminalBell(terminalId);
+        },
+        onScrollLockChange: (locked) => {
+          this.setScrollLocked(terminalId, locked);
+        },
+        onFontZoomStep: (delta) => {
+          this.setFontSize(this.store.getState().fontSize + delta);
+        },
       },
-      onOpenLink: (url) => {
-        if (this.linkHandler) this.linkHandler(url);
-      },
-      onBell: () => {
-        this.notifyTerminalBell(terminalId);
-      },
+    );
+
+    const writeBatcher = createRafWriteBatcher((chunk) => {
+      void writeTerminal(surface.replayTarget, chunk);
     });
 
     const entry: WarmTerminalSession = {
       terminalId,
       hostEl,
       surface,
+      writeBatcher,
       lastSeq: 0,
-      lastSentCols: 0,
-      lastSentRows: 0,
+      lastSentCols: createdDims ? createdDims.cols : (listedTerm?.cols ?? 0),
+      lastSentRows: createdDims ? createdDims.rows : (listedTerm?.rows ?? 0),
       replaying: true,
+      justCreated: Boolean(createdDims),
+      eagerInputQueue: [],
+      eagerInputBytes: 0,
       overflowed: false,
       generation: 0,
       queuedChunks: [],
@@ -1285,11 +1731,18 @@ class TerminalStageController {
       entry.replaying = false;
       return;
     }
+    entry.writeBatcher.flushNow();
+    const preservedLinesFromBottom =
+      !fresh && entry.surface.isScrollLocked()
+        ? entry.surface.getLinesFromBottom()
+        : (this.savedScrollOffsets.get(entry.terminalId) ?? 0);
+
     const generation = ++entry.generation;
     const current = () =>
       !entry.disposed &&
       entry.generation === generation &&
       this.connection === conn;
+    const isBrandNewAttach = fresh && entry.justCreated;
     if (fresh) {
       entry.lastSeq = 0;
       entry.lastFrame = undefined;
@@ -1301,12 +1754,20 @@ class TerminalStageController {
     this.setRestore(entry.terminalId, { status: "restoring" });
 
     try {
+      // A brand-new shell created moments ago at exact `(cols, rows)` already starts from `(seq: 0, frame: 1)`:
+      // passing `fromSeq: 0, fromFrame: 1` hits the Host's 1-RTT contiguous fast-path without a 2nd `terminals.state` round-trip or `\x1bc` reset flash.
       const attached = await conn.link.call("terminals.attach", {
         terminalId: entry.terminalId,
         replayFormat: "frames-v1",
         snapshot: true,
-        ...(entry.lastSeq > 0 ? { fromSeq: entry.lastSeq } : {}),
-        ...(entry.lastFrame !== undefined ? { fromFrame: entry.lastFrame } : {}),
+        ...(isBrandNewAttach
+          ? { fromSeq: 0, fromFrame: 1 }
+          : {
+              ...(entry.lastSeq > 0 ? { fromSeq: entry.lastSeq } : {}),
+              ...(entry.lastFrame !== undefined
+                ? { fromFrame: entry.lastFrame }
+                : {}),
+            }),
       });
       if (!current()) return;
 
@@ -1333,7 +1794,9 @@ class TerminalStageController {
       if (!current()) return;
       entry.lastSeq = attached.seq;
       entry.lastFrame =
-        attached.state?.frame ?? attached.recording?.throughFrame ?? entry.lastFrame;
+        attached.state?.frame ??
+        attached.recording?.throughFrame ??
+        (isBrandNewAttach ? 1 : entry.lastFrame);
 
       const buffered = entry.queuedChunks.splice(0, entry.queuedChunks.length);
       entry.queuedBytes = 0;
@@ -1345,17 +1808,44 @@ class TerminalStageController {
       }
       if (!current()) return;
       if (entry.overflowed) {
+        entry.justCreated = false;
+        entry.eagerInputQueue.length = 0;
+        entry.eagerInputBytes = 0;
         await this.attachAndReplay(entry, true);
         return;
       }
 
+      const eagerInputs = entry.eagerInputQueue.splice(
+        0,
+        entry.eagerInputQueue.length,
+      );
+      entry.eagerInputBytes = 0;
+      entry.justCreated = false;
       entry.replaying = false;
       this.setRestore(entry.terminalId, undefined);
       this.applyEnded(attached.terminal);
       this.fitActive();
+
+      if (preservedLinesFromBottom > 0) {
+        entry.surface.restoreLinesFromBottom(preservedLinesFromBottom);
+        this.savedScrollOffsets.delete(entry.terminalId);
+      }
+
+      if (eagerInputs.length > 0 && !terminalEnded(attached.terminal)) {
+        void conn.link
+          .call("terminals.input", {
+            terminalId: entry.terminalId,
+            data: eagerInputs.join(""),
+          })
+          .catch(() => undefined);
+      }
+      this.consumePendingAutoFocus(entry.terminalId);
     } catch (error) {
       if (!current()) return;
       // A partial replay is not a valid base for live output or the next reconnect.
+      entry.justCreated = false;
+      entry.eagerInputQueue.length = 0;
+      entry.eagerInputBytes = 0;
       entry.replaying = false;
       entry.lastSeq = 0;
       entry.lastFrame = undefined;
@@ -1371,22 +1861,39 @@ class TerminalStageController {
   private syncHostVisibility(): void {
     const activeId = this.store.getState().activeId;
     for (const [id, warm] of this.warmSessions) {
-      warm.hostEl.dataset.active = id === activeId ? "true" : "false";
+      const isActive = id === activeId;
+      warm.hostEl.dataset.active = isActive ? "true" : "false";
+      warm.surface.setActive(isActive);
     }
   }
 
   private evictWarmSession(terminalId: string, detachOnHost: boolean): void {
     const warm = this.warmSessions.get(terminalId);
-    if (!warm) return;
+    if (!warm) {
+      if (!detachOnHost) {
+        this.savedScrollOffsets.delete(terminalId);
+        this.setScrollLocked(terminalId, false);
+      }
+      return;
+    }
+    if (detachOnHost && warm.surface.isScrollLocked()) {
+      const lines = warm.surface.getLinesFromBottom();
+      if (lines > 0) this.savedScrollOffsets.set(terminalId, lines);
+      else this.savedScrollOffsets.delete(terminalId);
+    } else {
+      this.savedScrollOffsets.delete(terminalId);
+    }
     warm.disposed = true;
     this.warmSessions.delete(terminalId);
     if (warm.pendingResizeTimer !== undefined) {
       clearTimeout(warm.pendingResizeTimer);
       warm.pendingResizeTimer = undefined;
     }
+    warm.writeBatcher.dispose();
     warm.surface.dispose();
     warm.hostEl.remove();
     this.setRestore(terminalId, undefined);
+    this.setScrollLocked(terminalId, false);
 
     if (detachOnHost && this.connection) {
       void this.connection.link
