@@ -166,24 +166,34 @@ export function NewSessionScreen() {
   const [configPick, setConfigPick] = useState<{ link: typeof link; key: string; values: Record<string, string> }>();
   const [modelsRevision, setModelsRevision] = useState(0);
   const agentKey = !terminal && selectedAgent && usable(selectedAgent) ? selectedAgent.id : undefined;
-  const selectedModel = pickedModel?.link === link && pickedModel.agent === agentKey ? pickedModel.model : agentKey ? remembered.agents[agentKey]?.model : undefined;
-  const modelsKey = JSON.stringify([agentKey, cwd, selectedModel, modelsRevision]);
+  const rememberedAgent = agentKey ? remembered.agents[agentKey] : undefined;
+  const queryModel = pickedModel?.link === link && pickedModel.agent === agentKey ? pickedModel.model : rememberedAgent?.model;
+  const modelsKey = JSON.stringify([agentKey, cwd, queryModel, modelsRevision]);
   useEffect(() => {
     if (!online || !agentKey) return;
     let alive = true;
-    void agentModels(agentKey, cwd || undefined, selectedModel).then(
+    void agentModels(agentKey, cwd || undefined, queryModel).then(
       (models) => { if (alive) setListed({ key: modelsKey, link, models }); },
       (reason: unknown) => { if (alive) setListed({ key: modelsKey, link, models: { models: [] }, error: reason instanceof Error ? reason.message : String(reason) }); },
     );
     return () => { alive = false; };
-  }, [agentModels, online, agentKey, cwd, selectedModel, modelsKey, link]);
+  }, [agentModels, online, agentKey, cwd, queryModel, modelsKey, link]);
   const listing = online && agentKey && listed?.key === modelsKey && listed.link === link ? listed : undefined;
   const models = listing?.models;
+  const staleRememberedProvider = Boolean(
+    rememberedAgent?.configEpoch && models?.configEpoch && rememberedAgent.configEpoch !== models.configEpoch,
+  );
+  const selectedModel =
+    pickedModel?.link === link && pickedModel.agent === agentKey
+      ? pickedModel.model
+      : staleRememberedProvider
+        ? undefined
+        : rememberedAgent?.model;
   const model = selectedModel && models?.models.some((entry) => entry.value === selectedModel) ? selectedModel : models?.current;
   const shownModel = models?.models.find((entry) => entry.value === model);
   const modelLabel = (entry: MethodResult<"agents.models">["models"][number]) => (entry.group ? `${entry.group} · ${displayModelName(entry.name)}` : displayModelName(entry.name));
   const configKey = JSON.stringify([agentKey, cwd]);
-  const pickedConfig = { ...(agentKey ? remembered.agents[agentKey]?.config : undefined), ...(configPick?.link === link && configPick.key === configKey ? configPick.values : {}) };
+  const pickedConfig = { ...(staleRememberedProvider ? undefined : rememberedAgent?.config), ...(configPick?.link === link && configPick.key === configKey ? configPick.values : {}) };
   const configOptions = (models?.config ?? []).filter((option) => (option.category === "mode" || option.category === "effort") && option.values.length > 0).map((option) => ({
     ...option,
     current: option.values.some((value) => value.value === pickedConfig[option.id]) ? pickedConfig[option.id]! : option.current,
@@ -527,7 +537,10 @@ export function NewSessionScreen() {
                     <AppMenu
                       title={pick({ zh: "用哪个模型", en: "Choose a model", ja: "使うモデル" })}
                       shouldOpenOnLongPress={false}
-                      onOpenMenu={() => haptics.selection()}
+                      onOpenMenu={() => {
+                        haptics.selection();
+                        if (online) setModelsRevision((v) => v + 1);
+                      }}
                       actions={models.models.map((entry) => ({
                         id: entry.value,
                         title: modelLabel(entry),
@@ -538,7 +551,10 @@ export function NewSessionScreen() {
                       onPressAction={({ nativeEvent }) => {
                         if (!agentKey) return;
                         setPickedModel({ link, agent: agentKey, model: nativeEvent.event });
-                        sessionPreferences.remember(machine?.machineId, agentKey, { model: nativeEvent.event });
+                        sessionPreferences.remember(machine?.machineId, agentKey, {
+                          model: nativeEvent.event,
+                          ...(models?.configEpoch ? { configEpoch: models.configEpoch } : {}),
+                        });
                       }}
                     >
                       <View

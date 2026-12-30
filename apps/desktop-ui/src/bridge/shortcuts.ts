@@ -104,7 +104,7 @@ const SHIFT_TAB_SHORTCUT: ShortcutBinding = {
 
 export const FULLSCREEN_SHORTCUT: ShortcutBinding =
   getActiveDesktopPlatform() === "macos"
-    ? { key: "f", ctrl: true, mod: true }
+    ? { key: "f", ctrl: true, shift: true, mod: true }
     : { key: "f11", mod: false };
 
 /** Bindings owned by features rather than the shell, listed so the sheet only shows what really works. */
@@ -116,7 +116,7 @@ export const SHORTCUT_SHEET_EXTRAS: readonly ShortcutSheetExtra[] = [
   { binding: SHIFT_TAB_SHORTCUT, label: "desktop.shell.cycleMode", section: "session" },
   { binding: { key: "s" }, label: "desktop.shell.saveFile", section: "session" },
   {
-    binding: { key: "f", ctrl: true, mod: true },
+    binding: { key: "f", ctrl: true, shift: true, mod: true },
     label: "desktop.screen.fullscreen",
     section: "screen",
     platforms: ["macos"],

@@ -16,8 +16,13 @@ export async function captureUpdateAccount(home: string, gateway: GatewayStatus)
     if (!token || saved?.userId !== onlineId || saved.accessToken !== token || !(saved.expiresAt > Date.now())) {
       throw new Error("更新已暂停：无法确认当前在线账号的本地登录凭据，未停止原 Host");
     }
+  } else if (auth?.userId && auth.expiresAt - Date.now() < 120_000) {
+    // Even if the gateway is momentarily reconnecting during an update, finish any expiring
+    // token rotation BEFORE stopping Host / Sidecar so no refresh is cut off mid-flight.
+    await getValidToken({ expectedHome: home }).catch(() => null);
   }
-  return auth?.userId ? { userId: auth.userId, gatewayOnline: Boolean(onlineId) } : undefined;
+  const latest = loadAuth(home);
+  return latest?.userId ? { userId: latest.userId, gatewayOnline: Boolean(onlineId) } : undefined;
 }
 
 export async function verifyUpdateAccount(

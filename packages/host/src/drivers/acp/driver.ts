@@ -2,6 +2,7 @@ import { probeAgent } from "../../process.js";
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -43,6 +44,7 @@ import { behaviorCapabilities, type DriverBehavior } from "../behavior.js";
 import { isNoAskMode, isPlanMode } from "./modes.js";
 import { elicitationQuestion, invalidQuestion, type AcpQuestionMapper, type AcpQuestionRequest } from "./questions.js";
 import { binaryFingerprint, candidateSignature, envWithLiveUserPaths } from "../binary-fingerprint.js";
+import { acpConfigFingerprint, configEpochHash, mergeRefreshedShellEnv, refreshLoginShellEnvOnChange, shellProfileFingerprint } from "../provider-config.js";
 import {
   AcpItemTracker,
   AcpUnmapped,
@@ -285,6 +287,12 @@ export class AcpDriver implements AgentDriver {
   private started = false;
   private lastInstallCheckAt = 0;
   private lastInstallSignature?: string;
+  private lastProviderConfigFingerprint?: string;
+  private lastShellProfileStamp?: string;
+  private refreshedShellEnv?: NodeJS.ProcessEnv;
+  private pendingConfigReload = false;
+  private configReloadInFlight?: Promise<boolean>;
+  private providerMutationSeq = 0;
   private installedRealPath?: string;
   private pendingUpgrade?: { version: string; launch?: AcpLaunchCandidate; realPath?: string; signature?: string };
   private installCheckInFlight?: Promise<boolean>;
@@ -357,7 +365,23 @@ export class AcpDriver implements AgentDriver {
   }
 
   protected get env(): NodeJS.ProcessEnv {
-    return { ...envWithLiveUserPaths(this.options.env ?? process.env), ...this.spec.env };
+    return {
+      ...envWithLiveUserPaths(mergeRefreshedShellEnv(this.options.env ?? process.env, this.refreshedShellEnv)),
+      ...this.spec.env,
+    };
+  }
+
+  protected providerConfigFingerprint(cwd?: string): string {
+    return acpConfigFingerprint(this.id, this.env, cwd);
+  }
+
+  protected currentConfigEpoch(cwd?: string): string {
+    return configEpochHash(`${this.providerConfigFingerprint(cwd)}#${this.providerMutationSeq}`);
+  }
+
+  protected clearCachedModels(): void {
+    this.reportedModels = undefined;
+    this.host?.agentState?.(this.id).set("models", "");
   }
 
   protected probeCandidates(): string[] {
@@ -387,6 +411,10 @@ export class AcpDriver implements AgentDriver {
     this.pendingUpgrade = undefined;
     const probeCommands = this.probeCandidates();
     this.lastInstallSignature = probeCommands.length ? candidateSignature(probeCommands, this.env) : undefined;
+    this.lastProviderConfigFingerprint = this.providerConfigFingerprint();
+    this.lastShellProfileStamp = shellProfileFingerprint(this.env);
+    this.pendingConfigReload = false;
+    this.configReloadInFlight = undefined;
     this.lastInstallCheckAt = Date.now();
     const version = await this.detectVersion();
     if (version === undefined) {
@@ -400,7 +428,78 @@ export class AcpDriver implements AgentDriver {
   }
 
   refreshInstallation(options?: { force?: boolean }): Promise<boolean> {
-    return this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs) ?? Promise.resolve(false);
+    const install = this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs);
+    const provider = this.maybeReloadForProviderConfig();
+    if (!install && !provider) return Promise.resolve(false);
+    return Promise.all([install ?? Promise.resolve(false), provider ?? Promise.resolve(false)]).then(
+      ([a, b]) => a || b,
+    );
+  }
+
+  /**
+   * Detects changes to this agent's provider/model config files or shell profile (e.g. CC Switch,
+   * `~/.gemini/.env`, `~/.config/opencode/opencode.json`, `~/.claude/settings.json`, `~/.zshrc`).
+   * Invalidates persisted model caches immediately and restarts the managed ACP subprocess once idle.
+   */
+  protected maybeReloadForProviderConfig(cwd?: string): Promise<boolean> | undefined {
+    if (!this.started || !this.host || this.stopped || !this.current.installed) return undefined;
+    if (this.spec.transport === "http" || this.spec.transport === "websocket") return undefined;
+    if (this.configReloadInFlight) return this.configReloadInFlight;
+    if (this.upgrading) return this.upgrading.then(() => false);
+    const globalFingerprint = this.providerConfigFingerprint();
+    const changed =
+      this.lastProviderConfigFingerprint !== undefined &&
+      globalFingerprint !== this.lastProviderConfigFingerprint;
+    if (!changed && !this.pendingConfigReload) {
+      if (this.lastProviderConfigFingerprint === undefined) {
+        this.lastProviderConfigFingerprint = globalFingerprint;
+      }
+      return undefined;
+    }
+    if (changed) {
+      this.lastProviderConfigFingerprint = globalFingerprint;
+      this.clearCachedModels();
+      this.pendingConfigReload = true;
+    }
+    const run = (async (): Promise<boolean> => {
+      if (changed) {
+        const refreshed = await refreshLoginShellEnvOnChange(this.env, this.lastShellProfileStamp, (msg) => this.host?.log(msg));
+        this.lastShellProfileStamp = refreshed.stamp;
+        if (refreshed.env) this.refreshedShellEnv = refreshed.env;
+      }
+      if (!this.pendingConfigReload) return false;
+      if (!this.isHotSwapSafe()) {
+        if (changed) {
+          this.host?.log(`[${this.id}] detected provider/config change; deferring managed process restart until active turns finish`);
+        }
+        return false;
+      }
+      const swap = (async () => {
+        this.host?.log(`[${this.id}] detected provider/config change; restarting managed process to reload models and credentials`);
+        this.pendingConfigReload = false;
+        this.protocolError = undefined;
+        this.clearCachedModels();
+        await this.resetManagedConnectionForConfigChange(cwd);
+        if (!this.stopped) this.host?.statusChanged?.(this.id);
+      })().finally(() => {
+        if (this.upgrading === swap) this.upgrading = undefined;
+      });
+      this.upgrading = swap;
+      await swap;
+      return true;
+    })().finally(() => {
+      if (this.configReloadInFlight === run) this.configReloadInFlight = undefined;
+    });
+    this.configReloadInFlight = run;
+    return run;
+  }
+
+  protected async resetManagedConnectionForConfigChange(_cwd?: string): Promise<void> {
+    const hadConnection = Boolean(this.connection);
+    await this.resetManagedConnectionForUpgrade();
+    if (!this.stopped && hadConnection && !this.connection) {
+      await this.ensureStarted();
+    }
   }
 
   protected maybeCheckInstallation(force: boolean, cooldownMs: number): Promise<boolean> | undefined {
@@ -472,10 +571,18 @@ export class AcpDriver implements AgentDriver {
   }
 
   protected maybeApplyPendingUpgrade(): void {
-    if (!this.pendingUpgrade || this.upgrading || !this.isHotSwapSafe()) return;
-    void this.applyPendingUpgradeIfQuiescent().catch((error: unknown) => {
-      this.host?.log(`[${this.id}] deferred upgrade restart failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    if (this.upgrading || !this.isHotSwapSafe()) return;
+    if (this.pendingUpgrade) {
+      void this.applyPendingUpgradeIfQuiescent().catch((error: unknown) => {
+        this.host?.log(`[${this.id}] deferred upgrade restart failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      return;
+    }
+    if (this.pendingConfigReload) {
+      void this.maybeReloadForProviderConfig()?.catch((error: unknown) => {
+        this.host?.log(`[${this.id}] deferred provider config reload failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
   }
 
   private async applyPendingUpgradeIfQuiescent(): Promise<boolean> {
@@ -677,6 +784,9 @@ export class AcpDriver implements AgentDriver {
     if (operation === "disable" && provider.required) throw RpcError.app("invalid_params", "不能停用必需的供应商");
     if (operation === "set" && (!config.apiType || !provider.supported.includes(config.apiType) || !config.baseUrl)) throw RpcError.app("invalid_params", "供应商地址或协议无效");
     await this.rpc(`providers/${operation}`, operation === "disable" ? { providerId: config.providerId } : { ...config, headers: config.headers ?? {} });
+    this.providerMutationSeq += 1;
+    this.clearCachedModels();
+    this.host?.statusChanged?.(this.id);
     return list();
   }
 
@@ -870,11 +980,33 @@ export class AcpDriver implements AgentDriver {
    * an agent that hasn't had a session here has none to offer, unless it is
    * running and named its settings at `initialize` (its adapter reads them).
    */
-  async listModels(_cwd?: string, _model?: string): Promise<MethodResult<"agents.models">> {
+  async listModels(cwd?: string, _model?: string): Promise<MethodResult<"agents.models">> {
+    const configCheck = this.maybeReloadForProviderConfig(cwd);
+    if (configCheck) await configCheck;
+    const attachEpoch = (result: MethodResult<"agents.models">): MethodResult<"agents.models"> =>
+      result.models.length > 0 ? { ...result, configEpoch: this.currentConfigEpoch(cwd) } : result;
     const known = this.knownModels() ?? this.initialModels();
-    if (!known) return { models: [] };
-    const config = this.adapter?.offeredConfig?.(known.config ?? []);
-    return config?.length ? { ...known, config } : known;
+    if (known) {
+      const config = this.adapter?.offeredConfig?.(known.config ?? []);
+      return attachEpoch(config?.length ? { ...known, config } : known);
+    }
+    if (this.connection?.alive && this.supportsSessionOptions()) {
+      try {
+        const response = await this.rpc<Record<string, unknown>>(
+          "session/options",
+          { cwd: cwd || homedir(), ...this.sessionMeta() },
+          15_000,
+        );
+        const options = toConfigOptions(response);
+        if (options.length > 0) {
+          this.rememberModels(options, true);
+          return attachEpoch(this.configToAgentModels(options));
+        }
+      } catch {
+        // Adapter does not implement session/options or failed; fall back to empty list.
+      }
+    }
+    return { models: [] };
   }
 
   protected noteCapabilities(config: SessionConfigOption[]): void {
@@ -947,6 +1079,8 @@ export class AcpDriver implements AgentDriver {
   async createSession(options: { cwd: string; model?: string }): Promise<DiscoveredSession> {
     const installCheck = this.maybeCheckInstallation(false, Math.min(this.installCheckIntervalMs, 10_000));
     if (installCheck) await installCheck;
+    const configCheck = this.maybeReloadForProviderConfig(options.cwd);
+    if (configCheck) await configCheck;
     await this.ensureStarted();
     if (this.connection?.capabilities.sessions === false) throw RpcError.app("not_supported", "这个 ACP Agent 不支持会话，可在文件中使用编辑建议");
     let response: { sessionId: string } & Record<string, unknown>;
@@ -977,6 +1111,8 @@ export class AcpDriver implements AgentDriver {
   }
 
   async attach(nativeId: string, context: AttachContext): Promise<HistoryItem[]> {
+    const configCheck = this.maybeReloadForProviderConfig(context.cwd);
+    if (configCheck) await configCheck;
     // Lazy agents have no capabilities until initialize has completed.
     const connection = await this.ensureSessionConnection(nativeId);
     if (!connection?.alive) throw this.unavailableError(`${this.label} 尚未启动`);
@@ -1126,6 +1262,16 @@ export class AcpDriver implements AgentDriver {
   }
 
   async prompt(nativeId: string, content: ContentBlock[], clientMessageId: string, context?: string): Promise<"started" | "steered" | "queued"> {
+    const existing = this.sessions.get(nativeId);
+    if (existing && !existing.turnActive) {
+      const configCheck = this.maybeReloadForProviderConfig(existing.cwd);
+      if (configCheck) {
+        const reloaded = await configCheck;
+        if (reloaded && !existing.loaded) {
+          await this.attach(nativeId, { cwd: existing.cwd });
+        }
+      }
+    }
     const state = this.sessions.get(nativeId);
     if (!state?.loaded) throw RpcError.app("not_ready", "会话还没有打开");
     if (state.reportedState === "unknown") throw RpcError.app("not_ready", "Agent 尚未确认当前执行状态，请刷新会话或停止后重试");

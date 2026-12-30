@@ -362,6 +362,10 @@ function resetSystemShortcutCapture(): void {
 
 let wantedFullScreen: boolean | undefined;
 let wantedImmersiveFullScreen = false;
+/** True only when Remote Screen explicitly asked for fullscreen (never set by OS green button / Ctrl+Cmd+F). */
+let wantedScreenFullScreen = false;
+/** True when Remote Screen entered fullscreen while the App was already in macOS native fullscreen. */
+let screenFullScreenInsideAppFullScreen = false;
 let fullScreenMoving = false;
 let preSimpleFullScreenBounds: Electron.Rectangle | undefined;
 let fullScreenAsked = false;
@@ -411,6 +415,7 @@ function reconcileFullScreen() {
     setTimeout(restoreChrome, 60);
     setTimeout(restoreChrome, 320);
     wantedFullScreen = undefined;
+    wantedScreenFullScreen = false;
     send("linkshell-desktop-window", { fullscreen: false });
     send("linkshell-desktop-fullscreen", { fullscreen: false });
     return;
@@ -418,12 +423,22 @@ function reconcileFullScreen() {
   if (window.isFullScreen() === wanted) {
     clearTimeout(fullScreenRetry);
     syncImmersivePresentation();
-    send("linkshell-desktop-fullscreen", { fullscreen: wanted });
-    if (!wanted) { wantedFullScreen = undefined; wantedImmersiveFullScreen = false; }
+    if (!wanted || wantedScreenFullScreen) {
+      send("linkshell-desktop-fullscreen", { fullscreen: wanted && wantedScreenFullScreen });
+    }
+    if (!wanted) {
+      wantedFullScreen = undefined;
+      wantedImmersiveFullScreen = false;
+      wantedScreenFullScreen = false;
+    }
     return;
   }
   fullScreenMoving = true;
-  if (!wanted) { fullScreenAsked = true; wantedImmersiveFullScreen = false; }
+  if (!wanted) {
+    fullScreenAsked = true;
+    wantedImmersiveFullScreen = false;
+    wantedScreenFullScreen = false;
+  }
   syncImmersivePresentation();
   window.setFullScreen(wanted);
   clearTimeout(fullScreenRetry);
@@ -433,13 +448,18 @@ function reconcileFullScreen() {
 function toggleWindowFullScreen() {
   if (!window || window.isDestroyed()) return;
   if (isSimpleFullScreen() || window.isFullScreen()) {
+    screenFullScreenInsideAppFullScreen = false;
+    wantedScreenFullScreen = false;
     wantedFullScreen = false;
     wantedImmersiveFullScreen = false;
     reconcileFullScreen();
     return;
   }
+  // macOS green button / View -> Full Screen / Ctrl+Cmd+F always toggles standard App native
+  // fullscreen (with sidebar & tabs intact), never hijacking into remote-desktop-only kiosk mode.
   wantedFullScreen = true;
-  wantedImmersiveFullScreen = nativeScreenShown;
+  wantedImmersiveFullScreen = false;
+  wantedScreenFullScreen = false;
   reconcileFullScreen();
 }
 
@@ -582,6 +602,8 @@ function createWindow() {
   window.on("leave-full-screen", () => {
     fullScreenMoving = false;
     wantedImmersiveFullScreen = false;
+    wantedScreenFullScreen = false;
+    screenFullScreenInsideAppFullScreen = false;
     if (MAC && window && !window.isDestroyed()) window.setWindowButtonPosition(TRAFFIC_LIGHTS);
     syncImmersivePresentation();
     if (wantedFullScreen === true && !fullScreenAsked) wantedFullScreen = false;
@@ -1132,6 +1154,22 @@ ipcMain.on("linkshell:message", (event, body: unknown) => {
       return;
     case "screenFullScreen":
       if (window && !window.isDestroyed() && typeof message.enabled === "boolean") {
+        // When the App is already in standard macOS native fullscreen, expand/collapse the remote
+        // screen canvas inside that Space without kicking the user out of App fullscreen on exit.
+        if (MAC && window.isFullScreen() && !isSimpleFullScreen()) {
+          screenFullScreenInsideAppFullScreen = message.enabled;
+          wantedScreenFullScreen = message.enabled;
+          send("linkshell-desktop-fullscreen", { fullscreen: message.enabled });
+          return;
+        }
+        if (!message.enabled && screenFullScreenInsideAppFullScreen) {
+          screenFullScreenInsideAppFullScreen = false;
+          wantedScreenFullScreen = false;
+          send("linkshell-desktop-fullscreen", { fullscreen: false });
+          return;
+        }
+        screenFullScreenInsideAppFullScreen = false;
+        wantedScreenFullScreen = message.enabled;
         wantedFullScreen = message.enabled;
         wantedImmersiveFullScreen = message.enabled && message.immersive === true;
         reconcileFullScreen();

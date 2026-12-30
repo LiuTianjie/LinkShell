@@ -216,25 +216,28 @@ export function ProjectDetailScreen() {
     // Tab stacks stay mounted: a hidden project must not undo a computer selected elsewhere.
     if (focused && computerKey && hasTarget && !matchingComputer) useComputers.getState().select(computerKey);
   }, [computerKey, matchingComputer, hasTarget, focused]);
-  // Agent sessions and terminals in this directory, newest first.
-  const entries = useMemo(
-    () =>
-      [
-        ...Object.values(sessionsById)
-          // Sessions in a worktree of this project are this project's, in with the rest by time.
-          .filter((session: SessionSummary) => {
-            const source = session.worktree?.source ?? session.cwd;
-            const location = projectLocation(source);
-            return !session.archived && (generated ? location.generated && sameProjectDirectory(location.key, cwd ?? "") : sameProjectDirectory(source, cwd ?? ""));
-          })
-          .map((session) => ({ key: session.id, at: session.updatedAt, session })),
-        ...terminals.filter((terminal) => {
-          const location = projectLocation(terminal.cwd);
-          return generated ? location.generated && sameProjectDirectory(location.key, cwd ?? "") : sameProjectDirectory(terminal.cwd, cwd ?? "");
-        }).map((terminal) => ({ key: `t-${terminal.id}`, at: terminal.activeAt, terminal })),
-      ].sort((a, b) => b.at - a.at),
-    [sessionsById, terminals, cwd, generated],
-  );
+  // Agent sessions and terminals in this project group (including git-root subfolders), newest first.
+  const entries = useMemo(() => {
+    const groupSessions = group
+      ? group.sessions
+      : Object.values(sessionsById).filter((session: SessionSummary) => {
+          const source = session.worktree?.source ?? session.cwd;
+          const location = projectLocation(source);
+          return !session.archived && (generated ? location.generated && sameProjectDirectory(location.key, cwd ?? "") : sameProjectDirectory(source, cwd ?? ""));
+        });
+    const matchesTerminal = (terminalCwd: string) => {
+      const location = projectLocation(terminalCwd);
+      if (generated) return location.generated && sameProjectDirectory(location.key, cwd ?? "");
+      if (sameProjectDirectory(terminalCwd, cwd ?? "")) return true;
+      return group ? group.paths.some((path) => sameProjectDirectory(terminalCwd, path)) : false;
+    };
+    return [
+      ...groupSessions.map((session) => ({ key: session.id, at: session.updatedAt, session })),
+      ...terminals
+        .filter((terminal) => matchesTerminal(terminal.cwd))
+        .map((terminal) => ({ key: `t-${terminal.id}`, at: terminal.activeAt, terminal })),
+    ].sort((a, b) => b.at - a.at);
+  }, [group, sessionsById, terminals, cwd, generated]);
 
   if (!hasTarget) return <><Stack.Screen options={{ title: t("nav.projects") }} />{
     discovery === "loading" || (discovery === "failed" && recovering) ? <LoadingState label={t("welcome.restoringComputers")} />

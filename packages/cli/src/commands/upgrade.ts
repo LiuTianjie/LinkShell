@@ -113,8 +113,43 @@ export function resolveNpmRegistry(options: {
   return DEFAULT_NPM_REGISTRY;
 }
 
-function installedCli(manager: PackageManager): CliCommand {
-  const options: ExecFileSyncOptionsWithStringEncoding = { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] };
+/**
+ * Infers the npm global prefix from a resolved `linkshell-cli` script path (e.g.
+ * `/home/user/.npm-global/lib/node_modules/linkshell-cli/dist/cli/src/index.js` -> `/home/user/.npm-global`).
+ * Ensures `linkshell upgrade` updates in-place when installed via `install.sh` (`NPM_CONFIG_PREFIX=~/.npm-global`)
+ * without failing with EACCES against `/usr/local`.
+ */
+export function inferNpmInstallPrefix(resolvedPath: string): string | undefined {
+  const normalized = resolvedPath.replace(/\\/g, "/");
+  const posixMatch = /^(.+?)\/lib\/node_modules\/linkshell-cli(?:\/|$)/i.exec(normalized);
+  if (posixMatch?.[1]) return posixMatch[1];
+  const winMatch = /^([A-Za-z]:\/.+?)\/node_modules\/linkshell-cli(?:\/|$)/i.exec(normalized);
+  if (winMatch?.[1]) return winMatch[1];
+  return undefined;
+}
+
+function npmEnvForCurrentInstall(manager: PackageManager, resolvedEntry?: string): NodeJS.ProcessEnv | undefined {
+  if (manager !== "npm") return undefined;
+  let path = resolvedEntry;
+  if (!path) {
+    try {
+      path = realpathSync(process.argv[1]!);
+    } catch {
+      return undefined;
+    }
+  }
+  const prefix = inferNpmInstallPrefix(path);
+  if (!prefix) return undefined;
+  return { ...process.env, NPM_CONFIG_PREFIX: prefix, npm_config_prefix: prefix };
+}
+
+function installedCli(manager: PackageManager, npmEnv?: NodeJS.ProcessEnv): CliCommand {
+  const options: ExecFileSyncOptionsWithStringEncoding = {
+    encoding: "utf8",
+    timeout: 10_000,
+    stdio: ["ignore", "pipe", "pipe"],
+    ...(npmEnv ? { env: npmEnv } : {}),
+  };
   if (manager === "brew") {
     const prefix = execFileSync("brew", ["--prefix", "linkshell"], options).trim();
     return { command: join(prefix, "bin", "linkshell"), args: [] };
@@ -218,10 +253,11 @@ export async function runUpgrade(current: string, options: { check?: boolean } =
   if (latest !== current) {
     const manager = detectCurrentPackageManager();
     const spec = upgradeCommandForManager(manager);
+    const npmEnv = npmEnvForCurrentInstall(manager);
     process.stderr.write(`  New version available: ${current} → ${style.green(latest)}\n  Upgrading via ${spec.label}...\n`);
     try {
-      execFileSync(spec.command, spec.args, { stdio: "inherit", timeout: 120_000 });
-      cli = installedCli(manager);
+      execFileSync(spec.command, spec.args, { stdio: "inherit", timeout: 120_000, ...(npmEnv ? { env: npmEnv } : {}) });
+      cli = installedCli(manager, npmEnv);
     } catch (error) {
       process.stderr.write(`\n  ${style.red("✗")} Upgrade failed: ${error instanceof Error ? error.message : String(error)}\n`);
       if (isPermissionError(error)) {

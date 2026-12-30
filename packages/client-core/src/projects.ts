@@ -35,19 +35,79 @@ export function sameProjectDirectory(a: string, b: string): boolean {
   return a === b || sameDirectoryKey(a) === sameDirectoryKey(b);
 }
 
+function isWithinDirectory(child: string, parent: string): boolean {
+  const c = sameDirectoryKey(child).replace(/\/+$/, "");
+  const p = sameDirectoryKey(parent).replace(/\/+$/, "");
+  if (!c || !p) return false;
+  if (c === p) return true;
+  return p === "/" ? c.startsWith("/") : c.startsWith(`${p}/`);
+}
+
+function baseFolderName(cwd: string): string {
+  return cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || cwd;
+}
+
 /** Presentation only: session working directories and project actions keep their original paths. */
 export function groupProjects(projects: ProjectSummary[], sessions: SessionSummary[] = []): ProjectGroup[] {
+  // Authoritative git repository roots reported by the host (longest-first so nested repos stay separate).
+  const gitRootByCwd = new Map<string, string>();
+  const knownGitRoots = new Map<string, string>();
+  for (const project of projects) {
+    const root = project.gitRoot?.trim();
+    if (!root) continue;
+    const location = projectLocation(project.cwd);
+    if (location.generated) continue;
+    gitRootByCwd.set(sameDirectoryKey(project.cwd), root);
+    const rootKey = sameDirectoryKey(root);
+    if (!knownGitRoots.has(rootKey)) knownGitRoots.set(rootKey, root);
+  }
+  const sortedGitRoots = [...knownGitRoots.values()].sort(
+    (a, b) => sameDirectoryKey(b).length - sameDirectoryKey(a).length,
+  );
+
+  const resolveGitRoot = (cwd: string, explicit?: string): string | undefined => {
+    const direct = explicit?.trim() || gitRootByCwd.get(sameDirectoryKey(cwd));
+    if (direct) return direct;
+    for (const root of sortedGitRoots) {
+      if (isWithinDirectory(cwd, root)) return root;
+    }
+    return undefined;
+  };
+
   const groups = new Map<string, ProjectGroup>();
   const ensure = (project: ProjectSummary) => {
     const location = projectLocation(project.cwd);
-    const key = location.generated ? `codex-chats:${location.key}` : location.key;
+    const gitRoot = location.generated ? undefined : resolveGitRoot(project.cwd, project.gitRoot);
+    const canonicalCwd = gitRoot ?? location.key;
+    const key = location.generated ? `codex-chats:${location.key}` : canonicalCwd;
     // Found by what the directory is; `key` stays the first spelling seen, as routes hold it.
     const found = projectDirectoryKey(key);
+    const isExactRoot = !location.generated && sameProjectDirectory(project.cwd, canonicalCwd);
     let group = groups.get(found);
     if (!group) {
-      group = { ...project, key, cwd: location.key, name: location.name ?? project.name, generated: location.generated,
-        branch: location.generated ? undefined : project.branch, paths: [], sessions: [], sessionCount: 0, lastActiveAt: 0 };
+      const name = location.generated
+        ? (location.name ?? "Codex Chats")
+        : isExactRoot && project.name?.trim()
+          ? project.name.trim()
+          : baseFolderName(canonicalCwd);
+      group = {
+        ...project,
+        key,
+        cwd: canonicalCwd,
+        name,
+        generated: location.generated,
+        branch: location.generated ? undefined : project.branch,
+        ...(gitRoot ? { gitRoot } : {}),
+        paths: [],
+        sessions: [],
+        sessionCount: 0,
+        lastActiveAt: 0,
+      };
       groups.set(found, group);
+    } else {
+      if (isExactRoot && project.name?.trim()) group.name = project.name.trim();
+      if (!location.generated && project.branch && (!group.branch || isExactRoot)) group.branch = project.branch;
+      if (gitRoot && !group.gitRoot) group.gitRoot = gitRoot;
     }
     if (project.createdAt !== undefined) group.createdAt = Math.min(group.createdAt ?? project.createdAt, project.createdAt);
     if (!group.paths.includes(project.cwd)) {
@@ -61,7 +121,7 @@ export function groupProjects(projects: ProjectSummary[], sessions: SessionSumma
   for (const session of sessions) {
     if (session.archived) continue;
     const cwd = session.worktree?.source ?? session.cwd;
-    const group = ensure({ cwd, name: cwd.replace(/[\\/]$/, "").split(/[\\/]/).pop() || cwd, sessionCount: 0, createdAt: session.createdAt, lastActiveAt: session.updatedAt });
+    const group = ensure({ cwd, name: baseFolderName(cwd), sessionCount: 0, createdAt: session.createdAt, lastActiveAt: session.updatedAt });
     group.sessions.push(session);
     group.sessionCount = Math.max(group.sessionCount, group.sessions.length);
   }

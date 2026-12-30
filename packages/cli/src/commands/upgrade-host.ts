@@ -2,6 +2,8 @@ import type { GatewayStatus, MachineInfo } from "@linkshell/wire";
 import { hostPaths, inspectProcessInventory, reapOrphans } from "@linkshell/host";
 import { ensureHostRunning, resolveGateway, resolveHostMode, withRunningHost } from "./host.js";
 import * as daemon from "../utils/daemon.js";
+import { loadAuth } from "../auth.js";
+import { captureUpdateAccount, verifyUpdateAccount, type UpdateAccount } from "../utils/update-account.js";
 import { restartManagedHostService } from "./service.js";
 import {
   executeCleanTakeover,
@@ -18,6 +20,13 @@ interface HostSnapshot {
 export interface UpgradeHostDeps {
   restartManagedService?: (home: string) => Promise<"restarted" | "not-managed">;
   takeoverDeps?: CleanTakeoverDeps;
+  captureAccount?: (home: string, gateway: GatewayStatus) => Promise<UpdateAccount | undefined>;
+  verifyAccount?: (
+    home: string,
+    expected: UpdateAccount | undefined,
+    gateway: GatewayStatus,
+    readGateway: () => Promise<GatewayStatus | undefined>,
+  ) => Promise<void>;
 }
 
 function checkIdentity(before: HostSnapshot, after: HostSnapshot): void {
@@ -92,7 +101,20 @@ export async function upgradeRunningHost(version: string, deps: UpgradeHostDeps 
   const hasDuplicatesOrOrphans = activeHosts.length > 1 || hasLegacyBridge || hasOrphanedHelpers;
   const hasOldVersionHelpers = before.machine.hostVersion !== version && nonProtectedHelpers.length > 0;
 
+  let capturedAccount: UpdateAccount | undefined;
   if (before.machine.hostVersion !== version || hasDuplicatesOrOrphans) {
+    // When signed in to an account (and in remote upgrade or when local auth.json is present),
+    // verify & refresh disk credentials BEFORE stopping the old Host so login state can never drop.
+    const localAuth = loadAuth(home);
+    const enforceAuth =
+      Boolean(deps.captureAccount) ||
+      process.env.LINKSHELL_REMOTE_UPGRADE === "1" ||
+      Boolean(localAuth);
+    if (enforceAuth && (before.gateway.account?.userId || localAuth?.userId)) {
+      const capture = deps.captureAccount ?? captureUpdateAccount;
+      capturedAccount = await capture(home, before.gateway);
+    }
+
     const restartManaged =
       deps.restartManagedService ??
       ((targetHome: string) => restartManagedHostService({ linkshellHome: targetHome, waitTimeoutMs: 20_000 }));
@@ -209,5 +231,14 @@ export async function upgradeRunningHost(version: string, deps: UpgradeHostDeps 
   });
   if (!after) throw new Error(`Host ${version} stopped before its update could be verified; see ${daemon.getLogFile("host")}`);
   checkIdentity(before, after);
+  if (capturedAccount) {
+    const verify = deps.verifyAccount ?? verifyUpdateAccount;
+    await verify(
+      home,
+      capturedAccount,
+      after.gateway,
+      () => withRunningHost((client) => client.call("gateway.status", {}, 3000)),
+    );
+  }
   process.stderr.write(`  Host ${version} is running. Your login and pairings are kept; clients reconnect automatically.\n`);
 }

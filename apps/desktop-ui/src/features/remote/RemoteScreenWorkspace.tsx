@@ -520,7 +520,7 @@ export function RemoteScreenWorkspace({
     (typeof document === "undefined" ||
       document.documentElement.dataset.platform !== "windows");
   const fullscreenShortcut = isMacClient
-    ? "⌃⌘F"
+    ? "⌃⇧⌘F"
     : localEnv.localPlatform === "windows" || localEnv.localPlatform === "linux"
       ? "F11"
       : formatShortcut(FULLSCREEN_SHORTCUT);
@@ -845,13 +845,22 @@ export function RemoteScreenWorkspace({
         !event.shiftKey &&
         !event.ctrlKey &&
         !event.metaKey;
-      const isMacFullscreenChord =
+      const isMacScreenFullscreenChord =
+        event.ctrlKey &&
+        event.shiftKey &&
+        event.metaKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "f";
+      // Plain ⌃⌘F belongs to macOS native App Fullscreen; only intercept it when already inside
+      // remote-screen fullscreen so the user can cleanly exit with either chord.
+      const isMacExitFullscreenChord =
+        fullscreen &&
         event.ctrlKey &&
         event.metaKey &&
         !event.altKey &&
         !event.shiftKey &&
         event.key.toLowerCase() === "f";
-      if (isBareF11 || isMacFullscreenChord) {
+      if (isBareF11 || isMacScreenFullscreenChord || isMacExitFullscreenChord) {
         if (document.querySelector("dialog[open]")) return;
         if (!fullscreen && (hasOpenOverlay() || isEditableTarget(event.target))) return;
         event.preventDefault();
@@ -870,9 +879,6 @@ export function RemoteScreenWorkspace({
      setFullscreenEnabled,
     stageStatus.live,
   ]);
-
-  const adoptableRef = useRef(isRouteActive && started);
-  adoptableRef.current = isRouteActive && started;
 
   useEffect(() => {
     if (!isRouteActive || !windowVisible) {
@@ -905,10 +911,12 @@ export function RemoteScreenWorkspace({
       );
     };
     const onWinEvent = (event: Event) => {
+      // Never hijack macOS/OS native App window fullscreen (green traffic-light button / ⌃⌘F)
+      // into remote-desktop-only fullscreen; only exit remote fullscreen if the OS window leaves fullscreen.
       syncFs(
         (event as CustomEvent<{ fullscreen?: unknown }>).detail?.fullscreen ===
           true,
-        adoptableRef.current,
+        false,
       );
     };
     window.addEventListener(DESKTOP_FULLSCREEN_EVENT, onFsEvent);

@@ -9,7 +9,7 @@ import {
   type MachineKeepAwake,
   type MachinePower,
 } from "@linkshell/wire";
-import { getCachedToken, isLoggedIn, loadAuth } from "../auth.js";
+import { drainAccountRefreshOnExit, getCachedToken, isLoggedIn, loadAuth } from "../auth.js";
 import * as daemon from "../utils/daemon.js";
 import { displayWidth, padDisplay, stderrStyle, stdoutStyle, type TtyReadable } from "../utils/format.js";
 
@@ -454,6 +454,12 @@ export async function runHostForeground(version: string): Promise<void> {
     env,
     log,
     shutdown: () => { if (requestShutdown) requestShutdown(); else earlyShutdown = true; },
+    upgrade: async ({ action, force, activeTurns, gateway }) => {
+      const { checkRemoteUpgrade, startRemoteUpgrade } = await import("./remote-upgrade.js");
+      return action === "start"
+        ? startRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway, force }, { env })
+        : checkRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway }, { env });
+    },
     gateway: {
       url: () => resolveGateway(home),
       // The account is LinkShell's, so its token goes to LinkShell's gateway and to no other: a
@@ -469,6 +475,9 @@ export async function runHostForeground(version: string): Promise<void> {
   gracefulStop = async () => {
     stopLogRotation();
     await running.stop();
+    // Flush any in-flight rotating refresh_token exchange to auth.json before process exit
+    // so an upgrade/restart SIGTERM can never strand a spent refresh token on disk.
+    await drainAccountRefreshOnExit(5_000);
   };
   log(`[host] LinkShell host ${version} listening on ${running.paths.hostSocket}`);
   if (devPort !== undefined) log(`[host] development API on ws://127.0.0.1:${running.server.tcpAddress() ?? devPort} (loopback only)`);
@@ -485,6 +494,7 @@ export async function runHostForeground(version: string): Promise<void> {
     hardDeadline.unref();
     try {
       await running.stop();
+      await drainAccountRefreshOnExit(5_000);
     } finally {
       clearTimeout(hardDeadline);
       daemon.removePid("host");

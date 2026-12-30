@@ -14,11 +14,93 @@ import {
   type MachinePower,
 } from "@linkshell/wire";
 
-type CpuSample = { at: number; cores: CpuInfo[] };
+type CpuSample =
+  | { kind: "cores"; at: number; cores: CpuInfo[] }
+  | { kind: "linux"; at: number; ticks: LinuxCpuTicks; cores: number; model: string };
 type DiskMetrics = NonNullable<MachineMetrics["disk"]>;
 const DISK_INTERVAL_MS = 30_000;
 const BATTERY_INTERVAL_MS = 30_000;
 const run = promisify(execFile);
+
+export interface LinuxCpuTicks {
+  user: number;
+  nice: number;
+  system: number;
+  idle: number;
+  iowait: number;
+  irq: number;
+  softirq: number;
+  steal: number;
+  /** Number of per-CPU `cpu<N>` rows seen in `/proc/stat`, when present. */
+  cores: number;
+}
+
+/**
+ * Parses the aggregate `cpu ` line from Linux `/proc/stat`.
+ * Per `proc(5)`, `guest` and `guest_nice` (columns 9–10) are already included in `user` and `nice`.
+ */
+export function parseLinuxProcStat(output: string): LinuxCpuTicks | null {
+  let aggregate: LinuxCpuTicks | null = null;
+  let cores = 0;
+  for (const line of output.split(/\r?\n/)) {
+    if (!aggregate && line.startsWith("cpu ")) {
+      const parts = line.trim().split(/\s+/).slice(1).map(Number);
+      if (parts.length < 4 || parts.slice(0, 4).some((n) => !Number.isFinite(n) || n < 0)) return null;
+      const num = (index: number) => {
+        const value = parts[index];
+        return value !== undefined && Number.isFinite(value) && value >= 0 ? value : 0;
+      };
+      aggregate = {
+        user: num(0),
+        nice: num(1),
+        system: num(2),
+        idle: num(3),
+        iowait: num(4),
+        irq: num(5),
+        softirq: num(6),
+        steal: num(7),
+        cores: 0,
+      };
+    } else if (/^cpu\d+\s/.test(line)) {
+      cores += 1;
+    }
+  }
+  if (!aggregate) return null;
+  aggregate.cores = cores;
+  return aggregate;
+}
+
+/**
+ * Whole-machine Linux CPU usage from two `/proc/stat` snapshots.
+ * Linux tickless kernels (`NO_HZ_IDLE`) and VMs occasionally report a 1–few-jiffy backward jitter
+ * in `idle`/`iowait` counters; clamping minor per-field dips avoids dropping valid samples as `null`
+ * while still rejecting genuine counter resets or zero-delta windows.
+ */
+export function linuxCpuUsage(previous: LinuxCpuTicks, current: LinuxCpuTicks): number | null {
+  const keys = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"] as const;
+  let prevTotal = 0;
+  let currTotal = 0;
+  for (const key of keys) {
+    prevTotal += previous[key];
+    currTotal += current[key];
+  }
+  if (!Number.isFinite(prevTotal) || !Number.isFinite(currTotal)) return null;
+  // Genuine counter reset / wraparound (huge drop in cumulative ticks).
+  if (prevTotal > 0 && currTotal < prevTotal * 0.5) return null;
+
+  let total = 0;
+  let idle = 0;
+  for (const key of keys) {
+    const raw = current[key] - previous[key];
+    if (!Number.isFinite(raw)) return null;
+    // Active counters going sharply backwards indicates a reset, not NO_HZ_IDLE jitter.
+    if (key !== "idle" && key !== "iowait" && raw < -10) return null;
+    const delta = raw > 0 ? raw : 0;
+    total += delta;
+    if (key === "idle" || key === "iowait") idle += delta;
+  }
+  return total > 0 ? Math.round((1 - idle / total) * 1000) / 10 : null;
+}
 
 export function parseMacBattery(output: string): MachinePower | undefined {
   const sourceMatch = /Now drawing from '([^']+)'/i.exec(output);
@@ -180,6 +262,7 @@ export class MachineMetricsSampler {
   private power?: MachinePower;
   private powerCheckedAt = -Infinity;
   private powerPending?: Promise<MachinePower | undefined>;
+  private cachedLinuxCpuMeta?: { cores: number; model: string };
 
   constructor(private readonly options: { keepAwake?: () => MachineKeepAwake | undefined } = {}) {}
 
@@ -275,22 +358,77 @@ export class MachineMetricsSampler {
     }
   }
 
+  private async readLinuxCpuMeta(procStatCores: number): Promise<{ cores: number; model: string }> {
+    if (this.cachedLinuxCpuMeta) {
+      return {
+        cores: procStatCores > 0 ? procStatCores : this.cachedLinuxCpuMeta.cores,
+        model: this.cachedLinuxCpuMeta.model,
+      };
+    }
+    let model = "";
+    let cores = procStatCores;
+    try {
+      const cpuinfo = await readFile("/proc/cpuinfo", "utf8");
+      const match = /^(?:model name|Hardware|Processor|Model)\s*:\s*(.+)$/m.exec(cpuinfo);
+      if (match?.[1]) model = match[1].trim();
+      if (cores <= 0) {
+        const matches = cpuinfo.match(/^processor\s*:/gm);
+        if (matches) cores = matches.length;
+      }
+    } catch {
+      // Fall back to Node's os.cpus() once if /proc/cpuinfo is restricted.
+    }
+    if (!model || cores <= 0) {
+      const fallback = cpus();
+      if (cores <= 0) cores = fallback.length;
+      if (!model) model = fallback[0]?.model ?? "";
+    }
+    this.cachedLinuxCpuMeta = { cores, model };
+    return this.cachedLinuxCpuMeta;
+  }
+
+  private async sampleCpu(): Promise<CpuSample> {
+    if (process.platform === "linux") {
+      try {
+        // Pure async read of /proc/stat avoids libuv's synchronous uv_cpu_info() which reads
+        // /proc/cpuinfo + every core's sysfs cpufreq file on the Node event loop every 5s.
+        const ticks = parseLinuxProcStat(await readFile("/proc/stat", "utf8"));
+        if (ticks) {
+          const at = performance.now();
+          const meta = await this.readLinuxCpuMeta(ticks.cores);
+          return { kind: "linux", at, ticks, cores: meta.cores, model: meta.model };
+        }
+      } catch {
+        // Restricted container /proc: fall back to os.cpus().
+      }
+    }
+    return { kind: "cores", at: performance.now(), cores: cpus() };
+  }
+
   private async collect(): Promise<MachineMetrics> {
     let before = this.previous;
     // Startup or waking from sleep needs a fresh window, not an average across the gap.
     if (!before || this.sampleAge() >= 15_000) {
-      before = { at: performance.now(), cores: cpus() };
+      before = await this.sampleCpu();
       await delay(250);
     }
-    const after = { at: performance.now(), cores: cpus() };
+    const after = await this.sampleCpu();
     const sampledAt = Date.now();
     const [memory, disk, power] = await Promise.all([memoryUsage(), this.sampleDisk(), this.samplePower()]);
     const keepAwake = this.options.keepAwake?.();
     this.previous = after;
+    const usage =
+      before.kind === "linux" && after.kind === "linux"
+        ? linuxCpuUsage(before.ticks, after.ticks)
+        : before.kind === "cores" && after.kind === "cores"
+          ? cpuUsage(before.cores, after.cores)
+          : null;
+    const cores = after.kind === "linux" ? after.cores : after.cores.length;
+    const model = after.kind === "linux" ? after.model : (after.cores[0]?.model ?? "");
     this.cached = {
       sampledAt,
       sampleIntervalMs: Math.round(after.at - before.at),
-      cpu: { usage: cpuUsage(before.cores, after.cores), cores: after.cores.length, model: after.cores[0]?.model ?? "" },
+      cpu: { usage, cores, model },
       memory,
       ...(disk ? { disk } : {}),
       ...(power ? { power } : {}),

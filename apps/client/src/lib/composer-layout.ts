@@ -47,3 +47,20 @@ export function keyboardOverlap(pane: { x: number; y: number; width: number; hei
   if (keyboardBottom < paneBottom && keyboardMidY <= paneMidY) return 0;
   return Math.min(pane.height, Math.max(0, paneBottom - keyboard.screenY));
 }
+
+/**
+ * Decides whether the composer's bottom action row is too narrow to hold the config chip,
+ * context usage ring, and action buttons on a single line without cramping or clipping text
+ * (e.g. iPhone Duo side-toolbar mode, Slide Over, small phones, or Stop + Queue active).
+ */
+export function shouldStackComposerMetaRow(
+  composerWidth: number,
+  options: { hasConfig: boolean; hasUsage: boolean; turnActive: boolean; hasContent: boolean },
+): boolean {
+  if (!options.hasConfig || composerWidth <= 0) return false;
+  const fixedButtons = 44 + 44 + 44 + (options.turnActive && options.hasContent ? 44 + 36 : 0);
+  const usageWidth = options.hasUsage ? 58 : 0;
+  const gapsAndPadding = 18 + (options.hasUsage ? 24 : 18) + (options.turnActive && options.hasContent ? 6 : 0);
+  const minConfigChipWidth = 120;
+  return composerWidth < fixedButtons + usageWidth + gapsAndPadding + minConfigChipWidth;
+}

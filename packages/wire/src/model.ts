@@ -424,6 +424,8 @@ export const projectSummarySchema = z.object({
   sessionCount: z.number().int().nonnegative(),
   /** For a git repository: the branch checked out there now (or the abbreviated commit, on a detached HEAD). */
   branch: z.string().optional(),
+  /** For a git repository: its top-level working tree root (`git rev-parse --show-toplevel`). Absent from older hosts. */
+  gitRoot: z.string().optional(),
 });
 export type ProjectSummary = z.infer<typeof projectSummarySchema>;
 
@@ -455,6 +457,8 @@ export const hostFeatureCapabilitiesSchema = z.object({
   externalLockObservation: z.boolean().optional(),
   /** Host supports LinkShell Live realtime multimodal coaching & copilot sessions (`live.*`). */
   live: z.boolean().optional(),
+  /** Host supports remote-controlled version checks and upgrades (`machine.upgrade`). */
+  remoteUpgrade: z.boolean().optional(),
 });
 export type HostFeatureCapabilities = z.infer<typeof hostFeatureCapabilitiesSchema>;
 
@@ -543,6 +547,41 @@ export const machineMetricsSnapshotSchema = machineMetricsSchema.extend({
   history: z.array(machineMetricsSchema).max(MACHINE_METRICS_HISTORY_LIMIT).optional(),
 });
 export type MachineMetricsSnapshot = z.infer<typeof machineMetricsSnapshotSchema>;
+
+export const machineUpgradeChannelSchema = z.enum([
+  "npm",
+  "pnpm",
+  "yarn",
+  "volta",
+  "bun",
+  "brew",
+  "standalone-mac",
+  "standalone-win",
+  "dev",
+  "unknown",
+]);
+export type MachineUpgradeChannel = z.infer<typeof machineUpgradeChannelSchema>;
+
+export const machineUpgradeStateSchema = z.enum(["idle", "running", "succeeded", "failed"]);
+export type MachineUpgradeState = z.infer<typeof machineUpgradeStateSchema>;
+
+export const machineUpgradeStatusSchema = z.object({
+  supported: z.boolean(),
+  mode: z.enum(["automatic", "interactive", "unsupported"]),
+  channel: machineUpgradeChannelSchema,
+  currentVersion: z.string(),
+  latestVersion: z.string().optional(),
+  updateAvailable: z.boolean(),
+  activeTurns: z.number().int().nonnegative(),
+  preservesAuth: z.boolean(),
+  state: machineUpgradeStateSchema,
+  startedAt: z.number().optional(),
+  finishedAt: z.number().optional(),
+  targetVersion: z.string().optional(),
+  message: z.string().optional(),
+  reason: z.string().optional(),
+});
+export type MachineUpgradeStatus = z.infer<typeof machineUpgradeStatusSchema>;
 
 /** A server listening on the host, which a device can preview through the encrypted channel. */
 export const portInfoSchema = z.object({

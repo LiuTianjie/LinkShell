@@ -99,7 +99,7 @@ describe("the account on this computer", () => {
       const fetch = vi.fn();
       vi.stubGlobal("fetch", fetch);
       const pending = auth.getValidToken();
-      await vi.advanceTimersByTimeAsync(12_100);
+      await vi.advanceTimersByTimeAsync(16_100);
       expect(await pending).toBeNull();
       expect(fetch).not.toHaveBeenCalled();
       expect(auth.loadAuth()?.refreshToken).toBe("refresh-1");
@@ -196,5 +196,67 @@ describe("direct refresh against api.itool.tech", () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ access_token: "only-access" })));
     expect(await auth.getValidToken()).toBeNull();
     expect(auth.loadAuth()).not.toBeNull();
+  });
+
+  it("does not abort the in-flight refresh fetch when a per-request caller signal aborts", async () => {
+    auth.saveAuth(tokens(Date.now() - 1));
+    const caller = new AbortController();
+    let seenSignalAborted: boolean | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      caller.abort();
+      seenSignalAborted = init?.signal?.aborted;
+      return Response.json({ access_token: "access-after-abort", refresh_token: "refresh-after-abort", expires_in: 3600, user: { id: "u1" } });
+    }));
+    expect(await auth.getValidToken({ signal: caller.signal })).toBeNull();
+    expect(seenSignalAborted).toBe(false);
+    expect(auth.loadAuth()).toMatchObject({ accessToken: "access-after-abort", refreshToken: "refresh-after-abort" });
+  });
+
+  it("does not steal a 30s-old auth.lock while its owner PID is still alive (sleep/wake safety)", async () => {
+    vi.useFakeTimers();
+    const lock = join(home, "auth.lock");
+    try {
+      auth.saveAuth(tokens(Date.now() - 1));
+      writeFileSync(lock, `${process.pid}:alive-token:${Date.now()}\n`);
+      const past = new Date(Date.now() - 30_000);
+      utimesSync(lock, past, past);
+      const fetch = vi.fn();
+      vi.stubGlobal("fetch", fetch);
+      const pending = auth.getValidToken();
+      await vi.advanceTimersByTimeAsync(16_100);
+      expect(await pending).toBeNull();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(auth.loadAuth()?.refreshToken).toBe("refresh-1");
+    } finally {
+      vi.useRealTimers();
+      rmSync(lock, { force: true });
+    }
+  });
+
+  it("waits briefly on refresh_token_already_used and itool-core invalid_refresh_token to pick up a sibling save", async () => {
+    for (const payload of [
+      { body: { error_code: "refresh_token_already_used" }, status: 400 },
+      { body: { error: { code: "invalid_refresh_token", message: "会话已失效，请重新登录" } }, status: 401 },
+    ]) {
+      auth.saveAuth(tokens(Date.now() - 1));
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        setTimeout(() => {
+          auth.saveAuth({ ...tokens(Date.now() + 3_600_000), accessToken: "access-sibling", refreshToken: "refresh-sibling" });
+        }, 40);
+        return Response.json(payload.body, { status: payload.status });
+      }));
+      expect(await auth.getValidToken()).toBe("access-sibling");
+      expect(auth.loadAuth()).toMatchObject({ refreshToken: "refresh-sibling" });
+    }
+  });
+
+  it("computes a finite expiresAt even when expires_in is omitted in a 200 refresh response", async () => {
+    auth.saveAuth(tokens(Date.now() - 1));
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      Response.json({ access_token: "access-no-exp", refresh_token: "refresh-no-exp", user: { id: "u1" } }),
+    ));
+    expect(await auth.getValidToken()).toBe("access-no-exp");
+    const saved = auth.loadAuth();
+    expect(saved?.expiresAt).toBeGreaterThan(Date.now() + 3_000_000);
   });
 });

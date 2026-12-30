@@ -92,4 +92,36 @@ describe("models for a new session", () => {
     await store.getState().createSession({ agent: "codex", cwd: "/work", model: "gpt-mini", config: { effort: "low" } });
     expect(call).toHaveBeenLastCalledWith("sessions.create", { agent: "codex", cwd: "/work", worktree: undefined, requestId: expect.any(String), model: "gpt-mini", config: { effort: "low" } }, 60_000);
   });
+
+  it("drops stale remembered model and config when agents.models reports a new configEpoch after a provider switch", async () => {
+    const saved = new Map<string, string>();
+    const preferences = createSessionPreferences({
+      getItem: (key) => saved.get(key) ?? null,
+      setItem: (key, value) => { saved.set(key, value); },
+    });
+    preferences.remember("mac", "codex", {
+      model: "gpt-big",
+      config: { effort: "high" },
+      configEpoch: "epoch-provider-a",
+    });
+    const { store, call } = setup({ sessionPreferences: preferences });
+    store.setState({ machine: { machineId: "mac", hostname: "Mac", platform: "darwin", hostVersion: "test", agents: [] } });
+    // Even though "gpt-big" is still listed in the catalog, configEpoch changed because the provider switched.
+    const switchedListed = {
+      models: [{ value: "gpt-big", name: "GPT Big" }, { value: "gpt-new", name: "GPT New" }],
+      current: "gpt-new",
+      config: [
+        { id: "effort", name: "Effort", category: "effort", current: "medium", values: [{ value: "high", name: "High" }, { value: "medium", name: "Medium" }] },
+      ],
+      configEpoch: "epoch-provider-b",
+    };
+    call.mockImplementation(async (method) => (method === "agents.models" ? switchedListed : { session }));
+    await store.getState().createSession({ agent: "codex", cwd: "/work" });
+    expect(call).toHaveBeenLastCalledWith(
+      "sessions.create",
+      { agent: "codex", cwd: "/work", worktree: undefined, requestId: expect.any(String), model: undefined },
+      60_000,
+    );
+    expect(preferences.read("mac").agents.codex?.configEpoch).toBe("epoch-provider-b");
+  });
 });

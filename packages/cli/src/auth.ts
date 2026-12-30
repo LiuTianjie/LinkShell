@@ -1,14 +1,20 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { isPidAlive } from "./utils/pid.js";
 
 const AUTH_DIR = process.env.LINKSHELL_HOME || join(homedir(), ".linkshell");
 const AUTH_FILE = join(AUTH_DIR, "auth.json");
 const LOCK_FILE = join(AUTH_DIR, "auth.lock");
+const REFRESH_MARGIN_MS = 120_000;
+const EXCHANGE_TIMEOUT_MS = 15_000;
 const LOCK_STALE_MS = 20_000;
-const LOCK_WAIT_MS = 12_000;
+/** Only steal a lock held by a *live* PID after it has clearly wedged past the HTTP timeout. */
+const LOCK_LIVE_STALE_MS = 60_000;
+const LOCK_WAIT_MS = 16_000;
 const LOCK_POLL_MS = 50;
+const DEAD_RECHECK_DELAY_MS = 250;
 
 export interface AuthTokens {
   accessToken: string;
@@ -16,6 +22,28 @@ export interface AuthTokens {
   expiresAt: number; // unix ms
   userId: string;
   email?: string;
+}
+
+function decodeJwtExpMs(token: string): number {
+  try {
+    const part = token.split(".")[1];
+    if (!part) return 0;
+    const normalized = part.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+    const parsed = JSON.parse(Buffer.from(padded, "base64").toString("utf8")) as { exp?: unknown };
+    return typeof parsed.exp === "number" && Number.isFinite(parsed.exp) && parsed.exp > 0 ? parsed.exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function computeExpiresAt(accessToken: string, expiresIn: unknown): number {
+  if (typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0) {
+    return Date.now() + expiresIn * 1000;
+  }
+  const fromJwt = decodeJwtExpMs(accessToken);
+  if (fromJwt > Date.now()) return fromJwt;
+  return Date.now() + 3_600_000;
 }
 
 function ensureAuthDir(): void {
@@ -44,6 +72,9 @@ export function loadAuth(home = AUTH_DIR): AuthTokens | null {
   try {
     const data = JSON.parse(readFileSync(join(home, "auth.json"), "utf8")) as AuthTokens;
     if (!data.accessToken || !data.refreshToken) return null;
+    if (typeof data.expiresAt !== "number" || !Number.isFinite(data.expiresAt)) {
+      data.expiresAt = decodeJwtExpMs(data.accessToken);
+    }
     return data;
   } catch {
     return null;
@@ -73,53 +104,99 @@ const ACCOUNT_ANON_KEY = "itool-core";
 export { ACCOUNT_URL, ACCOUNT_ANON_KEY };
 
 let inflightRefresh: Promise<AuthTokens | null> | null = null;
+let shutdownAbort: AbortController | null = null;
 
-/** Save a rotation already in flight on orderly sidecar exit, without holding a stalled exit open. */
-export async function drainAccountRefreshOnExit(): Promise<void> {
+/**
+ * Save a rotation already in flight on orderly process exit, without holding a stalled exit open.
+ * Only aborts the underlying HTTP socket *after* `timeoutMs` expires so an active refresh finishes
+ * writing its new refresh token to `auth.json` whenever the server responds within the grace window.
+ */
+export async function drainAccountRefreshOnExit(timeoutMs = 1_000): Promise<void> {
   const pending = inflightRefresh;
   if (!pending) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
   try {
-    await Promise.race([pending.catch(() => null), new Promise<void>((done) => { timer = setTimeout(done, 500); })]);
-  } finally { clearTimeout(timer); }
+    await Promise.race([
+      pending.catch(() => null),
+      new Promise<void>((done) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          done();
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    if (timedOut) {
+      shutdownAbort?.abort();
+    }
+  }
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) { resolve(); return; }
+  return new Promise((resolvePromise) => {
+    if (signal?.aborted) { resolvePromise(); return; }
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
-      resolve();
+      resolvePromise();
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
-      resolve();
+      resolvePromise();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
+function readLockOwnerPid(): number | null {
+  try {
+    const raw = readFileSync(LOCK_FILE, "utf8").trim();
+    const first = raw.split(":", 1)[0] ?? "";
+    const pid = Number.parseInt(first, 10);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Serializes refresh across the host daemon, desktop sidecar, and CLI processes sharing
  * `~/.linkshell/auth.json` so two processes never send the same rotating refresh token at once.
+ *
+ * Checks owner PID liveness before breaking a stale lock (preventing macOS sleep/wake lock theft
+ * that triggers server-side refresh-token family revocation) and verifies ownership before unlink.
  */
 async function acquireRefreshLock(signal?: AbortSignal): Promise<(() => void) | "aborted" | null> {
   const deadline = Date.now() + LOCK_WAIT_MS;
   while (true) {
     if (signal?.aborted) return "aborted";
+    const lockToken = `${process.pid}:${randomBytes(6).toString("hex")}:${Date.now()}\n`;
     try {
       ensureAuthDir();
       const fd = openSync(LOCK_FILE, "wx", 0o600);
-      try { writeFileSync(fd, `${process.pid}:${Date.now()}\n`, "utf8"); } catch {}
+      try { writeFileSync(fd, lockToken, "utf8"); } catch {}
       try { closeSync(fd); } catch {}
-      return () => { try { unlinkSync(LOCK_FILE); } catch {} };
+      return () => {
+        try {
+          if (readFileSync(LOCK_FILE, "utf8") === lockToken) {
+            unlinkSync(LOCK_FILE);
+          }
+        } catch {}
+      };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code !== "EEXIST") return null;
       try {
-        if (Date.now() - statSync(LOCK_FILE).mtimeMs > LOCK_STALE_MS) {
-          unlinkSync(LOCK_FILE);
-          continue;
+        const ageMs = Date.now() - statSync(LOCK_FILE).mtimeMs;
+        if (ageMs > LOCK_STALE_MS) {
+          const ownerPid = readLockOwnerPid();
+          const ownerAlive = ownerPid !== null && isPidAlive(ownerPid);
+          // Never steal a lock held by a live process on brief sleep/wake spikes; wait until clearly wedged.
+          if (!ownerAlive || ageMs > LOCK_LIVE_STALE_MS) {
+            unlinkSync(LOCK_FILE);
+            continue;
+          }
         }
       } catch {
         continue;
@@ -136,30 +213,37 @@ async function acquireRefreshLock(signal?: AbortSignal): Promise<(() => void) | 
  */
 export async function refreshAccessToken(options: { signal?: AbortSignal } = {}): Promise<AuthTokens | null> {
   if (options.signal?.aborted) return null;
-  if (inflightRefresh) return inflightRefresh;
-  inflightRefresh = (async () => {
+  if (inflightRefresh) {
+    const shared = await inflightRefresh;
+    return options.signal?.aborted ? null : shared;
+  }
+  const run = (async () => {
     const initial = loadAuth();
     if (!initial?.refreshToken) return null;
-    if (initial.expiresAt - Date.now() >= 60_000) return initial;
+    if (initial.expiresAt - Date.now() >= REFRESH_MARGIN_MS) return initial;
 
     const lock = await acquireRefreshLock(options.signal);
     // Contention is retryable. Never spend a rotating token without owning its lock.
-    if (!lock || lock === "aborted") return null;
+    if (!lock || lock === "aborted") return rotatedElsewhere(initial);
+    const activeAbort = new AbortController();
+    shutdownAbort = activeAbort;
     try {
       // Re-read after acquiring the cross-process lock: another process may have rotated it.
       const auth = loadAuth();
       if (!auth?.refreshToken) return null;
-      if (auth.expiresAt - Date.now() >= 60_000) return auth;
+      if (auth.expiresAt - Date.now() >= REFRESH_MARGIN_MS) return auth;
 
       if (options.signal?.aborted) return null;
-      const outcome = await exchangeRefreshToken(auth.refreshToken, options.signal);
-      if (outcome.kind === "dead") return signedOutElsewhere(auth);
+      // Once the rotating refresh token is sent on the wire, NEVER abort it on a per-request
+      // caller signal — only process shutdown timeout (`shutdownAbort`) or HTTP timeout may abort.
+      const outcome = await exchangeRefreshToken(auth.refreshToken, activeAbort.signal);
+      if (outcome.kind === "dead") return await signedOutElsewhere(auth, outcome);
       if (outcome.kind === "retryable") return rotatedElsewhere(auth);
       const body = outcome.body;
       const tokens: AuthTokens = {
         accessToken: body.access_token,
         refreshToken: body.refresh_token,
-        expiresAt: Date.now() + body.expires_in * 1000,
+        expiresAt: computeExpiresAt(body.access_token, body.expires_in),
         userId: body.user.id,
         email: body.user.email ?? auth.email,
       };
@@ -170,14 +254,17 @@ export async function refreshAccessToken(options: { signal?: AbortSignal } = {})
       // Saved even when the caller gave up: the old refresh token is spent now, and presenting it
       // again later would make the auth service revoke the whole session.
       saveAuth(tokens);
-      return options.signal?.aborted ? null : tokens;
+      return tokens;
     } finally {
+      if (shutdownAbort === activeAbort) shutdownAbort = null;
       lock();
     }
   })().finally(() => {
-    inflightRefresh = null;
+    if (inflightRefresh === run) inflightRefresh = null;
   });
-  return inflightRefresh;
+  inflightRefresh = run;
+  const result = await run;
+  return options.signal?.aborted ? null : result;
 }
 
 /**
@@ -187,7 +274,7 @@ export async function refreshAccessToken(options: { signal?: AbortSignal } = {})
 function rotatedElsewhere(previous: AuthTokens): AuthTokens | null {
   const current = loadAuth();
   return current && current.userId === previous.userId && current.refreshToken !== previous.refreshToken &&
-    current.expiresAt - Date.now() >= 60_000 ? current : null;
+    current.expiresAt > Date.now() ? current : null;
 }
 
 // What the auth service answers for a refresh token that can never work again (reused, revoked, its
@@ -197,31 +284,32 @@ const DEAD_REFRESH_TOKEN = new Set([
   "user_not_found", "user_banned", "invalid_grant", "invalid_refresh_token", "invalid_session",
 ]);
 
-async function refused(res: Response): Promise<boolean> {
-  if (![400, 401, 403].includes(res.status)) return false;
+async function refusedCode(res: Response): Promise<string | undefined> {
+  if (![400, 401, 403].includes(res.status)) return undefined;
   try {
     const body = (await res.json()) as { error_code?: unknown; error?: unknown; code?: unknown };
     const nested = body.error && typeof body.error === "object" ? (body.error as { code?: unknown }).code : undefined;
-    return DEAD_REFRESH_TOKEN.has(String(nested ?? body.error_code ?? body.code ?? body.error));
+    const code = String(nested ?? body.error_code ?? body.code ?? body.error ?? "");
+    return DEAD_REFRESH_TOKEN.has(code) ? code : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 interface TokenResponse {
   access_token: string;
   refresh_token: string;
-  expires_in: number;
+  expires_in?: number;
   user: { id: string; email?: string };
 }
 
 type ExchangeOutcome =
   | { kind: "ok"; body: TokenResponse }
-  | { kind: "dead" } // the refresh token can never work again → sign out
+  | { kind: "dead"; status: number; code: string } // the refresh token can never work again → sign out
   | { kind: "retryable" }; // outage, network, rate limit → keep the tokens and try again later
 
 function exchangeSignal(signal?: AbortSignal): AbortSignal {
-  return signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(EXCHANGE_TIMEOUT_MS)]) : AbortSignal.timeout(EXCHANGE_TIMEOUT_MS);
 }
 
 async function exchangeRefreshToken(refreshToken: string, signal?: AbortSignal): Promise<ExchangeOutcome> {
@@ -238,7 +326,8 @@ async function exchangeRefreshToken(refreshToken: string, signal?: AbortSignal):
           !body.refresh_token || typeof body.user?.id !== "string") return { kind: "retryable" };
       return { kind: "ok", body: body as TokenResponse };
     }
-    return (await refused(res)) ? { kind: "dead" } : { kind: "retryable" };
+    const dead = await refusedCode(res);
+    return dead ? { kind: "dead", status: res.status, code: dead } : { kind: "retryable" };
   } catch {
     return { kind: "retryable" };
   }
@@ -248,10 +337,19 @@ async function exchangeRefreshToken(refreshToken: string, signal?: AbortSignal):
  * The account was signed out on the server. Keeping its dead tokens would leave every client
  * showing a signed-in account that nothing can use, so this computer signs out too.
  */
-function signedOutElsewhere(previous: AuthTokens): AuthTokens | null {
+async function signedOutElsewhere(previous: AuthTokens, reason: { status: number; code: string }): Promise<AuthTokens | null> {
   const rotated = rotatedElsewhere(previous);
   if (rotated) return rotated;
-  if (loadAuth()?.refreshToken === previous.refreshToken) clearAuth();
+  // Allow a brief settle window in case a sibling process (e.g. an older binary during upgrade)
+  // is finishing its atomic rename to auth.json right now (GoTrue returns `refresh_token_already_used`,
+  // while itool-core returns `invalid_refresh_token` / `invalid_grant`).
+  await sleep(DEAD_RECHECK_DELAY_MS);
+  const settled = rotatedElsewhere(previous);
+  if (settled) return settled;
+  if (loadAuth()?.refreshToken === previous.refreshToken) {
+    process.stderr.write(`[auth] server refused refresh token (${reason.status} ${reason.code}); clearing local session\n`);
+    clearAuth();
+  }
   return null;
 }
 
@@ -259,13 +357,13 @@ function signedOutElsewhere(previous: AuthTokens): AuthTokens | null {
  * Get a valid access token, refreshing if needed.
  */
 export async function getValidToken(options: { signal?: AbortSignal; expectedHome?: string } = {}): Promise<string | null> {
-  if (options.expectedHome !== undefined && options.expectedHome !== AUTH_DIR) return null;
+  if (options.expectedHome !== undefined && resolve(options.expectedHome) !== resolve(AUTH_DIR)) return null;
   if (options.signal?.aborted) return null;
   const auth = loadAuth();
   if (!auth) return null;
 
   // If token expires in less than 120s, refresh
-  if (auth.expiresAt - Date.now() < 120_000) {
+  if (auth.expiresAt - Date.now() < REFRESH_MARGIN_MS) {
     const refreshed = await refreshAccessToken(options);
     return refreshed?.accessToken ?? null;
   }
@@ -282,6 +380,6 @@ export async function getValidToken(options: { signal?: AbortSignal; expectedHom
 export function getCachedToken(): string | null {
   const auth = loadAuth();
   if (!auth) return null;
-  if (auth.expiresAt - Date.now() < 120_000) void refreshAccessToken().catch(() => {});
+  if (auth.expiresAt - Date.now() < REFRESH_MARGIN_MS) void refreshAccessToken().catch(() => {});
   return auth.accessToken;
 }

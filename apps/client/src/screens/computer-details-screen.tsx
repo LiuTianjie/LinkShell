@@ -1,3 +1,4 @@
+import { hasHostFeature } from "@linkshell/client-core";
 import type { AgentInfo, GatewayStatus } from "@linkshell/wire";
 import * as Clipboard from "expo-clipboard";
 import { router } from "expo-router";
@@ -683,11 +684,123 @@ export function ComputerDetailsScreen() {
 
 function Details() {
   const { t, pick } = useLocale();
+  const { link } = useConnection();
   const { computer, name, machine, profile, description, transport } = useComputerPresentation();
   const online = useClient((s) => s.status === "online");
   const [agentsExpanded, setAgentsExpanded] = useState(false);
+  const [checkingUpgrade, setCheckingUpgrade] = useState(false);
   const insets = usePageInsets();
   const data = useMachineMetrics();
+  const supportsRemoteUpgrade = online && hasHostFeature(machine, "remoteUpgrade");
+
+  const handleRemoteUpgrade = async () => {
+    if (checkingUpgrade || !online) return;
+    haptics.selection();
+    setCheckingUpgrade(true);
+    try {
+      const status = await link.call("machine.upgrade", { action: "check" }, 15_000);
+      if (!status.supported) {
+        Alert.alert(
+          pick({ zh: "远程更新", en: "Remote Update", ja: "リモート更新" }),
+          status.reason ?? pick({ zh: "目标电脑暂不支持远程更新。", en: "This computer does not support remote updates.", ja: "この PC はリモート更新に対応していません。" }),
+        );
+        return;
+      }
+      if (status.state === "running") {
+        Alert.alert(
+          pick({ zh: "正在更新", en: "Updating", ja: "更新中" }),
+          status.message ?? pick({ zh: "目标电脑正在后台更新，完成后将自动重连。", en: "Update in progress. It will reconnect automatically.", ja: "更新を実行中です。完了後に自動で再接続します。" }),
+        );
+        return;
+      }
+      if (!status.latestVersion) {
+        Alert.alert(
+          pick({ zh: "无法获取更新信息", en: "Update Check Failed", ja: "更新を確認できません" }),
+          pick({
+            zh: `无法从 ${name} 连接更新源获取最新版本号，请检查目标电脑网络连接后重试。`,
+            en: `Could not reach the update server from ${name}. Check its network connection and try again.`,
+            ja: `${name} から更新サーバーへ接続できませんでした。ネットワーク接続を確認して再試行してください。`,
+          }),
+        );
+        return;
+      }
+      if (!status.updateAvailable) {
+        Alert.alert(
+          pick({ zh: "已是最新版本", en: "Up to Date", ja: "最新です" }),
+          pick({
+            zh: `${name} 当前已是最新版本（v${status.currentVersion}）。`,
+            en: `${name} is already on the latest version (v${status.currentVersion}).`,
+            ja: `${name} はすでに最新バージョン（v${status.currentVersion}）です。`,
+          }),
+        );
+        return;
+      }
+      const targetVersion = status.latestVersion;
+      const baseBody =
+        status.mode === "interactive"
+          ? pick({
+              zh: `将在 ${name} 上打开 LinkShell 更新窗口（v${status.currentVersion} → v${targetVersion}）。\n\n该电脑为 Mac 桌面独立版，需在目标电脑确认安装；原账号登录态与设备配对会保留。`,
+              en: `Open the LinkShell updater on ${name} (v${status.currentVersion} → v${targetVersion})?\n\nStandalone Mac apps require confirming installation on that Mac; your sign-in and pairings stay intact.`,
+              ja: `${name} で LinkShell 更新ウィンドウ（v${status.currentVersion} → v${targetVersion}）を開きますか？\n\nMac 単体版は本体でインストール確認が必要です（ログイン状態とペアリングは保持されます）。`,
+            })
+          : status.activeTurns > 0
+            ? pick({
+                zh: `将 ${name} 从 v${status.currentVersion} 更新至 v${targetVersion}？\n\n当前有 ${status.activeTurns} 个正在运行的对话会被中断；更新前会校验本地登录凭据，保留原账号登录态与设备配对，完成后自动重连。`,
+                en: `Update ${name} from v${status.currentVersion} to v${targetVersion}?\n\n${status.activeTurns} active conversation(s) will be interrupted. Local credentials are verified first so your login and pairings stay intact.`,
+                ja: `${name} を v${status.currentVersion} から v${targetVersion} に更新しますか？\n\n実行中の ${status.activeTurns} 件の会話は中断されます。認証情報を事前検証し、ログイン状態とペアリングを保持して自動再接続します。`,
+              })
+            : pick({
+                zh: `将 ${name} 从 v${status.currentVersion} 更新至 v${targetVersion}？\n\n更新前会校验本地登录凭据，保留原账号登录态与设备配对，完成后自动重连。`,
+                en: `Update ${name} from v${status.currentVersion} to v${targetVersion}?\n\nLocal credentials are verified beforehand so your account login and paired devices stay intact, and it will reconnect automatically.`,
+                ja: `${name} を v${status.currentVersion} から v${targetVersion} に更新しますか？\n\n認証情報を事前検証し、ログイン状態とペアリングを保持したまま自動で再接続します。`,
+              });
+      const body =
+        status.state === "failed" && status.message
+          ? `${status.message}\n\n${baseBody}`
+          : baseBody;
+      Alert.alert(
+        pick({ zh: "发现新版本", en: "Update Available", ja: "新しいバージョン" }),
+        body,
+        [
+          { text: t("common.cancel"), style: "cancel" },
+          {
+            text: pick({ zh: "立即更新", en: "Update Now", ja: "今すぐ更新" }),
+            onPress: () => {
+              void link
+                .call("machine.upgrade", { action: "start", force: status.activeTurns > 0 }, 20_000)
+                .then((started) => {
+                  haptics.success();
+                  Alert.alert(
+                    pick({ zh: "已开始更新", en: "Update Started", ja: "更新を開始しました" }),
+                    started.message ??
+                      pick({
+                        zh: `${name} 正在后台更新至 v${targetVersion}（保留登录态），完成后将自动重连。`,
+                        en: `${name} is updating to v${targetVersion} (login preserved) and will reconnect automatically.`,
+                        ja: `${name} を v${targetVersion} に更新中です（ログイン状態は保持されます）。完了後に自動再接続します。`,
+                      }),
+                  );
+                })
+                .catch((reason: unknown) => {
+                  haptics.error();
+                  Alert.alert(
+                    pick({ zh: "更新失败", en: "Update Failed", ja: "更新に失敗しました" }),
+                    reason instanceof Error ? reason.message : String(reason),
+                  );
+                });
+            },
+          },
+        ],
+      );
+    } catch (reason) {
+      haptics.error();
+      Alert.alert(
+        pick({ zh: "检查更新失败", en: "Check Failed", ja: "確認に失敗しました" }),
+        reason instanceof Error ? reason.message : String(reason),
+      );
+    } finally {
+      setCheckingUpgrade(false);
+    }
+  };
   const agents = useMemo(
     () => [...(machine?.agents ?? [])].sort((a, b) => Number(b.installed) - Number(a.installed)),
     [machine],
@@ -807,6 +920,18 @@ function Details() {
           icon={{ sf: "pencil", md: "edit" }}
           onPress={() => router.push({ pathname: "/rename-computer", params: { computer: computer.key } })}
         />
+        {supportsRemoteUpgrade ? (
+          <ComputerAction
+            label={
+              checkingUpgrade
+                ? pick({ zh: "正在检查更新…", en: "Checking for updates…", ja: "更新を確認中…" })
+                : pick({ zh: "远程检查更新", en: "Check & update host", ja: "リモート更新を確認" })
+            }
+            detail={machine?.hostVersion ? `v${machine.hostVersion}` : undefined}
+            icon={{ sf: "arrow.triangle.2.circlepath", md: "system_update" }}
+            onPress={() => void handleRemoteUpgrade()}
+          />
+        ) : null}
       </View>
       {machine?.hostVersion ? (
         <Text style={[type.footnote, { textAlign: "center", color: colors.secondaryLabel }]}>

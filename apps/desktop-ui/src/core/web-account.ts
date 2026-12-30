@@ -14,6 +14,17 @@ export const WEB_ACCOUNT_STORAGE_KEY = "linkshell.web.account.v2";
 const CALLBACK_PARAM = "linkshell-auth-callback";
 const POPUP_REQUEST_KEY = "linkshell.web.oauth.popup.v1";
 const LOGIN_TIMEOUT = 5 * 60_000;
+const DEAD_REFRESH_TOKEN = new Set([
+  "refresh_token_already_used",
+  "refresh_token_not_found",
+  "session_not_found",
+  "session_expired",
+  "user_not_found",
+  "user_banned",
+  "invalid_grant",
+  "invalid_refresh_token",
+  "invalid_session",
+]);
 
 interface WebAccountUser {
   id: string;
@@ -287,8 +298,9 @@ function createCoreWebClient(baseUrl: string): WebAccountClient {
             emit("TOKEN_REFRESHED", latest);
             return { data: { session: latest }, error: null };
           }
-          if (res.status === 400 || res.status === 401) {
-            if (latest?.refresh_token === current.refresh_token) {
+          if (res.status === 400 || res.status === 401 || res.status === 403) {
+            const parsedErr = errorFromPayload(res.status, body) as Error & { code?: string };
+            if (parsedErr.code && DEAD_REFRESH_TOKEN.has(parsedErr.code) && latest?.refresh_token === current.refresh_token) {
               writeStoredSession(null);
               emit("SIGNED_OUT", null);
             }

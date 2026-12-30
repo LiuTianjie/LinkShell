@@ -46,6 +46,22 @@ export async function gitBranch(path: string): Promise<string | undefined> {
   }
 }
 
+/**
+ * Lightweight git repository identity for `projects.list`: returns the canonical repository root
+ * (`--show-toplevel`) and current branch/detached commit without scanning the working tree.
+ */
+export async function gitProjectMeta(path: string): Promise<{ root?: string; branch?: string }> {
+  try {
+    const rawRoot = await git(path, ["rev-parse", "--show-toplevel"], 3000);
+    if (!rawRoot) return {};
+    const root = normalize(rawRoot);
+    const branch = await gitBranch(path);
+    return { root, ...(branch ? { branch } : {}) };
+  } catch {
+    return {};
+  }
+}
+
 export interface CreatedWorktree {
   /** The worktree's top directory. */
   path: string;

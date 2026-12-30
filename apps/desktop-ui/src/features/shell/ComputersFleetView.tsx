@@ -32,6 +32,7 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  showToast,
   StatusDot,
   useDialogs,
 } from "../../primitives";
@@ -204,6 +205,7 @@ interface ComputersFleetViewProps {
 
 interface FleetComputerRowProps {
   computer: Computer;
+  rowIndex: number;
   isSelected: boolean;
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
   renderFusionStatusBadge?: (props: { computerKey: string; onClick?: () => void }) => ReactNode;
@@ -213,6 +215,7 @@ const cachedFleetMetrics = new Map<string, MachineMetricsState>();
 
 function FleetComputerRow({
   computer,
+  rowIndex,
   isSelected,
   onRequestNewSession,
   renderFusionStatusBadge,
@@ -228,6 +231,7 @@ function FleetComputerRow({
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [renameError, setRenameError] = useState<string | undefined>();
+  const [upgrading, setUpgrading] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [metricsState, setMetricsState] = useState<MachineMetricsState>(
     () => cachedFleetMetrics.get(computer.key) ?? { history: [] },
@@ -249,6 +253,10 @@ function FleetComputerRow({
   // and reopen it — the last holder doing so reconnects to the computer over and over.
   const computerRef = useRef(computer);
   computerRef.current = computer;
+  const detailsOpenRef = useRef(detailsOpen);
+  detailsOpenRef.current = detailsOpen;
+  const rowIndexRef = useRef(rowIndex);
+  rowIndexRef.current = rowIndex;
   const computerKey = computer.key;
   const reachable = computer.machine.online || isLocal;
   useEffect(() => {
@@ -263,19 +271,30 @@ function FleetComputerRow({
       setMetricsState({ history: [] });
       return undefined;
     }
+    let prevSessions: unknown = null;
     const syncStore = () => {
       const state = retained.connection.store.getState();
-      setSessionCount(
-        Object.values(state.sessions).filter((s) => !s.archived).length,
-      );
+      if (state.sessions === prevSessions) return;
+      prevSessions = state.sessions;
+      let count = 0;
+      for (const session of Object.values(state.sessions)) {
+        if (!session.archived) count += 1;
+      }
+      setSessionCount(count);
     };
     syncStore();
     const unsubStore = retained.connection.store.subscribe(syncStore);
+    // Stagger initial metrics fetches across fleet rows and poll collapsed rows at a calmer
+    // cadence (10s vs 5s when resource details are open) without ever dropping the connection lease.
     const unsubMetrics = observeMachineMetrics(
       () => retained.connection.link.call("machine.metrics", {}),
       (next) => {
         cachedFleetMetrics.set(computerKey, next);
         setMetricsState(next);
+      },
+      {
+        initialDelayMs: detailsOpenRef.current || rowIndexRef.current < 3 ? 0 : Math.min((rowIndexRef.current - 2) * 180, 1_500),
+        intervalMs: () => (detailsOpenRef.current ? 5_000 : 10_000),
       },
     );
     return () => {
@@ -369,6 +388,103 @@ function FleetComputerRow({
       routerStore.getState().forgetComputer(computer.key);
     } catch (error) {
       reportShellError(error, locale);
+    }
+  };
+
+  const handleRemoteUpgrade = async () => {
+    if (upgrading || isLocal || !isOnline) return;
+    setUpgrading(true);
+    let retained: ReturnType<typeof engine.retainComputer> | undefined;
+    try {
+      retained = engine.retainComputer(computerRef.current, { metadataOnly: true });
+      const status = await retained.connection.link.call("machine.upgrade", { action: "check" });
+      if (!status.supported) {
+        showToast({
+          tone: "waiting",
+          message: status.reason ?? t("desktop.fleet.remoteUpgradeOutdated"),
+        });
+        return;
+      }
+      if (status.state === "running") {
+        showToast({
+          tone: "neutral",
+          message:
+            status.message ??
+            t("desktop.fleet.remoteUpgradeStarted", {
+              name: displayName,
+              latest: status.targetVersion ?? status.latestVersion ?? "",
+            }),
+        });
+        return;
+      }
+      if (!status.latestVersion) {
+        showToast({
+          tone: "waiting",
+          message: t("desktop.fleet.remoteUpgradeCheckFailed", { name: displayName }),
+        });
+        return;
+      }
+      if (!status.updateAvailable) {
+        showToast({
+          tone: "ok",
+          message: t("desktop.fleet.remoteUpgradeUpToDate", {
+            name: displayName,
+            version: status.currentVersion,
+          }),
+        });
+        return;
+      }
+      const basePrompt =
+        status.mode === "interactive"
+          ? t("desktop.fleet.remoteUpgradeConfirmInteractive", {
+              name: displayName,
+              current: status.currentVersion,
+              latest: status.latestVersion,
+            })
+          : status.activeTurns > 0
+            ? t("desktop.fleet.remoteUpgradeConfirmBusy", {
+                name: displayName,
+                current: status.currentVersion,
+                latest: status.latestVersion,
+                turns: status.activeTurns,
+              })
+            : t("desktop.fleet.remoteUpgradeConfirm", {
+                name: displayName,
+                current: status.currentVersion,
+                latest: status.latestVersion,
+              });
+      const prompt =
+        status.state === "failed" && status.message
+          ? `${status.message}\n\n${basePrompt}`
+          : basePrompt;
+      const confirmed = await dialogs.confirm(prompt, {
+        confirmLabel: t("desktop.fleet.remoteUpgradeAction"),
+      });
+      if (!confirmed) return;
+      const started = await retained.connection.link.call("machine.upgrade", {
+        action: "start",
+        force: status.activeTurns > 0,
+      });
+      showToast({
+        tone: "neutral",
+        message:
+          started.message ??
+          t("desktop.fleet.remoteUpgradeStarted", {
+            name: displayName,
+            latest: started.targetVersion ?? status.latestVersion,
+          }),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      showToast({
+        tone: "danger",
+        message: /method not found|machine\.upgrade|-32601/i.test(msg)
+          ? t("desktop.fleet.remoteUpgradeOutdated")
+          : describeActionError(error, locale),
+      });
+    } finally {
+      retained?.release();
+      setUpgrading(false);
     }
   };
 
@@ -571,6 +687,17 @@ function FleetComputerRow({
               <MenuItem icon="edit" onSelect={handleStartRename}>
                 {t("desktop.menu.rename")}
               </MenuItem>
+              {!isLocal ? (
+                <MenuItem
+                  icon="refresh"
+                  disabled={upgrading}
+                  onSelect={() => void handleRemoteUpgrade()}
+                >
+                  {upgrading
+                    ? t("desktop.fleet.remoteUpgrading")
+                    : t("desktop.fleet.remoteUpgrade")}
+                </MenuItem>
+              ) : null}
               <MenuSeparator />
               <MenuItem
                 icon="terminal"
@@ -796,10 +923,11 @@ export function ComputersFleetView({
 
         {allComputers.length > 0 ? (
           <div className="ls-entity-list" role="list" aria-label={t("desktop.nav.computers")}>
-            {allComputers.map((computer) => (
+            {allComputers.map((computer, index) => (
               <FleetComputerRow
                 key={computer.key}
                 computer={computer}
+                rowIndex={index}
                 isSelected={computer.key === activeKey}
                 onRequestNewSession={onRequestNewSession}
                 renderFusionStatusBadge={renderFusionStatusBadge}

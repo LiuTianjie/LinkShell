@@ -170,4 +170,57 @@ describe("MarkdownView Mermaid diagram rendering", () => {
     });
     expect(host.querySelector(".ls-mermaid-canvas > svg")?.outerHTML ?? darkSvg.outerHTML).toContain("#232320");
   });
+
+  it("does not apply outer aspect-ratio to .ls-mermaid-canvas on tall flowcharts and binds intrinsic ratio/max-width tokens for the SVG", async () => {
+    const tall = [
+      "```mermaid",
+      "flowchart TD",
+      "  A[Day1 玩家状态：刚刚回流] --> B[步骤二：首日引导]",
+      "  B --> C[步骤三：领取奖励]",
+      "  C --> D[步骤四：首场对局]",
+      "  D --> E[步骤五：次日留存]",
+      "```",
+    ].join("\n");
+
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <MarkdownView text={tall} />
+        </I18nProvider>,
+      );
+    });
+
+    const canvas = await waitForSelector<HTMLDivElement>(host, ".ls-mermaid-canvas");
+    const svg = canvas.querySelector<SVGSVGElement>(":scope > svg");
+    expect(svg).not.toBeNull();
+    // Outer full-width canvas must never carry `aspect-ratio`, which inflates tall/narrow
+    // diagrams with hundreds of pixels of blank space above and below the SVG.
+    expect(canvas.style.aspectRatio).toBe("");
+    expect(canvas.getAttribute("data-wide")).toBeNull();
+    expect(canvas.style.getPropertyValue("--ls-mermaid-ratio")).toMatch(/^\d+\s*\/\s*\d+$/);
+    expect(canvas.style.getPropertyValue("--ls-mermaid-max-w")).toMatch(/^\d+px$/);
+  });
+
+  it("marks wide horizontal flowcharts with data-wide without applying outer aspect-ratio", async () => {
+    const wide = [
+      "```mermaid",
+      "flowchart LR",
+      "  A[Step 1] --> B[Step 2] --> C[Step 3] --> D[Step 4] --> E[Step 5] --> F[Step 6] --> G[Step 7] --> H[Step 8]",
+      "```",
+    ].join("\n");
+
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <MarkdownView text={wide} />
+        </I18nProvider>,
+      );
+    });
+
+    const canvas = await waitForSelector<HTMLDivElement>(host, ".ls-mermaid-canvas");
+    expect(canvas.getAttribute("data-wide")).toBe("true");
+    expect(canvas.style.aspectRatio).toBe("");
+    expect(canvas.style.getPropertyValue("--ls-mermaid-ratio")).toMatch(/^\d+\s*\/\s*\d+$/);
+    expect(canvas.style.getPropertyValue("--ls-mermaid-max-w")).toMatch(/^\d+px$/);
+  });
 });

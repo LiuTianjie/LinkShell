@@ -339,16 +339,41 @@ export interface MachineMetricsState {
   hostHistory?: boolean;
 }
 
-/** Polls `machine.metrics` every 5s (protocol >= 3), backfilling 24-sample (2-min) history on connect. */
+export interface ObserveMachineMetricsOptions {
+  /** Initial delay before first poll so multi-machine fleet lists don't fire every RPC in lockstep. */
+  initialDelayMs?: number;
+  /** Override poll interval (defaults to `MACHINE_METRICS_INTERVAL_MS`). */
+  intervalMs?: number | (() => number);
+}
+
+/** Polls `machine.metrics` (protocol >= 3), pausing while hidden and backfilling 24-sample history on connect. */
 export function observeMachineMetrics(
   read: () => Promise<MachineMetricsSnapshot>,
   changed: (state: MachineMetricsState) => void,
+  options?: ObserveMachineMetricsOptions,
 ): () => void {
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight = false;
+  let unsupported = false;
   let history: MachineMetrics[] = [];
+  const nextIntervalMs = () => {
+    const raw = typeof options?.intervalMs === "function" ? options.intervalMs() : options?.intervalMs;
+    return raw ?? MACHINE_METRICS_INTERVAL_MS;
+  };
+
+  const isHidden = () =>
+    typeof document !== "undefined" && document.visibilityState === "hidden";
+
+  const scheduleNext = (delayMs: number) => {
+    clearTimeout(timer);
+    if (disposed || unsupported || isHidden()) return;
+    timer = setTimeout(() => void poll(), delayMs);
+  };
 
   async function poll() {
+    if (disposed || unsupported || inFlight || isHidden()) return;
+    inFlight = true;
     try {
       const { history: hostHistory, ...metrics } = await read();
       if (disposed) return;
@@ -363,23 +388,45 @@ export function observeMachineMetrics(
       changed({ metrics, history, hostHistory: hostHistory !== undefined });
     } catch (reason) {
       if (disposed) return;
-      const unsupported = isFeatureUnsupportedError(reason);
+      unsupported = isFeatureUnsupportedError(reason);
       changed({
         history,
         unsupported,
         error: formatActionError(reason, getDesktopLocale()),
       });
       if (unsupported) return;
+    } finally {
+      inFlight = false;
     }
-    if (!disposed) {
-      timer = setTimeout(() => void poll(), MACHINE_METRICS_INTERVAL_MS);
-    }
+    scheduleNext(nextIntervalMs());
   }
 
-  void poll();
+  const onVisibilityChange = () => {
+    if (disposed || unsupported) return;
+    if (isHidden()) {
+      clearTimeout(timer);
+      timer = undefined;
+    } else if (!inFlight) {
+      scheduleNext(Math.min(options?.initialDelayMs ?? 0, 250));
+    }
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  const initialDelay = options?.initialDelayMs ?? 0;
+  if (initialDelay > 0) {
+    scheduleNext(initialDelay);
+  } else {
+    void poll();
+  }
   return () => {
     disposed = true;
     clearTimeout(timer);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
   };
 }
 

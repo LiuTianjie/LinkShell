@@ -1882,7 +1882,7 @@
   }
 
   .ls-mermaid-canvas {
-    display: flex;
+    display: block;
     padding: 16px;
     overflow-x: auto;
     overscroll-behavior-x: contain;
@@ -1894,8 +1894,10 @@
   .ls-mermaid-canvas > svg {
     display: block;
     margin-inline: auto;
+    inline-size: 100%;
+    max-inline-size: var(--ls-mermaid-max-w, 100%);
     block-size: auto;
-    flex: 0 0 auto;
+    aspect-ratio: var(--ls-mermaid-ratio, auto);
     user-select: text;
   }
 
@@ -4335,6 +4337,12 @@
   .composer-chip[aria-expanded="true"]:not(:disabled) {
     background: var(--ls-hover);
     color: var(--ls-fg);
+  }
+
+  .ls-composer-chip[data-active="true"],
+  .composer-chip[data-active="true"] {
+    background: var(--ls-accent-soft);
+    color: var(--ls-accent);
   }
 
   .ls-composer-chip:disabled,

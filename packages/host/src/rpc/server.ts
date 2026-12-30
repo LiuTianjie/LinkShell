@@ -20,6 +20,7 @@ import {
   type GatewayStatus,
   type MachineInfo,
   type MachineKeepAwake,
+  type MachineUpgradeStatus,
   type MethodName,
   type MethodResult,
   type NotificationName,
@@ -323,6 +324,12 @@ export interface HostRpcServerOptions {
   terminals: TerminalManager;
   machineInfo: () => MachineInfo;
   renameMachine?: (name: string) => MachineInfo;
+  upgrade?: (params: {
+    action: "check" | "start";
+    force?: boolean;
+    activeTurns: number;
+    gateway: GatewayStatus;
+  }) => Promise<MachineUpgradeStatus>;
   /** Unix socket for local clients (terminal shims, CLI). */
   socketPath: string;
   /** Run directory where ephemeral `dev.token` (`0600`) is written when `tcpPort` is active. */
@@ -530,6 +537,17 @@ export class HostRpcServer {
         const info = options.renameMachine(params.name);
         this.broadcast("machine.changed", info);
         return info;
+      },
+      "machine.upgrade": async (params: P<"machine.upgrade">) => {
+        if (!options.upgrade) throw RpcError.app("not_supported", "当前运行方式暂不支持远程更新");
+        const activeTurns = hub.listSessions({ limit: 200 }).sessions.filter((session) => session.state === "running").length;
+        const gateway = this.gateway?.status() ?? { status: "off" as const, devices: [] };
+        return options.upgrade({
+          action: params.action ?? "check",
+          force: params.force,
+          activeTurns,
+          gateway,
+        });
       },
       "machine.metrics": () => this.metrics.snapshot(),
       "machine.keepAwake": (params: P<"machine.keepAwake">): MachineKeepAwake => {

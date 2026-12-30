@@ -2,7 +2,9 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   computeSubmissionFingerprint,
   emptyView,
+  formatConfigOptionDescription,
   hasHostFeature,
+  isToggleConfigOption,
   resolveSubmissionId,
   liveTurnMode,
   shownQueue,
@@ -51,8 +53,11 @@ import {
   Button,
   IconButton,
   Menu,
+  MenuCheckboxItem,
+  MenuLabel,
   MenuRadioGroup,
   MenuRadioItem,
+  MenuSeparator,
   StatusDot,
   Tooltip,
   useDialogs,
@@ -635,13 +640,13 @@ export const SessionComposer = memo(function SessionComposer({
     [agentCapabilities, copy, locale, session.agent, sideCommand, viewCommands, viewConfig],
   );
 
-  // Order config options cleanly: model -> mode -> effort -> other
+  // Order config options cleanly like Codex: model -> effort -> model_config -> mode (+ folded toggles) -> other
   const orderedConfigs = useMemo(() => {
     const rank: Record<string, number> = {
       model: 0,
-      mode: 1,
-      effort: 2,
-      model_config: 3,
+      effort: 1,
+      model_config: 2,
+      mode: 3,
       other: 4,
     };
     const next = [...(viewConfig ?? [])].filter((opt) => opt.values.length > 0);
@@ -659,9 +664,24 @@ export const SessionComposer = memo(function SessionComposer({
   }, [session.model, viewConfig]);
 
   const modeOption = useMemo(
-    () => orderedConfigs.find((opt) => opt.category === "mode"),
+    () => orderedConfigs.find((opt) => opt.category === "mode" && !isToggleConfigOption(opt)),
     [orderedConfigs],
   );
+
+  // Fold binary on/off toggles (e.g. Plan mode, Fast mode) into the Mode/Permissions menu like Codex
+  // instead of showing mysterious unlabeled "⚙ 关" chips on the composer bar.
+  const { primaryConfigs, foldedToggles } = useMemo(() => {
+    if (!modeOption) {
+      return { primaryConfigs: orderedConfigs, foldedToggles: [] as SessionConfigOption[] };
+    }
+    const toggles: SessionConfigOption[] = [];
+    const primary: SessionConfigOption[] = [];
+    for (const opt of orderedConfigs) {
+      if (isToggleConfigOption(opt)) toggles.push(opt);
+      else primary.push(opt);
+    }
+    return { primaryConfigs: primary, foldedToggles: toggles };
+  }, [modeOption, orderedConfigs]);
 
   const hasSendablePayload =
     Boolean(text.trim()) || attachments.length > 0 || pastedBlocks.length > 0 || quotes.length > 0;
@@ -1660,26 +1680,45 @@ export const SessionComposer = memo(function SessionComposer({
             onCancel={isRunning && online ? handleCancel : undefined}
             leftControls={
               <>
-                {orderedConfigs.map((option) => (
-                  <SessionConfigChipMenu
-                    key={option.id}
-                    agent={session.agent}
-                    option={option}
-                    locale={locale}
-                    disabled={!online || option.values.length <= 1}
-                    onOpen={
-                      option.category === "model" && online
-                        ? () => {
-                            void connection.store
-                              .getState()
-                              .agentModels(session.agent, session.cwd)
-                              .catch(() => {});
-                          }
-                        : undefined
-                    }
-                    onSelect={(val) => void handleSetConfig(option, val)}
-                  />
-                ))}
+                {primaryConfigs.map((option) =>
+                  isToggleConfigOption(option) ? (
+                    <SessionConfigToggleChip
+                      key={option.id}
+                      option={option}
+                      locale={locale}
+                      disabled={!online || option.values.length <= 1}
+                      onToggle={(nextOn) => void handleSetConfig(option, nextOn ? "on" : "off")}
+                    />
+                  ) : (
+                    <SessionConfigChipMenu
+                      key={option.id}
+                      agent={session.agent}
+                      option={option}
+                      toggles={option.id === modeOption?.id ? foldedToggles : undefined}
+                      togglesLabel={t("desktop.composer.modeToggles")}
+                      locale={locale}
+                      disabled={
+                        !online ||
+                        (option.values.length <= 1 &&
+                          !(option.id === modeOption?.id && foldedToggles.length > 0))
+                      }
+                      onOpen={
+                        option.category === "model" && online
+                          ? () => {
+                              void connection.store
+                                .getState()
+                                .agentModels(session.agent, session.cwd)
+                                .catch(() => {});
+                            }
+                          : undefined
+                      }
+                      onSelect={(val) => void handleSetConfig(option, val)}
+                      onToggleOption={(toggleOpt, nextOn) =>
+                        void handleSetConfig(toggleOpt, nextOn ? "on" : "off")
+                      }
+                    />
+                  ),
+                )}
               </>
             }
             rightControls={
@@ -1755,20 +1794,32 @@ export const SessionComposer = memo(function SessionComposer({
 function SessionConfigChipMenu({
   agent,
   option,
+  toggles,
+  togglesLabel,
   locale,
   disabled,
   onOpen,
   onSelect,
+  onToggleOption,
 }: {
   agent: string;
   option: SessionConfigOption;
+  toggles?: readonly SessionConfigOption[];
+  togglesLabel?: string;
   locale: Locale;
   disabled: boolean;
   onOpen?: () => void;
   onSelect: (value: string) => void;
+  onToggleOption?: (toggle: SessionConfigOption, nextOn: boolean) => void;
 }) {
-  const displayLabel = configOptionDisplayLabel(option, locale);
-  const iconName = configCategoryIcon(option.category, option.current);
+  const baseLabel = configOptionDisplayLabel(option, locale);
+  const activeToggles = toggles?.filter((toggle) => toggle.current === "on") ?? [];
+  const displayLabel =
+    activeToggles.length > 0
+      ? [baseLabel, ...activeToggles.map((toggle) => formatConfigOptionLabel(toggle, locale))].join(" · ")
+      : baseLabel;
+  const iconName = configCategoryIcon(option.category, option.current, option.id);
+  const optionHeading = formatConfigOptionLabel(option, locale);
 
   return (
     <Menu
@@ -1782,8 +1833,10 @@ function SessionConfigChipMenu({
           type="button"
           className="composer-chip ls-composer-chip"
           data-category={option.category}
+          data-active={activeToggles.length > 0 ? "true" : undefined}
           disabled={disabled}
-          aria-label={formatConfigOptionLabel(option, locale)}
+          aria-label={optionHeading}
+          title={`${optionHeading}: ${displayLabel}`}
         >
           {option.category === "model" ? (
             <AgentMark agent={agent} size="xs" />
@@ -1795,6 +1848,7 @@ function SessionConfigChipMenu({
         </button>
       }
     >
+      <MenuLabel>{optionHeading}</MenuLabel>
       <MenuRadioGroup value={option.current} onValueChange={onSelect}>
         {option.values.map((entry) => {
           const hint = formatConfigValueHint(option, entry.value, locale);
@@ -1808,7 +1862,72 @@ function SessionConfigChipMenu({
           );
         })}
       </MenuRadioGroup>
+      {toggles && toggles.length > 0 && onToggleOption ? (
+        <>
+          <MenuSeparator />
+          {togglesLabel ? <MenuLabel>{togglesLabel}</MenuLabel> : null}
+          {toggles.map((toggle) => {
+            const isOn = toggle.current === "on";
+            const label = formatConfigOptionLabel(toggle, locale);
+            const hint =
+              formatConfigValueHint(toggle, "on", locale) ??
+              formatConfigOptionDescription(toggle, locale);
+            return (
+              <MenuCheckboxItem
+                key={toggle.id}
+                checked={isOn}
+                keepOpen
+                icon={configCategoryIcon(toggle.category, toggle.current, toggle.id)}
+                onCheckedChange={(checked) => onToggleOption(toggle, checked)}
+              >
+                <span className="composer-chip-option ls-composer-chip-option">
+                  <span>{label}</span>
+                  {hint && <span className="ls-composer-chip-desc">{hint}</span>}
+                </span>
+              </MenuCheckboxItem>
+            );
+          })}
+        </>
+      ) : null}
     </Menu>
+  );
+}
+
+/** Direct one-click toggle chip when a binary option (e.g. Plan / Fast) appears without a parent Mode menu. */
+function SessionConfigToggleChip({
+  option,
+  locale,
+  disabled,
+  onToggle,
+}: {
+  option: SessionConfigOption;
+  locale: Locale;
+  disabled: boolean;
+  onToggle: (nextOn: boolean) => void;
+}) {
+  const isOn = option.current === "on";
+  const label = formatConfigOptionLabel(option, locale);
+  const hint =
+    formatConfigValueHint(option, "on", locale) ??
+    formatConfigOptionDescription(option, locale);
+  const iconName = configCategoryIcon(option.category, option.current, option.id);
+
+  return (
+    <Tooltip content={hint ? `${label} — ${hint}` : label}>
+      <button
+        type="button"
+        className="composer-chip ls-composer-chip"
+        data-category={option.category}
+        data-active={isOn ? "true" : undefined}
+        aria-pressed={isOn}
+        aria-label={label}
+        disabled={disabled}
+        onClick={() => onToggle(!isOn)}
+      >
+        <DesktopIcon name={iconName} size="xs" />
+        <span>{label}</span>
+      </button>
+    </Tooltip>
   );
 }
 

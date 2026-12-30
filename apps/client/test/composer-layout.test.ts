@@ -8,6 +8,7 @@ import {
   composerCardsKeyboardOffset,
   composerViewport,
   nextAtEnd,
+  shouldStackComposerMetaRow,
 } from "../src/lib/composer-layout";
 
 describe("bounded sticky composer", () => {
@@ -144,5 +145,19 @@ describe("iPad keyboard intersection", () => {
     expect(keyboardOverlap(pane, { screenX: 200, screenY: 300, width: 320, height: 250 })).toBe(0);
     // Still avoids a floating keyboard resting in the lower half over the composer.
     expect(keyboardOverlap(pane, { screenX: 200, screenY: 620, width: 320, height: 250 })).toBe(380);
+  });
+});
+
+describe("narrow composer toolbar anti-squeeze stacking", () => {
+  it("stacks the model pill and usage ring onto a dedicated row on narrow Duo / small screens or Stop+Queue", () => {
+    // Ordinary iPhone (~370pt composer card) stays on a single row when idle.
+    expect(shouldStackComposerMetaRow(370, { hasConfig: true, hasUsage: true, turnActive: false, hasContent: false })).toBe(false);
+    // iPhone Duo with 84pt side toolbar (~290pt composer card) stacks so GPT-5.3-Codex never overlaps 100%.
+    expect(shouldStackComposerMetaRow(295, { hasConfig: true, hasUsage: true, turnActive: false, hasContent: false })).toBe(true);
+    // Running turn with both Stop and Queue buttons stacks on standard iPhone width.
+    expect(shouldStackComposerMetaRow(370, { hasConfig: true, hasUsage: true, turnActive: true, hasContent: true })).toBe(true);
+    // Unmeasured (0) or no config never stacks.
+    expect(shouldStackComposerMetaRow(0, { hasConfig: true, hasUsage: true, turnActive: false, hasContent: false })).toBe(false);
+    expect(shouldStackComposerMetaRow(280, { hasConfig: false, hasUsage: true, turnActive: false, hasContent: false })).toBe(false);
   });
 });

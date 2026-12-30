@@ -9,6 +9,7 @@ import {
   DESKTOP_FULLSCREEN_EVENT,
   DESKTOP_NATIVE_SCREEN_EVENT,
   DESKTOP_REPLY_EVENT,
+  DESKTOP_WINDOW_EVENT,
 } from "../src/bridge/desktop-bridge";
 import { getOpenOverlayRects, hasOpenOverlay } from "../src/bridge/top-layer-registry";
 import type { Computer, Connection, SessionSubscriptions } from "../src/core/connections";
@@ -1151,7 +1152,40 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
       'button[aria-label="全屏观看"]',
     );
     expect(macEnterBtn).not.toBeNull();
-    expect(macEnterBtn?.nextElementSibling?.textContent).toContain("⌃⌘F");
+    expect(macEnterBtn?.nextElementSibling?.textContent).toContain("⌃⇧⌘F");
+
+    // Clicking macOS green button (OS App Fullscreen -> DESKTOP_WINDOW_EVENT) must keep the
+    // LinkShell App UI visible instead of hijacking into remote-desktop-only fullscreen.
+    const macSection = container.querySelector(".ls-remote-workspace");
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(DESKTOP_WINDOW_EVENT, {
+          detail: { fullscreen: true },
+        }),
+      );
+    });
+    expect(macSection?.getAttribute("data-fullscreen-stage")).toBeNull();
+
+    // Plain ⌃⌘F while not in remote-screen fullscreen must NOT hijack macOS App Fullscreen.
+    const fsMsgsBeforeMacAppChord = postedMessages.filter(
+      (m) => m.action === "screenFullScreen" && m.enabled === true,
+    ).length;
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "f",
+          ctrlKey: true,
+          metaKey: true,
+          bubbles: true,
+        }),
+      );
+    });
+    expect(
+      postedMessages.filter(
+        (m) => m.action === "screenFullScreen" && m.enabled === true,
+      ).length,
+    ).toBe(fsMsgsBeforeMacAppChord);
+
     act(() => {
       macEnterBtn?.click();
       window.dispatchEvent(
@@ -1166,7 +1200,6 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
     );
     expect(enterFsMsg?.immersive).toBe(true);
 
-    const macSection = container.querySelector(".ls-remote-workspace");
     expect(macSection?.getAttribute("data-fullscreen-stage")).toBe("true");
 
     // Native AppKit DesktopFullScreenOverlay clicking "退出全屏" emits exitFullScreen: true

@@ -24,7 +24,7 @@ export function UsageRing({ used, window }: { used?: number; window?: number }) 
     // A gauge with its number, so it never reads as a loading spinner.
     <Pressable
       hitSlop={8}
-      style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", minWidth: 44, minHeight: 44, gap: 4 }}
+      style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", flexShrink: 0, minWidth: 44, minHeight: 36, paddingHorizontal: 4, gap: 4 }}
       accessibilityRole="button"
       accessibilityLabel={pick({ zh: `上下文已用 ${Math.round(ratio * 100)}%`, en: `Context ${Math.round(ratio * 100)}% used`, ja: `コンテキスト使用率 ${Math.round(ratio * 100)}%` })}
       onPress={() =>
@@ -48,7 +48,7 @@ export function UsageRing({ used, window }: { used?: number; window?: number }) 
           transform={`rotate(-90 ${size / 2} ${size / 2})`}
         />
       </Svg>
-      <Text style={[type.caption, { fontWeight: "600", fontVariant: ["tabular-nums"], color }]}>{Math.round(ratio * 100)}%</Text>
+      <Text numberOfLines={1} style={[type.caption, { fontWeight: "600", fontVariant: ["tabular-nums"], color }]}>{Math.round(ratio * 100)}%</Text>
     </Pressable>
   );
 }

@@ -13,6 +13,7 @@ import {
   machineInfoSchema,
   machineKeepAwakeSchema,
   machineMetricsSnapshotSchema,
+  machineUpgradeStatusSchema,
   portInfoSchema,
   projectSummarySchema,
   terminalInfoSchema,
@@ -249,6 +250,14 @@ const coreMethods = {
     params: z.object({ name: z.string().trim().max(40) }),
     result: machineInfoSchema,
   },
+  "machine.upgrade": {
+    params: z.object({
+      action: z.enum(["check", "start"]).default("check"),
+      /** Allow interrupting active running turns when explicitly confirmed by the user. */
+      force: z.boolean().optional(),
+    }),
+    result: machineUpgradeStatusSchema,
+  },
   "projects.list": {
     params: z.object({ limit: z.number().int().positive().max(200).optional() }),
     result: z.object({ projects: z.array(projectSummarySchema) }),
@@ -297,6 +306,8 @@ const coreMethods = {
       current: z.string().optional(),
       /** Settings available before the first prompt; omitted by older hosts or agents without a template. */
       config: z.array(sessionConfigOptionSchema).optional(),
+      /** Opaque hash of the agent's active provider/config state; clients invalidate remembered models when this changes. */
+      configEpoch: z.string().optional(),
     }),
   },
   "sessions.create": {

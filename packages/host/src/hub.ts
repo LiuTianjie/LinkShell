@@ -39,7 +39,7 @@ import { canForkNatively } from "./drivers/behavior.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PAGE, worktreeOf, type HostStore, type SessionPatch, type WorktreeRecord } from "./store.js";
-import { createWorktree, gitBranch, gitInfo, probeWorktreeState, removeWorktree, type CreatedWorktree } from "./worktrees.js";
+import { createWorktree, gitInfo, gitProjectMeta, probeWorktreeState, removeWorktree, type CreatedWorktree } from "./worktrees.js";
 import { conversationDigest, copied, isConversation } from "./carry.js";
 import { slimEvent } from "./slim.js";
 import { ComputerPreviews } from "./computer-preview.js";
@@ -140,7 +140,7 @@ export class SessionHub {
   /** Terminals (`linkshell <agent>`) currently driving handoff sessions. */
   private readonly desktops = new Map<string, DesktopController>();
   private discoveryTimer?: ReturnType<typeof setInterval>;
-  private readonly branches = new Map<string, { at: number; branch: Promise<string | undefined> }>();
+  private readonly projectGit = new Map<string, { at: number; meta: Promise<{ root?: string; branch?: string }> }>();
   private worktreeCache?: WorktreeRecord[];
   private authRefreshing?: Promise<void>;
   private installationsRefreshing?: Promise<void>;
@@ -762,18 +762,26 @@ export class SessionHub {
   /** Projects, each with the branch checked out there now. */
   async listProjects(limit?: number): Promise<ProjectSummary[]> {
     const projects = this.store.listProjects(limit);
-    const branches = await Promise.all(projects.map((project) => this.branchOf(project.cwd)));
-    return projects.map((project, index) => (branches[index] ? { ...project, branch: branches[index] } : project));
+    const metas = await Promise.all(projects.map((project) => this.projectGitMetaOf(project.cwd)));
+    return projects.map((project, index) => {
+      const meta = metas[index];
+      if (!meta || (!meta.branch && !meta.root)) return project;
+      return {
+        ...project,
+        ...(meta.branch ? { branch: meta.branch } : {}),
+        ...(meta.root ? { gitRoot: meta.root } : {}),
+      };
+    });
   }
 
   /** Asked for every project each time the list is: remembered for a moment. */
-  private branchOf(cwd: string): Promise<string | undefined> {
-    const known = this.branches.get(cwd);
-    if (known && Date.now() - known.at < 5000) return known.branch;
-    const branch = gitBranch(cwd);
-    this.branches.set(cwd, { at: Date.now(), branch });
-    if (this.branches.size > 500) this.branches.delete(this.branches.keys().next().value!);
-    return branch;
+  private projectGitMetaOf(cwd: string): Promise<{ root?: string; branch?: string }> {
+    const known = this.projectGit.get(cwd);
+    if (known && Date.now() - known.at < 5000) return known.meta;
+    const meta = gitProjectMeta(cwd);
+    this.projectGit.set(cwd, { at: Date.now(), meta });
+    if (this.projectGit.size > 500) this.projectGit.delete(this.projectGit.keys().next().value!);
+    return meta;
   }
 
   getSession(sessionId: string): SessionSummary {

@@ -2040,7 +2040,8 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     for (const binding of Object.values(DESKTOP_SHORTCUTS)) {
       expect(macKeys).toContain(formatShortcut(binding, "macos"));
     }
-    expect(macKeys).toContain("⌃⌘F");
+    expect(macKeys).toContain("⌃⇧⌘F");
+    expect(macKeys).not.toContain("⌃⌘F");
     expect(macKeys).not.toContain("⇧⌘F");
     expect(macKeys).not.toContain("Esc");
     expect(macKeys).toContain("⌘1…9");

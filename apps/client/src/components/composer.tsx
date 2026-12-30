@@ -32,7 +32,7 @@ import { ActivityIndicator, Alert, Pressable, ScrollView, View, type LayoutChang
 import { Text, TextInput } from "@/components/fixed-text";
 import { KeyboardAwareScrollView, useKeyboardState, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
 import { useContentHeight } from "@/lib/content-height";
-import { composerCardsHeight, composerCardsKeyboardOffset, composerViewport } from "@/lib/composer-layout";
+import { composerCardsHeight, composerCardsKeyboardOffset, composerViewport, shouldStackComposerMetaRow } from "@/lib/composer-layout";
 import Animated, { useReducedMotion } from "react-native-reanimated";
 import { subscribeComposerFocus, useComposerDraft, useComposerQuotes } from "@/lib/use-composer-draft";
 import { composeTextWithQuotes } from "@/lib/composer-quotes";
@@ -214,7 +214,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const { agent, turnActive, driver, permission: firstPermission, permissions: permissionList, permissionCount, config, bottomInset } = props;
   const { locale, t, pick, speechLocale } = useLocale();
   const { link } = useConnection();
-  const { setConfig } = useActions();
+  const { setConfig, agentModels } = useActions();
   const machine = useClient((state) => state.machine);
   const uploadCacheRef = useRef<Map<string, string>>(new Map());
   const pendingSubmissionRef = useRef<PendingSubmission | undefined>(undefined);
@@ -241,6 +241,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const viewport = composerViewport(height, keyboardHeight, bottomInset, props.accessoryHeight ?? 0, props.keyboardOffset ?? bottomInset);
   const { compact, textMaxHeight } = viewport;
   const [inputHeight, setInputHeight] = useState<number | null>(null);
+  const [inputWidth, setInputWidth] = useState<number>(0);
   const measuredInputHeight = inputHeight ?? (compact ? 56 : 100);
   const cardsHeight = composerCardsHeight(viewport.available, measuredInputHeight, bottomInset, keyboardHeight);
   const cardsScroll = useRef<KeyboardAwareScrollViewRef>(null);
@@ -951,19 +952,24 @@ export const Composer = memo(function Composer(props: ComposerProps) {
               ) : null}
               {compact && configShown.length ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 4 }}>
-                  <ConfigPillMenu
-                    options={configShown}
-                    allOptions={config}
-                    sessionModel={props.sessionModel}
-                    turnMode={props.turnMode}
-                    disabled={!props.online || !!blocked}
-                    onSelectConfig={(optionId, value) =>
-                      void setConfig(props.sessionId, optionId, value).catch((error: unknown) =>
-                        Alert.alert(pick({ zh: "切换失败", en: "Couldn't switch", ja: "切り替えに失敗しました" }), describeActionError(error)),
-                      )
-                    }
-                    onMoreSettings={props.onSettings}
-                  />
+                  <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", overflow: "hidden" }}>
+                    <ConfigPillMenu
+                      options={configShown}
+                      allOptions={config}
+                      sessionModel={props.sessionModel}
+                      turnMode={props.turnMode}
+                      disabled={!props.online || !!blocked}
+                      onSelectConfig={(optionId, value) =>
+                        void setConfig(props.sessionId, optionId, value).catch((error: unknown) =>
+                          Alert.alert(pick({ zh: "切换失败", en: "Couldn't switch", ja: "切り替えに失敗しました" }), describeActionError(error)),
+                        )
+                      }
+                      onOpenMenu={() => {
+                        if (props.online) void agentModels(props.agent, props.cwd).catch(() => {});
+                      }}
+                      onMoreSettings={props.onSettings}
+                    />
+                  </View>
                   <UsageRing used={props.usage?.usedTokens} window={props.usage?.contextWindow} />
                 </View>
               ) : null}
@@ -972,7 +978,12 @@ export const Composer = memo(function Composer(props: ComposerProps) {
         </KeyboardAwareScrollView>
       ) : null}
 
-      <View onLayout={(event) => setInputHeight(event.nativeEvent.layout.height)}>
+      <View
+        onLayout={(event) => {
+          setInputHeight(event.nativeEvent.layout.height);
+          setInputWidth(event.nativeEvent.layout.width);
+        }}
+      >
         {desktopDriving && !blocked ? (
           <View>
             <ScrollView
@@ -1133,50 +1144,74 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                   submitBehavior="newline"
                 />
               </View>
-              {/* Keep the toolbar mounted while recording so a hold-to-talk Pressable keeps its touch responder for slide-up-to-cancel and release. */}
-              <View style={{ position: "relative" }}>
-                <View
-                  pointerEvents={voice.recording && !holdingVoice ? "none" : "auto"}
-                  accessibilityElementsHidden={voice.recording}
-                  importantForAccessibility={voice.recording ? "no-hide-descendants" : "auto"}
-                  style={
-                    voice.recording
-                      ? { position: "absolute", left: 0, right: 0, bottom: 0, opacity: 0, flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, minHeight: 44, paddingLeft: 2 }
-                      : { flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, minHeight: 44, paddingLeft: 2 }
-                  }
-                >
-                  <PlusMenu
-                    canAttachImages={canAttachImages}
-                    canAttachAudio={canAttachAudio}
-                    canAttachFiles={canAttachFiles}
-                    hasCommands={hasCommands}
-                    disabled={inputDisabled || (!canAttachImages && !canAttachAudio && !canAttachFiles && !hasCommands)}
-                    onPickPhoto={() => void addImage(false)}
-                    onTakePhoto={() => void addImage(true)}
-                    onPickAudio={() => void addDocument(true)}
-                    onPickFile={() => void addDocument(false)}
-                    onCommands={props.onCommands}
+              {/* On narrow viewports (e.g. Duo side-toolbar or crowded Stop+Queue), lift the model chip and usage ring onto their own breathable row so text never squeezes or overlaps. */}
+              {(() => {
+                const hasUsage = Boolean(props.usage?.usedTokens && props.usage?.contextWindow);
+                const stackMetaRow =
+                  !compact &&
+                  !voice.recording &&
+                  shouldStackComposerMetaRow(inputWidth, {
+                    hasConfig: configShown.length > 0,
+                    hasUsage,
+                    turnActive,
+                    hasContent,
+                  });
+                const configPill = configShown.length ? (
+                  <ConfigPillMenu
+                    options={configShown}
+                    allOptions={config}
+                    sessionModel={props.sessionModel}
+                    turnMode={props.turnMode}
+                    disabled={!props.online || !!blocked}
+                    onSelectConfig={(optionId, value) =>
+                      void setConfig(props.sessionId, optionId, value).catch((error: unknown) =>
+                        Alert.alert(pick({ zh: "切换失败", en: "Couldn't switch", ja: "切り替えに失敗しました" }), describeActionError(error)),
+                      )
+                    }
+                    onOpenMenu={() => {
+                      if (props.online) void agentModels(props.agent, props.cwd).catch(() => {});
+                    }}
+                    onMoreSettings={props.onSettings}
                   />
-                  {!compact ? (
-                    <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center" }}>
-                      {configShown.length ? (
-                        <ConfigPillMenu
-                          options={configShown}
-                          allOptions={config}
-                          sessionModel={props.sessionModel}
-                          turnMode={props.turnMode}
-                          disabled={!props.online || !!blocked}
-                          onSelectConfig={(optionId, value) =>
-                            void setConfig(props.sessionId, optionId, value).catch((error: unknown) =>
-                              Alert.alert(pick({ zh: "切换失败", en: "Couldn't switch", ja: "切り替えに失敗しました" }), describeActionError(error)),
-                            )
-                          }
-                          onMoreSettings={props.onSettings}
-                        />
+                ) : null;
+                return (
+                  <View style={{ position: "relative" }}>
+                    {stackMetaRow ? (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 36, paddingHorizontal: 2 }}>
+                        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", overflow: "hidden" }}>
+                          {configPill}
+                        </View>
+                        <UsageRing used={props.usage?.usedTokens} window={props.usage?.contextWindow} />
+                      </View>
+                    ) : null}
+                    <View
+                      pointerEvents={voice.recording && !holdingVoice ? "none" : "auto"}
+                      accessibilityElementsHidden={voice.recording}
+                      importantForAccessibility={voice.recording ? "no-hide-descendants" : "auto"}
+                      style={
+                        voice.recording
+                          ? { position: "absolute", left: 0, right: 0, bottom: 0, opacity: 0, flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, minHeight: 44, paddingLeft: 2 }
+                          : { flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, minHeight: 44, paddingLeft: 2 }
+                      }
+                    >
+                      <PlusMenu
+                        canAttachImages={canAttachImages}
+                        canAttachAudio={canAttachAudio}
+                        canAttachFiles={canAttachFiles}
+                        hasCommands={hasCommands}
+                        disabled={inputDisabled || (!canAttachImages && !canAttachAudio && !canAttachFiles && !hasCommands)}
+                        onPickPhoto={() => void addImage(false)}
+                        onTakePhoto={() => void addImage(true)}
+                        onPickAudio={() => void addDocument(true)}
+                        onPickFile={() => void addDocument(false)}
+                        onCommands={props.onCommands}
+                      />
+                      {!compact ? (
+                        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", overflow: "hidden" }}>
+                          {!stackMetaRow ? configPill : null}
+                        </View>
                       ) : null}
-                    </View>
-                  ) : null}
-                  {!compact ? <UsageRing used={props.usage?.usedTokens} window={props.usage?.contextWindow} /> : null}
+                      {!compact && !stackMetaRow ? <UsageRing used={props.usage?.usedTokens} window={props.usage?.contextWindow} /> : null}
                   <Pressable
                     disabled={inputDisabled}
                     accessibilityRole="button"
@@ -1266,7 +1301,9 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                     />
                   </View>
                 ) : null}
-              </View>
+                  </View>
+                );
+              })()}
             </View>
           </Glass>
         )}
@@ -1508,6 +1545,7 @@ function ConfigPillMenu({
   sessionModel,
   turnMode,
   disabled = false,
+  onOpenMenu,
   onSelectConfig,
   onMoreSettings,
 }: {
@@ -1516,6 +1554,7 @@ function ConfigPillMenu({
   sessionModel?: string;
   turnMode?: TurnMode;
   disabled?: boolean;
+  onOpenMenu?: () => void;
   onSelectConfig: (optionId: string, value: string) => void;
   onMoreSettings: () => void;
 }) {
@@ -1583,7 +1622,7 @@ function ConfigPillMenu({
       accessibilityRole="button"
       accessibilityState={{ disabled }}
       accessibilityLabel={pick({ zh: `会话设置，${[...modeWords, label].filter(Boolean).join("，")}`, en: `Session settings, ${[...modeWords, label].filter(Boolean).join(", ")}`, ja: `セッション設定、${[...modeWords, label].filter(Boolean).join("、")}` })}
-      style={{ minHeight: 44, minWidth: 0, flexShrink: 1, paddingHorizontal: 6, flexDirection: "row", alignItems: "center", gap: 5, opacity: disabled ? 0.5 : 1 }}
+      style={{ minHeight: 36, minWidth: 0, maxWidth: "100%", flexShrink: 1, paddingHorizontal: 6, flexDirection: "row", alignItems: "center", gap: 5, opacity: disabled ? 0.5 : 1 }}
     >
       {/* One mode mark at most, so the model's words keep room; the label names every mode. */}
       {liveMode && !planToggleOn && !planMark ? <StatusDot /> : null}
@@ -1592,7 +1631,7 @@ function ConfigPillMenu({
       {on.map((option) => (
         <Icon key={option.id} sf={option.id === "plan" ? "list.bullet.clipboard" : "bolt.fill"} md={option.id === "plan" ? "checklist" : "bolt"} size={13} color={colors.accent} />
       ))}
-      <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600" }]}>{words || pick({ zh: "会话设置", en: "Settings", ja: "設定" })}</Text>
+      <Text numberOfLines={1} ellipsizeMode="tail" style={[type.footnote, { flexShrink: 1, minWidth: 0, color: colors.label, fontWeight: "600" }]}>{words || pick({ zh: "会话设置", en: "Settings", ja: "設定" })}</Text>
       <Icon sf="chevron.down" md="expand_more" size={8} color={colors.tertiaryLabel} weight="bold" />
     </View>
   );
@@ -1604,7 +1643,11 @@ function ConfigPillMenu({
       title={pick({ zh: "会话设置", en: "Session settings", ja: "セッション設定" })}
       actions={menuActions}
       shouldOpenOnLongPress={false}
-      onOpenMenu={() => haptics.selection()}
+      style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+      onOpenMenu={() => {
+        haptics.selection();
+        onOpenMenu?.();
+      }}
       onPressAction={({ nativeEvent }) => {
         haptics.selection();
         handlers.get(nativeEvent.event)?.();

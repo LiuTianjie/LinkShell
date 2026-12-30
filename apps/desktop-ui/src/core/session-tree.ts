@@ -150,6 +150,15 @@ const HOME_CONTAINER_DIRS = new Set([
   "www",
 ]);
 
+/** Container folders directly under an external volume or drive root (e.g. `/Volumes/Data/app/*`, `D:\app\*`). */
+const VOLUME_CONTAINER_DIRS = new Set([
+  ...HOME_CONTAINER_DIRS,
+  "app",
+  "apps",
+  "git",
+  "gitrepos",
+]);
+
 /** Ephemeral / sub-run / worktree directory markers that roll up to their enclosing project root. */
 const EPHEMERAL_DIR_MARKERS = new Set([
   "runs",
@@ -362,15 +371,35 @@ function minimumProjectDepth(parsed: ParsedOsPath, parsedHome?: ParsedOsPath): n
     if (segments[0] === "tmp") return 2;
     if (segments[0] === "private" && segments[1] === "tmp") return 3;
     if (segments[0] === "var" && segments[1] === "folders") return 6;
-    if (segments[0] === "Volumes") return 3;
+    // External drives & mount points act like Windows drive roots: `/Volumes/Data/project/Glance`
+    // and `/Volumes/Data/app/Loupe` keep sibling projects separate instead of folding into `project`/`app`.
+    if (segments[0] === "Volumes" || segments[0] === "mnt") {
+      const s1 = segments[2];
+      const s2 = segments[3];
+      if (s1 && isTwoLevelHomeContainer(s1, s2)) return 5;
+      if (s1 && VOLUME_CONTAINER_DIRS.has(s1.toLowerCase())) return 4;
+      return 3;
+    }
+    if (segments[0] === "media" && segments.length >= 3) {
+      const s1 = segments[3];
+      const s2 = segments[4];
+      if (s1 && isTwoLevelHomeContainer(s1, s2)) return 6;
+      if (s1 && VOLUME_CONTAINER_DIRS.has(s1.toLowerCase())) return 5;
+      return 4;
+    }
+    if (/^(?:data\d*|srv|opt)$/i.test(segments[0] ?? "")) {
+      const s1 = segments[1];
+      if (s1 && VOLUME_CONTAINER_DIRS.has(s1.toLowerCase())) return 3;
+    }
     return 2;
   }
   if (parsed.kind === "win-drive") {
     const first = segments[0]?.toLowerCase();
     const second = segments[1]?.toLowerCase();
     if (first === "windows" && second === "temp") return 3;
-    // D:\code\shop: a top-level folder named like a place for projects is one, not a project.
-    if (first !== undefined && (first === "temp" || first === "tmp" || HOME_CONTAINER_DIRS.has(first))) return 2;
+    if (first && isTwoLevelHomeContainer(first, second)) return 3;
+    // D:\code\shop or D:\app\Loupe: a top-level folder named like a place for projects is one, not a project.
+    if (first !== undefined && (first === "temp" || first === "tmp" || VOLUME_CONTAINER_DIRS.has(first))) return 2;
     return 1;
   }
   return 1;
@@ -425,23 +454,84 @@ interface ConsolidatedProjectRoot {
   candidateRootKey?: string;
 }
 
+interface ProjectGitContext {
+  /** Exact normalized `cwd` -> canonical `gitRoot` reported by the host. */
+  gitRootByCwd: Map<string, string>;
+  /** Distinct known `gitRoot` paths sorted longest-first so nested repos match their innermost root. */
+  sortedGitRoots: Array<{ key: string; cwd: string }>;
+  /** Normalized project cwds known to belong to a git repo (have `branch` or `gitRoot`). */
+  gitProjectKeys: Set<string>;
+  /** Normalized project cwds explicitly seen in `projects` with neither `branch` nor `gitRoot`. */
+  nonGitProjectKeys: Set<string>;
+}
+
+function buildProjectGitContext(projects: readonly ProjectSummary[]): ProjectGitContext | undefined {
+  if (projects.length === 0) return undefined;
+  const gitRootByCwd = new Map<string, string>();
+  const uniqueRoots = new Map<string, string>();
+  const gitProjectKeys = new Set<string>();
+  const nonGitProjectKeys = new Set<string>();
+  for (const project of projects) {
+    if (projectLocation(project.cwd).generated) continue;
+    const cwdKey = normalizeProjectPathKey(project.cwd);
+    const root = project.gitRoot?.trim();
+    if (root) {
+      gitRootByCwd.set(cwdKey, root);
+      const rootKey = normalizeProjectPathKey(root);
+      if (!uniqueRoots.has(rootKey)) uniqueRoots.set(rootKey, root);
+      gitProjectKeys.add(cwdKey);
+      gitProjectKeys.add(rootKey);
+    } else if (project.branch?.trim()) {
+      gitProjectKeys.add(cwdKey);
+    } else {
+      nonGitProjectKeys.add(cwdKey);
+    }
+  }
+  for (const key of gitProjectKeys) nonGitProjectKeys.delete(key);
+  if (uniqueRoots.size === 0 && gitProjectKeys.size === 0) return undefined;
+  const sortedGitRoots = [...uniqueRoots.entries()]
+    .map(([key, cwd]) => ({ key, cwd }))
+    .sort((a, b) => b.key.length - a.key.length);
+  return { gitRootByCwd, sortedGitRoots, gitProjectKeys, nonGitProjectKeys };
+}
+
+function resolveGitRootFromContext(
+  cwd: string,
+  explicitGitRoot: string | undefined,
+  context: ProjectGitContext | undefined,
+): string | undefined {
+  const direct = explicitGitRoot?.trim();
+  if (direct) return direct;
+  if (!context) return undefined;
+  const cwdKey = normalizeProjectPathKey(cwd);
+  const mapped = context.gitRootByCwd.get(cwdKey);
+  if (mapped) return mapped;
+  for (const entry of context.sortedGitRoots) {
+    if (cwdKey === entry.key) return entry.cwd;
+    if (entry.key === "/" ? cwdKey.startsWith("/") : cwdKey.startsWith(`${entry.key}/`)) {
+      return entry.cwd;
+    }
+  }
+  return undefined;
+}
+
 /**
  * The project a working directory is shown under, without mutating any `SessionSummary.cwd`.
  *
- * Two steps, the same on every system and wherever the directory is:
- * 1. Run folders are cut off (`projectBaseSegments`): `shop/runs/20261112-x/03` is `shop`.
- * 2. With `explicitRoots` (every project's and live session's directory after step 1), it goes
- *    to the topmost of its ancestors that is one of them and is deep enough to be a project
- *    (`minimumProjectDepth`): a session in `shop/web` is in `shop` once `shop` has one of its own.
- *
- * Nothing is guessed about where a repository's root is. The host knows that (git) and the
- * summaries do not carry it yet; until they do, a subfolder with no session at its root stays
- * a project of its own.
+ * Precedence:
+ * 1. Authoritative host `gitRoot` (when present): a git repo always maps to its own top-level
+ *    root so sibling repos are never swallowed by a parent container folder, matching mobile.
+ * 2. Run folders are cut off (`projectBaseSegments`): `shop/runs/20261112-x/03` is `shop`.
+ * 3. With `explicitRoots`, a non-git subfolder rolls up to the topmost qualifying ancestor
+ *    at or below `minimumProjectDepth`, never allowing a known non-git folder to swallow a
+ *    git repository inside it.
  */
 export function consolidateProjectRoot(
   cwd: string,
   explicitRoots?: ReadonlySet<string>,
   homeDir?: string,
+  gitContext?: ProjectGitContext,
+  explicitGitRoot?: string,
 ): ConsolidatedProjectRoot {
   const location = projectLocation(cwd);
   if (location.generated) {
@@ -450,6 +540,21 @@ export function consolidateProjectRoot(
       cwd: location.key,
       name: location.name ?? "Codex Chats",
       generated: true,
+    };
+  }
+
+  const resolvedGitRoot = resolveGitRootFromContext(cwd, explicitGitRoot, gitContext);
+  if (resolvedGitRoot) {
+    const parsedRoot = parseOsPath(resolvedGitRoot);
+    const rootCwd = formatParsedPath(parsedRoot, parsedRoot.segments) || resolvedGitRoot;
+    const rootKey = normalizeProjectPathKey(rootCwd);
+    return {
+      key: rootCwd,
+      cwd: rootCwd,
+      name: parsedRoot.segments[parsedRoot.segments.length - 1] || rootCwd,
+      generated: false,
+      candidateRootCwd: rootCwd,
+      candidateRootKey: rootKey,
     };
   }
 
@@ -462,12 +567,23 @@ export function consolidateProjectRoot(
   const parsedHome = parseHomeDir(homeDir);
   const base = projectBaseSegments(parsed, parsedHome);
   const baseCwd = formatParsedPath(parsed, base);
+  const baseKey = normalizeProjectPathKey(baseCwd);
+  const rawKey = normalizeProjectPathKey(cwd);
+  const childIsGitRepo = Boolean(
+    gitContext && (gitContext.gitProjectKeys.has(baseKey) || gitContext.gitProjectKeys.has(rawKey)),
+  );
   let resolved = base;
   if (explicitRoots !== undefined && explicitRoots.size > 0) {
     const floor = minimumProjectDepth(parsed, parsedHome);
     for (let length = Math.max(1, floor); length < base.length; length++) {
       const ancestor = base.slice(0, length);
-      if (explicitRoots.has(normalizeProjectPathKey(formatParsedPath(parsed, ancestor)))) { resolved = ancestor; break; }
+      const ancestorKey = normalizeProjectPathKey(formatParsedPath(parsed, ancestor));
+      if (!explicitRoots.has(ancestorKey)) continue;
+      // A known non-git folder (e.g. a workspace directory with sessions directly in it)
+      // must never swallow a git repository nested beneath it, even on legacy/offline hosts.
+      if (childIsGitRepo && gitContext?.nonGitProjectKeys.has(ancestorKey)) continue;
+      resolved = ancestor;
+      break;
     }
   }
 
@@ -478,7 +594,7 @@ export function consolidateProjectRoot(
     name: resolved[resolved.length - 1] || resolvedCwd,
     generated: false,
     candidateRootCwd: baseCwd,
-    candidateRootKey: normalizeProjectPathKey(baseCwd),
+    candidateRootKey: baseKey,
   };
 }
 
@@ -514,16 +630,17 @@ export function desktopSessionTree(
 ): DesktopSessionTree {
   const homeDir = options?.homeDir;
   const live = sessions.filter((session) => !session.archived);
+  const gitContext = buildProjectGitContext(projects);
 
   // Pass 1: every project's and live session's directory, without its run folders. A directory
   // goes to the topmost of these above it (`consolidateProjectRoot`).
   const explicitCandidateRoots = new Set<string>();
-  const registerExplicitRoot = (rawCwd: string) => {
-    const firstPass = consolidateProjectRoot(rawCwd, undefined, homeDir);
+  const registerExplicitRoot = (rawCwd: string, explicitGitRoot?: string) => {
+    const firstPass = consolidateProjectRoot(rawCwd, undefined, homeDir, gitContext, explicitGitRoot);
     if (!firstPass.generated && firstPass.candidateRootKey) explicitCandidateRoots.add(firstPass.candidateRootKey);
   };
   for (const project of projects) {
-    registerExplicitRoot(project.cwd);
+    registerExplicitRoot(project.cwd, project.gitRoot);
   }
   for (const session of live) {
     registerExplicitRoot(session.worktree?.source ?? session.cwd);
@@ -533,7 +650,7 @@ export function desktopSessionTree(
   for (const session of sessions) {
     if (!session.archived) continue;
     const archivedCwd = session.worktree?.source ?? session.cwd;
-    const root = consolidateProjectRoot(archivedCwd, explicitCandidateRoots, homeDir);
+    const root = consolidateProjectRoot(archivedCwd, explicitCandidateRoots, homeDir, gitContext);
     const mapKey = root.generated ? root.key : normalizeProjectPathKey(root.cwd);
     archivedCountByGroup.set(mapKey, (archivedCountByGroup.get(mapKey) ?? 0) + 1);
   }
@@ -558,11 +675,12 @@ export function desktopSessionTree(
     seed: {
       explicitName?: string;
       branch?: string;
+      gitRoot?: string;
       createdAt?: number;
       lastActiveAt: number;
     },
   ): MutableGroup => {
-    const root = consolidateProjectRoot(rawCwd, explicitCandidateRoots, homeDir);
+    const root = consolidateProjectRoot(rawCwd, explicitCandidateRoots, homeDir, gitContext, seed.gitRoot);
     const mapKey = root.generated ? root.key : normalizeProjectPathKey(root.cwd);
     const isExactRoot =
       !root.generated &&
@@ -632,6 +750,7 @@ export function desktopSessionTree(
     const entry = ensureGroup(project.cwd, {
       explicitName: project.name,
       branch: project.branch,
+      gitRoot: project.gitRoot,
       createdAt: project.createdAt,
       lastActiveAt: projectLastActive,
     });

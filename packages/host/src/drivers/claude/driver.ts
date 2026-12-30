@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { RpcError, questionReplies, type AsyncQuestion, type ContentBlock, type MethodResult, type SessionConfigOption, type SessionState, type SessionUpdate } from "@linkshell/wire";
 import { trackChild } from "../../children.js";
 import { AcpDriver, inOrder } from "../acp/driver.js";
+import { shellProfileFingerprint } from "../provider-config.js";
 import { AcpItemTracker, modelOption, toConfigOptions, toHistory, type SourcedConfigOption } from "../acp/mapper.js";
 import { parseClaudeAuthStatus, runStatusCommand } from "../auth.js";
 import type { AttachContext, DesktopLaunch, DesktopLaunchContext, DiscoveredSession, ForkOptions, HistoryItem, LaunchSpec, NativeSessionAvailability, SessionLineage, SideOutput, SideRequest } from "../types.js";
@@ -324,6 +325,8 @@ export class ClaudeDriver extends AcpDriver {
 
   private readonly modes = new Map<string, Mode>();
   private readonly unwrittenSessions = new Set<string>();
+  /** Sessions whose prior model choice predates a provider/settings switch and should adopt the new provider default. */
+  private readonly providerResetSessions = new Set<string>();
   private readonly desktopResumes = new Map<string, Promise<void>>();
   private readonly tails = new Map<string, TranscriptTail>();
   private readonly tasks = new Map<string, ClaudeTasks>();
@@ -852,8 +855,78 @@ export class ClaudeDriver extends AcpDriver {
     return trimmed || homedir();
   }
 
+  protected override providerConfigFingerprint(): string {
+    const env = this.env;
+    return [
+      fileStamp(join(this.configDir, "settings.json")),
+      fileStamp(join(this.configDir, "settings.local.json")),
+      fileStamp(claudeGlobalStatePath(this.configDir, env)),
+      fileStamp(managedSettingsPath()),
+      shellProfileFingerprint(env),
+    ].join("|");
+  }
+
+  protected override async resetManagedConnectionForConfigChange(cwd?: string): Promise<void> {
+    this.optionsCache.clear();
+    this.template = undefined;
+    this.clearCachedModels();
+    // Clear stale holder routes whose terminal/desktop process already exited so they cannot
+    // keep pinning an existing conversation to the old provider after switching via CC Switch.
+    for (const nativeId of [...this.routes.keys()]) {
+      if (!(await this.hasLiveDesktopHolder(nativeId))) {
+        this.routes.delete(nativeId);
+      }
+    }
+    // Mark active/watched sessions so old transcript models & pre-switch pendingConfig.model
+    // are not re-applied onto the new provider on resume.
+    const affectedIds = new Set<string>([...this.sessions.keys(), ...this.tails.keys()]);
+    for (const nativeId of affectedIds) {
+      this.providerResetSessions.add(nativeId);
+      const pending = this.pendingConfig(nativeId);
+      if (pending.model !== undefined) {
+        const nextPending = { ...pending };
+        delete nextPending.model;
+        this.host?.state(this.id, nativeId).set("pendingConfig", JSON.stringify(nextPending));
+      }
+      const obs = this.observed.get(nativeId);
+      if (obs?.model) {
+        const nextObs = { ...obs };
+        delete nextObs.model;
+        this.observed.set(nativeId, nextObs);
+      }
+    }
+    const toRefresh: Array<{ nativeId: string; cwd: string }> = [];
+    for (const [nativeId, state] of this.sessions) {
+      if (this.modes.get(nativeId) !== "remote") continue;
+      if (this.takingOver.has(nativeId) || this.desktopResumes.has(nativeId)) continue;
+      if (this.waiting.get(nativeId)?.length) continue;
+      if (state.turnActive || state.inflight > 0 || state.permissions.size > 0 || state.questions.size > 0 || state.queue.length > 0) continue;
+      if (!findTranscript(this.configDir, nativeId, state.cwd)) continue;
+      await this.leaveRemote(nativeId);
+      this.remoteConfigFingerprints.delete(nativeId);
+      toRefresh.push({ nativeId, cwd: state.cwd });
+    }
+    await super.resetManagedConnectionForUpgrade();
+    // Re-probe via side-effect-free session/options (never opening dummy sessions) and push
+    // fresh config to every watched conversation so their model pickers update immediately.
+    const dirs = new Set<string>();
+    if (cwd) dirs.add(this.probeDir(cwd));
+    for (const item of toRefresh) dirs.add(this.probeDir(item.cwd));
+    for (const nativeId of this.tails.keys()) {
+      if (this.modes.get(nativeId) === "remote") continue;
+      const sessionCwd = this.sessions.get(nativeId)?.cwd;
+      if (sessionCwd) dirs.add(this.probeDir(sessionCwd));
+    }
+    for (const dir of dirs) {
+      await this.probeOptions(dir, { maxAgeMs: 0, allowSessionFallback: false });
+    }
+    for (const nativeId of this.tails.keys()) {
+      if (this.modes.get(nativeId) !== "remote") this.emitDesktopConfig(nativeId);
+    }
+  }
+
   private optionsFingerprint(cwd: string): string {
-    const env = this.options.env ?? process.env;
+    const env = this.env;
     const cliPath = this.claudePath ?? "";
     return [
       cliPath,
@@ -865,6 +938,7 @@ export class ClaudeDriver extends AcpDriver {
       fileStamp(managedSettingsPath()),
       fileStamp(join(cwd, ".claude", "settings.json")),
       fileStamp(join(cwd, ".claude", "settings.local.json")),
+      shellProfileFingerprint(env),
     ].join("|");
   }
 
@@ -959,6 +1033,8 @@ export class ClaudeDriver extends AcpDriver {
    * only on older adapters without `session/options`.
    */
   override async listModels(cwd?: string, model?: string): Promise<MethodResult<"agents.models">> {
+    const configReload = this.maybeReloadForProviderConfig(cwd);
+    if (configReload) await configReload;
     const options = await this.probeOptions(cwd, {
       maxAgeMs: CLAUDE_OPTIONS_TTL_MS,
       allowSessionFallback: false,
@@ -976,7 +1052,10 @@ export class ClaudeDriver extends AcpDriver {
         await this.refreshStaleRemoteSession(nativeId);
       }
     }
-    if (options?.length) return this.configToAgentModels(options);
+    if (options?.length) {
+      const result = this.configToAgentModels(options);
+      return result.models.length > 0 ? { ...result, configEpoch: this.currentConfigEpoch(cwd) } : result;
+    }
     return super.listModels(cwd, model);
   }
 
@@ -1000,7 +1079,11 @@ export class ClaudeDriver extends AcpDriver {
    */
   private async refreshStaleRemoteSession(nativeId: string): Promise<boolean> {
     if (this.modes.get(nativeId) !== "remote") return false;
-    if (this.takingOver.has(nativeId) || this.desktopResumes.has(nativeId) || this.routes.has(nativeId)) return false;
+    if (this.takingOver.has(nativeId) || this.desktopResumes.has(nativeId)) return false;
+    if (this.routes.has(nativeId)) {
+      if (await this.hasLiveDesktopHolder(nativeId)) return false;
+      this.routes.delete(nativeId);
+    }
     if (this.waiting.get(nativeId)?.length) return false;
     const state = this.sessions.get(nativeId);
     if (!state?.loaded || state.turnActive || state.inflight > 0) return false;
@@ -1028,8 +1111,10 @@ export class ClaudeDriver extends AcpDriver {
     if (!template || this.modes.get(nativeId) === "remote") return;
     const pending = this.pendingConfig(nativeId);
     const observed = this.observed.get(nativeId) ?? {};
+    const skipObservedModel = this.providerResetSessions.has(nativeId);
     const options: SessionConfigOption[] = template.map(({ source: _source, ...option }) => {
-      const current = pending[option.id] ?? observedValue(option, observed);
+      const fromObserved = skipObservedModel && option.category === "model" ? undefined : observedValue(option, observed);
+      const current = pending[option.id] ?? fromObserved;
       return { ...option, current: current !== undefined && option.values.some((value) => value.value === current) ? current : option.current };
     });
     this.host?.update(this.id, nativeId, { sessionUpdate: "ls_config", options });
@@ -1159,6 +1244,17 @@ export class ClaudeDriver extends AcpDriver {
 
   override async prompt(nativeId: string, content: ContentBlock[], clientMessageId: string, context?: string): Promise<"started" | "steered" | "queued"> {
     await this.reconcileDesktopWriter(nativeId);
+    const existing = this.sessions.get(nativeId);
+    if (existing && !existing.turnActive && existing.inflight === 0) {
+      const configReload = this.maybeReloadForProviderConfig(existing.cwd);
+      if (configReload) await configReload;
+      if (this.modes.get(nativeId) === "remote") {
+        const loadedFingerprint = this.remoteConfigFingerprints.get(nativeId);
+        if (loadedFingerprint && loadedFingerprint !== this.optionsFingerprint(this.probeDir(existing.cwd))) {
+          await this.refreshStaleRemoteSession(nativeId);
+        }
+      }
+    }
     // That turn stopped on a question and waits for its answer, not for time:
     // what the phone sends is the answer. Claude takes answers to AskUserQuestion
     // only from its own window, so that window's turn is stopped and the answer
@@ -1323,6 +1419,7 @@ export class ClaudeDriver extends AcpDriver {
   }
 
   override async setConfig(nativeId: string, optionId: string, value: string): Promise<void> {
+    if (optionId === "model") this.providerResetSessions.delete(nativeId);
     const state = this.sessions.get(nativeId);
     if (this.modes.get(nativeId) === "remote" && state?.loaded) {
       const option = state.config.find((entry) => entry.id === optionId);
@@ -1721,6 +1818,9 @@ export class ClaudeDriver extends AcpDriver {
     // Claude writes nothing until the first message, and there is nothing to
     // resume without it: say so before the terminal gives the session up.
     if (!state?.loaded && !transcript) {
+      if (this.unwrittenSessions.has(nativeId) && this.providerResetSessions.has(nativeId)) {
+        throw RpcError.app("not_ready", "你已切换供应商，这个尚未发送消息的 Claude 会话无法续接，请新建对话以使用新配置");
+      }
       throw RpcError.app("not_ready", "这个 Claude 会话还没有任何消息：先在电脑上发一条");
     }
     // Claude resumes a session from the project folder of the directory it is given: the one its transcript is in now.
@@ -1787,9 +1887,17 @@ export class ClaudeDriver extends AcpDriver {
         target.loaded = true;
       }
       // The session keeps the settings it ran with on the computer, except where
-      // the phone chose otherwise while the desktop had it.
+      // the phone chose otherwise while the desktop had it — and never re-applies an old
+      // transcript's model after the user switched providers.
       const observed = this.observed.get(nativeId) ?? {};
-      const kept = Object.fromEntries(target.config.flatMap((option) => [[option.id, observedValue(option, observed)]]).filter(([, value]) => value !== undefined));
+      const providerReset = this.providerResetSessions.delete(nativeId);
+      const kept = Object.fromEntries(
+        target.config
+          .flatMap((option) => [
+            [option.id, providerReset && option.category === "model" ? undefined : observedValue(option, observed)],
+          ])
+          .filter(([, value]) => value !== undefined),
+      );
       const pending = this.pendingConfig(nativeId);
       // Each change can take seconds (Claude may ask its service); all of them must still fit,
       // with the resume, in the device's 60 s. One that doesn't is left as it was, and said so.
@@ -2005,7 +2113,9 @@ export class ClaudeDriver extends AcpDriver {
       for (const nativeId of this.backgroundAgents.keys()) this.settleLostAgents(nativeId);
       for (const nativeId of [...this.waiting.keys()]) await this.sendWaiting(nativeId).catch(() => {});
       for (const nativeId of this.modes.keys()) await this.reconcileDesktopWriter(nativeId);
-      // Pick up settings.json / .claude.json / CLI changes for attached sessions automatically.
+      // Pick up settings.json / .claude.json / shell env / CLI changes for attached sessions automatically.
+      const configReload = this.maybeReloadForProviderConfig();
+      if (configReload) await configReload;
       const staleDirs = new Set<string>();
       for (const nativeId of this.tails.keys()) {
         const session = this.sessions.get(nativeId);

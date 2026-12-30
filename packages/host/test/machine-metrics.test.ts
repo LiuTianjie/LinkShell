@@ -3,7 +3,7 @@ import { cpus, homedir, totalmem, tmpdir, type CpuInfo } from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { machineMetricsSchema, machineMetricsSnapshotSchema } from "@linkshell/wire";
-import { cpuUsage, diskUsageBytes, linuxMemoryAvailableBytes, macMemoryUsedBytes } from "../src/machine-metrics.js";
+import { cpuUsage, diskUsageBytes, linuxCpuUsage, linuxMemoryAvailableBytes, macMemoryUsedBytes, parseLinuxProcStat } from "../src/machine-metrics.js";
 import { startHost } from "../src/host.js";
 import { connectHost } from "../src/rpc/client.js";
 
@@ -18,6 +18,26 @@ it("does not invent idle usage for unavailable counters, CPU hotplug, or counter
   expect(cpuUsage([core(1, 1)], [core(1, 1)])).toBeNull();
   expect(cpuUsage([core(1, 1)], [core(2, 2), core(2, 2)])).toBeNull();
   expect(cpuUsage([core(10, 10)], [core(1, 20)])).toBeNull();
+});
+
+it("parses Linux /proc/stat aggregate counters and survives NO_HZ_IDLE idle jitter and core hotplug", () => {
+  const before = parseLinuxProcStat([
+    "cpu  1000 50 500 8000 100 10 20 5 12 0",
+    "cpu0 500 25 250 4000 50 5 10 2 6 0",
+    "cpu1 500 25 250 4000 50 5 10 3 6 0",
+  ].join("\n"));
+  // cpu1 went offline (only cpu0 listed) and iowait regressed by 2 jiffies due to tickless accounting.
+  const after = parseLinuxProcStat([
+    "cpu  1200 50 600 8698 98 10 22 5 12 0",
+    "cpu0 1200 50 600 8698 98 10 22 5 12 0",
+  ].join("\n"));
+  expect(before?.cores).toBe(2);
+  expect(after?.cores).toBe(1);
+  // Active delta = 200 + 100 + 2 = 302; idle delta = 698 + max(0, -2) = 698; total = 1000 -> 30.2%
+  expect(linuxCpuUsage(before!, after!)).toBe(30.2);
+  // Genuine counter reset still returns null.
+  expect(linuxCpuUsage(after!, { ...before!, user: 10, system: 10, idle: 10 })).toBeNull();
+  expect(parseLinuxProcStat("MemAvailable: 1000 kB\n")).toBeNull();
 });
 
 it("excludes macOS file caches and purgeable pages, counting only the physical compressed footprint on both page sizes", () => {

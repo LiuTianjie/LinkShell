@@ -13,6 +13,7 @@ import { behaviorCapabilities, type DriverBehavior } from "../behavior.js";
 import { CodexAppServer, CodexSharedServer, findCodex, sharedServerSocket } from "./app-server.js";
 import { macAppCodexCandidates, windowsDesktopCodexCandidates } from "./installation.js";
 import { binaryFingerprint, candidateSignature, envWithLiveUserPaths } from "../binary-fingerprint.js";
+import { codexConfigFingerprint, configEpochHash, mergeRefreshedShellEnv, refreshLoginShellEnvOnChange, shellProfileFingerprint } from "../provider-config.js";
 import {
   APPROVAL_METHODS,
   QUESTION_METHODS,
@@ -419,8 +420,17 @@ export class CodexDriver implements AgentDriver {
   private started = false;
   private lastInstallCheckAt = 0;
   private lastCandidateSignature?: string;
+  private lastProviderConfigFingerprint?: string;
+  private lastShellProfileStamp?: string;
+  private refreshedShellEnv?: NodeJS.ProcessEnv;
+  private pendingConfigReload = false;
+  private configReloadInFlight?: Promise<boolean>;
+  private providerChangedAt = 0;
+  private readonly reconciledProviderAt = new Map<string, number>();
+  /** Threads that were loaded before a provider switch and should adopt the new provider's default if their old model is absent. */
+  private readonly providerReloadedThreads = new Set<string>();
   private installedRealPath?: string;
-  private pendingInstall?: { command: string; version: string; realPath?: string; signature?: string };
+  private pendingInstall?: { command: string; version: string; realPath?: string; signature?: string; reason?: "install" | "provider_config" };
   private installCheckInFlight?: Promise<boolean>;
   private upgrading?: Promise<void>;
   readonly mcpApps = new CodexMcpApps({
@@ -443,7 +453,8 @@ export class CodexDriver implements AgentDriver {
   }
 
   private runtimeEnv(): NodeJS.ProcessEnv {
-    return envWithLiveUserPaths(this.options.env ?? process.env);
+    const base = mergeRefreshedShellEnv(this.options.env ?? process.env, this.refreshedShellEnv);
+    return envWithLiveUserPaths(base);
   }
 
   private candidateCommands(env: NodeJS.ProcessEnv): string[] {
@@ -464,6 +475,12 @@ export class CodexDriver implements AgentDriver {
     this.pendingInstall = undefined;
     const env = this.runtimeEnv();
     this.lastCandidateSignature = candidateSignature(this.candidateCommands(env), env);
+    this.lastProviderConfigFingerprint = codexConfigFingerprint(env);
+    this.lastShellProfileStamp = shellProfileFingerprint(env);
+    this.pendingConfigReload = false;
+    this.configReloadInFlight = undefined;
+    const savedChangedAt = Number(this.host?.agentState?.(this.id).get("providerChangedAt") ?? 0);
+    this.providerChangedAt = Number.isFinite(savedChangedAt) && savedChangedAt > 0 ? savedChangedAt : 0;
     this.lastInstallCheckAt = Date.now();
     const installation = await findCodex(this.options.command, env);
     if (!installation) {
@@ -480,7 +497,92 @@ export class CodexDriver implements AgentDriver {
   }
 
   refreshInstallation(options?: { force?: boolean }): Promise<boolean> {
-    return this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs) ?? Promise.resolve(false);
+    const install = this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs);
+    const provider = this.maybeCheckProviderConfig();
+    if (!install && !provider) return Promise.resolve(false);
+    return Promise.all([install ?? Promise.resolve(false), provider ?? Promise.resolve(false)]).then(
+      ([a, b]) => a || b,
+    );
+  }
+
+  /**
+   * Detects changes to `~/.codex/config.toml`, `auth.json`, custom `model_catalog_json`,
+   * or shell profiles (e.g. switching provider via CC Switch or editing config.toml).
+   * Codex's `app-server` caches its provider & `StaticModelsManager` at boot, so a quiescent
+   * restart (`hotSwapServer`) is required for both `model/list` and conversations to use the new provider.
+   */
+  private maybeCheckProviderConfig(cwd?: string): Promise<boolean> | undefined {
+    if (!this.started || !this.host || this.stopped || !this.current.installed) return undefined;
+    if (this.configReloadInFlight) return this.configReloadInFlight;
+    if (this.upgrading) return this.upgrading.then(() => false);
+    const env = this.runtimeEnv();
+    const fingerprint = codexConfigFingerprint(env, cwd);
+    const globalFingerprint = codexConfigFingerprint(env);
+    const changed =
+      this.lastProviderConfigFingerprint !== undefined &&
+      globalFingerprint !== this.lastProviderConfigFingerprint;
+    if (!changed && !this.pendingConfigReload) {
+      if (this.lastProviderConfigFingerprint === undefined) {
+        this.lastProviderConfigFingerprint = globalFingerprint;
+      }
+      // Project-level `.codex/config.toml` changes still invalidate cached model list even without a server restart.
+      if (cwd && fingerprint !== this.lastProjectConfigFingerprints.get(cwd)) {
+        const had = this.lastProjectConfigFingerprints.has(cwd);
+        this.lastProjectConfigFingerprints.set(cwd, fingerprint);
+        if (had) this.clearModels();
+      }
+      return undefined;
+    }
+    if (changed) {
+      this.lastProviderConfigFingerprint = globalFingerprint;
+      if (cwd) this.lastProjectConfigFingerprints.set(cwd, fingerprint);
+      this.providerChangedAt = Date.now();
+      this.host?.agentState?.(this.id).set("providerChangedAt", String(this.providerChangedAt));
+      this.clearModels();
+      this.pendingConfigReload = true;
+    }
+    const run = (async (): Promise<boolean> => {
+      if (changed) {
+        const refreshed = await refreshLoginShellEnvOnChange(env, this.lastShellProfileStamp, (msg) => this.host?.log(msg));
+        this.lastShellProfileStamp = refreshed.stamp;
+        if (refreshed.env) this.refreshedShellEnv = refreshed.env;
+      }
+      if (!this.pendingConfigReload || !this.isQuiescentForProviderReload()) {
+        if (changed) {
+          this.host?.log("[codex] detected provider/config change; deferring app-server restart until active turns finish");
+        }
+        return false;
+      }
+      await this.hotSwapServer({
+        command: this.command,
+        version: this.current.version ?? "",
+        realPath: this.installedRealPath,
+        reason: "provider_config",
+      });
+      return true;
+    })().finally(() => {
+      if (this.configReloadInFlight === run) this.configReloadInFlight = undefined;
+    });
+    this.configReloadInFlight = run;
+    return run;
+  }
+
+  private readonly lastProjectConfigFingerprints = new Map<string, string>();
+
+  private isQuiescentForProviderReload(): boolean {
+    if (this.stopped) return false;
+    if (this.startsInFlight.size > 0 || this.joining.size > 0 || this.permissionResumes.size > 0 || this.takingUp.size > 0) return false;
+    for (const [threadId, state] of this.threads) {
+      if (this.inShared.has(threadId)) continue;
+      if (state.activeTurnId) return false;
+    }
+    for (const pending of this.approvals.values()) {
+      if (!this.inShared.has(pending.threadId)) return false;
+    }
+    for (const side of this.sides.values()) {
+      if (!this.inShared.has(side.threadId)) return false;
+    }
+    return true;
   }
 
   /**
@@ -564,10 +666,18 @@ export class CodexDriver implements AgentDriver {
   }
 
   private maybeApplyPendingInstall(): void {
-    if (!this.pendingInstall || this.upgrading || !this.isQuiescent()) return;
-    void this.applyPendingInstallIfQuiescent().catch((error: unknown) => {
-      this.host?.log(`[codex] deferred app-server upgrade failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    if (this.upgrading) return;
+    if (this.pendingInstall && this.isQuiescent()) {
+      void this.applyPendingInstallIfQuiescent().catch((error: unknown) => {
+        this.host?.log(`[codex] deferred app-server upgrade failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      return;
+    }
+    if (this.pendingConfigReload && this.isQuiescentForProviderReload()) {
+      void this.maybeCheckProviderConfig()?.catch((error: unknown) => {
+        this.host?.log(`[codex] deferred provider config reload failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
   }
 
   private async applyPendingInstallIfQuiescent(): Promise<boolean> {
@@ -577,14 +687,17 @@ export class CodexDriver implements AgentDriver {
     return true;
   }
 
-  private async hotSwapServer(next: { command: string; version: string; realPath?: string; signature?: string }): Promise<void> {
+  private async hotSwapServer(next: { command: string; version: string; realPath?: string; signature?: string; reason?: "install" | "provider_config" }): Promise<void> {
     if (this.stopped) return;
     if (this.upgrading) return this.upgrading;
     const swap = (async () => {
       const previousVersion = this.current.version;
       const previousCommand = this.command;
+      const isProviderReload = next.reason === "provider_config";
       this.host?.log(
-        `[codex] detected installation change (${previousCommand} v${previousVersion ?? "unknown"} -> ${next.command} v${next.version}); restarting app-server`,
+        isProviderReload
+          ? "[codex] detected provider/config change; restarting app-server to reload models and credentials"
+          : `[codex] detected installation change (${previousCommand} v${previousVersion ?? "unknown"} -> ${next.command} v${next.version}); restarting app-server`,
       );
       // Snapshot currently viewed idle threads so their composer model pickers refresh after swap.
       const toReattach = [...this.watching].filter((id) => !this.inShared.has(id) && !this.fresh.has(id) && this.attached.has(id));
@@ -611,6 +724,11 @@ export class CodexDriver implements AgentDriver {
         this.loseTasks(threadId);
         this.attached.delete(threadId);
         this.threads.delete(threadId);
+        this.settings.delete(threadId);
+        for (const key of this.announced.keys()) {
+          if (key.endsWith(`:${threadId}`)) this.announced.delete(key);
+        }
+        if (isProviderReload) this.providerReloadedThreads.add(threadId);
         this.host?.detached(this.id, threadId);
       }
       for (const threadId of [...this.observed.keys()]) {
@@ -626,7 +744,8 @@ export class CodexDriver implements AgentDriver {
       this.installedRealPath = next.realPath;
       if (next.signature !== undefined) this.lastCandidateSignature = next.signature;
       this.current = { installed: true, version: next.version };
-      this.pendingInstall = undefined;
+      if (!isProviderReload) this.pendingInstall = undefined;
+      this.pendingConfigReload = false;
 
       await this.boot();
       if (this.stopped) return;
@@ -812,6 +931,8 @@ export class CodexDriver implements AgentDriver {
   }
 
   async listSessions(limit: number): Promise<DiscoveredSession[]> {
+    const configCheck = this.maybeCheckProviderConfig();
+    if (configCheck) await configCheck;
     // A scan-and-repair of the entire rollout directory on every poll times out on large histories.
     // Other interactive clients can also be using a different provider, or an older active thread.
     void this.connectShared(); // Also receive thread/started when the desktop uses its local daemon.
@@ -969,6 +1090,8 @@ export class CodexDriver implements AgentDriver {
   async createSession(options: { cwd: string; model?: string }): Promise<DiscoveredSession> {
     const installCheck = this.maybeCheckInstallation(false, Math.min(this.installCheckIntervalMs, 10_000));
     if (installCheck) await installCheck;
+    const configCheck = this.maybeCheckProviderConfig(options.cwd);
+    if (configCheck) await configCheck;
     const starting = this.rpc<{ thread: CodexThread; model?: string }>("thread/start", {
       cwd: options.cwd,
       model: options.model ?? null,
@@ -992,6 +1115,8 @@ export class CodexDriver implements AgentDriver {
   }
 
   async attach(nativeId: string): Promise<HistoryItem[]> {
+    const configCheck = this.maybeCheckProviderConfig(this.cwds.get(nativeId));
+    if (configCheck) await configCheck;
     // Mark first: notifications that race the resume response are buffered by
     // the host rather than dropped.
     this.attached.add(nativeId);
@@ -2042,6 +2167,13 @@ export class CodexDriver implements AgentDriver {
 
   async prompt(nativeId: string, content: ContentBlock[], clientMessageId: string, _context?: string, steer = false): Promise<"started" | "steered" | "queued"> {
     this.resumeTimestampHold.delete(nativeId);
+    const configCheck = this.maybeCheckProviderConfig(this.cwds.get(nativeId));
+    if (configCheck) {
+      const reloaded = await configCheck;
+      if (reloaded && !this.attached.has(nativeId) && !this.observed.has(nativeId)) {
+        await this.attach(nativeId);
+      }
+    }
     if (this.observed.has(nativeId)) {
       await this.takeUp(nativeId);
       if (this.observed.has(nativeId)) {
@@ -2191,6 +2323,10 @@ export class CodexDriver implements AgentDriver {
         // The turn just ended or expectedTurnId became stale; fall through to a fresh turn.
         this.host?.log(`[codex] steer failed, starting a new turn: ${error instanceof Error ? error.message : String(error)}`);
       }
+    }
+    if (this.providerReloadedThreads.has(nativeId) || (this.providerChangedAt > 0 && (this.reconciledProviderAt.get(nativeId) ?? 0) < this.providerChangedAt)) {
+      const reconciledModels = await this.reconcileProviderModel(nativeId);
+      if (!this.stopped) this.publishConfig(nativeId, reconciledModels);
     }
     const overrides = this.overridesOf(nativeId);
     const base = this.settings.get(nativeId) ?? {};
@@ -2568,14 +2704,19 @@ export class CodexDriver implements AgentDriver {
   async listModels(cwd?: string, model?: string): Promise<import("@linkshell/wire").MethodResult<"agents.models">> {
     const installCheck = this.maybeCheckInstallation(false, Math.min(this.installCheckIntervalMs, 10_000));
     if (installCheck) await installCheck;
+    const configCheck = this.maybeCheckProviderConfig(cwd);
+    if (configCheck) await configCheck;
     const [models, configured] = await Promise.all([this.loadModels(true, true), this.configuredSettings(cwd)]);
     const listed = newThreadModels(models, configured.model);
     const selected = model && listed.models.some((entry) => entry.value === model) ? model : undefined;
+    const configEpoch =
+      listed.models.length > 0 ? configEpochHash(codexConfigFingerprint(this.runtimeEnv(), cwd)) : undefined;
     return {
       ...listed,
       config: configOptions(configured, selected ? { model: selected } : {}, models).filter(
         (option) => option.category === "mode" || option.category === "effort" || option.category === "model_config",
       ),
+      ...(configEpoch ? { configEpoch } : {}),
     };
   }
 
@@ -2614,10 +2755,20 @@ export class CodexDriver implements AgentDriver {
           if (this.models === loading) {
             this.modelsLoadedAt = Date.now();
             this.lastModels = models;
-            // An existing composer reads ls_config, not agents.models. Keep its
-            // current selection while publishing newly discovered choices.
+            // An existing composer reads ls_config, not agents.models. Reconcile stale
+            // pre-switch model overrides before publishing so the picker never flashes an old model.
             for (const nativeId of this.watching) {
-              if (this.attached.has(nativeId) || this.observed.has(nativeId)) this.publishConfig(nativeId, models);
+              if (!this.attached.has(nativeId) && !this.observed.has(nativeId)) continue;
+              if (
+                this.providerReloadedThreads.has(nativeId) ||
+                (this.providerChangedAt > 0 && (this.reconciledProviderAt.get(nativeId) ?? 0) < this.providerChangedAt)
+              ) {
+                void this.reconcileProviderModel(nativeId, models).then((freshModels) => {
+                  if (!this.stopped) this.publishConfig(nativeId, freshModels);
+                });
+              } else {
+                this.publishConfig(nativeId, models);
+              }
             }
           }
           return models;
@@ -2633,11 +2784,55 @@ export class CodexDriver implements AgentDriver {
     return strict ? this.models : this.models.catch(() => this.lastModels);
   }
 
+  private async reconcileProviderModel(nativeId: string, preloadedModels?: CodexModel[]): Promise<CodexModel[]> {
+    const models = preloadedModels ?? (await this.loadModels());
+    if (this.stopped) return models;
+    const overrides = this.overridesOf(nativeId);
+    const explicitReload = this.providerReloadedThreads.delete(nativeId);
+    const staleAfterSwitch =
+      this.providerChangedAt > 0 &&
+      (this.reconciledProviderAt.get(nativeId) ?? 0) < this.providerChangedAt &&
+      (overrides.chosenAt ?? 0) < this.providerChangedAt;
+    if (!explicitReload && !staleAfterSwitch) return models;
+    this.reconciledProviderAt.set(nativeId, Math.max(this.providerChangedAt, Date.now()));
+
+    const base = this.settings.get(nativeId) ?? {};
+    const currentModel = overrides.model ?? base.model;
+    const findModel = (id: string | undefined) => (id ? models.find((m) => m.model === id || m.id === id) : undefined);
+    const configured = await this.configuredSettings(this.cwds.get(nativeId));
+    const configuredEntry = findModel(configured.model);
+    const currentValid = models.length === 0 ? true : Boolean(findModel(currentModel));
+    let nextModel: string | undefined;
+    if (configured.model && configured.model !== currentModel) {
+      // Switching providers in config.toml (including custom third-party relays whose model ID
+      // is not in Codex's bundled catalog) must move idle threads to the new configured model.
+      nextModel = configuredEntry?.model ?? configured.model;
+    } else if (currentModel && !currentValid && models.length > 0) {
+      nextModel = configuredEntry?.model ?? models.find((m) => m.isDefault)?.model ?? models[0]?.model;
+    }
+    if (!nextModel) return models;
+
+    const nextEntry = findModel(nextModel);
+    const nextOverrides: CodexOverrides = { ...overrides, model: nextModel, chosenAt: Date.now() };
+    if (
+      nextOverrides.effort &&
+      nextEntry?.supportedReasoningEfforts &&
+      !nextEntry.supportedReasoningEfforts.some((e) => e.reasoningEffort === nextOverrides.effort)
+    ) {
+      delete nextOverrides.effort;
+    }
+    this.settings.set(nativeId, { ...base, model: nextModel });
+    this.overrides.set(nativeId, nextOverrides);
+    this.host?.state(this.id, nativeId).set("overrides", JSON.stringify(nextOverrides));
+    return models;
+  }
+
   private async announceConfig(nativeId: string): Promise<void> {
     // Permissions and Plan still come from this session when the catalogue
     // is unavailable; keep its last model choices while publishing new settings.
-    const models = await this.loadModels();
-    if (!this.stopped) this.publishConfig(nativeId, models);
+    const models = await this.reconcileProviderModel(nativeId);
+    if (this.stopped) return;
+    this.publishConfig(nativeId, models);
   }
 
   private clearModels(): void {

@@ -2191,6 +2191,13 @@ export function configOptionDisplayLabel(
   if (option.category === "model") {
     return formatModelChipLabel(option, locale);
   }
+  const values = option.values.map((v) => v.value).sort();
+  if (values.length === 2 && values[0] === "off" && values[1] === "on") {
+    const title = formatConfigOptionLabel(option, locale);
+    return option.current === "on"
+      ? `${title} · ${formatConfigValueLabel(option, "on", locale)}`
+      : title;
+  }
   return formatConfigValueLabel(option, option.current, locale);
 }
 
@@ -2209,7 +2216,11 @@ export function configValueDisplayName(
 export function configCategoryIcon(
   category: SessionConfigOption["category"],
   currentValue?: string,
+  optionId?: string,
 ): DesktopIconName {
+  const id = optionId?.trim().toLowerCase();
+  if (id === "plan") return "list-checks";
+  if (id === "fast" || id === "service_tier") return "sparkles";
   switch (category) {
     case "model":
       return "sparkles";

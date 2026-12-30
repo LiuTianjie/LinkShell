@@ -748,11 +748,15 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
               const live = hostWatcher.currentLive() ?? (await hostSnapshotRpc(hostSocket, upstreams)) ?? null;
               const [snap, acc] = await Promise.all([
                 workspaceSnapshot(home, hostSocket, upstreams, version, rev, live),
-                account(accountAbort.signal).catch(() => ({})),
+                account(accountAbort.signal).catch(() => {
+                  // Never fabricate a fake signed-out `{}` push on transient errors while auth.json is still signed in.
+                  const disk = loadAuth();
+                  return disk?.userId ? { userId: disk.userId, email: disk.email } : undefined;
+                }),
               ]);
               sendInitial("snapshot", snap);
               sendInitial("local", { revision: rev, computer: localComputerFromLive(live ?? undefined, home) ?? null });
-              sendInitial("account", { ...acc, revision: rev });
+              if (acc !== undefined) sendInitial("account", { ...acc, revision: rev });
             } catch { /* Subsequent watcher push will populate. */ }
           })();
           await new Promise<void>((resolve) => {
@@ -986,7 +990,7 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
           new Promise<void>((resolve) => server.close(() => resolve())),
           new Promise<void>((resolve) => peers.close(() => resolve())),
           state.flush(),
-          drainAccountRefreshOnExit().finally(() => accountAbort.abort()),
+          drainAccountRefreshOnExit(2_000).finally(() => accountAbort.abort()),
         ]);
       })();
     },

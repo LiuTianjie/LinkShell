@@ -66,3 +66,24 @@ it("lists a Windows folder once, however its drive letter and slashes are writte
   expect(groupProjects([project("/Users/me/shop"), project("/Users/me/Shop")])).toHaveLength(2);
   expect(sameProjectDirectory("/Users/me/shop", "/Users/me/Shop")).toBe(false);
 });
+
+it("groups subfolders under the host-reported gitRoot while keeping sibling repos and parent folders separate", () => {
+  const session = (id: string, cwd: string, updatedAt: number) => ({ id, cwd, updatedAt }) as SessionSummary;
+  const projects: ProjectSummary[] = [
+    { ...project("/Volumes/Data/project", 9), lastActiveAt: 10 },
+    { ...project("/Volumes/Data/project/Glance", 680), branch: "main", gitRoot: "/Volumes/Data/project/Glance", lastActiveAt: 50 },
+    { ...project("/Volumes/Data/project/Glance/apps/ios", 2), branch: "main", gitRoot: "/Volumes/Data/project/Glance", lastActiveAt: 40 },
+    { ...project("/Volumes/Data/project/Quail", 47), branch: "main", gitRoot: "/Volumes/Data/project/Quail", lastActiveAt: 30 },
+  ];
+  const sessions = [
+    session("s-glance-sub", "/Volumes/Data/project/Glance/apps/ios", 60),
+    session("s-quail", "/Volumes/Data/project/Quail", 35),
+    session("s-parent", "/Volumes/Data/project", 15),
+  ];
+  const groups = groupProjects(projects, sessions);
+  expect(groups.map((g) => g.name)).toEqual(["Glance", "Quail", "project"]);
+  const glance = groups.find((g) => g.name === "Glance")!;
+  expect(glance.cwd).toBe("/Volumes/Data/project/Glance");
+  expect(glance.sessionCount).toBe(682);
+  expect(glance.sessions.map((s) => s.id)).toEqual(["s-glance-sub"]);
+});

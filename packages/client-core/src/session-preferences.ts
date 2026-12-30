@@ -3,6 +3,8 @@ import type { MethodResult } from "@linkshell/wire";
 interface AgentSessionPreferences {
   model?: string;
   config?: Record<string, string>;
+  /** Host `agents.models.configEpoch` when this preference was saved; mismatch invalidates stale choices. */
+  configEpoch?: string;
 }
 
 interface SessionPreferences {
@@ -27,7 +29,16 @@ export function createSessionPreferences(storage: { getItem(key: string): string
           const config = item.config && typeof item.config === "object"
             ? Object.fromEntries(Object.entries(item.config).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
             : undefined;
-          Object.defineProperty(agents, id, { enumerable: true, configurable: true, writable: true, value: { model: typeof item.model === "string" ? item.model : undefined, config } });
+          Object.defineProperty(agents, id, {
+            enumerable: true,
+            configurable: true,
+            writable: true,
+            value: {
+              model: typeof item.model === "string" ? item.model : undefined,
+              config,
+              ...(typeof item.configEpoch === "string" ? { configEpoch: item.configEpoch } : {}),
+            },
+          });
         }
       }
       return { agent: typeof saved.agent === "string" ? saved.agent : undefined, agents };
@@ -39,10 +50,24 @@ export function createSessionPreferences(storage: { getItem(key: string): string
     if (!machineId || !agent) return;
     const saved = read(machineId);
     const previous = saved.agents[agent];
+    const epochChanged = Boolean(
+      values.configEpoch && previous?.configEpoch && values.configEpoch !== previous.configEpoch,
+    );
+    const base = epochChanged ? undefined : previous;
+    const mergedConfig = { ...base?.config, ...values.config };
+    const nextConfigEpoch = values.configEpoch ?? base?.configEpoch;
     try {
       storage.setItem(key(machineId), JSON.stringify({
         agent,
-        agents: { ...saved.agents, [agent]: { ...previous, ...values, config: { ...previous?.config, ...values.config } } },
+        agents: {
+          ...saved.agents,
+          [agent]: {
+            ...base,
+            ...values,
+            config: mergedConfig,
+            ...(nextConfigEpoch ? { configEpoch: nextConfigEpoch } : {}),
+          },
+        },
       }));
     } catch {
       // A storage failure must not prevent starting or configuring a session.
@@ -69,11 +94,32 @@ export async function resolveSessionPreferences(
     // Restoring a convenience must not block creation or apply choices we could not validate.
     return input;
   }
-  const model = input.model ?? (available.models.some((entry) => entry.value === rememberedModel) ? rememberedModel : undefined);
+  const staleProvider = Boolean(
+    saved?.configEpoch && available.configEpoch && saved.configEpoch !== available.configEpoch,
+  );
+  const model =
+    input.model ??
+    (!staleProvider && available.models.some((entry) => entry.value === rememberedModel)
+      ? rememberedModel
+      : undefined);
   const config = {
-    ...Object.fromEntries(rememberedConfig.filter(([id, value]) => available.config?.some((option) =>
-      option.id === id && (option.category === "mode" || option.category === "effort") && option.values.some((entry) => entry.value === value)))),
+    ...(staleProvider
+      ? {}
+      : Object.fromEntries(
+          rememberedConfig.filter(([id, value]) =>
+            available.config?.some(
+              (option) =>
+                option.id === id &&
+                (option.category === "mode" || option.category === "effort") &&
+                option.values.some((entry) => entry.value === value),
+            ),
+          ),
+        )),
     ...input.config,
   };
-  return { model, config: Object.keys(config).length ? config : input.config };
+  return {
+    model,
+    config: Object.keys(config).length ? config : input.config,
+    ...(available.configEpoch ? { configEpoch: available.configEpoch } : {}),
+  };
 }

@@ -558,7 +558,13 @@ program
   .command("upgrade")
   .description("Upgrade LinkShell and automatically restart an outdated host")
   .option("--check", "Check CLI and running host versions without making changes")
-  .action(async (options: { check?: boolean }) => {
+  .addOption(new Option("--_remote-upgrade").hideHelp())
+  .action(async (options: { check?: boolean; _remoteUpgrade?: boolean }) => {
+    if (options._remoteUpgrade) {
+      const { runDetachedRemoteUpgrade } = await import("./commands/remote-upgrade.js");
+      await runDetachedRemoteUpgrade(pkg.version);
+      return;
+    }
     await runUpgrade(pkg.version, { check: options.check === true });
   });
 

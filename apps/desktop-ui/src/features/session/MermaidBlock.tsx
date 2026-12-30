@@ -6,6 +6,7 @@ import {
   useMemo,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
 } from "react";
 import {
   mermaidSvgToDataUri,
@@ -253,7 +254,10 @@ export const MermaidBlock = memo(function MermaidBlock({
           data-wide={cachedHit.width > 1100 ? "true" : undefined}
           style={
             cachedHit.width > 0 && cachedHit.height > 0
-              ? { aspectRatio: `${cachedHit.width} / ${cachedHit.height}` }
+              ? ({
+                  "--ls-mermaid-ratio": `${cachedHit.width} / ${cachedHit.height}`,
+                  "--ls-mermaid-max-w": `${cachedHit.width}px`,
+                } as CSSProperties)
               : undefined
           }
           onClick={(event) => {

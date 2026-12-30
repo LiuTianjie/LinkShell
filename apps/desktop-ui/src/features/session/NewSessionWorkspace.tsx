@@ -225,19 +225,34 @@ export function NewSessionWorkspace({
   }>();
   const [modelsRevision, setModelsRevision] = useState(0);
 
-  const pickedModel =
+  const rememberedAgent = remembered.agents[agentId];
+  const pickedModelForQuery =
     pickedModelState?.agent === agentId
       ? pickedModelState.model
-      : remembered.agents[agentId]?.model;
+      : rememberedAgent?.model;
 
   const listedModels = useAgentModels(
     connection?.store,
     agentId,
     cwd,
     online && usable,
-    pickedModel,
+    pickedModelForQuery,
     modelsRevision,
   );
+
+  // If the agent's provider/config changed since the last saved preference, drop the stale
+  // remembered model/config and immediately adopt the new provider's default.
+  const staleRememberedProvider = Boolean(
+    rememberedAgent?.configEpoch &&
+      listedModels?.configEpoch &&
+      rememberedAgent.configEpoch !== listedModels.configEpoch,
+  );
+  const pickedModel =
+    pickedModelState?.agent === agentId
+      ? pickedModelState.model
+      : staleRememberedProvider
+        ? undefined
+        : rememberedAgent?.model;
 
   const validatedModel = modelToCreate(listedModels, pickedModel);
   const shownModel = listedModels?.models.find(
@@ -245,7 +260,7 @@ export function NewSessionWorkspace({
   );
 
   const configScopeKey = JSON.stringify([agentId, cwd.trim()]);
-  const rememberedConfig = remembered.agents[agentId]?.config;
+  const rememberedConfig = staleRememberedProvider ? undefined : rememberedAgent?.config;
   const effectivePickedConfig = useMemo(
     () => ({
       ...rememberedConfig,
@@ -272,9 +287,10 @@ export function NewSessionWorkspace({
       });
       sessionPreferences.remember(machine?.machineId, agentId, {
         config: { [optionId]: value },
+        ...(listedModels?.configEpoch ? { configEpoch: listedModels.configEpoch } : {}),
       });
     },
-    [agentId, configScopeKey, effectivePickedConfig, machine?.machineId],
+    [agentId, configScopeKey, effectivePickedConfig, listedModels?.configEpoch, machine?.machineId],
   );
 
   const handleCycleMode = useCallback(() => {
@@ -850,6 +866,9 @@ export function NewSessionWorkspace({
                 <Menu
                   className="new-session-menu"
                   placement="top-start"
+                  onOpenChange={(open) => {
+                    if (open && online) setModelsRevision((v) => v + 1);
+                  }}
                   trigger={
                     <button
                       type="button"
@@ -872,6 +891,7 @@ export function NewSessionWorkspace({
                       setPickedModelState({ agent: agentId, model: value });
                       sessionPreferences.remember(machine?.machineId, agentId, {
                         model: value,
+                        ...(listedModels?.configEpoch ? { configEpoch: listedModels.configEpoch } : {}),
                       });
                     }}
                   >
@@ -900,46 +920,51 @@ export function NewSessionWorkspace({
               )}
 
               {/* Pre-session Mode & Reasoning Effort pickers */}
-              {options.map((option) => (
-                <Menu
-                  key={option.id}
-                  className="new-session-menu"
-                  placement="top-start"
-                  trigger={
-                    <button
-                      type="button"
-                      className="ls-composer-chip"
-                      data-category={option.category}
-                      disabled={creating}
-                      aria-label={formatConfigOptionLabel(option, locale)}
-                    >
-                      <DesktopIcon
-                        name={configCategoryIcon(option.category, option.current)}
-                        size="xs"
-                      />
-                      <span>{configOptionDisplayLabel(option, locale)}</span>
-                      <DesktopIcon name="chevron-down" size="xs" />
-                    </button>
-                  }
-                >
-                  <MenuRadioGroup
-                    value={option.current}
-                    onValueChange={(val) => updateConfigOption(option.id, val)}
+              {options.map((option) => {
+                const heading = formatConfigOptionLabel(option, locale);
+                return (
+                  <Menu
+                    key={option.id}
+                    className="new-session-menu"
+                    placement="top-start"
+                    trigger={
+                      <button
+                        type="button"
+                        className="ls-composer-chip"
+                        data-category={option.category}
+                        disabled={creating}
+                        aria-label={heading}
+                        title={`${heading}: ${configOptionDisplayLabel(option, locale)}`}
+                      >
+                        <DesktopIcon
+                          name={configCategoryIcon(option.category, option.current, option.id)}
+                          size="xs"
+                        />
+                        <span>{configOptionDisplayLabel(option, locale)}</span>
+                        <DesktopIcon name="chevron-down" size="xs" />
+                      </button>
+                    }
                   >
-                    {option.values.map((entry) => {
-                      const hint = formatConfigValueHint(option, entry.value, locale);
-                      return (
-                        <MenuRadioItem key={entry.value} value={entry.value}>
-                          <span className="new-session-option ls-composer-chip-option">
-                            <span>{configValueDisplayName(option, entry, locale)}</span>
-                            {hint && <small className="ls-composer-chip-desc">{hint}</small>}
-                          </span>
-                        </MenuRadioItem>
-                      );
-                    })}
-                  </MenuRadioGroup>
-                </Menu>
-              ))}
+                    <MenuLabel>{heading}</MenuLabel>
+                    <MenuRadioGroup
+                      value={option.current}
+                      onValueChange={(val) => updateConfigOption(option.id, val)}
+                    >
+                      {option.values.map((entry) => {
+                        const hint = formatConfigValueHint(option, entry.value, locale);
+                        return (
+                          <MenuRadioItem key={entry.value} value={entry.value}>
+                            <span className="new-session-option ls-composer-chip-option">
+                              <span>{configValueDisplayName(option, entry, locale)}</span>
+                              {hint && <small className="ls-composer-chip-desc">{hint}</small>}
+                            </span>
+                          </MenuRadioItem>
+                        );
+                      })}
+                    </MenuRadioGroup>
+                  </Menu>
+                );
+              })}
             </>
           }
           rightControls={

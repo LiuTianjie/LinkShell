@@ -1319,7 +1319,11 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
           },
           60_000,
         );
-        options.sessionPreferences?.remember(machineId, input.agent, { ...(chosen.model ? { model: chosen.model } : {}), config: chosen.config });
+        options.sessionPreferences?.remember(machineId, input.agent, {
+          ...(chosen.model ? { model: chosen.model } : {}),
+          config: chosen.config,
+          ...(chosen.configEpoch ? { configEpoch: chosen.configEpoch } : {}),
+        });
         set((state) => ({
           sessions: { ...state.sessions, [session.id]: session },
           ...(hasPrompt && clientMessageId

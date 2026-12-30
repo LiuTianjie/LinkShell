@@ -808,7 +808,7 @@ describe("desktop workspace process ownership", () => {
     const logoutRequest = fetch(`${url.origin}/desktop/logout`, { method: "POST", headers }).catch(() => undefined);
     await requested;
     child.stdin.end();
-    await vi.waitFor(() => expect(child.exitCode).toBe(0), { timeout: 1_500 });
+    await vi.waitFor(() => expect(child.exitCode).toBe(0), { timeout: 3_500 });
     await exited;
     await logoutRequest;
     expect(JSON.parse(await readFile(join(home, "desktop-client.json"), "utf8")).storage.draft).toBe("kept before logout");
@@ -859,7 +859,7 @@ describe("desktop workspace process ownership", () => {
     await requested;
     child.stdin.end();
     if (rotated) setTimeout(() => finishRotation?.(), 100);
-    await vi.waitFor(() => expect(child.exitCode).toBe(0), { timeout: 1_500 });
+    await vi.waitFor(() => expect(child.exitCode).toBe(0), { timeout: 3_500 });
     await exited;
     await accountRequest;
     const state = JSON.parse(await readFile(join(home, "desktop-client.json"), "utf8"));

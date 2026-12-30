@@ -18,7 +18,7 @@ import type { ChildProcess } from "node:child_process";
 import { homedir, hostname, platform } from "node:os";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { DEFAULT_ICE_SERVERS, HOST_PROTOCOL, type GatewayStatus, type HostFeatureCapabilities, type MachineInfo } from "@linkshell/wire";
+import { DEFAULT_ICE_SERVERS, HOST_PROTOCOL, type GatewayStatus, type HostFeatureCapabilities, type MachineInfo, type MachineUpgradeStatus } from "@linkshell/wire";
 import { defaultDrivers, remoteDriver } from "./drivers/registry.js";
 import { AcpSettingsStore } from "./acp-settings.js";
 import type { AgentDriver } from "./drivers/types.js";
@@ -170,6 +170,13 @@ export interface HostOptions {
   mdns?: boolean;
   spawnMdnsProcess?: (command: string, args: string[]) => ChildProcess;
   spawnKeepAwakeAssertion?: SpawnAssertion;
+  /** Optional handler for `machine.upgrade` (injected by `linkshell-cli` so upgrades preserve auth & channel). */
+  upgrade?: (params: {
+    action: "check" | "start";
+    force?: boolean;
+    activeTurns: number;
+    gateway: GatewayStatus;
+  }) => Promise<MachineUpgradeStatus>;
 }
 
 export interface RunningHost {
@@ -455,7 +462,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       ...hardware,
       hostVersion: options.version,
       protocol: HOST_PROTOCOL,
-      capabilities: HOST_CAPABILITIES,
+      capabilities: { ...HOST_CAPABILITIES, remoteUpgrade: Boolean(options.upgrade) },
       home: homedir(),
       agents: sessionHub.agents(),
       // LINKSHELL_ICE_SERVERS: STUN servers for the direct channel, comma separated ("off": never direct).
@@ -515,6 +522,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
         void gateway?.rename(machineName.value);
         return machineInfo();
       },
+      upgrade: options.upgrade,
       access,
       // The gateway shows a lock on this computer from its next sign-in.
       onAccessChanged: () => gateway?.reauthenticate(),

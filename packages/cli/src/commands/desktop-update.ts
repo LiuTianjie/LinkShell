@@ -578,6 +578,7 @@ export async function recoverDesktopUpdate(
     readLocalIdentityId(home) ??
     live?.gateway.machine?.id;
 
+  const diskAuthUser = !live ? loadAuth(home)?.userId : undefined;
   await executeCleanTakeover(
     {
       home,
@@ -586,7 +587,11 @@ export async function recoverDesktopUpdate(
       expectedMachineId: localMachineId,
       expectedIdentityId: localIdentityId,
       expectedDeviceIds: live?.gateway.devices.map((device) => device.id),
-      expectedAccount: live ? await captureUpdateAccount(home, live.gateway) : undefined,
+      expectedAccount: live
+        ? await captureUpdateAccount(home, live.gateway)
+        : diskAuthUser
+          ? { userId: diskAuthUser, gatewayOnline: false }
+          : undefined,
       standaloneApp: app,
       // If no host was running at all and we only detected a dual-bundle or stray helper, still start cleanly
       // via Phase 4 so Desktop startup lands directly on a verified host.

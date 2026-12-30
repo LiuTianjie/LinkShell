@@ -16,6 +16,7 @@ const OPTION_LABELS: Record<string, Copy> = {
   mode: { zh: "权限模式", en: "Permission Mode", ja: "権限モード" },
   permissions: { zh: "权限", en: "Permissions", ja: "権限" },
   fast: { zh: "快速模式", en: "Fast Mode", ja: "高速モード" },
+  service_tier: { zh: "响应速度", en: "Service Tier", ja: "速度ティア" },
   plan: { zh: "计划模式", en: "Plan Mode", ja: "プランモード" },
   agent: { zh: "Agent 角色", en: "Agent Role", ja: "エージェント役割" },
 };
@@ -204,6 +205,32 @@ const SCOPED_VALUE_LABELS: Record<string, Record<string, ScopedLabelEntry>> = {
       },
     },
     off: { name: { zh: "关", en: "Off", ja: "オフ" } },
+  },
+  service_tier: {
+    default: {
+      name: { zh: "标准", en: "Standard", ja: "標準" },
+      hint: {
+        zh: "常规响应速度与配额消耗",
+        en: "Standard response speed and quota usage",
+        ja: "通常の応答速度とクォータ消費",
+      },
+    },
+    fast: {
+      name: { zh: "快速", en: "Fast", ja: "高速" },
+      hint: {
+        zh: "更快的输出，额度消耗更多",
+        en: "Faster output with higher quota usage",
+        ja: "高速出力（クォータ消費が増加します）",
+      },
+    },
+    flex: {
+      name: { zh: "经济", en: "Flex", ja: "フレックス" },
+      hint: {
+        zh: "更低消耗，响应速度可能更慢",
+        en: "Lower quota usage with slower responses",
+        ja: "低消費（応答が遅くなる場合があります）",
+      },
+    },
   },
   plan: {
     on: {
