@@ -1,115 +1,276 @@
 import type { SessionSummary } from "@linkshell/wire";
-import { memo } from "react";
-import { StyleSheet, View } from "react-native";
-import { PressableFeedback } from "./pressable-feedback";
+import { memo, useState } from "react";
+import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
+import { PressableFeedback, PressedWash } from "./pressable-feedback";
 import { Text } from "@/components/fixed-text";
-import { useActions, useClient } from "@/lib/client";
-import { sessionTitle, needsUserInput } from "@/lib/describe";
-import { useLocale } from "@/lib/locale";
+import { useActionsFor, useClientFor } from "@/lib/client";
+import { needsUserInput, permissionChoices, sessionTitle, type PermissionChoice } from "@/lib/describe";
 import { baseName, relativeTime } from "@/lib/format";
-import { agentLook } from "@/theme/agents";
+import { haptics } from "@/lib/haptics";
+import { describeActionError, useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 import { Icon } from "./icon";
-import { Button } from "./button";
-import { PermissionActions } from "./permission-actions";
-import { openSession, SessionAvatar } from "./session-row";
+import { openSession, SessionAvatar, type RowPosition } from "./session-row";
 
-/** A session waiting on the user, with its approval right on the card. */
-export const NeedCard = memo(function NeedCard({ session, now, onPress }: { session: SessionSummary; now: number; onPress?: () => void }) {
-  const { respond } = useActions();
+const ICON = 20;
+
+/**
+ * Compact grouped row for a session waiting on user approval or input.
+ * Matches `ListRow`'s native iOS grouped list density so multiple waiting items
+ * across computers never turn Home into a wall of oversized cards.
+ */
+export const NeedCard = memo(function NeedCard({
+  session,
+  computerKey,
+  computerName,
+  position = "only",
+  now,
+  onPress,
+}: {
+  session: SessionSummary;
+  computerKey?: string;
+  computerName?: string;
+  position?: RowPosition;
+  now: number;
+  onPress?: () => void;
+}) {
+  const { respond } = useActionsFor(computerKey);
   const { pick } = useLocale();
-  const online = useClient((state) => state.status === "online");
+  const online = useClientFor(computerKey, (state) => state.status === "online");
+  const [busyState, setBusyState] = useState<{ requestId: string; optionId: string } | null>(null);
+  const [errorState, setErrorState] = useState<{ requestId: string; message: string } | null>(null);
+
   const permission = session.permission;
+  const requestId = permission?.requestId;
+  const busy = requestId && busyState?.requestId === requestId ? busyState.optionId : null;
+  const error = requestId && errorState?.requestId === requestId ? errorState.message : null;
   const question = session.asyncQuestions?.[0];
   const asks = permission ? !!permission.questions?.length : needsUserInput(session);
-  // An authorization link is only opened from the session, where its address is shown first:
-  // accepting here would tell the agent "opened" without any page having been opened.
+  // An authorization link is only opened from the session, where its address is shown first.
   const inSession = asks || !!permission?.url;
   const extra = Math.max(0, session.pendingPermissions + (session.asyncQuestions?.length ?? 0) - 1);
 
-  const prompt = permission?.questions?.[0]?.text ?? question?.title ?? permission?.title ?? pick({ zh: "等你确认", en: "Waiting for your approval", ja: "承認待ち" });
+  const prompt =
+    permission?.questions?.[0]?.text ??
+    question?.title ??
+    permission?.detail ??
+    permission?.title ??
+    pick({ zh: "等你确认", en: "Waiting for your approval", ja: "承認待ち" });
+  const isMonoPrompt = !asks && !question && Boolean(permission?.detail) && prompt === permission?.detail;
+  const open = onPress ?? (() => openSession(session.id, computerKey));
+
+  const choices = permission ? permissionChoices(permission.options) : [];
+  const reject = choices.find((c) => c.role === "reject") ?? choices.find((c) => c.role === "stop");
+  const allow = choices.find((c) => c.role === "allow");
+  const inlineChoices = [reject, allow].filter((c): c is PermissionChoice => !!c);
+
+  const choose = async (choice: PermissionChoice) => {
+    if (!permission || busy || !online) return;
+    const activeRequestId = permission.requestId;
+    setBusyState({ requestId: activeRequestId, optionId: choice.option.optionId });
+    setErrorState(null);
+    if (choice.role === "allow" || choice.role === "always") haptics.success();
+    else haptics.light();
+    try {
+      await respond(session.id, activeRequestId, choice.option.optionId);
+    } catch (reason) {
+      haptics.error();
+      setErrorState({ requestId: activeRequestId, message: describeActionError(reason) });
+      setBusyState((current) => (current?.requestId === activeRequestId ? null : current));
+    }
+  };
+
+  const top = position === "first" || position === "only";
+  const bottom = position === "last" || position === "only";
+  const corners = {
+    borderTopLeftRadius: top ? radius.card : 0,
+    borderTopRightRadius: top ? radius.card : 0,
+    borderBottomLeftRadius: bottom ? radius.card : 0,
+    borderBottomRightRadius: bottom ? radius.card : 0,
+    borderCurve: "continuous",
+  } as const;
+  const project = baseName(session.worktree?.source ?? session.cwd);
 
   return (
-    <View
-      style={{
-        backgroundColor: colors.card,
-        borderRadius: radius.card,
-        borderCurve: "continuous",
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: colors.separator,
-        padding: 16,
-        gap: 12,
-      }}
-    >
+    <View style={{ backgroundColor: colors.card, ...corners, paddingLeft: 14 }}>
       <PressableFeedback
-        feedback="button"
-        onPress={onPress ?? (() => openSession(session.id))}
+        onPress={open}
         accessibilityRole="button"
-        accessibilityLabel={pick({ zh: `打开 ${sessionTitle(session)}`, en: `Open ${sessionTitle(session)}`, ja: `${sessionTitle(session)} を開く` })}
-        style={{ flexDirection: "row", gap: 12, alignItems: "center" }}
+        accessibilityLabel={pick({
+          zh: `打开 ${sessionTitle(session)}`,
+          en: `Open ${sessionTitle(session)}`,
+          ja: `${sessionTitle(session)} を開く`,
+        })}
       >
-        <SessionAvatar session={session} size={32} />
-        <View style={{ flex: 1, gap: 2 }}>
-          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-            <Text numberOfLines={1} style={[type.headline, { flex: 1, color: colors.label }]}>
-              {sessionTitle(session)}
-            </Text>
-            <Text style={[type.footnote, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{relativeTime(session.updatedAt, now)}</Text>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.secondaryLabel }]}>
-              {baseName(session.cwd)} · {agentLook(session.agent).short}
-            </Text>
-          </View>
-        </View>
-        <Icon sf="chevron.right" md="chevron_right" size={13} color={colors.tertiaryLabel} weight="semibold" />
-      </PressableFeedback>
-
-      <View style={{ gap: 6 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon
-            sf={asks ? "questionmark.bubble.fill" : "hand.raised.fill"}
-            md={asks ? "help" : "front_hand"}
-            size={14}
-            color={colors.waiting}
-          />
-          <Text numberOfLines={3} style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "500" }]}>
-            {prompt}
-          </Text>
-          {extra ? (
-            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius.chip, borderCurve: "continuous", backgroundColor: colors.waitingSoft }}>
-              <Text style={[type.caption, { color: colors.waiting, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>
-                {pick({ zh: `+${extra}`, en: `+${extra}`, ja: `+${extra}` })}
+        {({ pressed }) => (
+          <View style={{ paddingTop: 11, paddingBottom: 8, paddingRight: 14, gap: 4 }}>
+            <PressedWash pressed={pressed} style={{ ...corners, left: -14 }} />
+            {/* Line 1: Avatar + Title + Extra badge + Time */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <SessionAvatar session={session} size={ICON} />
+              <Text numberOfLines={1} style={[type.callout, { flex: 1, minWidth: 0, fontWeight: "600", color: colors.label }]}>
+                {sessionTitle(session)}
+              </Text>
+              {extra > 0 ? (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1.5,
+                    borderRadius: radius.chip,
+                    borderCurve: "continuous",
+                    backgroundColor: colors.waitingSoft,
+                  }}
+                >
+                  <Text style={[type.caption2, { color: colors.waiting, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>
+                    +{extra}
+                  </Text>
+                </View>
+              ) : null}
+              <Text
+                numberOfLines={1}
+                style={[type.footnote, { maxWidth: "30%", color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}
+              >
+                {relativeTime(session.updatedAt, now)}
               </Text>
             </View>
-          ) : null}
-        </View>
-        {permission?.detail && permission.detail !== prompt ? (
-          <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", borderWidth: StyleSheet.hairlineWidth, borderColor: colors.separator, paddingHorizontal: 10, paddingVertical: 8 }}>
-            <Text selectable numberOfLines={4} style={{ fontFamily: mono, fontSize: 13, lineHeight: 18, color: colors.codeText }}>
-              {permission.detail}
+
+            {/* Line 2: 1-line compact prompt/command */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingLeft: ICON + 8 }}>
+              <Icon
+                sf={asks ? "questionmark.bubble.fill" : "hand.raised.fill"}
+                md={asks ? "help" : "front_hand"}
+                size={12}
+                color={colors.waiting}
+              />
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={[
+                  isMonoPrompt ? { fontFamily: mono, fontSize: 12.5, lineHeight: 17 } : type.footnote,
+                  { flex: 1, minWidth: 0, color: colors.secondaryLabel },
+                ]}
+              >
+                {prompt}
+              </Text>
+            </View>
+          </View>
+        )}
+      </PressableFeedback>
+
+      {/* Line 3: Context (project / computer) on left + sleek inline action pills on right */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingLeft: ICON + 8,
+          paddingRight: 14,
+          paddingBottom: 11,
+        }}
+      >
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="middle"
+          style={[type.caption, { flex: 1, minWidth: 0, color: colors.tertiaryLabel }]}
+        >
+          {[computerName, project].filter(Boolean).join(" · ")}
+        </Text>
+
+        {inSession ? (
+          <Pressable
+            onPress={() => {
+              haptics.selection();
+              open();
+            }}
+            accessibilityRole="button"
+            hitSlop={6}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              height: 30,
+              paddingHorizontal: 11,
+              borderRadius: 15,
+              borderCurve: "continuous",
+              backgroundColor: colors.waitingSoft,
+              opacity: pressed ? 0.65 : 1,
+            })}
+          >
+            <Text style={[type.caption, { color: colors.waiting, fontWeight: "600" }]}>
+              {asks ? pick({ zh: "回答", en: "Answer", ja: "回答" }) : pick({ zh: "查看", en: "Review", ja: "確認" })}
             </Text>
+            <Icon sf="chevron.right" md="chevron_right" size={10} color={colors.waiting} weight="semibold" />
+          </Pressable>
+        ) : inlineChoices.length > 0 ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {inlineChoices.map((choice) => {
+              const primary = choice.role === "allow";
+              const isBusy = busy === choice.option.optionId;
+              const disabled = !online || (busy !== null && !isBusy);
+              return (
+                <Pressable
+                  key={choice.option.optionId}
+                  disabled={disabled}
+                  onPress={() => void choose(choice)}
+                  accessibilityRole="button"
+                  accessibilityLabel={choice.label}
+                  accessibilityState={{ disabled, busy: isBusy }}
+                  hitSlop={6}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    minWidth: primary ? 58 : 54,
+                    height: 30,
+                    paddingHorizontal: 12,
+                    borderRadius: 15,
+                    borderCurve: "continuous",
+                    backgroundColor: primary ? colors.accentFill : colors.fill,
+                    opacity: disabled ? 0.4 : pressed ? 0.7 : 1,
+                  })}
+                >
+                  {isBusy ? (
+                    <ActivityIndicator size="small" color={primary ? colors.onAccent : colors.label} style={{ transform: [{ scale: 0.7 }] }} />
+                  ) : (
+                    <Text
+                      numberOfLines={1}
+                      style={[type.caption, { color: primary ? colors.onAccent : colors.label, fontWeight: "600" }]}
+                    >
+                      {choice.label}
+                    </Text>
+                  )}
+                </Pressable>
+              );
+            })}
           </View>
         ) : null}
       </View>
 
-      {inSession ? (
-        // Questions are answered in the session, where there is room for them.
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.waiting }]}>{asks ? pick({ zh: "等你回答", en: "Waiting for your answer", ja: "回答待ち" }) : pick({ zh: "等你确认", en: "Waiting for your approval", ja: "承認待ち" })}</Text>
-          <Button title={asks ? pick({ zh: "回答", en: "Answer", ja: "回答" }) : pick({ zh: "查看", en: "Review", ja: "確認" })} variant="tonal" icon={{ sf: "arrow.right", md: "arrow_forward" }} onPress={onPress ?? (() => openSession(session.id))} />
-        </View>
-      ) : permission ? (
-        <PermissionActions
-          key={permission.requestId}
-          options={permission.options}
-          disabled={!online}
-          compact
-          maxExtra={1}
-          onChoose={(optionId) => respond(session.id, permission.requestId, optionId)}
-        />
+      {error ? (
+        <Text
+          selectable
+          style={[type.caption, { color: colors.danger, paddingLeft: ICON + 8, paddingRight: 14, paddingBottom: 10 }]}
+        >
+          {error}
+        </Text>
       ) : null}
+
+      {bottom ? null : (
+        <View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: -1, height: 2, backgroundColor: colors.card }} />
+      )}
+      {bottom ? null : (
+        <View
+          style={{
+            position: "absolute",
+            left: 14 + ICON + 8,
+            right: 0,
+            bottom: 0,
+            height: StyleSheet.hairlineWidth,
+            backgroundColor: colors.separator,
+          }}
+        />
+      )}
     </View>
   );
 });

@@ -1,7 +1,7 @@
 import { needsAttention, sessionTitle } from "@/lib/describe";
 import { LegendList } from "@legendapp/list/react-native";
 import type { ClientState, Locale } from "@linkshell/client-core";
-import type { SessionSummary, TerminalInfo } from "@linkshell/wire";
+import type { SessionSummary } from "@linkshell/wire";
 import { router, Stack } from "expo-router";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -18,21 +18,46 @@ import { isHostLowBattery } from "@/components/computer-metrics";
 import { ConnectionBanner } from "@/components/connection-banner";
 import { NeedCard } from "@/components/need-card";
 import { SectionHeader } from "@/components/section-header";
-import { SessionAvatar, SessionRow, positionOf, type RowPosition } from "@/components/session-row";
+import { SessionAvatar, SessionRow, type RowPosition } from "@/components/session-row";
 import { TerminalRow } from "@/components/terminal-row";
-import { searchWords, sessionMatches, terminalMatches } from "@/lib/search";
-import { terminalState, useTerminals } from "@/lib/terminals";
+import { searchWords } from "@/lib/search";
+import { useMultiTerminals, useTerminals } from "@/lib/terminals";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
 import { BranchTag } from "@/components/branch-tag";
 import { branchOf, useGitInfo } from "@/lib/worktree";
 import { LinkDot, StatusDot, sessionDot } from "@/components/status";
-import { useActions, useClient, useConnection, useConnectionSettling, useConnectionStatus, useHasComputer } from "@/lib/client";
-import { reconnectRelays } from "@/lib/computers";
+import {
+  useActions,
+  useActionsFor,
+  useClient,
+  useConnection,
+  useConnectionSettling,
+  useConnectionStatus,
+  useHasComputer,
+  useRefreshAllComputers,
+  useRetainedComputers,
+} from "@/lib/client";
+import { listComputers, reconnectRelays, useComputers, type Computer } from "@/lib/computers";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { Welcome } from "@/components/welcome";
 import { haptics } from "@/lib/haptics";
-import { buildHomeProjectGroups, type HomeSortMode } from "@/lib/home-sort";
-import { setHomeSortMode, toggleProjectGroupFolded, useHomeSortMode, useProjectGroupFolds } from "@/lib/home-sort-store";
+import {
+  buildMultiComputerItems,
+  searchMultiComputerItems,
+  type ComputerHomeInput,
+  type HomeItem,
+} from "@/lib/all-computers-home";
+import type { HomeSortMode } from "@/lib/home-sort";
+import {
+  effectiveHomeScope,
+  setHomeSortMode,
+  toggleComputerGroupFolded,
+  toggleProjectGroupFolded,
+  useComputerGroupFolds,
+  useHomeScope,
+  useHomeSortMode,
+  useProjectGroupFolds,
+} from "@/lib/home-sort-store";
 import { useLocale } from "@/lib/locale";
 import { useMachineMetrics } from "@/lib/machine-metrics";
 import { AnimatedChevron } from "@/lib/motion";
@@ -71,60 +96,6 @@ import { AdaptivePage, ConsumedTopInset, usePageInsets } from "@/components/adap
 import { HeaderActions, type HeaderAction } from "@/components/header-actions";
 import { SessionTools, type Panel } from "@/components/session-workspace";
 
-type Item =
-  | {
-      type: "header";
-      key: string;
-      title: string;
-      count?: number;
-      warn?: boolean;
-    }
-  | {
-      type: "project-header";
-      key: string;
-      groupKey: string;
-      name: string;
-      cwd: string;
-      generated: boolean;
-      count: number;
-      runningCount: number;
-      errorCount: number;
-      collapsed: boolean;
-    }
-  | { type: "need"; key: string; session: SessionSummary }
-  | {
-      type: "row";
-      key: string;
-      session: SessionSummary;
-      position: RowPosition;
-      showProject?: boolean;
-    }
-  | { type: "terminal"; key: string; terminal: TerminalInfo; position: RowPosition; showProject?: boolean };
-
-type Entry = { kind: "session"; session: SessionSummary; at: number } | { kind: "terminal"; terminal: TerminalInfo; at: number };
-
-function rowOf(entry: Entry, position: RowPosition, prefix: string, showProject = true): Item {
-  return entry.kind === "session"
-    ? { type: "row", key: `${prefix}-${entry.session.id}`, session: entry.session, position, showProject }
-    : { type: "terminal", key: `${prefix}-t-${entry.terminal.id}`, terminal: entry.terminal, position, showProject };
-}
-
-const newest = (a: SessionSummary, b: SessionSummary) => b.updatedAt - a.updatedAt;
-
-const DAY = 86_400_000;
-
-function startOfDay(now: number): number {
-  const today = new Date(now);
-  return new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
-}
-
-function dayBucket(ts: number, todayStart: number, locale: Locale): string {
-  if (ts >= todayStart) return locale === "zh" ? "今天" : locale === "ja" ? "今日" : "Today";
-  if (ts >= todayStart - DAY) return locale === "zh" ? "昨天" : locale === "ja" ? "昨日" : "Yesterday";
-  if (ts >= todayStart - 6 * DAY) return locale === "zh" ? "近 7 天" : locale === "ja" ? "直近 7 日間" : "Last 7 Days";
-  return locale === "zh" ? "更早" : locale === "ja" ? "それ以前" : "Earlier";
-}
-
 function sectionWords(locale: Locale) {
   if (locale === "ja") {
     return {
@@ -162,196 +133,23 @@ function sectionWords(locale: Locale) {
   };
 }
 
-function buildItems(
-  sessions: SessionSummary[],
-  terminals: TerminalInfo[],
-  now: number,
-  locale: Locale,
-  options: {
-    pinnedIds?: string[];
-    snoozedMap?: Record<string, number>;
-    filter?: HomeFilterMode;
-    sortMode?: HomeSortMode;
-    foldedGroups?: Readonly<Record<string, boolean>>;
-  } = {},
-): {
-  items: Item[];
-  waiting: number;
-  running: number;
-  failed: number;
-  pinnedCount: number;
-  snoozedCount: number;
-} {
-  const copy = sectionWords(locale);
-  const pinnedSet = new Set(options.pinnedIds ?? []);
-  const snoozedMap = options.snoozedMap ?? {};
-  const filter = options.filter ?? "all";
-  const sortMode = options.sortMode ?? "recent";
-  const foldedGroups = options.foldedGroups ?? {};
-
-  const liveAll = sessions.filter((s) => !s.archived);
-  const snoozedSessions = liveAll.filter((s) => isSessionSnoozed(s, now, snoozedMap)).sort(newest);
-  const live = liveAll.filter((s) => !isSessionSnoozed(s, now, snoozedMap));
-
-  const waiting = live.filter((s) => needsAttention(s)).sort(newest);
-  const failed = live.filter((s) => !needsAttention(s) && s.state === "error").sort(newest);
-  const busyTerminals = terminals.filter((t) => terminalState(t).busy);
-  const busyTerminalIds = new Set(busyTerminals.map((t) => t.id));
-  const running: Entry[] = [
-    ...live
-      .filter((s) => s.state === "running" && !needsAttention(s))
-      .map((session): Entry => ({ kind: "session", session, at: session.updatedAt })),
-    ...busyTerminals.map((terminal): Entry => ({ kind: "terminal", terminal, at: terminal.activeAt })),
-  ].sort((a, b) => b.at - a.at);
-
-  const pinned = live
-    .filter((s) => !needsAttention(s) && s.state !== "running" && s.state !== "error" && pinnedSet.has(s.id))
-    .sort(newest);
-
-  const recent: Entry[] = [
-    ...live
-      .filter((s) => !needsAttention(s) && s.state !== "running" && s.state !== "error" && !pinnedSet.has(s.id))
-      .map((session): Entry => ({ kind: "session", session, at: session.updatedAt })),
-    ...terminals.filter((t) => !busyTerminalIds.has(t.id)).map((terminal): Entry => ({ kind: "terminal", terminal, at: terminal.activeAt })),
-  ].sort((a, b) => b.at - a.at);
-
-  const items: Item[] = [];
-
-  if (filter === "attention") {
-    if (waiting.length) {
-      items.push({ type: "header", key: "h-need", title: copy.need });
-      for (const session of waiting) items.push({ type: "need", key: `n-${session.id}`, session });
-    }
-    if (failed.length) {
-      items.push({ type: "header", key: "h-fail", title: copy.fail, count: failed.length, warn: true });
-      failed.forEach((session, index) => items.push({ type: "row", key: `err-${session.id}`, session, position: positionOf(index, failed.length) }));
-    }
-  } else if (filter === "running") {
-    if (running.length) {
-      items.push({ type: "header", key: "h-run", title: copy.run, count: running.length });
-      running.forEach((entry, index) => items.push(rowOf(entry, positionOf(index, running.length), "r")));
-    }
-  } else if (filter === "pinned") {
-    const allPinned = liveAll.filter((s) => pinnedSet.has(s.id)).sort(newest);
-    if (allPinned.length) {
-      items.push({ type: "header", key: "h-pin", title: copy.pin, count: allPinned.length });
-      allPinned.forEach((session, index) => items.push({ type: "row", key: `pin-${session.id}`, session, position: positionOf(index, allPinned.length) }));
-    }
-  } else if (filter === "terminals") {
-    const sortedTerminals = [...terminals].sort((a, b) => b.activeAt - a.activeAt);
-    if (sortedTerminals.length) {
-      items.push({ type: "header", key: "h-term", title: copy.term, count: sortedTerminals.length });
-      sortedTerminals.forEach((terminal, index) =>
-        items.push({ type: "terminal", key: `term-${terminal.id}`, terminal, position: positionOf(index, sortedTerminals.length) }),
-      );
-    }
-  } else if (filter === "snoozed") {
-    if (snoozedSessions.length) {
-      items.push({ type: "header", key: "h-snooze", title: copy.snooze, count: snoozedSessions.length });
-      snoozedSessions.forEach((session, index) =>
-        items.push({ type: "row", key: `snz-${session.id}`, session, position: positionOf(index, snoozedSessions.length) }),
-      );
-    }
-  } else {
-    if (waiting.length) {
-      items.push({ type: "header", key: "h-need", title: copy.need });
-      for (const session of waiting) items.push({ type: "need", key: `n-${session.id}`, session });
-    }
-    if (failed.length) {
-      items.push({ type: "header", key: "h-fail", title: copy.fail, count: failed.length, warn: true });
-      failed.forEach((session, index) =>
-        items.push({ type: "row", key: `err-${session.id}`, session, position: positionOf(index, failed.length), showProject: true }),
-      );
-    }
-    if (sortMode === "project") {
-      if (pinned.length) {
-        items.push({ type: "header", key: "h-pin", title: copy.pin, count: pinned.length });
-        pinned.forEach((session, index) =>
-          items.push({ type: "row", key: `pin-${session.id}`, session, position: positionOf(index, pinned.length), showProject: true }),
-        );
-      }
-      // Keep the full By Project tree intact regardless of top Attention / Failed / Pinned shortcuts.
-      const groups = buildHomeProjectGroups(live, terminals, pinnedSet);
-      for (const group of groups) {
-        const collapsed = Boolean(foldedGroups[group.key]);
-        items.push({
-          type: "project-header",
-          key: `pg-${group.key}`,
-          groupKey: group.key,
-          name: group.name,
-          cwd: group.cwd,
-          generated: group.generated,
-          count: group.entries.length,
-          runningCount: group.runningCount,
-          errorCount: group.errorCount,
-          collapsed,
-        });
-        if (!collapsed) {
-          group.entries.forEach((entry, index) =>
-            items.push(rowOf(entry, positionOf(index, group.entries.length), `p-${group.key}`, false)),
-          );
-        }
-      }
-    } else {
-      if (running.length) {
-        items.push({ type: "header", key: "h-run", title: copy.run, count: running.length });
-        running.forEach((entry, index) => items.push(rowOf(entry, positionOf(index, running.length), "r", true)));
-      }
-      if (pinned.length) {
-        items.push({ type: "header", key: "h-pin", title: copy.pin, count: pinned.length });
-        pinned.forEach((session, index) =>
-          items.push({ type: "row", key: `pin-${session.id}`, session, position: positionOf(index, pinned.length), showProject: true }),
-        );
-      }
-      const todayStart = startOfDay(now);
-      const buckets = new Map<string, Entry[]>();
-      for (const entry of recent) {
-        const bucket = dayBucket(entry.at, todayStart, locale);
-        let list = buckets.get(bucket);
-        if (!list) {
-          list = [];
-          buckets.set(bucket, list);
-        }
-        list.push(entry);
-      }
-      for (const [title, group] of buckets) {
-        items.push({ type: "header", key: `h-${title}`, title });
-        group.forEach((entry, index) => items.push(rowOf(entry, positionOf(index, group.length), "c", true)));
-      }
-    }
-  }
-
-  return {
-    items,
-    waiting: waiting.length,
-    running: running.length,
-    failed: failed.length,
-    pinnedCount: liveAll.filter((s) => pinnedSet.has(s.id)).length,
-    snoozedCount: snoozedSessions.length,
-  };
-}
-
-function searchItems(sessions: SessionSummary[], terminals: TerminalInfo[], words: string[], locale: Locale): Item[] {
-  const copy = sectionWords(locale);
-  const matching = sessions.filter((session) => sessionMatches(session, words));
-  const current: Entry[] = [
-    ...matching.filter((session) => !session.archived).map((session): Entry => ({ kind: "session", session, at: session.updatedAt })),
-    ...terminals.filter((terminal) => terminalMatches(terminal, words)).map((terminal): Entry => ({ kind: "terminal", terminal, at: terminal.activeAt })),
-  ].sort((a, b) => b.at - a.at);
-  const archived = matching.filter((session) => session.archived).sort(newest);
-  const items: Item[] = [];
-  if (current.length) {
-    items.push({ type: "header", key: "h-found", title: copy.found, count: current.length });
-    current.forEach((entry, index) => items.push(rowOf(entry, positionOf(index, current.length), "f")));
-  }
-  if (archived.length) {
-    items.push({ type: "header", key: "h-found-archived", title: copy.archived, count: archived.length });
-    archived.forEach((session, index) => items.push({ type: "row", key: `fa-${session.id}`, session, position: positionOf(index, archived.length) }));
-  }
-  return items;
-}
-
-function Summary({ small = false, batteryPercent, lowBattery }: { small?: boolean; batteryPercent?: number | null; lowBattery?: boolean }) {
+function Summary({
+  small = false,
+  batteryPercent,
+  lowBattery,
+  allScope = false,
+  onlineCount = 0,
+  totalCount = 0,
+  anyConnecting = false,
+}: {
+  small?: boolean;
+  batteryPercent?: number | null;
+  lowBattery?: boolean;
+  allScope?: boolean;
+  onlineCount?: number;
+  totalCount?: number;
+  anyConnecting?: boolean;
+}) {
   const { computer } = useConnection();
   const names = useComputerNames((state) => state.names);
   const name = computerDisplayName(computer, names);
@@ -359,15 +157,36 @@ function Summary({ small = false, batteryPercent, lowBattery }: { small?: boolea
   const settling = useConnectionSettling();
   const loaded = useClient((state) => state.sessionsLoaded);
   const quietReady = loaded && settling && status === "connecting";
-  const { t } = useLocale();
+  const { t, pick } = useLocale();
+  const allLabel = pick({ zh: "所有电脑", en: "All computers", ja: "すべての PC" });
+  const health = allScope
+    ? onlineCount > 0
+      ? "online"
+      : anyConnecting
+        ? "connecting"
+        : "offline"
+    : status === "online" || quietReady
+      ? "online"
+      : status === "connecting"
+        ? "connecting"
+        : "offline";
+  const label = allScope ? allLabel : name;
   return (
     <Pressable
       onPress={() => {
         haptics.selection();
-        router.push("/computers");
+        router.push({ pathname: "/computers", params: { allowAll: "1" } });
       }}
       accessibilityRole="button"
-      accessibilityLabel={`${name} · ${t("nav.computers")}`}
+      accessibilityLabel={
+        allScope
+          ? pick({
+              zh: `所有电脑，${onlineCount} 台在线，共 ${totalCount} 台`,
+              en: `All computers, ${onlineCount} of ${totalCount} online`,
+              ja: `すべての PC、${totalCount} 台中 ${onlineCount} 台オンライン`,
+            })
+          : `${name} · ${t("nav.computers")}`
+      }
       hitSlop={6}
       style={({ pressed }) => ({
         flexDirection: "row",
@@ -383,11 +202,21 @@ function Summary({ small = false, batteryPercent, lowBattery }: { small?: boolea
         backgroundColor: pressed ? colors.fillStrong : colors.fill,
       })}
     >
-      <LinkDot health={status === "online" || quietReady ? "online" : status === "connecting" ? "connecting" : "offline"} />
+      <LinkDot health={health} />
       <Text numberOfLines={1} style={[small ? type.footnote : type.subhead, { color: colors.secondaryLabel, flexShrink: 1 }]}>
-        {name}
+        {label}
       </Text>
-      {typeof batteryPercent === "number" ? (
+      {allScope ? (
+        <Text
+          numberOfLines={1}
+          style={[
+            type.caption,
+            { flexShrink: 0, color: colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: "500" },
+          ]}
+        >
+          {onlineCount}/{totalCount}
+        </Text>
+      ) : typeof batteryPercent === "number" ? (
         <Text numberOfLines={1} style={[type.caption, { flexShrink: 0, color: lowBattery ? colors.danger : colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: lowBattery ? "600" : "400" }]}>
           {Math.round(batteryPercent)}%
         </Text>
@@ -399,15 +228,22 @@ function Summary({ small = false, batteryPercent, lowBattery }: { small?: boolea
 
 export function HomeScreen() {
   const { computer } = useConnection();
+  const saved = useComputers((state) => state.saved);
+  const live = useComputers((state) => state.live);
+  const lanHosts = useComputers((state) => state.lanHosts);
+  const computers = useMemo(() => listComputers({ saved, live, lanHosts }), [saved, live, lanHosts]);
+  const homeScope = useHomeScope();
+  const allScope = effectiveHomeScope(homeScope, computers.length) === "all";
   return (
     <AdaptivePage>
-      <HomeWorkspace key={computer.key} />
+      <HomeWorkspace key={allScope ? "all" : computer.key} allScope={allScope} computers={computers} />
     </AdaptivePage>
   );
 }
 
-function HomeWorkspace() {
+function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: readonly Computer[] }) {
   useColorScheme();
+  const { computer } = useConnection();
   const insets = usePageInsets();
   const systemInsets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
@@ -445,16 +281,22 @@ function HomeWorkspace() {
   );
   const selected = selectedId && sessions[selectedId] && !sessions[selectedId].archived ? sessions[selectedId] : first;
   const select = useCallback(
-    (id: string) => {
+    (id: string, targetComputerKey?: string) => {
+      if (targetComputerKey && targetComputerKey !== computer.key) {
+        useComputers.getState().select(targetComputerKey);
+      }
       if (!split) {
-        router.push({ pathname: "/session/[id]", params: { id } });
+        router.push({
+          pathname: "/session/[id]",
+          params: targetComputerKey ? { id, computerKey: targetComputerKey } : { id },
+        });
         return;
       }
       setSelectedId(id);
       setDetailOpened(true);
       setLaptopListOpen(false);
     },
-    [split],
+    [split, computer.key],
   );
   useEffect(() => {
     if (split && selected) {
@@ -707,18 +549,24 @@ function HomeWorkspace() {
                 <HomeList
                   onSelect={select}
                   selectedId={showDetail ? selected?.id : undefined}
+                  selectedComputerKey={showDetail ? computer.key : undefined}
                   compact={split}
                   inlineControls={effectiveInlineControls}
                   allowEmbeddedTerminal={allowEmbeddedTerminal}
+                  allScope={allScope}
+                  computers={computers}
                 />
               </PadPaneGlide>
             ) : (
               <HomeList
                 onSelect={select}
                 selectedId={showDetail ? selected?.id : undefined}
+                selectedComputerKey={showDetail ? computer.key : undefined}
                 compact={split}
                 inlineControls={effectiveInlineControls}
                 allowEmbeddedTerminal={allowEmbeddedTerminal}
+                allScope={allScope}
+                computers={computers}
               />
             )}
           </ConsumedTopInset>
@@ -818,7 +666,7 @@ function HomeWorkspace() {
                   </View>
                 ) : null}
                 <SessionContent
-                  key={selected.id}
+                  key={`${computer.key}:${selected.id}`}
                   sessionId={selected.id}
                   embedded
                   consumedBottomInset={padTabs && !padRail ? Math.max(bottom, insets.bottom, systemInsets.bottom) : bottom}
@@ -869,7 +717,7 @@ function HomeWorkspace() {
               padTabs ? (
                 <PadPaneGlide enabled={padRail} triggerKey={showTools ? 1 : 0} active={showTools} offsetX={28}>
                   <SessionTools
-                    key={selected.id}
+                    key={`${computer.key}:${selected.id}`}
                     sessionId={selected.id}
                     panel={safeTool}
                     onPanel={showPanel}
@@ -887,7 +735,7 @@ function HomeWorkspace() {
                 </PadPaneGlide>
               ) : (
                 <SessionTools
-                  key={selected.id}
+                  key={`${computer.key}:${selected.id}`}
                   sessionId={selected.id}
                   panel={safeTool}
                   onPanel={showPanel}
@@ -1081,6 +929,8 @@ function WorkspacePaneHeader({
 
 const SwipeableSessionRow = memo(function SwipeableSessionRow({
   session,
+  computerKey,
+  computerName,
   position,
   showProject = true,
   now,
@@ -1090,25 +940,27 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
   snoozed,
 }: {
   session: SessionSummary;
+  computerKey?: string;
+  computerName?: string;
   position: RowPosition;
   showProject?: boolean;
   now: number;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, computerKey?: string) => void;
   selected: boolean;
   pinned: boolean;
   snoozed: boolean;
 }) {
   const swipeRef = useRef<SwipeableMethods>(null);
-  const actions = useActions();
+  const actions = useActionsFor(computerKey);
   const { pick } = useLocale();
 
   useEffect(() => {
     swipeRef.current?.close();
-  }, [session.id]);
+  }, [session.id, computerKey]);
 
   const handlePress = useCallback(() => {
-    onSelect(session.id);
-  }, [onSelect, session.id]);
+    onSelect(session.id, computerKey);
+  }, [onSelect, session.id, computerKey]);
 
   const top = position === "first" || position === "only";
   const bottom = position === "last" || position === "only";
@@ -1180,6 +1032,8 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
     >
       <SessionRow
         session={session}
+        computerKey={computerKey}
+        computerName={computerName}
         position={position}
         showProject={showProject}
         now={now}
@@ -1195,15 +1049,21 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
 function HomeList({
   onSelect,
   selectedId,
+  selectedComputerKey,
   compact,
   inlineControls,
   allowEmbeddedTerminal,
+  allScope,
+  computers,
 }: {
-  onSelect: (id: string) => void;
+  onSelect: (id: string, computerKey?: string) => void;
   selectedId?: string;
+  selectedComputerKey?: string;
   compact: boolean;
   inlineControls: boolean;
   allowEmbeddedTerminal: boolean;
+  allScope: boolean;
+  computers: readonly Computer[];
 }) {
   const scheme = useColorScheme();
   const focused = useIsFocused();
@@ -1231,6 +1091,9 @@ function HomeList({
   const offline = unreachable(connectionStatus);
   const hasComputer = useHasComputer();
   const { refresh, loadMoreSessions } = useActions();
+  const refreshAllComputers = useRefreshAllComputers();
+  const retained = useRetainedComputers(computers, allScope);
+  const multiTerminals = useMultiTerminals(retained.connections, allScope);
   const { metrics } = useMachineMetrics();
   const power = metrics?.power;
   const lowBattery = isHostLowBattery(power);
@@ -1247,6 +1110,7 @@ function HomeList({
   const snoozedMap = useSnoozedSessions();
   const sortMode = useHomeSortMode();
   const foldedGroups = useProjectGroupFolds();
+  const foldedComputers = useComputerGroupFolds();
 
   const day = new Date(now).toDateString();
   const liveSigRef = useRef<string | null>(null);
@@ -1276,38 +1140,166 @@ function HomeList({
   }, [focused, sessionsById, views, promptProgress]);
   const computerName = computerDisplayName(computer, names);
 
+  const frozenInputsRef = useRef<ComputerHomeInput[] | null>(null);
+  const computerInputs = useMemo<ComputerHomeInput[]>(() => {
+    if (!focused && frozenInputsRef.current !== null) return frozenInputsRef.current;
+    let next: ComputerHomeInput[];
+    if (!allScope) {
+      next = [
+        {
+          computerKey: computer.key,
+          computerName,
+          online,
+          connecting: connectionStatus === "connecting",
+          locked: connectionStatus === "locked",
+          loaded,
+          cached: !online && loaded,
+          error,
+          sessions: allSessions,
+          terminals: sidebarTerminals,
+        },
+      ];
+    } else {
+      next = computers.map((entry) => {
+        const entryName = computerDisplayName(entry, names);
+        const conn = retained.connections[entry.key];
+        if (conn) {
+          const st = conn.store.getState();
+          const compOnline = st.status === "online";
+          const compLocked = st.status === "locked";
+          const compConnecting = st.status === "connecting" || st.status === "reconnecting";
+          const compSessions = compLocked
+            ? []
+            : mergeLiveViewsIntoSessions(Object.values(st.sessions), st.views, st.promptProgress);
+          const rawTerms = compLocked ? [] : (multiTerminals[entry.key]?.terminals ?? []);
+          const compTerms = allowEmbeddedTerminal ? rawTerms.filter((t) => !t.sessionId) : rawTerms;
+          return {
+            computerKey: entry.key,
+            computerName: entryName,
+            online: compOnline,
+            connecting: compConnecting,
+            locked: compLocked,
+            loaded: st.sessionsLoaded,
+            cached: !compOnline && st.sessionsLoaded,
+            error: st.sessionsError,
+            sessions: compSessions,
+            terminals: compTerms,
+          };
+        }
+        const snap = retained.offlineSnapshots[entry.key];
+        const compLocked = entry.kind === "relay" && Boolean(entry.machine.locked);
+        return {
+          computerKey: entry.key,
+          computerName: entryName,
+          online: false,
+          connecting: false,
+          locked: compLocked,
+          loaded: Boolean(snap),
+          cached: Boolean(snap),
+          sessions: compLocked ? [] : (snap?.sessions ?? []),
+          terminals: [],
+        };
+      });
+    }
+    frozenInputsRef.current = next;
+    return next;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `retained.version` reflects pooled store mutations.
+  }, [
+    focused,
+    allScope,
+    computer.key,
+    computerName,
+    online,
+    connectionStatus,
+    loaded,
+    error,
+    allSessions,
+    sidebarTerminals,
+    computers,
+    names,
+    retained.connections,
+    retained.offlineSnapshots,
+    retained.version,
+    multiTerminals,
+    allowEmbeddedTerminal,
+  ]);
+
+  const allOnlineCount = useMemo(
+    () => computerInputs.filter((input) => input.online).length,
+    [computerInputs],
+  );
+  const allAnyConnecting = useMemo(
+    () => computerInputs.some((input) => input.connecting),
+    [computerInputs],
+  );
+  const allAnyLoaded = useMemo(
+    () => computerInputs.some((input) => input.loaded || input.sessions.length > 0 || input.terminals.length > 0),
+    [computerInputs],
+  );
+  const allLocked = useMemo(
+    () => computerInputs.length > 0 && computerInputs.every((input) => input.locked),
+    [computerInputs],
+  );
+
   const frozenLiveActivityRef = useRef<ReturnType<typeof buildLiveActivityPayload> | null>(null);
   const liveActivityPayload = useMemo(() => {
     if (!focused && frozenLiveActivityRef.current !== null) return frozenLiveActivityRef.current;
-    const next = buildLiveActivityPayload(computerName, allSessions, terminals, online, views, promptProgress, undefined, locale);
+    let next: ReturnType<typeof buildLiveActivityPayload>;
+    if (!allScope) {
+      next = buildLiveActivityPayload(computerName, allSessions, terminals, online, views, promptProgress, undefined, locale);
+    } else {
+      const heroInput =
+        computerInputs.find((input) => input.online && input.sessions.some((s) => !s.archived && needsAttention(s))) ??
+        computerInputs.find((input) => input.online && input.sessions.some((s) => !s.archived && s.state === "running")) ??
+        computerInputs.find((input) => input.online) ??
+        computerInputs[0];
+      next = heroInput
+        ? buildLiveActivityPayload(
+            heroInput.computerName,
+            heroInput.sessions,
+            heroInput.terminals,
+            heroInput.online,
+            undefined,
+            undefined,
+            heroInput.computerKey,
+            locale,
+          )
+        : buildLiveActivityPayload(computerName, [], [], false, undefined, undefined, undefined, locale);
+    }
     frozenLiveActivityRef.current = next;
     return next;
-  }, [focused, computerName, allSessions, terminals, online, views, promptProgress, locale]);
+  }, [focused, allScope, computerName, allSessions, terminals, online, views, promptProgress, locale, computerInputs]);
 
-  const frozenBuiltRef = useRef<ReturnType<typeof buildItems> | null>(null);
+  const frozenBuiltRef = useRef<ReturnType<typeof buildMultiComputerItems> | null>(null);
   // A snooze ends by the clock, not by anything the computer sends: while one runs, the list follows the clock.
   const snoozeNow = Object.keys(snoozedMap).length > 0 ? now : 0;
-  const { items, waiting, running, failed, pinnedCount, snoozedCount } = useMemo(() => {
+  const { items, waiting, running, failed, pinnedCount, snoozedCount, totalTerminals, totalLiveSessions } = useMemo(() => {
     if (!focused && frozenBuiltRef.current !== null) return frozenBuiltRef.current;
-    const next = buildItems(allSessions, sidebarTerminals, snoozeNow || Date.now(), locale, {
+    const next = buildMultiComputerItems(computerInputs, snoozeNow || Date.now(), locale, {
       pinnedIds,
       snoozedMap,
       filter,
       sortMode,
       foldedGroups,
+      foldedComputers,
+      multiComputer: allScope,
     });
     frozenBuiltRef.current = next;
     return next;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `day` invalidates date buckets on midnight rollover.
-  }, [focused, allSessions, sidebarTerminals, day, locale, pinnedIds, snoozedMap, filter, sortMode, foldedGroups, snoozeNow]);
-  const empty = loaded && Object.keys(sessionsById).length === 0 && sidebarTerminals.length === 0;
-  const frozenResultsRef = useRef<Item[] | null>(null);
+  }, [focused, computerInputs, day, locale, pinnedIds, snoozedMap, filter, sortMode, foldedGroups, foldedComputers, snoozeNow, allScope]);
+
+  const listLoaded = allScope ? allAnyLoaded || (!allAnyConnecting && computerInputs.length > 0) : loaded;
+  const empty = allScope
+    ? listLoaded && totalLiveSessions === 0 && totalTerminals === 0 && !computerInputs.some((i) => i.locked)
+    : loaded && Object.keys(sessionsById).length === 0 && sidebarTerminals.length === 0;
+  const frozenResultsRef = useRef<HomeItem[] | null>(null);
   const results = useMemo(() => {
     if (!focused && frozenResultsRef.current !== null) return frozenResultsRef.current;
-    const next = searching ? searchItems(allSessions, sidebarTerminals, words, locale) : [];
+    const next = searching ? searchMultiComputerItems(computerInputs, words, locale, allScope) : [];
     frozenResultsRef.current = next;
     return next;
-  }, [focused, searching, allSessions, sidebarTerminals, words, locale]);
+  }, [focused, searching, computerInputs, words, locale, allScope]);
 
   const filterChips = useMemo(() => {
     const copy = sectionWords(locale);
@@ -1317,10 +1309,10 @@ function HomeList({
     if (waiting + failed > 0) chips.push({ key: "attention", label: copy.need, count: waiting + failed });
     if (running > 0) chips.push({ key: "running", label: copy.run, count: running });
     if (pinnedCount > 0) chips.push({ key: "pinned", label: copy.pin, count: pinnedCount });
-    if (sidebarTerminals.length > 0) chips.push({ key: "terminals", label: copy.term, count: sidebarTerminals.length });
+    if (totalTerminals > 0) chips.push({ key: "terminals", label: copy.term, count: totalTerminals });
     if (snoozedCount > 0) chips.push({ key: "snoozed", label: copy.snooze, count: snoozedCount });
     return chips;
-  }, [locale, t, waiting, failed, running, pinnedCount, sidebarTerminals.length, snoozedCount]);
+  }, [locale, t, waiting, failed, running, pinnedCount, totalTerminals, snoozedCount]);
 
   useEffect(() => {
     if (filter !== "all" && !filterChips.some((c) => c.key === filter)) {
@@ -1329,6 +1321,12 @@ function HomeList({
   }, [filter, filterChips]);
 
   const onRefresh = useCallback(async () => {
+    if (allScope) {
+      setRefreshing(true);
+      await refreshAllComputers();
+      setRefreshing(false);
+      return;
+    }
     // Offline, the list call would wait half a minute for the link before failing: reconnect
     // instead (the banner says where that stands) and let go of the spinner.
     if (!online) {
@@ -1339,28 +1337,217 @@ function HomeList({
     setRefreshing(true);
     await refresh();
     setRefreshing(false);
-  }, [refresh, online, link]);
+  }, [allScope, refreshAllComputers, refresh, online, link]);
 
   const onEndReached = useCallback(() => {
-    if (!online || !loaded || searching || sessionsNextBefore === undefined || loadingMoreRef.current) return;
+    if (searching || loadingMoreRef.current) return;
+    if (allScope) {
+      const targets = Object.values(retained.connections).filter(
+        (conn) =>
+          conn.store.getState().status === "online" &&
+          conn.store.getState().sessionsLoaded &&
+          conn.store.getState().sessionsNextBefore !== undefined,
+      );
+      if (targets.length === 0) return;
+      loadingMoreRef.current = true;
+      void Promise.allSettled(targets.map((conn) => conn.store.getState().loadMoreSessions())).finally(() => {
+        loadingMoreRef.current = false;
+      });
+      return;
+    }
+    if (!online || !loaded || sessionsNextBefore === undefined) return;
     loadingMoreRef.current = true;
     void loadMoreSessions().catch(() => undefined).finally(() => {
       loadingMoreRef.current = false;
     });
-  }, [online, loaded, searching, sessionsNextBefore, loadMoreSessions]);
+  }, [allScope, retained.connections, online, loaded, searching, sessionsNextBefore, loadMoreSessions]);
 
   const renderItem = useCallback(
-    ({ item }: { item: Item }) => {
+    ({ item }: { item: HomeItem }) => {
       switch (item.type) {
         case "header":
           return <SectionHeader title={item.title} count={item.count} tone={item.warn ? colors.danger : undefined} />;
-        case "project-header":
+        case "locked-banner":
           return (
-            <View style={{ flexDirection: "row", alignItems: "center", paddingTop: 16, paddingBottom: 6, paddingHorizontal: 4, gap: 6 }}>
+            <Pressable
+              onPress={() => {
+                haptics.selection();
+                useComputers.getState().select(item.computerKey);
+                router.push("/unlock");
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={pick({
+                zh: `${item.computerName} 需要输入访问密码解锁`,
+                en: `${item.computerName} is locked. Enter access password`,
+                ja: `${item.computerName} はロック中です。パスワードを入力`,
+              })}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 7,
+                minHeight: 36,
+                paddingHorizontal: 12,
+                paddingVertical: 7,
+                marginTop: 6,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                backgroundColor: colors.waitingSoft,
+                opacity: pressed ? 0.7 : 1,
+              })}
+            >
+              <Icon sf="lock.fill" md="lock" size={12} color={colors.waiting} />
+              <Text numberOfLines={1} style={[type.footnote, { flex: 1, minWidth: 0, color: colors.waiting, fontWeight: "500" }]}>
+                {pick({
+                  zh: `${item.computerName} 已锁定 · 输入密码解锁`,
+                  en: `${item.computerName} is locked · Unlock`,
+                  ja: `${item.computerName} はロック中 · 解除`,
+                })}
+              </Text>
+              <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.waiting} weight="semibold" />
+            </Pressable>
+          );
+        case "computer-header": {
+          const statusNote = item.locked
+            ? pick({ zh: "需解锁", en: "Locked", ja: "ロック中" })
+            : item.online
+              ? undefined
+              : item.connecting
+                ? pick({ zh: "连接中", en: "Connecting", ja: "接続中" })
+                : item.cached
+                  ? pick({ zh: "离线 · 缓存", en: "Offline · Cached", ja: "オフライン" })
+                  : pick({ zh: "离线", en: "Offline", ja: "オフライン" });
+          return (
+            <View style={{ flexDirection: "row", alignItems: "center", paddingTop: 18, paddingBottom: 4, paddingHorizontal: 4, gap: 6 }}>
               <Pressable
                 onPress={() => {
                   haptics.selection();
-                  toggleProjectGroupFolded(item.groupKey);
+                  if (item.locked) {
+                    useComputers.getState().select(item.computerKey);
+                    router.push("/unlock");
+                    return;
+                  }
+                  toggleComputerGroupFolded(item.computerKey);
+                }}
+                accessibilityRole="button"
+                accessibilityState={item.locked ? undefined : { expanded: !item.collapsed }}
+                accessibilityLabel={
+                  item.locked
+                    ? pick({
+                        zh: `${item.computerName} 已锁定，输入访问密码解锁`,
+                        en: `${item.computerName} is locked. Enter password to unlock`,
+                        ja: `${item.computerName} はロック中です。パスワードを入力して解除`,
+                      })
+                    : pick({
+                        zh: `${item.computerName}，${item.count} 个会话`,
+                        en: `${item.computerName}, ${item.count} sessions`,
+                        ja: `${item.computerName}、${item.count} 件のセッション`,
+                      })
+                }
+                hitSlop={4}
+                style={({ pressed }) => ({
+                  flex: 1,
+                  minWidth: 0,
+                  minHeight: 34,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 7,
+                  opacity: pressed ? 0.6 : 1,
+                })}
+              >
+                {item.locked ? (
+                  <Icon sf="lock.fill" md="lock" size={13} color={colors.waiting} />
+                ) : (
+                  <>
+                    <AnimatedChevron open={!item.collapsed} direction="right" size={11} color={colors.tertiaryLabel} />
+                    <LinkDot health={item.online ? "online" : item.connecting ? "connecting" : "offline"} />
+                  </>
+                )}
+                <Text numberOfLines={1} style={[type.headline, { flexShrink: 1, color: colors.label }]}>
+                  {item.computerName}
+                </Text>
+                {!item.locked && statusNote ? (
+                  <Text numberOfLines={1} style={[type.caption, { color: colors.tertiaryLabel, fontWeight: "500" }]}>
+                    {statusNote}
+                  </Text>
+                ) : null}
+                {!item.locked ? (
+                  <Text style={[type.caption, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: "500" }]}>
+                    {item.count}
+                  </Text>
+                ) : null}
+              </Pressable>
+              {item.locked ? (
+                <Pressable
+                  onPress={() => {
+                    haptics.selection();
+                    useComputers.getState().select(item.computerKey);
+                    router.push("/unlock");
+                  }}
+                  accessibilityRole="button"
+                  hitSlop={8}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    height: 28,
+                    paddingHorizontal: 10,
+                    borderRadius: 14,
+                    borderCurve: "continuous",
+                    backgroundColor: colors.waitingSoft,
+                    opacity: pressed ? 0.65 : 1,
+                  })}
+                >
+                  <Text style={[type.caption, { color: colors.waiting, fontWeight: "600" }]}>
+                    {pick({ zh: "解锁", en: "Unlock", ja: "解除" })}
+                  </Text>
+                  <Icon sf="chevron.right" md="chevron_right" size={10} color={colors.waiting} weight="semibold" />
+                </Pressable>
+              ) : item.online ? (
+                <Pressable
+                  onPress={() => {
+                    haptics.selection();
+                    useComputers.getState().select(item.computerKey);
+                    router.push({ pathname: "/new", params: { computerKey: item.computerKey } });
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={pick({
+                    zh: `在 ${item.computerName} 新建会话`,
+                    en: `New session on ${item.computerName}`,
+                    ja: `${item.computerName} で新規セッション`,
+                  })}
+                  hitSlop={8}
+                  style={({ pressed }) => ({
+                    width: 28,
+                    height: 28,
+                    borderRadius: radius.chip,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: pressed ? 0.6 : 1,
+                  })}
+                >
+                  <Icon sf="plus" md="add" size={14} color={colors.secondaryLabel} weight="semibold" />
+                </Pressable>
+              ) : null}
+            </View>
+          );
+        }
+        case "project-header":
+          return (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                paddingTop: item.indented ? 10 : 16,
+                paddingBottom: 6,
+                paddingLeft: item.indented ? 14 : 4,
+                paddingRight: 4,
+                gap: 6,
+              }}
+            >
+              <Pressable
+                onPress={() => {
+                  haptics.selection();
+                  toggleProjectGroupFolded(item.foldKey);
                 }}
                 accessibilityRole="button"
                 accessibilityState={{ expanded: !item.collapsed }}
@@ -1404,7 +1591,11 @@ function HomeList({
                 <Pressable
                   onPress={() => {
                     haptics.selection();
-                    router.push({ pathname: "/new", params: { cwd: item.cwd } });
+                    if (allScope) useComputers.getState().select(item.computerKey);
+                    router.push({
+                      pathname: "/new",
+                      params: allScope ? { cwd: item.cwd, computerKey: item.computerKey } : { cwd: item.cwd },
+                    });
                   }}
                   accessibilityRole="button"
                   accessibilityLabel={pick({
@@ -1429,8 +1620,15 @@ function HomeList({
           );
         case "need":
           return (
-            <View style={{ paddingBottom: 12 }}>
-              <NeedCard session={item.session} now={now} onPress={() => onSelect(item.session.id)} />
+            <View style={compact && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
+              <NeedCard
+                session={item.session}
+                computerKey={allScope ? item.computerKey : undefined}
+                computerName={item.computerName}
+                position={compact ? "only" : item.position}
+                now={now}
+                onPress={() => onSelect(item.session.id, allScope ? item.computerKey : undefined)}
+              />
             </View>
           );
         case "row":
@@ -1438,11 +1636,13 @@ function HomeList({
             <View style={compact && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
               <SwipeableSessionRow
                 session={item.session}
+                computerKey={allScope ? item.computerKey : undefined}
+                computerName={item.computerName}
                 position={compact ? "only" : item.position}
                 showProject={item.showProject}
                 now={now}
                 onSelect={onSelect}
-                selected={selectedId === item.session.id}
+                selected={selectedId === item.session.id && (!allScope || selectedComputerKey === item.computerKey)}
                 pinned={pinnedSet.has(item.session.id)}
                 snoozed={isSessionSnoozed(item.session, now, snoozedMap)}
               />
@@ -1451,30 +1651,64 @@ function HomeList({
         case "terminal":
           return (
             <View style={compact && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
-              <TerminalRow terminal={item.terminal} showProject={item.showProject} position={compact ? "only" : item.position} now={now} />
+              <TerminalRow
+                terminal={item.terminal}
+                computerKey={allScope ? item.computerKey : undefined}
+                computerName={item.computerName}
+                showProject={item.showProject}
+                position={compact ? "only" : item.position}
+                now={now}
+              />
             </View>
           );
       }
     },
-    [now, compact, onSelect, selectedId, pinnedSet, snoozedMap, pick],
+    [now, compact, onSelect, selectedId, selectedComputerKey, pinnedSet, snoozedMap, pick, allScope],
   );
 
   const openHeroFromIsland = useCallback(() => {
     const deep = liveActivityPayload.deepLink ?? "";
+    const targetComp = liveActivityPayload.computerKey || undefined;
     const sessionMatch = /\/session\/([^/?#]+)/.exec(deep);
     if (sessionMatch?.[1]) {
-      onSelect(sessionMatch[1]);
+      onSelect(decodeURIComponent(sessionMatch[1]), targetComp);
       return;
     }
     const termMatch = /\/terminal\/([^/?#]+)/.exec(deep);
     if (termMatch?.[1]) {
-      router.push({ pathname: "/terminal/[id]", params: { id: termMatch[1] } });
+      if (targetComp) useComputers.getState().select(targetComp);
+      router.push({
+        pathname: "/terminal/[id]",
+        params: targetComp ? { id: decodeURIComponent(termMatch[1]), computerKey: targetComp } : { id: decodeURIComponent(termMatch[1]) },
+      });
+      return;
     }
-  }, [liveActivityPayload.deepLink, onSelect]);
+    if (deep.includes("/activity?")) {
+      try {
+        const parsed = new URL(deep.replace(/^linkshell:\/\/\//, "https://linkshell.local/"));
+        const comp = parsed.searchParams.get("computer") ?? targetComp;
+        const sess = parsed.searchParams.get("session");
+        const term = parsed.searchParams.get("terminal");
+        if (sess) {
+          onSelect(sess, comp ?? undefined);
+          return;
+        }
+        if (term) {
+          if (comp) useComputers.getState().select(comp);
+          router.push({
+            pathname: "/terminal/[id]",
+            params: comp ? { id: term, computerKey: comp } : { id: term },
+          });
+        }
+      } catch {
+        // Ignore malformed link.
+      }
+    }
+  }, [liveActivityPayload.deepLink, liveActivityPayload.computerKey, onSelect]);
 
-  const padCenteredEmpty = Platform.OS === "ios" && Platform.isPad && compact && (!loaded || empty);
+  const padCenteredEmpty = Platform.OS === "ios" && Platform.isPad && compact && (!listLoaded || empty);
   const lowBatteryBanner =
-    lowBattery && power?.percent !== null && power?.percent !== undefined ? (
+    !allScope && lowBattery && power?.percent !== null && power?.percent !== undefined ? (
       <View
         style={{
           flexDirection: "row",
@@ -1494,14 +1728,32 @@ function HomeList({
       </View>
     ) : null;
 
+  const listData = (!allScope && connectionStatus === "locked") || (allScope && allLocked) || !listLoaded || empty
+    ? []
+    : searching
+      ? results
+      : items;
+
+  const summaryNode = (
+    <Summary
+      small={padRail || inlineControls}
+      batteryPercent={!allScope && power?.onBattery ? power.percent : null}
+      lowBattery={!allScope && lowBattery}
+      allScope={allScope}
+      onlineCount={allOnlineCount}
+      totalCount={computers.length}
+      anyConnecting={allAnyConnecting}
+    />
+  );
+
   return (
     <>
       <LegendList
-        data={connectionStatus === "locked" || !loaded || empty ? [] : searching ? results : items}
+        data={listData}
         keyExtractor={(item) => item.key}
         getItemType={(item) => item.type}
         renderItem={renderItem}
-        extraData={`${selectedId ?? ""}:${now}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}:${Platform.OS === "android" ? (scheme ?? "") : ""}`}
+        extraData={`${allScope ? "all" : "one"}:${selectedId ?? ""}:${selectedComputerKey ?? ""}:${now}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${Object.keys(foldedComputers).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}:${retained.version}:${Platform.OS === "android" ? (scheme ?? "") : ""}`}
         estimatedItemSize={64}
         recycleItems
         contentInsetAdjustmentBehavior="never"
@@ -1521,7 +1773,7 @@ function HomeList({
           <View>
             {padRail ? (
               <PadSidebarHeader
-                summary={<Summary small batteryPercent={power?.onBattery ? power.percent : null} lowBattery={lowBattery} />}
+                summary={summaryNode}
                 lowBatteryBanner={lowBatteryBanner}
                 query={query}
                 onChangeQuery={setQuery}
@@ -1542,9 +1794,9 @@ function HomeList({
             >
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <View style={{ flex: 1, minWidth: 0 }}>
-                  <Summary small={inlineControls} batteryPercent={power?.onBattery ? power.percent : null} lowBattery={lowBattery} />
+                  {summaryNode}
                 </View>
-                {loaded && !empty && !searching ? (
+                {listLoaded && !empty && !searching ? (
                   <AppMenu
                     title={pick({ zh: "会话排序方式", en: "Sort & group sessions", ja: "セッションの並び替え" })}
                     shouldOpenOnLongPress={false}
@@ -1610,8 +1862,17 @@ function HomeList({
                 ) : null}
               </View>
               {lowBatteryBanner}
-              {inlineControls || (loaded && !empty) ? (
-                <PageSearch value={query} onChangeText={setQuery} placeholder={`${t("common.search")}…`} action={inlineControls ? NEW_SESSION : undefined} />
+              {inlineControls || (listLoaded && !empty) ? (
+                <PageSearch
+                  value={query}
+                  onChangeText={setQuery}
+                  placeholder={
+                    allScope
+                      ? pick({ zh: "搜索所有电脑的会话…", en: "Search all computers…", ja: "すべての PC を検索…" })
+                      : `${t("common.search")}…`
+                  }
+                  action={inlineControls ? NEW_SESSION : undefined}
+                />
               ) : null}
               {!searching && filterChips.length > 1 ? (
                 <ScrollView
@@ -1679,8 +1940,8 @@ function HomeList({
               filter === "snoozed") ? (
               <AttentionIsland payload={liveActivityPayload} onOpenHero={openHeroFromIsland} />
             ) : null}
-            <ConnectionBanner />
-            {loaded && error && online ? (
+            {!allScope ? <ConnectionBanner /> : null}
+            {!allScope && loaded && error && online ? (
               // The list on screen is the last one that loaded; say that this refresh didn't.
               <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4, paddingTop: 8 }]}>
                 {pick({ zh: "没能刷新会话列表，下拉可重试", en: "Couldn't refresh sessions. Pull down to retry.", ja: "セッションを更新できませんでした。引き下げて再試行してください。" })}
@@ -1689,9 +1950,9 @@ function HomeList({
           </View>
         }
         ListFooterComponent={
-          loaded && !empty && !searching ? (
+          listLoaded && !empty && !searching ? (
             <Pressable
-              onPress={() => router.push("/archived")}
+              onPress={() => router.push({ pathname: "/archived", params: { scope: allScope ? "all" : "current" } })}
               accessibilityRole="button"
               hitSlop={8}
               style={({ pressed }) => ({ alignSelf: "center", flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 18, opacity: pressed ? 0.6 : 1 })}
@@ -1704,20 +1965,20 @@ function HomeList({
         ListEmptyComponent={
           !hasComputer ? (
             <Welcome />
-          ) : connectionStatus === "locked" ? (
+          ) : (!allScope && connectionStatus === "locked") || (allScope && allLocked) ? (
             // Nothing loads until the password is given: a spinner here would never end.
             <LockedComputer />
-          ) : !loaded ? (
-            connectionStatus === "connecting" ? (
+          ) : !listLoaded ? (
+            (allScope ? allAnyConnecting : connectionStatus === "connecting") ? (
               <LoadingState label={t("connection.reconnecting")} />
-            ) : error ? (
+            ) : !allScope && error ? (
               <EmptyState
                 icon={{ sf: "exclamationmark.triangle", md: "warning" }}
                 title={pick({ zh: "读取会话失败", en: "Unable to load sessions", ja: "セッションの読み込みに失敗しました" })}
                 message={error}
                 action={{ title: t("common.retry"), onPress: () => void refresh() }}
               />
-            ) : offline ? (
+            ) : !allScope && offline ? (
               <WaitingForComputer what={t("nav.sessions")} />
             ) : (
               <LoadingState label={t("common.loading")} />
@@ -1726,11 +1987,30 @@ function HomeList({
             <EmptyState
               icon={{ sf: "magnifyingglass", md: "search" }}
               title={t("session.noMatches")}
+              message={
+                allScope
+                  ? pick({
+                      zh: "可以搜电脑名、标题、消息、项目、分支和 Agent。",
+                      en: "Search by computer, session title, prompt, project, branch, or agent.",
+                      ja: "コンピュータ名、タイトル、メッセージ、プロジェクト、ブランチ、Agent 名で検索できます。",
+                    })
+                  : pick({
+                      zh: "可以搜标题、消息、项目、分支和 Agent。",
+                      en: "Search by session title, prompt, project, branch, or agent.",
+                      ja: "タイトル、メッセージ、プロジェクト、ブランチ、Agent 名で検索できます。",
+                    })
+              }
+            />
+          ) : allScope && allOnlineCount === 0 ? (
+            <EmptyState
+              icon={{ sf: "laptopcomputer", md: "computer" }}
+              title={pick({ zh: "电脑均离线", en: "All computers offline", ja: "すべての PC がオフラインです" })}
               message={pick({
-                zh: "可以搜标题、消息、项目、分支和 Agent。",
-                en: "Search by session title, prompt, project, branch, or agent.",
-                ja: "タイトル、メッセージ、プロジェクト、ブランチ、Agent 名で検索できます。",
+                zh: "任意一台电脑上线后，它的会话会自动显示在这里。",
+                en: "Sessions appear here automatically as soon as any computer comes online.",
+                ja: "いずれかのコンピュータがオンラインになると、セッションが自動的に表示されます。",
               })}
+              action={{ title: t("connection.reconnect"), onPress: () => void refreshAllComputers() }}
             />
           ) : (
             <EmptyState

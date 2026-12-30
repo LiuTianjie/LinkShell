@@ -19,8 +19,8 @@ function failed(title: string, reason: unknown) {
   Alert.alert(title, describeActionError(reason));
 }
 
-export function renameSession(session: SessionSummary) {
-  router.push({ pathname: "/rename", params: { id: session.id } });
+export function renameSession(session: SessionSummary, computerKey?: string) {
+  router.push({ pathname: "/rename", params: computerKey ? { id: session.id, computerKey } : { id: session.id } });
 }
 
 export async function toggleArchived(session: SessionSummary, actions: Actions): Promise<boolean> {

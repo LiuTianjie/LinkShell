@@ -1,11 +1,11 @@
 import type { HostLink } from "@linkshell/client-core";
 import { terminalState as wireTerminalState, type TerminalInfo } from "@linkshell/wire";
-import { useCallback, useSyncExternalStore } from "react";
-import { useConnection } from "./client";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useConnection, type Connection } from "./client";
 import { baseName } from "./format";
 import { currentLocale, localText } from "./locale-text";
 
-interface TerminalsSnapshot {
+export interface TerminalsSnapshot {
   terminals: TerminalInfo[];
   loaded: boolean;
   error: string;
@@ -125,6 +125,72 @@ export function useTerminals(enabled = true): { terminals: TerminalInfo[]; loade
   }, [activeLink]);
 
   return { terminals: snapshot.terminals, loaded: snapshot.loaded, error: snapshot.error, retry };
+}
+
+const EMPTY_MULTI_TERMINALS: Record<string, TerminalsSnapshot> = {};
+
+/**
+ * Live terminals across multiple retained computer connections, sharing the same per-HostLink
+ * `terminalStores` map so no duplicate `terminals.list` RPCs or listeners are created.
+ */
+export function useMultiTerminals(
+  connections: Readonly<Record<string, Connection>>,
+  enabled: boolean,
+): Record<string, TerminalsSnapshot> {
+  const subsRef = useRef<Map<string, { link: HostLink; unsub: () => void }>>(new Map());
+  const mountedRef = useRef(true);
+  const [snapshots, setSnapshots] = useState<Record<string, TerminalsSnapshot>>(EMPTY_MULTI_TERMINALS);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const subs = subsRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const entry of subs.values()) entry.unsub();
+      subs.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const subs = subsRef.current;
+    if (!enabled) {
+      if (subs.size > 0) {
+        for (const entry of subs.values()) entry.unsub();
+        subs.clear();
+      }
+      setSnapshots((prev) => (Object.keys(prev).length === 0 ? prev : EMPTY_MULTI_TERMINALS));
+      return;
+    }
+
+    const rebuild = () => {
+      if (!mountedRef.current) return;
+      const next: Record<string, TerminalsSnapshot> = {};
+      for (const [key, entry] of subs.entries()) {
+        next[key] = terminalStores.get(entry.link)?.snapshot ?? EMPTY_SNAPSHOT;
+      }
+      setSnapshots(next);
+    };
+
+    const desiredKeys = new Set(Object.keys(connections));
+    for (const [key, entry] of subs.entries()) {
+      const nextConn = connections[key];
+      if (!nextConn || nextConn.link !== entry.link) {
+        entry.unsub();
+        subs.delete(key);
+      }
+    }
+
+    for (const key of desiredKeys) {
+      const conn = connections[key];
+      if (!conn || subs.has(key)) continue;
+      const unsub = subscribeLinkTerminals(conn.link, rebuild);
+      subs.set(key, { link: conn.link, unsub });
+    }
+
+    rebuild();
+  }, [connections, enabled]);
+
+  return snapshots;
 }
 
 /**

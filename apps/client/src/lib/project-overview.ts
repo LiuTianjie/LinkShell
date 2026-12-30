@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { AppState } from "react-native";
-import { HostLink, TunnelSocket } from "@linkshell/client-core";
+import { HostLink, TunnelSocket, type ClientSnapshot } from "@linkshell/client-core";
 import type { ProjectSummary, SessionSummary } from "@linkshell/wire";
-import { accessToken } from "./client";
+import { accessToken, type Connection } from "./client";
 import { relayFor, type Computer } from "./computers";
 import { deviceIdentity } from "./identity";
 import { createSocket } from "./socket";
@@ -18,6 +18,95 @@ export interface ProjectOverview {
 }
 
 const emptyOverview = (): ProjectOverview => ({ projects: [], sessions: [], loaded: false, partial: false });
+
+/**
+ * Derives a `ProjectOverview` directly from the shared multi-computer connection pool
+ * (plus offline SQLite snapshot fallback), avoiding duplicate connections or polling loops.
+ */
+export function projectOverviewFromPool(
+  computer: Computer,
+  connection: Connection | undefined,
+  offlineSnapshot: ClientSnapshot | undefined,
+  signedIn: boolean,
+): ProjectOverview {
+  if (computer.kind === "relay" && computer.machine.via === "account" && !signedIn) {
+    return {
+      ...emptyOverview(),
+      error: localText({
+        zh: "登录对应账号后可查看这台电脑的项目",
+        en: "Sign in to its account to see this computer's projects",
+        ja: "対応するアカウントでサインインすると、このコンピュータのプロジェクトを表示できます",
+      }),
+    };
+  }
+  if (connection) {
+    const state = connection.store.getState();
+    if (state.status === "locked") {
+      return {
+        ...emptyOverview(),
+        error: localText({
+          zh: "请先输入这台电脑的访问密码",
+          en: "Enter this computer's access password first",
+          ja: "先にこのコンピュータのアクセスパスワードを入力してください",
+        }),
+      };
+    }
+    const sessions = Object.values(state.sessions);
+    const reconnecting = state.status === "reconnecting" || state.status === "stopped";
+    return {
+      projects: state.projects,
+      sessions,
+      loaded: state.sessionsLoaded,
+      partial: state.sessionsNextBefore !== undefined,
+      error:
+        state.sessionsError ??
+        (reconnecting
+          ? state.sessionsLoaded
+            ? localText({
+                zh: "连接已中断，正在恢复；以下为上次读取的项目",
+                en: "Connection lost, reconnecting. Showing projects from the last load.",
+                ja: "接続が切れたため再接続中です。前回読み込んだプロジェクトを表示しています",
+              })
+            : localText({
+                zh: "正在重新连接电脑…",
+                en: "Reconnecting to the computer…",
+                ja: "コンピュータに再接続中…",
+              })
+          : undefined),
+    };
+  }
+  if (computer.kind === "relay" && computer.machine.locked) {
+    return {
+      ...emptyOverview(),
+      error: localText({
+        zh: "请先输入这台电脑的访问密码",
+        en: "Enter this computer's access password first",
+        ja: "先にこのコンピュータのアクセスパスワードを入力してください",
+      }),
+    };
+  }
+  if (offlineSnapshot) {
+    return {
+      projects: offlineSnapshot.projects,
+      sessions: offlineSnapshot.sessions,
+      loaded: true,
+      partial: offlineSnapshot.sessionsNextBefore !== undefined,
+      error: localText({
+        zh: "电脑离线，以下为上次缓存的项目",
+        en: "Computer offline. Showing cached projects.",
+        ja: "コンピュータがオフラインです。前回キャッシュしたプロジェクトを表示しています",
+      }),
+    };
+  }
+  return {
+    ...emptyOverview(),
+    error: localText({
+      zh: "电脑离线，连接后可查看项目",
+      en: "Computer offline. Connect to see projects.",
+      ja: "コンピュータがオフラインです。接続するとプロジェクトを表示できます",
+    }),
+  };
+}
 
 /** Read-only project summaries never replace the selected computer or start media streams. */
 export function useProjectOverview(computer: Computer, enabled: boolean): ProjectOverview {

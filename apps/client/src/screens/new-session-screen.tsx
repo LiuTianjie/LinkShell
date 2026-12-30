@@ -10,7 +10,10 @@ import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { AgentTile } from "@/components/agent-tile";
 import { Icon } from "@/components/icon";
 import { openSession } from "@/components/session-row";
-import { useActions, useClient, useConnection } from "@/lib/client";
+import { useActions, useClient, useConnection, usePooledComputerStatuses } from "@/lib/client";
+import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
+import { listComputers, useComputers } from "@/lib/computers";
+import { LinkDot } from "@/components/status";
 import { baseName, shortPath } from "@/lib/format";
 import { openTerminal, TerminalTile } from "@/components/terminal-row";
 import { AppMenu } from "@/components/app-menu";
@@ -109,7 +112,23 @@ function usable(agent: AgentInfo): boolean {
  */
 export function NewSessionScreen() {
   const insets = usePageInsets();
-  const params = useLocalSearchParams<{ cwd?: string; agent?: string }>();
+  const params = useLocalSearchParams<{ cwd?: string; agent?: string; computerKey?: string }>();
+  const { computer, link } = useConnection();
+  const pooledStatuses = usePooledComputerStatuses();
+  const saved = useComputers((state) => state.saved);
+  const live = useComputers((state) => state.live);
+  const lanHosts = useComputers((state) => state.lanHosts);
+  const relayStatus = useComputers((state) => state.relayStatus);
+  const computerNames = useComputerNames((state) => state.names);
+  const computers = useMemo(() => listComputers({ saved, live, lanHosts }), [saved, live, lanHosts]);
+  const appliedParamComputer = useRef(false);
+  useEffect(() => {
+    if (appliedParamComputer.current || !params.computerKey) return;
+    appliedParamComputer.current = true;
+    if (params.computerKey !== computer.key && computers.some((c) => c.key === params.computerKey)) {
+      useComputers.getState().select(params.computerKey);
+    }
+  }, [params.computerKey, computer.key, computers]);
   const machine = useClient((state) => state.machine);
   const projects = useClient((state) => state.projects);
   const online = useClient((state) => state.status === "online");
@@ -129,7 +148,6 @@ export function NewSessionScreen() {
   };
   const terminal = agentId === TERMINAL;
   const selectedAgent = terminal ? undefined : (agents.find((agent) => agent.id === agentId) ?? agents.find(usable));
-  const { link } = useConnection();
 
   // A directory picked in the browser joins the list, selected.
   const [picked, setPicked] = useState<string | undefined>(params.cwd);
@@ -141,6 +159,16 @@ export function NewSessionScreen() {
     return list;
   }, [projects, picked]);
   const [selectedCwd, setCwd] = useState<string | undefined>(params.cwd);
+  const prevComputerKey = useRef(computer.key);
+  useEffect(() => {
+    if (prevComputerKey.current === computer.key) return;
+    prevComputerKey.current = computer.key;
+    // Only reset cwd when the user switches target computer manually inside the sheet.
+    if (params.computerKey !== computer.key) {
+      setPicked(undefined);
+      setCwd(undefined);
+    }
+  }, [computer.key, params.computerKey]);
   const cwd = newSessionDirectory(selectedCwd, machine?.home);
   const quick = !!machine?.home && cwd === machine.home;
   useEffect(
@@ -297,6 +325,70 @@ export function NewSessionScreen() {
           style={{ flex: 1 }}
           contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: insets.bottom + 24, gap: 16 }}
         >
+          {computers.length > 1 ? (
+            <AppMenu
+              title={pick({ zh: "在哪台电脑上新建", en: "Create session on", ja: "作成先のコンピュータ" })}
+              shouldOpenOnLongPress={false}
+              onOpenMenu={() => haptics.selection()}
+              actions={computers.map((entry) => {
+                const entryName = computerDisplayName(entry, computerNames);
+                const pooled = pooledStatuses[entry.key];
+                const entryLocked = pooled ? pooled.status === "locked" : entry.kind === "relay" && Boolean(entry.machine.locked);
+                const entryOnline = pooled
+                  ? pooled.status === "online"
+                  : entry.key === computer.key
+                    ? online
+                    : entry.kind === "relay" && relayStatus[entry.gateway] === "online" && entry.machine.online;
+                return {
+                  id: entry.key,
+                  title: entryName,
+                  subtitle: entryLocked
+                    ? pick({ zh: "需要密码", en: "Locked", ja: "ロック中" })
+                    : entryOnline
+                      ? pick({ zh: "在线", en: "Online", ja: "オンライン" })
+                      : pick({ zh: "离线", en: "Offline", ja: "オフライン" }),
+                  image: "laptopcomputer",
+                  state: entry.key === computer.key ? ("on" as const) : ("off" as const),
+                };
+              })}
+              onPressAction={({ nativeEvent }) => {
+                if (nativeEvent.event !== computer.key) {
+                  useComputers.getState().select(nativeEvent.event);
+                }
+              }}
+            >
+              <View
+                accessibilityRole="button"
+                accessibilityLabel={pick({
+                  zh: `目标电脑：${computerDisplayName(computer, computerNames)}`,
+                  en: `Target computer: ${computerDisplayName(computer, computerNames)}`,
+                  ja: `作成先コンピュータ：${computerDisplayName(computer, computerNames)}`,
+                })}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  alignSelf: "flex-start",
+                  gap: 7,
+                  minHeight: 34,
+                  paddingHorizontal: 11,
+                  paddingVertical: 5,
+                  borderRadius: radius.control,
+                  borderCurve: "continuous",
+                  backgroundColor: colors.sheetCard,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: colors.separator,
+                }}
+              >
+                <LinkDot health={online ? "online" : "offline"} />
+                <Icon sf="laptopcomputer" md="laptop_mac" size={13} color={colors.secondaryLabel} />
+                <Text numberOfLines={1} style={[type.footnote, { color: colors.label, fontWeight: "600", maxWidth: 220 }]}>
+                  {computerDisplayName(computer, computerNames)}
+                </Text>
+                <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} weight="semibold" />
+              </View>
+            </AppMenu>
+          ) : null}
+
           {selectedAgent ? <AgentInteractions agent={selectedAgent.id} /> : null}
 
           {/* Unified Launch Card: Agent + Directory + Prompt + Model/Config + Start button */}

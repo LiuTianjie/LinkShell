@@ -1,10 +1,11 @@
-import { router } from "expo-router";
+import { router, useLocalSearchParams } from "expo-router";
 import { useRef, useState } from "react";
 import { ScrollView, StyleSheet, useColorScheme, View } from "react-native";
 import { usePageInsets } from "@/components/adaptive-page";
 import { ComputerAction, ComputerSheetHeading } from "@/components/computer-controls";
 import { ComputerList } from "@/components/computer-list";
 import { useComputers } from "@/lib/computers";
+import { setHomeScope, useHomeScope } from "@/lib/home-sort-store";
 import { useLocale } from "@/lib/locale";
 import { sheetBottom } from "@/lib/sheet-bottom";
 import { colors } from "@/theme/colors";
@@ -13,12 +14,22 @@ export function ComputersScreen() {
   useColorScheme();
   const { pick } = useLocale();
   const insets = usePageInsets();
+  const { allowAll } = useLocalSearchParams<{ allowAll?: string }>();
+  const showAllOption = allowAll === "1";
+  const homeScope = useHomeScope();
   const [adding, setAdding] = useState(false);
   const leaving = useRef(false);
   const select = (key: string) => {
     if (leaving.current) return;
     leaving.current = true;
+    if (showAllOption) setHomeScope("current");
     useComputers.getState().select(key);
+    router.back();
+  };
+  const selectAll = () => {
+    if (leaving.current) return;
+    leaving.current = true;
+    setHomeScope("all");
     router.back();
   };
   return (
@@ -34,8 +45,19 @@ export function ComputersScreen() {
       }}
     >
       <View collapsable={false}>
-        <ComputerSheetHeading title={pick({ zh: "切换电脑", en: "Switch computer", ja: "コンピュータを切り替え" })} />
-        <ComputerList onSelect={select} />
+        <ComputerSheetHeading
+          title={
+            showAllOption
+              ? pick({ zh: "选择电脑范围", en: "Choose computer", ja: "コンピュータを選択" })
+              : pick({ zh: "切换电脑", en: "Switch computer", ja: "コンピュータを切り替え" })
+          }
+        />
+        <ComputerList
+          onSelect={select}
+          showAllOption={showAllOption}
+          allSelected={showAllOption && homeScope === "all"}
+          onSelectAll={selectAll}
+        />
         <View
           style={{
             marginTop: 8,

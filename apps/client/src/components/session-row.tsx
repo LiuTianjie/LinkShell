@@ -15,7 +15,8 @@ import { PressableFeedback, PressedWash } from "./pressable-feedback";
 import { OwnedFloatingMenu, type FloatingMenuHandle } from "./app-menu";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
-import { useActions } from "@/lib/client";
+import { useActionsFor } from "@/lib/client";
+import { useComputers } from "@/lib/computers";
 import { confirmDelete, renameSession, toggleArchived } from "@/lib/session-actions";
 import {
   clearSessionSnooze,
@@ -40,8 +41,14 @@ export function positionOf(index: number, count: number): RowPosition {
   return index === count - 1 ? "last" : "middle";
 }
 
-export function openSession(sessionId: string) {
-  router.push({ pathname: "/session/[id]", params: { id: sessionId } });
+export function openSession(sessionId: string, computerKey?: string) {
+  if (computerKey) {
+    useComputers.getState().select(computerKey);
+  }
+  router.push({
+    pathname: "/session/[id]",
+    params: computerKey ? { id: sessionId, computerKey } : { id: sessionId },
+  });
 }
 
 /** Agent tile with a status badge in its corner. */
@@ -108,6 +115,7 @@ export function ListRow({
   branch,
   detail,
   detailColor = colors.secondaryLabel,
+  trailingDetail,
   warn = false,
   position,
   onPress,
@@ -127,6 +135,8 @@ export function ListRow({
   branch?: string;
   detail?: string;
   detailColor?: ColorValue;
+  /** Subtle right-aligned metadata on line 2 (e.g. computer name in All-Computers view). */
+  trailingDetail?: string;
   warn?: boolean;
   position: RowPosition;
   onPress: () => void;
@@ -175,25 +185,36 @@ export function ListRow({
             {accessory}
             {time ? <Text numberOfLines={1} style={[type.footnote, { maxWidth: "30%", color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{time}</Text> : null}
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingLeft: ICON + 8 }}>
-            {warn ? <Icon sf="exclamationmark.triangle.fill" md="warning" size={12} color={colors.danger} /> : null}
-            {branch ? (
-              // Project, then the branch as a chip: on the line the project already has.
-              <>
-                {project ? <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, maxWidth: "35%", color: colors.secondaryLabel, fontWeight: "500" }]}>{project}</Text> : null}
-                <BranchTag branch={branch} own />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: ICON + 8 }}>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
+              {warn ? <Icon sf="exclamationmark.triangle.fill" md="warning" size={12} color={colors.danger} /> : null}
+              {branch ? (
+                // Project, then the branch as a chip: on the line the project already has.
+                <>
+                  {project ? <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, maxWidth: "40%", color: colors.secondaryLabel, fontWeight: "500" }]}>{project}</Text> : null}
+                  <BranchTag branch={branch} own />
+                  <Text numberOfLines={1} style={[type.subhead, { flex: 1, minWidth: 0, color: detailColor }]}>
+                    {detail ? <Text style={{ color: colors.tertiaryLabel }}>{"· "}</Text> : null}
+                    {detail}
+                  </Text>
+                </>
+              ) : (
                 <Text numberOfLines={1} style={[type.subhead, { flex: 1, minWidth: 0, color: detailColor }]}>
-                  {detail ? <Text style={{ color: colors.tertiaryLabel }}>{"· "}</Text> : null}
+                  {project ? <Text style={{ color: colors.secondaryLabel, fontWeight: "500" }}>{project}</Text> : null}
+                  {project && detail ? <Text style={{ color: colors.tertiaryLabel }}>{" · "}</Text> : null}
                   {detail}
                 </Text>
-              </>
-            ) : (
-              <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: detailColor }]}>
-                {project ? <Text style={{ color: colors.secondaryLabel, fontWeight: "500" }}>{project}</Text> : null}
-                {project && detail ? <Text style={{ color: colors.tertiaryLabel }}>{" · "}</Text> : null}
-                {detail}
+              )}
+            </View>
+            {trailingDetail ? (
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="middle"
+                style={[type.caption, { flexShrink: 0, maxWidth: "34%", color: colors.tertiaryLabel }]}
+              >
+                {trailingDetail}
               </Text>
-            )}
+            ) : null}
           </View>
         </View>
         {bottom ? null : (
@@ -232,6 +253,8 @@ interface RowMenuItem {
 
 export const SessionRow = memo(function SessionRow({
   session,
+  computerKey,
+  computerName,
   position = "only",
   showProject = true,
   now,
@@ -241,6 +264,8 @@ export const SessionRow = memo(function SessionRow({
   snoozed: snoozedProp,
 }: {
   session: SessionSummary;
+  computerKey?: string;
+  computerName?: string;
   position?: RowPosition;
   showProject?: boolean;
   now: number;
@@ -256,12 +281,12 @@ export const SessionRow = memo(function SessionRow({
   const snoozedMap = useSnoozedSessions(snoozedProp === undefined);
   const pinned = pinnedProp ?? pinnedIds.includes(session.id);
   const snoozed = snoozedProp ?? isSessionSnoozed(session, now, snoozedMap);
-  const { hasDraft, hasQuotes } = useSessionDraftIndicators(session.id);
+  const { hasDraft, hasQuotes } = useSessionDraftIndicators(session.id, computerKey);
   // A session in a worktree belongs to the project the worktree was made from.
   const project = showProject ? baseName(session.worktree?.source ?? session.cwd) : undefined;
   const branch = session.worktree?.branch;
   const title = sessionTitle(session);
-  const actions = useActions();
+  const actions = useActionsFor(computerKey);
   const { pick } = useLocale();
   const menu: RowMenuItem[] = [
     {
@@ -308,7 +333,7 @@ export const SessionRow = memo(function SessionRow({
               },
         ]
       : []),
-    { title: pick({ zh: "重命名", en: "Rename", ja: "名前を変更" }), icon: { sf: "pencil", md: "edit" }, onPress: () => renameSession(session) },
+    { title: pick({ zh: "重命名", en: "Rename", ja: "名前を変更" }), icon: { sf: "pencil", md: "edit" }, onPress: () => renameSession(session, computerKey) },
     {
       title: session.archived ? pick({ zh: "取消归档", en: "Unarchive", ja: "アーカイブ解除" }) : pick({ zh: "归档", en: "Archive", ja: "アーカイブ" }),
       icon: session.archived ? { sf: "tray.and.arrow.up", md: "unarchive" } : { sf: "archivebox", md: "archive" },
@@ -372,9 +397,10 @@ export const SessionRow = memo(function SessionRow({
       branch={branch}
       detail={detail ?? (project || branch ? undefined : look.name)}
       detailColor={running ? colors.running : failed ? colors.danger : colors.secondaryLabel}
+      trailingDetail={computerName}
       position={position}
-      onPress={onPress ?? (() => openSession(session.id))}
-      accessibilityLabel={[title, project, look.name, detail].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
+      onPress={onPress ?? (() => openSession(session.id, computerKey))}
+      accessibilityLabel={[title, computerName, project, look.name, detail].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
       menu={menu}
     />
   );

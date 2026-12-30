@@ -98,9 +98,9 @@ export function useHasComposerDraft(sessionId: string) {
 }
 
 /** Lightweight per-row draft/quote indicators for the session list. */
-export function useSessionDraftIndicators(sessionId: string): { hasDraft: boolean; hasQuotes: boolean } {
+export function useSessionDraftIndicators(sessionId: string, computerKey?: string): { hasDraft: boolean; hasQuotes: boolean } {
   const { computer } = useConnection();
-  const key = composerDraftKey(computer.key, sessionId);
+  const key = composerDraftKey(computerKey ?? computer.key, sessionId);
   const hasDraft = useStore(drafts, (state) => {
     const draft = state.entries[key];
     return !!(draft?.text.trim() || draft?.attachments.length);

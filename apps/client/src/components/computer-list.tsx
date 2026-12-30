@@ -7,14 +7,24 @@ import { Text } from "./fixed-text";
 import { Icon } from "./icon";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { computerDescription, computerProfile } from "@/lib/computer-profile";
-import { useClient, useConnection } from "@/lib/client";
+import { useClient, useConnection, usePooledComputerStatuses } from "@/lib/client";
 import { listComputers, useComputers } from "@/lib/computers";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 
-export function ComputerList({ onSelect }: { onSelect: (key: string) => void }) {
+export function ComputerList({
+  onSelect,
+  showAllOption = false,
+  allSelected = false,
+  onSelectAll,
+}: {
+  onSelect: (key: string) => void;
+  showAllOption?: boolean;
+  allSelected?: boolean;
+  onSelectAll?: () => void;
+}) {
   const { locale, pick, t } = useLocale();
   const names = useComputerNames((s) => s.names);
   const saved = useComputers((s) => s.saved);
@@ -25,8 +35,20 @@ export function ComputerList({ onSelect }: { onSelect: (key: string) => void }) 
   const current = useConnection().computer.key;
   const status = useClient((s) => s.status);
   const machine = useClient((s) => s.machine);
+  const pooledStatuses = usePooledComputerStatuses();
   const [editing, setEditing] = useState(false);
   const renameCopy = pick({ zh: "改名", en: "Rename", ja: "名前を変更" });
+  const onlineCount = useMemo(
+    () =>
+      computers.filter((computer) => {
+        const pooled = pooledStatuses[computer.key];
+        if (pooled) return pooled.status === "online";
+        if (computer.key === current) return status === "online";
+        if (computer.kind === "relay") return relayStatus[computer.gateway] === "online" && computer.machine.online;
+        return Boolean(computer.lanReachable);
+      }).length,
+    [computers, pooledStatuses, current, status, relayStatus],
+  );
   return (
     <View>
       <View
@@ -51,15 +73,102 @@ export function ComputerList({ onSelect }: { onSelect: (key: string) => void }) 
           </Pressable>
         ) : null}
       </View>
+      {showAllOption && onSelectAll && computers.length > 1 && !editing ? (
+        <View style={{ marginBottom: 4 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: allSelected }}
+            accessibilityLabel={pick({
+              zh: `所有电脑，${onlineCount} 台在线，共 ${computers.length} 台`,
+              en: `All computers, ${onlineCount} of ${computers.length} online`,
+              ja: `すべてのコンピュータ、${computers.length} 台中 ${onlineCount} 台オンライン`,
+            })}
+            onPress={() => {
+              haptics.selection();
+              onSelectAll();
+            }}
+            style={({ pressed }) => ({
+              minHeight: 72,
+              paddingHorizontal: 8,
+              paddingVertical: 10,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 10,
+              backgroundColor: pressed ? colors.fill : allSelected ? colors.accentSoft : colors.sheet,
+              borderRadius: radius.control,
+              borderCurve: "continuous",
+            })}
+          >
+            <View
+              style={{
+                width: 66,
+                height: 52,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                backgroundColor: allSelected ? colors.card : colors.fill,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Icon
+                sf="rectangle.stack.fill"
+                md="devices"
+                size={24}
+                color={allSelected ? colors.accent : colors.secondaryLabel}
+              />
+            </View>
+            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+              <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>
+                {pick({ zh: "所有电脑", en: "All computers", ja: "すべての PC" })}
+              </Text>
+              <Text numberOfLines={2} style={[type.footnote, { color: colors.secondaryLabel }]}>
+                {pick({
+                  zh: `汇总 ${computers.length} 台电脑的会话`,
+                  en: `Sessions from all ${computers.length} computers`,
+                  ja: `全 ${computers.length} 台のセッション`,
+                })}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, maxWidth: "34%" }}>
+              {onlineCount > 0 ? <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: colors.ok }} /> : null}
+              {allSelected ? <Icon sf="checkmark" md="check" size={15} color={colors.accent} /> : null}
+              <Text
+                numberOfLines={1}
+                style={[
+                  type.footnote,
+                  { flexShrink: 1, color: allSelected ? colors.accent : colors.secondaryLabel, fontVariant: ["tabular-nums"] },
+                ]}
+              >
+                {pick({
+                  zh: `${onlineCount}/${computers.length} 在线`,
+                  en: `${onlineCount}/${computers.length}`,
+                  ja: `${onlineCount}/${computers.length}`,
+                })}
+              </Text>
+            </View>
+          </Pressable>
+          {!allSelected ? (
+            <View style={{ marginLeft: 87, marginTop: 4, height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
+          ) : null}
+        </View>
+      ) : null}
       {computers.map((computer, index) => {
-        const selected = current === computer.key;
+        const isCurrent = current === computer.key;
+        const selected = !allSelected && isCurrent;
+        const pooled = pooledStatuses[computer.key];
+        const liveStatus = pooled?.status ?? (isCurrent ? status : undefined);
+        const liveMachine = pooled?.machine ?? (isCurrent ? machine : undefined);
         const name = computerDisplayName(computer, names);
         const gateway = computer.kind === "relay" ? relayStatus[computer.gateway] : undefined;
-        const online = selected
-          ? status === "online"
-          : computer.kind === "relay" && gateway === "online" && computer.machine.online;
-        const locked = selected ? status === "locked" : computer.kind === "relay" && computer.machine.locked;
-        const connecting = selected && (status === "connecting" || status === "reconnecting");
+        const online =
+          liveStatus !== undefined
+            ? liveStatus === "online"
+            : computer.kind === "relay" && gateway === "online" && computer.machine.online;
+        const locked =
+          liveStatus !== undefined
+            ? liveStatus === "locked"
+            : computer.kind === "relay" && computer.machine.locked;
+        const connecting = liveStatus === "connecting" || liveStatus === "reconnecting";
         const label = locked
           ? pick({ zh: "需要密码", en: "Locked", ja: "ロック中" })
           : online
@@ -70,21 +179,21 @@ export function ComputerList({ onSelect }: { onSelect: (key: string) => void }) 
               ? t("connection.connecting")
               : computer.lanReachable
                 ? pick({ zh: "局域网可达", en: "On LAN", ja: "LAN で検出" })
-                : !selected && (computer.kind === "direct" || gateway !== "online")
+                : liveStatus === undefined && (computer.kind === "direct" || gateway !== "online")
                   ? pick({ zh: "待确认", en: "Unconfirmed", ja: "未確認" })
                   : t("connection.offline");
-        const profile = computerProfile(computer, saved.profiles?.[computer.key], selected ? machine : undefined);
+        const profile = computerProfile(computer, saved.profiles?.[computer.key], liveMachine);
         const subtitle = computerDescription(profile, locale);
         const rename = () => router.push({ pathname: "/rename-computer", params: { computer: computer.key } });
         return (
           <View key={computer.key}>
-            {index > 0 && !selected && computers[index - 1]?.key !== current ? (
+            {index > 0 && !selected && (allSelected || computers[index - 1]?.key !== current) ? (
               <View style={{ marginLeft: 87, height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
             ) : null}
             <ComputerSwipe
               computer={computer}
               name={name}
-              enabled={!selected && computerRemovable(computer, online)}
+              enabled={!isCurrent && computerRemovable(computer, online)}
               background={colors.sheet}
             >
               {(remove) => (

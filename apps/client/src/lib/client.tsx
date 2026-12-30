@@ -1,7 +1,7 @@
 import { setHostHome } from "@/lib/format";
 import { sessionPreferences } from "./session-preferences";
 import { deleteSecret, readSecret, writeSecret } from "./secure";
-import { createContext, use, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, use, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AppState } from "react-native";
 import { randomUUID } from "expo-crypto";
 import { useStore } from "zustand";
@@ -10,12 +10,14 @@ import {
   HostLink,
   HostStreams,
   TunnelSocket,
+  type ClientSnapshot,
   type StreamPath,
   type ClientActions,
   type ClientState,
   type ClientStore,
 } from "@linkshell/client-core";
-import { accessTokenSecretKey, rememberComputerProfile, probeRelays, relayFor, reconnectRelays, selectedComputer, startRelays, useComputers, type Computer } from "./computers";
+import { accessTokenSecretKey, rememberComputerProfile, probeRelays, relayFor, reconnectRelays, retryComputerDiscovery, selectedComputer, startRelays, useComputers, type Computer } from "./computers";
+import { ComputerConnectionPool, type AcquiredConnection, type PooledConnectionEntry } from "./connection-pool";
 import { clearAttachmentImageCaches } from "./image-cache";
 import { deviceIdentity } from "./identity";
 import { HybridLanGatewaySocket } from "./lan-socket";
@@ -33,8 +35,8 @@ const SILENT_SETTLE_MS = 2200;
 
 type Client = ClientState & ClientActions;
 
-interface Connection {
-  /** The selected computer's key. */
+export interface Connection {
+  /** The computer's key. */
   key: string;
   computer: Computer;
   /** Always holds the newest Computer metadata for this key (e.g. updated lanUrl/lanE2ee) without recreating the store. */
@@ -50,6 +52,7 @@ interface Connection {
 
 interface ConnectionContextValue {
   connection: Connection;
+  pool: ComputerConnectionPool<Connection, Computer>;
   recovering: boolean;
   /** Brief silent grace window on launch/resume so fast reconnects never flash banners or spinners. */
   settling: boolean;
@@ -61,6 +64,14 @@ const ConnectionContext = createContext<ConnectionContextValue | null>(null);
 
 /** No computer added yet (a new install): nothing to connect to until one is. */
 const NO_COMPUTER_KEY = "none";
+
+/** True when a computer can accept a live RPC connection right now without burning a futile relay tunnel. */
+export function isComputerConnectable(computer: Computer, signedIn: boolean): boolean {
+  if (computer.key === NO_COMPUTER_KEY) return false;
+  if (computer.kind === "direct") return Boolean(computer.url);
+  if (computer.machine.via === "account" && !signedIn) return false;
+  return Boolean(computer.machine.online || computer.lanUrl);
+}
 
 function temporaryDisconnect(message: string): boolean {
   // Identity, pairing, account and other explicit refusals must remain visible immediately.
@@ -125,7 +136,7 @@ function readLatestComputer(ref: { current: Computer }): Computer {
   return current;
 }
 
-function createConnection(computer: Computer): Connection {
+function createConnection(computer: Computer, options?: { syncHostHome?: boolean }): Connection {
   const latestComputerRef = { current: computer };
   const openRawSocket = (targetUrl: string) => socketTransport.createSocket(targetUrl);
   const link =
@@ -185,12 +196,54 @@ function createConnection(computer: Computer): Connection {
       ? { outboxStorage, outboxKey: computer.key, snapshotStorage, snapshotKey: computer.key }
       : {}),
   });
-  // Paths render as ~/… with this computer's home, set before anything renders them.
-  setHostHome(store.getState().machine?.home);
+  // Paths render as ~/… with the selected computer's home, set before anything renders them.
+  if (options?.syncHostHome !== false) {
+    setHostHome(store.getState().machine?.home);
+  }
   // Port previews and screen signalling ride the encrypted LAN/Gateway tunnel; screen media uses native UDP + TURN.
   const streams = new HostStreams(link, { iceServers: () => undefined });
   const subscribeSession = createSessionSubscriptions((id) => store.getState().openSession(id), (id) => store.getState().closeSession(id));
   return { key: computer.key, computer, latestComputerRef, url, link, store, streams, subscribeSession };
+}
+
+function startPooledConnection(conn: Connection): PooledConnectionEntry<Connection> {
+  const unwatchMachine = conn.store.subscribe((state, previous) => {
+    if (state.machine === previous.machine) return;
+    if (state.machine) {
+      rememberComputerProfile(conn.latestComputerRef.current, state.machine);
+      syncComputerName(conn.latestComputerRef.current, state.machine);
+    }
+  });
+  const unwatchLocked = conn.link.onStatus((status) => {
+    if (status === "locked") clearAttachmentImageCaches(conn.key);
+  });
+  if (conn.key !== NO_COMPUTER_KEY) {
+    conn.store.getState().connect();
+  }
+  return {
+    connection: conn,
+    close: () => {
+      unwatchMachine();
+      unwatchLocked();
+      conn.streams.stop();
+      conn.store.getState().disconnect();
+    },
+  };
+}
+
+function createConnectionPool(): ComputerConnectionPool<Connection, Computer> {
+  return new ComputerConnectionPool<Connection, Computer>(
+    (_key, computer, seeded) => {
+      if (seeded) {
+        seeded.latestComputerRef.current = computer;
+        return startPooledConnection(seeded);
+      }
+      return startPooledConnection(createConnection(computer, { syncHostHome: false }));
+    },
+    (conn, computer) => {
+      conn.latestComputerRef.current = computer;
+    },
+  );
 }
 
 const EMPTY_LAN_HOSTS: never[] = [];
@@ -226,7 +279,16 @@ export function ClientProvider({ children }: { children: ReactNode }) {
     if (isAwaitingAccountSelection(saved, discovery, signedIn)) return PENDING_COMPUTER;
     return fallbackComputer();
   }, [saved, live, lanHosts, discovery, signedIn]);
-  const [connection, setConnection] = useState(() => createConnection(selected));
+  const poolRef = useRef<ComputerConnectionPool<Connection, Computer> | null>(null);
+  if (!poolRef.current) {
+    poolRef.current = createConnectionPool();
+  }
+  const pool = poolRef.current;
+  const [connection, setConnection] = useState(() => {
+    const initial = createConnection(selected);
+    pool.seed(initial.key, initial);
+    return initial;
+  });
   const [recovering, setRecovering] = useState(true);
   const [settleWindow, setSettleWindow] = useState<{ quiet: boolean }>(() => ({ quiet: true }));
   const initialRecovery = useRef(true);
@@ -239,28 +301,44 @@ export function ClientProvider({ children }: { children: ReactNode }) {
     startRelays();
   }, []);
 
-  // Replace the old store before a newly selected computer can paint or accept input.
+  // Replace the old store before a newly selected computer can paint or accept input,
+  // promoting an already-warm pooled connection in 0ms when available.
   useLayoutEffect(() => {
     if (connectionSignature(selected) !== connectionSignature(connection.computer)) {
-      setConnection(createConnection(selected));
+      const pooled = pool.get(selected.key);
+      if (pooled) {
+        pooled.latestComputerRef.current = selected;
+        setHostHome(pooled.store.getState().machine?.home);
+        setConnection(pooled);
+      } else {
+        const created = createConnection(selected);
+        pool.seed(created.key, created);
+        setConnection(created);
+      }
     } else {
       connection.latestComputerRef.current = selected;
     }
-  }, [selected, connection]);
+  }, [selected, connection, pool]);
 
   useEffect(() => {
     const { store, link } = connection;
+    const hasComputer = connection.key !== NO_COMPUTER_KEY;
+    setHostHome(store.getState().machine?.home);
+    const held = pool.retainExisting(
+      connection.key,
+      () => startPooledConnection(connection),
+      connection.latestComputerRef.current,
+      { metadataOnly: !hasComputer },
+    );
     const unwatchMachine = store.subscribe((state, previous) => {
       if (state.machine === previous.machine) return;
       setHostHome(state.machine?.home);
-      if (state.machine) {
-        rememberComputerProfile(connection.latestComputerRef.current, state.machine);
-        syncComputerName(connection.latestComputerRef.current, state.machine);
-      }
       // The computer just said whether it can go direct, and how.
       connection.streams.connect();
     });
-    const hasComputer = connection.key !== NO_COMPUTER_KEY;
+    if (hasComputer && store.getState().machine) {
+      connection.streams.connect();
+    }
     let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
     const setQuiet = (quiet: boolean) => {
@@ -290,9 +368,6 @@ export function ClientProvider({ children }: { children: ReactNode }) {
       clearRecovering();
     }
     const unwatchStatus = link.onStatus((status, error) => {
-      if (status === "locked") {
-        clearAttachmentImageCaches(connection.key);
-      }
       if (status === "online" || status === "locked" || status === "stopped" || (status === "reconnecting" && error && !temporaryDisconnect(error))) {
         clearRecovering();
       }
@@ -301,10 +376,6 @@ export function ClientProvider({ children }: { children: ReactNode }) {
       if (state.session?.userId === previous.session?.userId) return;
       clearRecovering();
     });
-    if (hasComputer) {
-      store.getState().connect();
-      connection.streams.start();
-    }
     // Keep the socket alive in the background while active sessions are running or waiting,
     // and reconnect immediately when returning to the foreground.
     const hasActiveWork = () => {
@@ -317,6 +388,23 @@ export function ClientProvider({ children }: { children: ReactNode }) {
             s.pendingPermissions > 0 ||
             Boolean(s.asyncQuestions?.length)),
       );
+    };
+    const roamBackgroundConnections = (switchedInterface: boolean) => {
+      for (const other of pool.values()) {
+        if (other.key === connection.key || other.key === NO_COMPUTER_KEY) continue;
+        if (other.link.status === "locked") continue;
+        if (other.link.status === "online" && !switchedInterface) {
+          void Promise.resolve(other.link.probe(FOREGROUND_PROBE_MS, { reconnect: false })).then((alive) => {
+            if (alive === false) {
+              other.link.reconnectNow(true);
+            } else {
+              void (other.store.getState() as { refresh?: () => Promise<void> | void }).refresh?.();
+            }
+          });
+        } else {
+          other.link.reconnectNow(true);
+        }
+      }
     };
     let latestTimer: ReturnType<typeof setTimeout> | undefined;
     const bgWatchdog = setInterval(() => {
@@ -336,8 +424,13 @@ export function ClientProvider({ children }: { children: ReactNode }) {
       lastAppState = state;
       if (state === "background") leftForeground = true;
       setAppBackgrounded(state !== "active");
-      if (state !== "active" && hasComputer) {
-        store.getState().flushSnapshot?.();
+      if (state !== "active") {
+        if (hasComputer) store.getState().flushSnapshot?.();
+        for (const other of pool.values()) {
+          if (other.key !== connection.key && other.key !== NO_COMPUTER_KEY) {
+            other.store.getState().flushSnapshot?.();
+          }
+        }
       }
       if (state === "active") {
         // Transient inactive overlays (Notification Center, Control Center, Face ID, App Switcher peek)
@@ -381,6 +474,7 @@ export function ClientProvider({ children }: { children: ReactNode }) {
           link.reconnectNow(true);
           connection.streams.connect();
         }
+        roamBackgroundConnections(false);
       } else if (state === "background") {
         clearTimeout(recoveryTimer);
         clearTimeout(settleTimer);
@@ -426,6 +520,7 @@ export function ClientProvider({ children }: { children: ReactNode }) {
               link.reconnectNow(true);
             }
             connection.streams.connect();
+            roamBackgroundConnections(switchedInterface);
           })
         : () => {};
     return () => {
@@ -438,15 +533,15 @@ export function ClientProvider({ children }: { children: ReactNode }) {
       unwatchAccount();
       unwatchNetwork();
       subscription.remove();
-      connection.streams.stop();
-      store.getState().disconnect();
+      held.release();
     };
-  }, [connection]);
+  }, [connection, pool]);
 
   const settling = recovering && settleWindow.quiet;
   const value = useMemo<ConnectionContextValue>(
     () => ({
       connection,
+      pool,
       recovering,
       settling,
       setUrl(url) {
@@ -454,7 +549,7 @@ export function ClientProvider({ children }: { children: ReactNode }) {
         computers.select(computers.addDirect(url, localText({ zh: "局域网电脑", en: "LAN Computer", ja: "LAN コンピュータ" })));
       },
     }),
-    [connection, recovering, settling],
+    [connection, pool, recovering, settling],
   );
 
   return <ConnectionContext value={value}>{children}</ConnectionContext>;
@@ -527,18 +622,377 @@ export function useClient<T>(selector: (state: Client) => T): T {
   return useStore(useConnectionContext().connection.store, selector);
 }
 
+function extractActions(store: ClientStore): ClientActions {
+  const state = store.getState() as unknown as Record<string, unknown>;
+  const actions: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(state)) if (typeof value === "function") actions[key] = value;
+  return actions as unknown as ClientActions;
+}
+
 /**
  * Store actions, as one object that stays the same for the lifetime of a
  * connection (the state object itself is replaced on every update).
  */
 export function useActions(): ClientActions {
   const { store } = useConnectionContext().connection;
-  return useMemo(() => {
-    const state = store.getState() as unknown as Record<string, unknown>;
-    const actions: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(state)) if (typeof value === "function") actions[key] = value;
-    return actions as unknown as ClientActions;
-  }, [store]);
+  return useMemo(() => extractActions(store), [store]);
+}
+
+/**
+ * Returns the live pooled connection for `computerKey`, falling back to the active connection
+ * when `computerKey` is omitted or not currently retained in the pool.
+ */
+export function useConnectionFor(computerKey?: string): Connection {
+  const { connection, pool } = useConnectionContext();
+  const subscribe = useCallback((notify: () => void) => pool.subscribe(notify), [pool]);
+  const pooled = useSyncExternalStore(
+    subscribe,
+    () => (computerKey ? pool.get(computerKey) : undefined),
+    () => undefined,
+  );
+  return pooled ?? connection;
+}
+
+/** Store actions scoped to `computerKey` (or the active computer when omitted). */
+export function useActionsFor(computerKey?: string): ClientActions {
+  const { store } = useConnectionFor(computerKey);
+  return useMemo(() => extractActions(store), [store]);
+}
+
+/** Selects from `computerKey`'s client store (or the active computer when omitted). */
+export function useClientFor<T>(computerKey: string | undefined, selector: (state: Client) => T): T {
+  const { store } = useConnectionFor(computerKey);
+  return useStore(store, selector);
+}
+
+export interface PooledComputerStatus {
+  status: ClientState["status"];
+  machine?: ClientState["machine"];
+}
+
+const EMPTY_POOLED_STATUSES: Record<string, PooledComputerStatus> = {};
+
+/**
+ * Live connection status & machine profile for every computer currently in the connection pool,
+ * so ComputerList and NewSessionScreen accurately display online/locked/connecting status and
+ * hardware artwork for background-retained computers as well as the active one.
+ */
+export function usePooledComputerStatuses(): Record<string, PooledComputerStatus> {
+  const { connection, pool } = useConnectionContext();
+  const [statuses, setStatuses] = useState<Record<string, PooledComputerStatus>>(EMPTY_POOLED_STATUSES);
+
+  useEffect(() => {
+    const storeUnsubs = new Map<string, { conn: Connection; unsub: () => void }>();
+
+    const readAll = () => {
+      const next: Record<string, PooledComputerStatus> = {};
+      const entries = new Map<string, Connection>();
+      if (connection.key !== NO_COMPUTER_KEY) entries.set(connection.key, connection);
+      for (const conn of pool.values()) {
+        if (conn.key !== NO_COMPUTER_KEY) entries.set(conn.key, conn);
+      }
+      for (const [key, conn] of entries) {
+        const st = conn.store.getState();
+        next[key] = { status: st.status, machine: st.machine };
+      }
+      setStatuses((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(next);
+        if (
+          prevKeys.length === nextKeys.length &&
+          nextKeys.every((k) => prev[k]?.status === next[k]?.status && prev[k]?.machine === next[k]?.machine)
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    const syncSubs = () => {
+      const entries = new Map<string, Connection>();
+      if (connection.key !== NO_COMPUTER_KEY) entries.set(connection.key, connection);
+      for (const conn of pool.values()) {
+        if (conn.key !== NO_COMPUTER_KEY) entries.set(conn.key, conn);
+      }
+      for (const [key, existing] of storeUnsubs.entries()) {
+        if (entries.get(key) !== existing.conn) {
+          existing.unsub();
+          storeUnsubs.delete(key);
+        }
+      }
+      for (const [key, conn] of entries) {
+        if (storeUnsubs.has(key)) continue;
+        const unsub = conn.store.subscribe((next, prev) => {
+          if (next.status !== prev.status || next.machine !== prev.machine) {
+            readAll();
+          }
+        });
+        storeUnsubs.set(key, { conn, unsub });
+      }
+      readAll();
+    };
+
+    syncSubs();
+    const unsubPool = pool.subscribe(syncSubs);
+    return () => {
+      unsubPool();
+      for (const entry of storeUnsubs.values()) entry.unsub();
+      storeUnsubs.clear();
+    };
+  }, [connection, pool]);
+
+  return statuses;
+}
+
+function viewsMetaSignature(state: ClientState): string {
+  const parts: string[] = [];
+  for (const [id, view] of Object.entries(state.views)) {
+    const permId = view.permissions?.[0]?.requestId ?? "";
+    const goal = view.goal ? `${view.goal.status}:${view.goal.objective}` : "";
+    parts.push(`${id}|${view.lastSeq}|${view.title ?? ""}|${view.state}|${view.turnActive ? 1 : 0}|${view.permissions?.length ?? 0}:${permId}|${goal}`);
+  }
+  return parts.join("\n");
+}
+
+interface RetainedEntry {
+  connection: Connection;
+  release: () => void;
+  unsub: () => void;
+}
+
+function releaseAllRetained(map: Map<string, RetainedEntry>): void {
+  for (const entry of map.values()) {
+    entry.unsub();
+    entry.release();
+  }
+  map.clear();
+}
+
+export interface RetainedComputersState {
+  /** Live pooled connections keyed by `computer.key` (includes active connection when present). */
+  connections: Record<string, Connection>;
+  /** Cached offline snapshots from SQLite for unreachable computers so their sessions remain readable. */
+  offlineSnapshots: Record<string, ClientSnapshot | undefined>;
+  /** Monotonically bumps when any retained computer's sessions/projects/status/machine metadata updates. */
+  version: number;
+}
+
+const EMPTY_RETAINED_CONNECTIONS: Record<string, Connection> = {};
+const EMPTY_OFFLINE_SNAPSHOTS: Record<string, ClientSnapshot | undefined> = {};
+
+/**
+ * Retains lightweight metadata-only connections for all reachable computers when an "All Computers"
+ * surface is active (Home, Projects, Archived, or the Sessions tab badge).
+ *
+ * - Shares one `ComputerConnectionPool` with `ClientProvider`, so tapping any session promotes its
+ *   already-online connection in 0ms without reconnecting.
+ * - Releases non-selected metadata-only connections while the app is backgrounded to conserve battery.
+ * - Supplies cached SQLite snapshots for offline computers (never for locked or signed-out accounts).
+ */
+export function useRetainedComputers(
+  computers: readonly Computer[],
+  enabled: boolean,
+): RetainedComputersState {
+  const { connection: activeConnection, pool } = useConnectionContext();
+  const signedIn = useSyncExternalStore(
+    useAccount.subscribe,
+    () => Boolean(useAccount.getState?.()?.session),
+    () => false,
+  );
+  const accountId = useSyncExternalStore(
+    useAccount.subscribe,
+    () => useAccount.getState?.()?.session?.userId,
+    () => undefined,
+  );
+  const [appForeground, setAppForeground] = useState(() => AppState.currentState !== "background");
+  useEffect(() => {
+    if (!enabled) return;
+    setAppForeground(AppState.currentState !== "background");
+    const sub = AppState.addEventListener("change", (next) => {
+      setAppForeground(next !== "background");
+    });
+    return () => sub.remove();
+  }, [enabled]);
+
+  const retainedRef = useRef<Map<string, RetainedEntry>>(new Map());
+  const mountedRef = useRef<boolean | null>(null);
+  const [state, setState] = useState<{ connections: Record<string, Connection>; version: number }>(() => ({
+    connections: EMPTY_RETAINED_CONNECTIONS,
+    version: 0,
+  }));
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const retained = retainedRef.current;
+    return () => {
+      mountedRef.current = false;
+      releaseAllRetained(retained);
+    };
+  }, []);
+
+  useEffect(() => {
+    const retained = retainedRef.current;
+    if (!enabled || !appForeground || computers.length === 0) {
+      if (retained.size > 0) {
+        releaseAllRetained(retained);
+      }
+      setState((prev) =>
+        Object.keys(prev.connections).length === 0
+          ? prev
+          : { connections: EMPTY_RETAINED_CONNECTIONS, version: prev.version + 1 },
+      );
+      return;
+    }
+
+    const desired = new Map<string, Computer>();
+    for (const computer of computers) {
+      if (isComputerConnectable(computer, signedIn)) {
+        desired.set(computer.key, computer);
+      }
+    }
+
+    for (const [key, entry] of retained.entries()) {
+      const nextComputer = desired.get(key);
+      if (!nextComputer) {
+        entry.unsub();
+        entry.release();
+        retained.delete(key);
+      } else {
+        entry.connection.latestComputerRef.current = nextComputer;
+      }
+    }
+
+    const bump = () => {
+      if (!mountedRef.current) return;
+      setState((prev) => ({ connections: { ...prev.connections }, version: prev.version + 1 }));
+    };
+
+    for (const [key, computer] of desired.entries()) {
+      if (retained.has(key)) continue;
+      let acquired: AcquiredConnection<Connection>;
+      try {
+        acquired = pool.acquire(key, computer, { metadataOnly: true });
+      } catch {
+        continue;
+      }
+      let prevViewSig = viewsMetaSignature(acquired.connection.store.getState());
+      const unsub = acquired.connection.store.subscribe((next, prev) => {
+        if (!mountedRef.current) return;
+        const nextViewSig = next.views === prev.views ? prevViewSig : viewsMetaSignature(next);
+        const viewsChanged = nextViewSig !== prevViewSig;
+        prevViewSig = nextViewSig;
+        if (
+          next.status !== prev.status ||
+          next.statusDetail !== prev.statusDetail ||
+          next.sessionsLoaded !== prev.sessionsLoaded ||
+          next.sessions !== prev.sessions ||
+          next.sessionsError !== prev.sessionsError ||
+          next.projects !== prev.projects ||
+          next.machine !== prev.machine ||
+          next.promptProgress !== prev.promptProgress ||
+          viewsChanged
+        ) {
+          bump();
+        }
+      });
+      retained.set(key, {
+        connection: acquired.connection,
+        release: acquired.release,
+        unsub,
+      });
+    }
+
+    const nextConnections: Record<string, Connection> = {};
+    for (const [key, entry] of retained.entries()) {
+      nextConnections[key] = entry.connection;
+    }
+    if (
+      activeConnection.key !== NO_COMPUTER_KEY &&
+      computers.some((c) => c.key === activeConnection.key) &&
+      !nextConnections[activeConnection.key]
+    ) {
+      nextConnections[activeConnection.key] = activeConnection;
+    }
+    setState((prev) => ({ connections: nextConnections, version: prev.version + 1 }));
+  }, [computers, enabled, appForeground, signedIn, pool, activeConnection]);
+
+  // Also subscribe to activeConnection if it is present in `computers` while not retained (e.g. currently offline selected host).
+  useEffect(() => {
+    if (!enabled || activeConnection.key === NO_COMPUTER_KEY) return;
+    if (retainedRef.current.has(activeConnection.key)) return;
+    if (!computers.some((c) => c.key === activeConnection.key)) return;
+    let prevViewSig = viewsMetaSignature(activeConnection.store.getState());
+    return activeConnection.store.subscribe((next, prev) => {
+      if (!mountedRef.current) return;
+      const nextViewSig = next.views === prev.views ? prevViewSig : viewsMetaSignature(next);
+      const viewsChanged = nextViewSig !== prevViewSig;
+      prevViewSig = nextViewSig;
+      if (
+        next.status !== prev.status ||
+        next.statusDetail !== prev.statusDetail ||
+        next.sessionsLoaded !== prev.sessionsLoaded ||
+        next.sessions !== prev.sessions ||
+        next.sessionsError !== prev.sessionsError ||
+        next.projects !== prev.projects ||
+        next.machine !== prev.machine ||
+        next.promptProgress !== prev.promptProgress ||
+        viewsChanged
+      ) {
+        setState((curr) => ({
+          connections: { ...curr.connections, [activeConnection.key]: activeConnection },
+          version: curr.version + 1,
+        }));
+      }
+    });
+  }, [enabled, activeConnection, computers]);
+
+  // Read cached offline snapshots only for computers without a live pooled connection.
+  const offlineKeySignature = enabled
+    ? computers
+        .filter((c) => !state.connections[c.key] && !(c.kind === "relay" && (c.machine.locked || (c.machine.via === "account" && !signedIn))))
+        .map((c) => c.key)
+        .join("\n")
+    : "";
+
+  const offlineSnapshots = useMemo<Record<string, ClientSnapshot | undefined>>(() => {
+    if (!enabled || !offlineKeySignature) return EMPTY_OFFLINE_SNAPSHOTS;
+    const result: Record<string, ClientSnapshot | undefined> = {};
+    for (const key of offlineKeySignature.split("\n")) {
+      if (!key) continue;
+      const snap = snapshotStorage.load(key);
+      if (snap && !snap.machine?.locked) {
+        result[key] = snap;
+      }
+    }
+    return result;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `accountId` invalidates cache on account switch.
+  }, [enabled, offlineKeySignature, accountId]);
+
+  return {
+    connections: state.connections,
+    offlineSnapshots,
+    version: state.version,
+  };
+}
+
+/** Pull-to-refresh helper across all currently pooled computers + gateway discovery. */
+export function useRefreshAllComputers(): () => Promise<void> {
+  const { pool } = useConnectionContext();
+  return useCallback(async () => {
+    retryComputerDiscovery();
+    const tasks: Promise<unknown>[] = [];
+    for (const conn of pool.values()) {
+      if (conn.key === NO_COMPUTER_KEY) continue;
+      if (conn.link.status === "online") {
+        tasks.push(Promise.resolve(conn.store.getState().refresh()).catch(() => undefined));
+      } else if (conn.link.status !== "locked") {
+        conn.link.reconnectNow(true);
+      }
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+  }, [pool]);
 }
 
 /** The refcounted subscribe, for holders that aren't one screen (the watch follows several sessions). */

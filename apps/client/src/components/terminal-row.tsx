@@ -3,7 +3,8 @@ import * as Clipboard from "expo-clipboard";
 import { router } from "expo-router";
 import { memo } from "react";
 import { Alert, useColorScheme, View } from "react-native";
-import { useConnection } from "@/lib/client";
+import { useConnectionFor } from "@/lib/client";
+import { useComputers } from "@/lib/computers";
 import { baseName, relativeTime } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
@@ -15,8 +16,11 @@ import { Icon } from "./icon";
 import { ListRow, type RowPosition } from "./session-row";
 import { StatusDot } from "./status";
 
-export function openTerminal(id: string) {
-  router.push({ pathname: "/terminal/[id]", params: { id } });
+export function openTerminal(id: string, computerKey?: string) {
+  if (computerKey) {
+    useComputers.getState().select(computerKey);
+  }
+  router.push({ pathname: "/terminal/[id]", params: computerKey ? { id, computerKey } : { id } });
 }
 
 function confirmDeleteTerminal(terminal: TerminalInfo, close: () => void) {
@@ -77,16 +81,20 @@ export function TerminalTile({ size = 20, dimmed = false, busy = false }: { size
 
 export const TerminalRow = memo(function TerminalRow({
   terminal,
+  computerKey,
+  computerName,
   position = "only",
   showProject = true,
   now,
 }: {
   terminal: TerminalInfo;
+  computerKey?: string;
+  computerName?: string;
   position?: RowPosition;
   showProject?: boolean;
   now: number;
 }) {
-  const { link } = useConnection();
+  const { link } = useConnectionFor(computerKey);
   const { pick } = useLocale();
   const state = terminalState(terminal);
   const project = showProject && !state.named ? baseName(terminal.cwd) : undefined;
@@ -99,10 +107,11 @@ export const TerminalRow = memo(function TerminalRow({
       project={project}
       detail={state.detail}
       detailColor={state.busy ? colors.running : state.failed ? colors.danger : colors.secondaryLabel}
+      trailingDetail={computerName}
       warn={state.failed}
       position={position}
-      onPress={() => openTerminal(terminal.id)}
-      accessibilityLabel={[pick({ zh: "终端", en: "Terminal", ja: "ターミナル" }), state.title, project, state.detail].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
+      onPress={() => openTerminal(terminal.id, computerKey)}
+      accessibilityLabel={[pick({ zh: "终端", en: "Terminal", ja: "ターミナル" }), state.title, computerName, project, state.detail].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
       menu={[
         {
           title: pick({ zh: "复制工作目录", en: "Copy Working Directory", ja: "作業ディレクトリをコピー" }),

@@ -40,6 +40,7 @@ import { describeActionError, useLocale } from "@/lib/locale";
 import { headerBarMaterial } from "@/lib/bar-material";
 import { isMcpAppsCapable } from "@/lib/mcp-app";
 import { useActions, useClient, useConnection, useConnectionSettling, useConnectionStatus, useSessionSubscription } from "@/lib/client";
+import { listComputers, useComputers } from "@/lib/computers";
 import { sessionTitle } from "@/lib/describe";
 import { baseName } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
@@ -131,15 +132,41 @@ function HeaderTitle({
 
 export function SessionScreen() {
   useColorScheme();
-  const { id, panel, quickVoice } = useLocalSearchParams<{ id: string; panel?: string; quickVoice?: string }>();
+  const { id, panel, quickVoice, computerKey } = useLocalSearchParams<{
+    id: string;
+    panel?: string;
+    quickVoice?: string;
+    computerKey?: string;
+  }>();
+  const focused = useIsFocused();
+  const { t } = useLocale();
+  const { computer } = useConnection();
+  const saved = useComputers((state) => state.saved);
+  const live = useComputers((state) => state.live);
+  const lanHosts = useComputers((state) => state.lanHosts);
+  const hasTarget = !computerKey || listComputers({ saved, live, lanHosts }).some((entry) => entry.key === computerKey);
+  const matchingComputer = !computerKey || computerKey === computer.key;
+  useEffect(() => {
+    if (focused && computerKey && hasTarget && !matchingComputer) {
+      useComputers.getState().select(computerKey);
+    }
+  }, [focused, computerKey, hasTarget, matchingComputer]);
   const initialPanel: Panel | undefined =
     panel === "preview" || panel === "changes" || panel === "side" || panel === "terminal" || panel === "files"
       ? panel
       : undefined;
+  if (computerKey && hasTarget && !matchingComputer) {
+    return (
+      <AdaptivePage surface="plain">
+        <Stack.Screen options={{ title: "", headerTransparent: true, headerShadowVisible: false }} />
+        <LoadingState label={t("common.loading")} />
+      </AdaptivePage>
+    );
+  }
   return (
     <AdaptivePage surface="plain">
       <SessionWorkspace
-        key={id}
+        key={`${computer.key}:${id}`}
         sessionId={id}
         initialPanel={initialPanel}
       >

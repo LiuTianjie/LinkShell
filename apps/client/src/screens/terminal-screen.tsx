@@ -5,6 +5,7 @@ import * as Clipboard from "expo-clipboard";
 import { File } from "expo-file-system";
 import { restoreTerminalRecording, restoreTerminalState } from "@/lib/terminal-replay";
 import { router, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { useIsFocused } from "expo-router/react-navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Keyboard, Platform, Pressable, StyleSheet, useColorScheme, View } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
@@ -25,6 +26,8 @@ import { NativeTerminal, type NativeTerminalHandle, type TerminalKeyModifiers } 
 import { useIPadKeyboard } from "@/lib/use-ipad-keyboard";
 import { useContentWidth } from "@/lib/content-width";
 import { useActions, useClient, useConnection, useOptionalConnection } from "@/lib/client";
+import { listComputers, useComputers } from "@/lib/computers";
+import { LoadingState } from "@/components/state-views";
 import { sessionTitle } from "@/lib/describe";
 import { shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
@@ -54,9 +57,29 @@ const MAX_RECENT_OUTPUT_CHARS = 65_536;
  * the host sends only what was missed, or a full redraw if it no longer can.
  */
 export function TerminalScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, computerKey } = useLocalSearchParams<{ id: string; computerKey?: string }>();
+  const focused = useIsFocused();
+  const { t } = useLocale();
+  const { computer } = useConnection();
+  const saved = useComputers((state) => state.saved);
+  const live = useComputers((state) => state.live);
+  const lanHosts = useComputers((state) => state.lanHosts);
+  const hasTarget = !computerKey || listComputers({ saved, live, lanHosts }).some((entry) => entry.key === computerKey);
+  const matchingComputer = !computerKey || computerKey === computer.key;
+  useEffect(() => {
+    if (focused && computerKey && hasTarget && !matchingComputer) {
+      useComputers.getState().select(computerKey);
+    }
+  }, [focused, computerKey, hasTarget, matchingComputer]);
   if (!id) return null;
-  return <TerminalContent terminalId={id} />;
+  if (computerKey && hasTarget && !matchingComputer) {
+    return (
+      <View style={{ flex: 1, backgroundColor: colors.background }}>
+        <LoadingState label={t("common.loading")} />
+      </View>
+    );
+  }
+  return <TerminalContent key={`${computer.key}:${id}`} terminalId={id} />;
 }
 
 /**

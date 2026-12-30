@@ -19,10 +19,12 @@ import { StatusDot } from "@/components/status";
 import { needsAttention } from "@/lib/describe";
 import { ListRow, positionOf, type RowPosition } from "@/components/session-row";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
-import { useClient, useConnection, useConnectionStatus, useHasComputer } from "@/lib/client";
+import { useClient, useConnection, useConnectionStatus, useHasComputer, useRetainedComputers } from "@/lib/client";
 import { listComputers, useComputers, type Computer } from "@/lib/computers";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
-import { useProjectOverview, type ProjectOverview } from "@/lib/project-overview";
+import { useAccount } from "@/lib/account";
+import { getHomeScope } from "@/lib/home-sort-store";
+import { projectOverviewFromPool, type ProjectOverview } from "@/lib/project-overview";
 import { Welcome } from "@/components/welcome";
 import { relativeTime, shortPath } from "@/lib/format";
 import { useNow } from "@/lib/use-now";
@@ -127,16 +129,13 @@ function ProjectRow({ project, position, now, computerKey }: { project: ProjectG
   );
 }
 
-function ComputerProjects({ computer, current, enabled, query, now, wide }: {
+function ComputerProjects({ computer, overview, query, now, wide }: {
   computer: Computer;
-  current?: ProjectOverview;
-  enabled: boolean;
+  overview: ProjectOverview;
   query: string;
   now: number;
   wide: boolean;
 }) {
-  const remote = useProjectOverview(computer, enabled && !current);
-  const overview = current ?? remote;
   const names = useComputerNames((state) => state.names);
   const { pick } = useLocale();
   const name = computerDisplayName(computer, names);
@@ -182,17 +181,33 @@ export function ProjectsScreen() {
   const offline = unreachable(displayStatus);
   const hasComputer = useHasComputer();
   const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<"current" | "all">("current");
+  const [scope, setScope] = useState<"current" | "all">(() => getHomeScope());
   const focused = useIsFocused();
   const { computer: selected } = useConnection();
+  const signedIn = useAccount((state) => Boolean(state.session));
   const saved = useComputers((state) => state.saved);
   const live = useComputers((state) => state.live);
-  const computers = useMemo(() => listComputers({ saved, live }), [saved, live]);
+  const lanHosts = useComputers((state) => state.lanHosts);
+  const computers = useMemo(() => listComputers({ saved, live, lanHosts }), [saved, live, lanHosts]);
+  const effectiveScope: "current" | "all" = computers.length > 1 ? scope : "current";
+  const retained = useRetainedComputers(computers, effectiveScope === "all" && focused);
   const now = useNow();
   const currentOverview: ProjectOverview = status === "locked"
     ? { projects: [], sessions: [], loaded: false, partial: false, error: pick({ zh: "请先输入这台电脑的访问密码", en: "Enter this computer's access password first", ja: "先にこの PC のアクセスパスワードを入力してください" }) }
     : { projects, sessions: Object.values(sessions), loaded, partial: sessionsNextBefore !== undefined,
       error: displayStatus === "connecting" ? undefined : sessionsError ?? (offline ? pick({ zh: "正在恢复连接；以下为上次读取的项目", en: "Reconnecting. Showing projects from the last load", ja: "再接続中。前回読み込んだプロジェクトを表示しています" }) : undefined) };
+  const overviewsByComputer = useMemo(() => {
+    if (effectiveScope !== "all") return {};
+    const out: Record<string, ProjectOverview> = {};
+    for (const computer of computers) {
+      out[computer.key] =
+        computer.key === selected.key
+          ? currentOverview
+          : projectOverviewFromPool(computer, retained.connections[computer.key], retained.offlineSnapshots[computer.key], signedIn);
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `retained.version` reflects pooled store mutations.
+  }, [effectiveScope, computers, selected.key, currentOverview, retained.connections, retained.offlineSnapshots, retained.version, signedIn]);
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -221,7 +236,7 @@ export function ProjectsScreen() {
               <Text accessibilityRole="header" numberOfLines={1} style={[type.title, { color: colors.label, flexShrink: 1 }]}>
                 {t("nav.projects")}
               </Text>
-              {scope === "current" && loaded ? (
+              {effectiveScope === "current" && loaded ? (
                 <Text style={[type.subhead, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: "500" }]}>
                   {shown.length}
                 </Text>
@@ -344,11 +359,11 @@ export function ProjectsScreen() {
             ) : null}
           </View>
         )}
-        {scope === "current" ? <ConnectionBanner /> : null}
+        {effectiveScope === "current" ? <ConnectionBanner /> : null}
         {!hasComputer ? (
           <Welcome />
-        ) : scope === "all" ? (
-          <View>{computers.map((computer) => <ComputerProjects key={computer.key} computer={computer} enabled={focused} query={query.trim().toLowerCase()} now={now} wide={wide} current={computer.key === selected.key ? currentOverview : undefined} />)}</View>
+        ) : effectiveScope === "all" ? (
+          <View>{computers.map((computer) => <ComputerProjects key={computer.key} computer={computer} overview={overviewsByComputer[computer.key] ?? currentOverview} query={query.trim().toLowerCase()} now={now} wide={wide} />)}</View>
         ) : status === "locked" ? (
           <LockedComputer />
         ) : !loaded ? (

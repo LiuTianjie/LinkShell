@@ -17,9 +17,10 @@ function found(words: string[], texts: (string | undefined)[]): boolean {
 
 /**
  * By its title, the last thing said in it, its project (the whole path, so a
- * folder above it finds it too), the branch it works on and its agent.
+ * folder above it finds it too), the branch it works on, its agent, and any extra
+ * context (such as the computer's display name in All-Computers view).
  */
-export function sessionMatches(session: SessionSummary, words: string[]): boolean {
+export function sessionMatches(session: SessionSummary, words: string[], extraTexts?: (string | undefined)[]): boolean {
   return found(words, [
     sessionTitle(session),
     session.preview && plainPreview(session.preview),
@@ -27,12 +28,13 @@ export function sessionMatches(session: SessionSummary, words: string[]): boolea
     session.worktree?.source ?? session.cwd,
     session.worktree?.branch,
     agentLook(session.agent).name,
+    ...(extraTexts ?? []),
   ]);
 }
 
-/** By the command it was started with, what runs in it now, and its directory. */
-export function terminalMatches(terminal: TerminalInfo, words: string[]): boolean {
+/** By the command it was started with, what runs in it now, its directory, and optional extra context. */
+export function terminalMatches(terminal: TerminalInfo, words: string[], extraTexts?: (string | undefined)[]): boolean {
   // The Chinese word stays searchable in every language, beside the one the row shows.
   const word = pickLocaleText(currentLocale(), { zh: "终端", en: "terminal", ja: "ターミナル" });
-  return found(words, [terminal.command, terminal.title, terminal.cwd, "终端", word]);
+  return found(words, [terminal.command, terminal.title, terminal.cwd, "终端", word, ...(extraTexts ?? [])]);
 }
