@@ -42,6 +42,7 @@ import {
   DialogHeader,
   DialogTitle,
   IconButton,
+  Kbd,
   Menu,
   MenuItem,
   MenuSeparator,
@@ -109,6 +110,11 @@ function BrowserPreferencesDialog({
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">(
     () => (typeof Notification === "undefined" ? "unsupported" : Notification.permission),
   );
+
+  useEffect(() => {
+    if (!open || typeof Notification === "undefined") return;
+    setNotifPermission(Notification.permission);
+  }, [open]);
 
   useEffect(() => {
     const syncAppearance = () => setThemeMode(readBrowserAppearanceMode());
@@ -266,12 +272,13 @@ function BrowserPreferencesDialog({
               <Button
                 size="sm"
                 variant="ghost"
+                aria-label={t("desktop.shortcuts")}
                 onClick={() => {
                   onClose();
                   routerStore.getState().setShortcutSheetOpen(true);
                 }}
               >
-                ?
+                <Kbd>?</Kbd>
               </Button>
             </div>
           </div>

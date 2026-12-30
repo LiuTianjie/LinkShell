@@ -34,6 +34,7 @@ import {
   sessionUiStore,
 } from "../src/features/session";
 import { parseSentSlashCommand } from "../src/features/session/ComposerBox";
+import { ComposerEffortPicker } from "../src/features/session/ComposerConfigPickers";
 import { SessionComposer } from "../src/features/session/SessionComposer";
 import {
   composeTextWithQuotes,
@@ -1480,5 +1481,106 @@ describe("session conversation & composer UX redesign", () => {
       URL.createObjectURL = prevCreateObjectUrl;
       URL.revokeObjectURL = prevRevokeObjectUrl;
     }
+  });
+
+  it("supports real pointer dragging, keyboard arrows, and inline model switching in ComposerEffortPicker", () => {
+    const onSelect = vi.fn();
+    const onSelectModel = vi.fn();
+    const option = {
+      id: "reasoning_effort",
+      name: "Reasoning Effort",
+      category: "effort" as const,
+      current: "low",
+      values: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Max" },
+      ],
+    };
+
+    act(() => {
+      root.render(
+        <ComposerEffortPicker
+          agent="codex"
+          menuClassName="composer-chip-menu"
+          option={option}
+          locale="zh"
+          modelSwitch={{
+            heading: "选择模型",
+            currentValue: "gpt-5.4",
+            currentLabel: "GPT-5.4",
+            defaultBadgeLabel: "默认",
+            optionClassName: "composer-chip-option",
+            entries: [
+              { value: "gpt-5.3", label: "GPT-5.3" },
+              { value: "gpt-5.4", label: "GPT-5.4" },
+            ],
+            onSelect: onSelectModel,
+          }}
+          onSelect={onSelect}
+        />,
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>('button[data-category="effort"]')!;
+    act(() => {
+      trigger.click();
+    });
+
+    const slider = document.querySelector<HTMLDivElement>(".ls-effort-slider")!;
+    expect(slider).not.toBeNull();
+    vi.spyOn(slider, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      right: 244,
+      width: 244,
+      top: 0,
+      bottom: 36,
+      height: 36,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    const makePointer = (type: string, clientX: number) =>
+      new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX }) as PointerEvent;
+
+    act(() => {
+      slider.dispatchEvent(makePointer("pointerdown", 24));
+    });
+    expect(slider.dataset.dragging).toBe("true");
+
+    act(() => {
+      slider.dispatchEvent(makePointer("pointermove", 226));
+    });
+    expect(document.querySelector(".ls-effort-card__value")?.textContent).toBe("超高");
+
+    act(() => {
+      slider.dispatchEvent(makePointer("pointerup", 226));
+    });
+    expect(slider.dataset.dragging).toBeUndefined();
+    expect(onSelect).toHaveBeenCalledWith("xhigh");
+    // Optimistic state holds the dragged stop with zero rubber-band snap-back while RPC is in flight
+    expect(slider.getAttribute("aria-valuenow")).toBe("3");
+    expect(document.querySelector(".ls-effort-card__value")?.textContent).toBe("超高");
+
+    // Keyboard arrow support steps cleanly from the optimistic stop
+    act(() => {
+      slider.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
+    expect(onSelect).toHaveBeenCalledWith("high");
+
+    // Clicking the model name link switches into the inline Model List view inside the same popover
+    const modelSwitchBtn = document.querySelector<HTMLButtonElement>(".ls-effort-card__model-btn")!;
+    expect(modelSwitchBtn).not.toBeNull();
+    act(() => {
+      modelSwitchBtn.click();
+    });
+    const modelRows = document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]');
+    expect(modelRows).toHaveLength(2);
+    act(() => {
+      modelRows[0]!.click();
+    });
+    expect(onSelectModel).toHaveBeenCalledWith("gpt-5.3");
   });
 });

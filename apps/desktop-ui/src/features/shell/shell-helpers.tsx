@@ -385,6 +385,7 @@ export function sessionListState(
   sessionsLoaded: boolean,
 ): SessionListState {
   if (sessionsLoaded) return "ready";
+  if (!computer && status === "idle") return "ready";
   if (computer && computer.key !== DESKTOP_LOCAL && !computer.machine.online) return "offline";
   if (status === "stopped") return "offline";
   return "loading";
@@ -655,7 +656,13 @@ export function connectionRouteBadge(
       tone: "neutral",
     };
   }
-  if (directState === "connected" || computer.gateway === "direct" || computer.gateway.startsWith("ws://127.")) {
+  if (
+    directState === "connected" ||
+    directState === "lan" ||
+    computer.lanReachable ||
+    computer.gateway === "direct" ||
+    computer.gateway.startsWith("ws://127.")
+  ) {
     return {
       label: translateDesktop(locale, "desktop.shell.routeDirect"),
       icon: "direct-p2p",

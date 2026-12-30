@@ -412,8 +412,24 @@ describe("Unified Browser Workspace (@linkshell/desktop-ui in data-shell='browse
 
     const rootEl = host.querySelector(".desktop-root") as HTMLElement;
     expect(rootEl.dataset.shell).toBe("browser");
+    expect(rootEl.dataset.authGate).toBe("true");
+    expect(host.querySelector(".desktop-main")?.textContent).toContain("登录 LinkShell");
+    expect(host.querySelector(".desktop-main")?.textContent).toContain("使用 Google 登录");
+    expect(host.querySelector(".desktop-main")?.textContent).toContain("使用 GitHub 登录");
     expect(host.querySelector(".desktop-main")?.textContent).toContain("连接电脑");
     expect(host.querySelector(".desktop-main")?.textContent).not.toContain("本机服务已停止");
+
+    // 1b. Clicking the optional pairing-code action opens SignInPairModal straight on the pair tab.
+    const pairBtn = host.querySelector(".desktop-auth-gate__pair-btn") as HTMLButtonElement;
+    expect(pairBtn).not.toBeNull();
+    act(() => {
+      pairBtn.click();
+    });
+    expect(routerStore.getState().connectModalOpen).toBe(true);
+    expect(routerStore.getState().connectModalTab).toBe("pair");
+    act(() => {
+      routerStore.getState().setConnectModalOpen(false);
+    });
 
     // 2. Clicking Settings in browser mode opens the lightweight BrowserPreferencesDialog (not 7 local daemon tabs).
     const settingsBtn = host.querySelector(".local-host-capsule__status") as HTMLButtonElement;

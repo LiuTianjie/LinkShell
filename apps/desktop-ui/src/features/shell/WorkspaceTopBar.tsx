@@ -29,6 +29,7 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  SessionRunningIcon,
   Tooltip,
   showToast,
 } from "../../primitives";
@@ -98,16 +99,24 @@ export function WorkspaceTopBar({
   const activeComputer: Computer | undefined =
     activeConnection?.computer ?? localComputer ?? computers[0];
   const activeComputerTitle = displayComputerName(activeComputer, names, locale);
-  const routeBadge = connectionRouteBadge(activeComputer, undefined, locale);
+  const routeBadge = connectionRouteBadge(
+    activeComputer,
+    activeConnection?.transportMode,
+    locale,
+  );
   const isRemote = Boolean(activeComputer && !isLocalComputer(activeComputer));
   const computerConnectionStatus =
     linkStatus === "locked"
       ? "locked"
       : linkStatus === "connecting" || linkStatus === "reconnecting"
         ? "connecting"
-        : linkStatus === "online" || activeComputer?.machine.online
-          ? "online"
-          : "offline";
+        : activeConnection
+          ? linkStatus === "online"
+            ? "online"
+            : "offline"
+          : activeComputer?.machine.online
+            ? "online"
+            : "offline";
   const computerConnPres = connectionStatusPresentation(computerConnectionStatus);
 
   const currentSessionGroup = currentSession ? sessionGroup(currentSession) : undefined;
@@ -197,6 +206,7 @@ export function WorkspaceTopBar({
   }, [canInlineRename, renamingTitle, startInlineRename]);
 
   const activePlatform = useActiveDesktopPlatform();
+  const sidebarShortcut = formatShortcut(DESKTOP_SHORTCUTS.toggleSidebar, activePlatform);
   const inspectorShortcut = formatShortcut(DESKTOP_SHORTCUTS.toggleInspector, activePlatform);
   const backShortcut = formatShortcut(DESKTOP_SHORTCUTS.back, activePlatform);
   const forwardShortcut = formatShortcut(DESKTOP_SHORTCUTS.forward, activePlatform);
@@ -239,7 +249,7 @@ export function WorkspaceTopBar({
             variant="ghost"
             aria-pressed={false}
             label={t("desktop.toggleSidebar")}
-            shortcut="Mod+B"
+            shortcut={sidebarShortcut}
             className="workspace-topbar__sidebar-toggle"
             onClick={() => handleToggleSidebar()}
           />
@@ -375,6 +385,14 @@ export function WorkspaceTopBar({
                     </MenuItem>
                   </Menu>
                 </>
+              ) : null}
+
+              {currentSession && currentSessionGroup === "running" && linkStatus === "online" ? (
+                <SessionRunningIcon
+                  size="xs"
+                  label={t("desktop.manage.serviceRunning")}
+                  className="workspace-topbar__running"
+                />
               ) : null}
 
               {currentSession && currentSessionGroup === "waiting" ? (

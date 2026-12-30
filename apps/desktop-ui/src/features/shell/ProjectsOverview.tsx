@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useStore } from "zustand";
-import { DESKTOP_LOCAL } from "../../bridge/desktop-bridge";
+import { DESKTOP_LOCAL, gatewayDeployment, hasDesktopSidecar } from "../../bridge/desktop-bridge";
 import {
   computerNames,
   computerSessionTrees,
@@ -10,6 +10,7 @@ import {
   projectScopeStore,
   revealInFilesLabel,
   revealPathOnDesktop,
+  routerStore,
   sessionTitle,
   setProjectScope,
   useActiveDesktopPlatform,
@@ -27,6 +28,7 @@ import {
   Input,
   Menu,
   MenuItem,
+  SessionRunningIcon,
   Skeleton,
   StatusDot,
 } from "../../primitives";
@@ -296,7 +298,7 @@ function ProjectListRow({
                   >
                     <span className="ls-entity-subrow__lead" aria-hidden="true">
                       <AgentMark agent={session.agent} size={14} />
-                      {activity ? (
+                      {activity && activity.kind !== "running" ? (
                         <StatusDot tone={activity.kind} size="sm" className="ls-entity-subrow__dot" />
                       ) : null}
                     </span>
@@ -311,7 +313,9 @@ function ProjectListRow({
                         <span>{t("desktop.shell.worktreeTag")}</span>
                       </span>
                     ) : null}
-                    {activity && activity.kind !== "neutral" ? (
+                    {activity?.kind === "running" ? (
+                      <SessionRunningIcon size="xs" label={activity.label} />
+                    ) : activity && activity.kind !== "neutral" ? (
                       <span className={`tree-session__pill tree-session__pill--${activity.kind}`}>
                         {activity.label}
                       </span>
@@ -364,6 +368,10 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
   const computers = useStore(engine.state, (s) => s.computers);
   const localComputer = useStore(engine.state, (s) => s.localComputer);
   const activeConnection = useStore(engine.state, (s) => s.connection);
+  const account = useStore(engine.state, (s) => s.account);
+  const accountUserId = useStore(engine.state, (s) => s.accountUserId);
+  const signedIn = Boolean(accountUserId || account);
+  const selfHostedBrowser = !hasDesktopSidecar() && gatewayDeployment() === "self-hosted";
   const names = useStore(computerNames.store);
   const scope = useStore(projectScopeStore, (s) => s.scope);
 
@@ -435,6 +443,7 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
 
   const syncingBadgeLabel = t("desktop.shell.syncing");
   const syncingRowLabel = t("desktop.shell.loadingProjects");
+  const noConnectedComputer = !activeComputer && !hasDesktopSidecar();
   const activeComputerTitle = displayComputerName(activeComputer, names, locale);
 
   return (
@@ -479,14 +488,16 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
               </div>
             ) : null}
 
-            <Button
-              size="md"
-              variant="primary"
-              leadingIcon="plus"
-              onClick={() => onRequestNewSession(activeComputerKey)}
-            >
-              {t("desktop.newSession")}
-            </Button>
+            {!noConnectedComputer ? (
+              <Button
+                size="md"
+                variant="primary"
+                leadingIcon="plus"
+                onClick={() => onRequestNewSession(activeComputerKey)}
+              >
+                {t("desktop.newSession")}
+              </Button>
+            ) : null}
           </div>
         </div>
 
@@ -638,6 +649,59 @@ export function ProjectsOverview({ onRequestNewSession }: ProjectsOverviewProps)
             title={t("desktop.shell.offlineTitle", { name: activeComputerTitle })}
             description={t("desktop.shell.offlineDesc")}
           />
+        ) : noConnectedComputer ? (
+          signedIn ? (
+            <EmptyState
+              icon="computer-pc"
+              title={t("desktop.auth.waitingComputerTitle")}
+              description={t("desktop.auth.waitingComputerDesc", {
+                account: account ?? accountUserId ?? "",
+              })}
+              actions={
+                <Button
+                  variant="secondary"
+                  leadingIcon="pair-qr"
+                  onClick={() => routerStore.getState().setConnectModalOpen(true, "pair")}
+                >
+                  {t("desktop.auth.pairComputer")}
+                </Button>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon="computer-pc"
+              title={t("desktop.shell.computersEmptyTitle")}
+              description={t("desktop.shell.fleetEmpty")}
+              actions={
+                !selfHostedBrowser ? (
+                  <>
+                    <Button
+                      variant="primary"
+                      leadingIcon="user"
+                      onClick={() => routerStore.getState().setConnectModalOpen(true, "account")}
+                    >
+                      {t("desktop.auth.signInAccount")}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      leadingIcon="pair-qr"
+                      onClick={() => routerStore.getState().setConnectModalOpen(true, "pair")}
+                    >
+                      {t("desktop.fleet.connectComputer")}
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    variant="primary"
+                    leadingIcon="pair-qr"
+                    onClick={() => routerStore.getState().setConnectModalOpen(true, "pair")}
+                  >
+                    {t("desktop.fleet.connectComputer")}
+                  </Button>
+                )
+              }
+            />
+          )
         ) : (
           <EmptyState
             icon="folder-open"

@@ -41,6 +41,7 @@ export function CopyButton({
   const label = labelProp ?? labels.copy;
   const copiedLabel = copiedLabelProp ?? labels.copied;
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -54,9 +55,27 @@ export function CopyButton({
   const handleCopy = useCallback(async () => {
     const text = typeof value === "function" ? value() : value;
     try {
+      let ok = false;
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
+        ok = true;
+      } else if (typeof document !== "undefined" && typeof document.execCommand === "function") {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          ok = document.execCommand("copy");
+        } finally {
+          document.body.removeChild(ta);
+        }
       }
+      if (!ok) throw new Error("Clipboard unavailable");
+      setFailed(false);
       setCopied(true);
       onCopied?.(text);
       if (timerRef.current !== null) {
@@ -68,7 +87,15 @@ export function CopyButton({
         timerRef.current = null;
       }, 1000);
     } catch {
-      // Clipboard write may fail if denied; leave resting state intact.
+      setCopied(false);
+      setFailed(true);
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+      timerRef.current = setTimeout(() => {
+        setFailed(false);
+        timerRef.current = null;
+      }, 1600);
     }
   }, [value, onCopied]);
 
@@ -82,6 +109,7 @@ export function CopyButton({
         disabled={disabled}
         aria-label={showText ? undefined : label}
         data-copied={copied ? "true" : undefined}
+        data-failed={failed ? "true" : undefined}
         data-size={size}
         data-icon-only={!showText ? "true" : undefined}
         className="ls-copy-btn"
@@ -93,11 +121,11 @@ export function CopyButton({
         {...props}
       >
         <span className="ls-copy-btn__icon" aria-hidden="true">
-          <DesktopIcon name={copied ? "check" : "copy"} size="sm" />
+          <DesktopIcon name={copied ? "check" : failed ? "alert-circle" : "copy"} size="sm" />
         </span>
         {showText ? (
           <span className="ls-copy-btn__label">
-            {copied ? copiedLabel : label}
+            {copied ? copiedLabel : failed ? labels.copyFailed : label}
           </span>
         ) : null}
       </button>
@@ -108,7 +136,7 @@ export function CopyButton({
         aria-live="polite"
         className={cn("ls-copy-status", showText && "ls-sr-only")}
       >
-        {copied ? copiedLabel : ""}
+        {copied ? copiedLabel : failed ? labels.copyFailed : ""}
       </span>
     </span>
   );

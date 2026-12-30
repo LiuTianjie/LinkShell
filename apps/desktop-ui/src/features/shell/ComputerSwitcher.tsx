@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useStore } from "zustand";
-import { DESKTOP_LOCAL, hasDesktopSidecar } from "../../bridge/desktop-bridge";
+import { DESKTOP_LOCAL, gatewayDeployment, hasDesktopSidecar } from "../../bridge/desktop-bridge";
 import {
   computerNames,
   connectAndStartComputerFusion,
@@ -23,6 +23,12 @@ import {
   PopoverTrigger,
   StatusDot,
 } from "../../primitives";
+import {
+  ComputerArt,
+  formatComputerModel,
+  rememberComputerProfile,
+  resolveComputerProfile,
+} from "./ComputerArt";
 import {
   computerPlatformIcon,
   connectionRouteBadge,
@@ -50,7 +56,11 @@ export function ComputerSwitcher({
   const computers = useStore(engine.state, (s) => s.computers);
   const localComputer = useStore(engine.state, (s) => s.localComputer);
   const activeConnection = useStore(engine.state, (s) => s.connection);
+  const account = useStore(engine.state, (s) => s.account);
+  const accountUserId = useStore(engine.state, (s) => s.accountUserId);
   const locked = useStore(engine.state, (s) => s.locked);
+  const signedIn = Boolean(accountUserId || account);
+  const selfHostedBrowser = !hasDesktopSidecar() && gatewayDeployment() === "self-hosted";
   const names = useStore(computerNames.store);
   const fusionByComputer = useStore(fusionStore, (s) => s.byComputer);
 
@@ -60,9 +70,16 @@ export function ComputerSwitcher({
   const setConnectModalOpen = useRouter((s) => s.setConnectModalOpen);
 
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
+  const activeMachine = useConnectionStore(activeConnection, (s) => s.machine);
   const mgmt = useLocalHostState();
   const activeComputer: Computer | undefined =
     activeConnection?.computer ?? localComputer ?? computers[0];
+
+  useEffect(() => {
+    if (activeComputer?.machine.id && activeMachine) {
+      rememberComputerProfile(activeComputer.machine.id, activeMachine);
+    }
+  }, [activeComputer?.machine.id, activeMachine]);
   const emptyBrowser =
     !activeComputer &&
     !hasDesktopSidecar() &&
@@ -71,7 +88,9 @@ export function ComputerSwitcher({
     !mgmt.problem;
 
   const activeName = emptyBrowser
-    ? t("desktop.fleet.connectComputer")
+    ? !signedIn && !selfHostedBrowser
+      ? t("desktop.auth.signInAccount")
+      : t("desktop.fleet.connectComputer")
     : displayComputerName(activeComputer, names, locale);
   const activeRouteTag = emptyBrowser
     ? null
@@ -165,6 +184,11 @@ export function ComputerSwitcher({
               const isLocal = computer.key === DESKTOP_LOCAL;
               const name = displayComputerName(computer, names, locale);
               const route = connectionRouteBadge(computer, undefined, locale);
+              const compProfile = resolveComputerProfile(
+                computer,
+                isSelected ? activeMachine : undefined,
+              );
+              const compModel = formatComputerModel(compProfile, locale);
               const fusionState = fusionByComputer[computer.key];
               const fusionActive = Boolean(fusionState?.connected);
               const fusionWindows = fusionState
@@ -200,15 +224,22 @@ export function ComputerSwitcher({
                     className="computer-switcher-row__main"
                     onClick={() => handleSelectComputer(computer)}
                   >
-                    <span className="computer-switcher-trigger__icon" aria-hidden="true">
-                      <DesktopIcon
-                        name={computerPlatformIcon(computer.machine.platform)}
-                        size="md"
+                    <span
+                      className="computer-switcher-row__art"
+                      data-offline={!computer.machine.online ? "true" : undefined}
+                      aria-hidden="true"
+                    >
+                      <ComputerArt
+                        profile={compProfile}
+                        link={isSelected ? activeConnection?.link : undefined}
+                        canFetchArtwork={isSelected && linkStatus === "online" && !activeMachine?.locked}
+                        width={36}
+                        height={26}
                       />
                       <StatusDot
                         tone={computer.machine.online ? "online" : "offline"}
                         size="sm"
-                        className="computer-switcher-trigger__dot"
+                        className="computer-switcher-row__dot"
                       />
                     </span>
 
@@ -222,6 +253,12 @@ export function ComputerSwitcher({
                         ) : null}
                       </span>
                       <span className="computer-switcher-row__sub">
+                        {compModel ? (
+                          <>
+                            <span className="ls-truncate">{compModel}</span>
+                            <span>·</span>
+                          </>
+                        ) : null}
                         <span>{route.label}</span>
                         <span>·</span>
                         <span>
@@ -285,12 +322,26 @@ export function ComputerSwitcher({
           </div>
 
           <div className="computer-switcher-popover__footer">
+            {!signedIn && !selfHostedBrowser ? (
+              <button
+                type="button"
+                className="computer-switcher-footer-btn"
+                onClick={() => {
+                  setOpen(false);
+                  setConnectModalOpen(true, "account");
+                  onSelectDone?.();
+                }}
+              >
+                <DesktopIcon name="user" size="sm" />
+                <span>{t("desktop.auth.signInAccount")}</span>
+              </button>
+            ) : null}
             <button
               type="button"
               className="computer-switcher-footer-btn"
               onClick={() => {
                 setOpen(false);
-                setConnectModalOpen(true);
+                setConnectModalOpen(true, "pair");
                 onSelectDone?.();
               }}
             >

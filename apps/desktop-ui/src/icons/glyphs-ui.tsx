@@ -430,7 +430,38 @@ export const UI_ICON_GLYPHS = {
       <path d="M9.5 3V6M14.5 3V6M9.5 18V21M14.5 18V21M3 9.5H6M3 14.5H6M18 9.5H21M18 14.5H21" />
     </>
   ),
+  memory: (
+    <>
+      <rect x="3" y="7" width="18" height="10" rx="2" />
+      <rect x="6.5" y="10" width="3" height="4" rx="0.5" />
+      <rect x="14.5" y="10" width="3" height="4" rx="0.5" />
+      <path d="M7 17V20M11 17V20M13 17V20M17 17V20" />
+    </>
+  ),
+  "hard-drive": (
+    <>
+      <path d="M5.5 5.5L3.5 13V17.5C3.5 18.6 4.4 19.5 5.5 19.5H18.5C19.6 19.5 20.5 18.6 20.5 17.5V13L18.5 5.5C18.2 4.6 17.4 4 16.5 4H7.5C6.6 4 5.8 4.6 5.5 5.5Z" />
+      <path d="M3.5 13.5H20.5" />
+      <circle cx="16.5" cy="16.5" r="0.85" fill="currentColor" stroke="none" />
+    </>
+  ),
+  battery: (
+    <>
+      <rect x="2.5" y="7" width="16.5" height="10" rx="2" />
+      <path d="M21.5 10V14" />
+      <path d="M6 10.5V13.5M9.5 10.5V13.5M13 10.5V13.5" />
+    </>
+  ),
+  "battery-charging": (
+    <>
+      <path d="M15 7H17C18.1 7 19 7.9 19 9V15C19 16.1 18.1 17 17 17H14.5" />
+      <path d="M8.5 7H4.5C3.4 7 2.5 7.9 2.5 9V15C2.5 16.1 3.4 17 4.5 17H7.5" />
+      <path d="M21.5 10V14" />
+      <path d="M11.75 6.5L8.75 12H12.75L9.75 17.5" />
+    </>
+  ),
   activity: <path d="M3 12H6.75L9.5 5L14.5 19L17.25 12H21" />,
+  zap: <path d="M13 2.5L4.5 13.5H11.5L10.5 21.5L19.5 10.5H12.5L13 2.5Z" />,
   "help-circle": (
     <>
       <circle cx="12" cy="12" r="9" />

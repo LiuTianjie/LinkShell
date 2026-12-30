@@ -621,18 +621,20 @@ export function CommandCenter({
     }
 
     // 2. Primary Workspace & Pane Commands
-    items.push(
-      {
+    if (activeComputer || hasDesktopSidecar()) {
+      items.push({
         id: "new-session",
         kind: "command",
         group: groupQuick,
         title: t("desktop.newSession"),
-        subtitle: displayComputerName(activeComputer, names, locale),
+        subtitle: activeComputer ? displayComputerName(activeComputer, names, locale) : undefined,
         keywords: "new session create 新建 会话 thread agent",
         icon: "plus",
         shortcut: formatShortcut(DESKTOP_SHORTCUTS.newSession, activePlatform),
         run: () => onRequestNewSession(activeComputerKey),
-      },
+      });
+    }
+    items.push(
       {
         id: "connect-computer",
         kind: "command",

@@ -12,9 +12,10 @@
     box-shadow: var(--ls-shadow-modal);
   }
 
-  /* Auth & pairing dialog forms use 36px inputs with standard 6px radius */
+  /* Auth & pairing dialog forms use 34px inputs aligned with --ls-ctrl-lg buttons */
   dialog.ls-dialog.ls-signin-pair-dialog :is(.ls-input, .ls-input-wrap) {
-    block-size: 36px;
+    block-size: var(--ls-ctrl-lg);
+    min-block-size: var(--ls-ctrl-lg);
     border-radius: var(--ls-radius-sm);
   }
 
@@ -354,7 +355,24 @@
     border-radius: var(--ls-radius-md);
     border: var(--ls-hairline) solid var(--ls-border);
     background-color: var(--ls-card);
+    box-shadow: var(--ls-elev-card), var(--ls-top-rim);
     overflow: clip;
+  }
+
+  .ls-system-stack--dialog .ls-system-card {
+    border-radius: 0;
+    border: 0;
+    background-color: transparent;
+    box-shadow: none;
+  }
+
+  .ls-system-stack--dialog .ls-system-card + .ls-system-card {
+    border-block-start: var(--ls-hairline) solid var(--ls-border);
+    padding-block-start: 4px;
+  }
+
+  .ls-system-stack--dialog .ls-system-row {
+    padding-inline: 2px;
   }
 
   .ls-system-row {
@@ -397,7 +415,7 @@
 
   button.ls-system-row:focus-visible {
     outline: none;
-    box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--ls-fg) 42%, transparent);
+    box-shadow: var(--ls-focus-ring);
   }
 
   button.ls-system-row .ls-desktop-icon[data-icon="chevron-right"] {
@@ -1212,15 +1230,19 @@
   }
 
   /* =========================================================================
-   * 6. Zero-Jump Sign-In & Pairing Modal (`420px` top-anchored)
-   *    - Locked `min-block-size: 386px` across `账号登录` and `扫码与配对` tabs!
+   * 6. Zero-Jump Sign-In & Pairing Modal (`440px` top-anchored)
+   *    + First-Screen Browser Sign-In Stage (`BrowserAuthGate`)
    * ========================================================================= */
+  dialog.ls-dialog.ls-signin-pair-dialog {
+    inline-size: min(440px, calc(100vw - 32px));
+  }
+
   dialog.ls-dialog.ls-signin-pair-dialog > .ls-dialog__surface {
     overflow-y: auto;
   }
 
   .ls-signin-pair-tabs-bar {
-    padding: 0 18px 12px;
+    padding: 0 22px 12px;
     flex-shrink: 0;
   }
 
@@ -1235,44 +1257,104 @@
     flex-direction: column;
     justify-content: space-between;
     min-block-size: 386px;
-    padding: 4px 18px 18px;
+    padding: 6px 22px 22px;
   }
 
   .ls-signin-form {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 16px;
+  }
+
+  .ls-system-inline-panel .ls-signin-form {
+    max-inline-size: 380px;
+  }
+
+  .ls-signin-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .ls-signin-fields .ls-field__label {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-signin-fields .ls-input-wrap,
+  .ls-signin-fields .ls-field > .ls-input {
+    box-sizing: border-box;
+    inline-size: 100%;
+    block-size: 42px;
+    min-block-size: 42px;
+    border-radius: 10px;
+    padding-inline: 12px;
+    background-color: var(--ls-auth-field-bg);
+    border: var(--ls-hairline) solid var(--ls-border);
+    box-shadow: none;
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+  }
+
+  .ls-signin-fields .ls-input-wrap:hover:not([data-disabled="true"]),
+  .ls-signin-fields .ls-field > .ls-input:hover:not(:disabled) {
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-signin-fields .ls-input-wrap:focus-within,
+  .ls-signin-fields .ls-field > .ls-input:focus-visible,
+  .ls-signin-fields .ls-field > .ls-input:focus {
+    outline: none;
+    background-color: var(--ls-card);
+    border-color: var(--ls-border-strong);
+    box-shadow: var(--ls-input-focus-ring);
+  }
+
+  .ls-signin-fields .ls-input-wrap > .ls-input {
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
   }
 
   .ls-signin-providers {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
 
   .ls-signin-provider-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    block-size: var(--ls-ctrl-lg);
-    padding-inline: 10px;
-    border-radius: var(--ls-radius-sm);
-    border: var(--ls-hairline) solid var(--ls-border-strong);
-    background-color: var(--ls-control-bg);
+    gap: 10px;
+    inline-size: 100%;
+    block-size: 42px;
+    padding-inline: 14px;
+    border-radius: 10px;
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-auth-field-bg);
+    box-shadow: var(--ls-top-rim);
     color: var(--ls-fg);
     font-family: var(--font-sans);
-    font-size: var(--ls-text-sm);
-    line-height: var(--ls-leading-sm);
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
     font-weight: 500;
     cursor: pointer;
     transition:
       background-color var(--ls-dur-fast) var(--ls-ease-out),
-      border-color var(--ls-dur-fast) var(--ls-ease-out);
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      box-shadow var(--ls-dur-fast) var(--ls-ease-out);
   }
 
   .ls-signin-provider-btn:hover:not(:disabled) {
-    background-color: var(--ls-control-hover);
+    background-color: var(--ls-auth-field-hover);
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-signin-provider-btn:active:not(:disabled) {
+    background-color: var(--ls-active);
+    box-shadow: var(--ls-elev-well);
   }
 
   .ls-signin-provider-btn:focus-visible {
@@ -1286,15 +1368,25 @@
   }
 
   .ls-signin-provider-btn svg {
-    inline-size: 15px;
-    block-size: 15px;
+    inline-size: 18px;
+    block-size: 18px;
     flex-shrink: 0;
+  }
+
+  .ls-signin-submit-btn.ls-btn {
+    block-size: 42px;
+    margin-block-start: 4px;
+    border-radius: 10px;
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    font-weight: 500;
   }
 
   .ls-signin-divider {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
+    margin-block: 2px;
     color: var(--ls-fg-3);
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
@@ -1305,7 +1397,7 @@
     content: "";
     flex: 1 1 auto;
     block-size: var(--ls-hairline);
-    background-color: var(--ls-border);
+    background-color: var(--ls-border-subtle);
   }
 
   .ls-signin-label-row {
@@ -1313,20 +1405,33 @@
     align-items: baseline;
     justify-content: space-between;
     gap: 8px;
+    inline-size: 100%;
+  }
+
+  .ls-signin-label-row .ls-signin-link {
+    font-weight: 400;
+    color: var(--ls-fg-3);
+    text-decoration: none;
+  }
+
+  .ls-signin-label-row .ls-signin-link:hover:not(:disabled) {
+    color: var(--ls-fg);
+    text-decoration: underline;
+    text-underline-offset: 2px;
   }
 
   .ls-signin-link {
     border: 0;
     padding: 0;
     background: transparent;
-    color: var(--ls-fg-2);
+    color: var(--ls-fg);
     font-family: var(--font-sans);
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
-    font-weight: 500;
+    font-weight: 600;
     text-decoration: underline;
-    text-decoration-color: var(--ls-border-strong);
-    text-underline-offset: 2px;
+    text-underline-offset: 3px;
+    text-decoration-color: color-mix(in oklab, var(--ls-fg) 42%, transparent);
     cursor: pointer;
     transition:
       color var(--ls-dur-fast) var(--ls-ease-out),
@@ -1334,8 +1439,19 @@
   }
 
   .ls-signin-link:hover:not(:disabled) {
-    color: var(--ls-fg);
+    color: var(--ls-accent);
     text-decoration-color: currentColor;
+  }
+
+  .ls-signin-link--subtle {
+    font-weight: 500;
+    color: var(--ls-fg-2);
+    text-decoration: none;
+  }
+
+  .ls-signin-link--subtle:hover:not(:disabled) {
+    color: var(--ls-fg);
+    text-decoration: underline;
   }
 
   .ls-signin-footer-links {
@@ -1350,13 +1466,217 @@
   }
 
   .ls-signin-local-note {
-    margin: 8px 0 0;
-    padding-block-start: 10px;
+    margin: 4px 0 0;
+    padding-block-start: 12px;
     border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     color: var(--ls-fg-3);
     text-align: center;
+  }
+
+  /* =========================================================================
+   * 6b. First-Screen Official Browser Sign-In Stage (`BrowserAuthGate`)
+   *     Matches the clean iTool auth craft: calm precision dot-grid backdrop,
+   *     top brand + language/preferences chrome, elevated auth card, and a
+   *     quiet secondary pairing-code action underneath.
+   * ========================================================================= */
+  .desktop-auth-gate {
+    position: relative;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    background-color: var(--ls-auth-canvas);
+    color: var(--ls-fg);
+  }
+
+  .desktop-auth-gate::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background-image: radial-gradient(circle, var(--ls-auth-dot) 1.15px, transparent 1.15px);
+    background-size: 20px 20px;
+    mask-image: radial-gradient(ellipse 66% 64% at 44% 42%, #000 18%, transparent 78%);
+    -webkit-mask-image: radial-gradient(ellipse 66% 64% at 44% 42%, #000 18%, transparent 78%);
+  }
+
+  .desktop-auth-gate__header {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 28px;
+    flex-shrink: 0;
+  }
+
+  .desktop-auth-gate__brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    user-select: none;
+  }
+
+  .desktop-auth-gate__logo {
+    inline-size: 26px;
+    block-size: 26px;
+    object-fit: contain;
+    display: block;
+    pointer-events: none;
+  }
+
+  .desktop-auth-gate__wordmark {
+    font-size: var(--ls-text-lg);
+    line-height: var(--ls-leading-lg);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ls-fg);
+  }
+
+  .desktop-auth-gate__controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .desktop-auth-gate__lang-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    inline-size: max-content;
+    white-space: nowrap;
+    block-size: 30px;
+    padding-inline: 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid transparent;
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .desktop-auth-gate__lang-btn:hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .desktop-auth-gate__lang-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .desktop-auth-gate__body {
+    position: relative;
+    z-index: 1;
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 20px 16px 48px;
+  }
+
+  .desktop-auth-gate__card {
+    inline-size: min(416px, 100%);
+    padding: 34px 32px 28px;
+    border-radius: 18px;
+    background-color: var(--ls-card);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    box-shadow: var(--ls-shadow-auth-card), var(--ls-top-rim);
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+
+  .desktop-auth-gate__head {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .desktop-auth-gate__title {
+    margin: 0;
+    font-size: var(--ls-text-2xl);
+    line-height: var(--ls-leading-2xl);
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    color: var(--ls-fg);
+  }
+
+  .desktop-auth-gate__subtitle {
+    margin: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-2);
+  }
+
+  .desktop-auth-gate__pair-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-block-start: 14px;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .desktop-auth-gate__pair-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid transparent;
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .desktop-auth-gate__pair-btn:hover {
+    background-color: var(--ls-hover);
+    border-color: var(--ls-border-subtle);
+    color: var(--ls-fg);
+  }
+
+  .desktop-auth-gate__pair-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  @media (max-width: 520px) {
+    .desktop-auth-gate__header {
+      padding: 12px 16px;
+    }
+
+    .desktop-auth-gate__card {
+      padding: 26px 20px 22px;
+      border-radius: 14px;
+    }
   }
 
   /* 5m PKCE Waiting State */

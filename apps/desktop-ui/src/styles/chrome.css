@@ -15,6 +15,14 @@
     color: var(--ls-fg);
   }
 
+  .desktop-root[data-auth-gate="true"] > .desktop-main {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background-color: var(--ls-auth-canvas);
+  }
+
   :root[data-platform="windows"],
   .desktop-root[data-platform="windows"] {
     --font-sans: "Inter Variable", "Inter", "Segoe UI Variable Text", "Segoe UI",
@@ -78,10 +86,12 @@
     --ls-selection: var(--ls-fill);
   }
 
-  /* Native desktop cursor convention (macOS / Windows): controls use default arrow, links keep pointer */
-  .desktop-root[data-shell="electron"]
+  /* Native desktop cursor convention (macOS / Windows): controls use default arrow, links keep pointer.
+     Matches both `:root` and `.desktop-root` so top-layer sibling dialogs/toasts stay consistent. */
+  :is(:root, .desktop-root)[data-shell="electron"]
     :is(
       button,
+      select,
       [role="button"],
       [role="tab"],
       [role="menuitem"],
@@ -251,7 +261,7 @@
     --caption-inset: 12px;
   }
 
-  .desktop-root[data-shell="browser"] .modal-window-drag-strip {
+  :is(:root, .desktop-root)[data-shell="browser"] .modal-window-drag-strip {
     display: none;
     pointer-events: none;
   }
@@ -261,11 +271,13 @@
   }
 
   /* =========================================================================
-   * 3. Unified 3-Column Sculpted Island Workbench
+   * 3. Unified 3-Column Sculpted Floating Island Workbench (Codex × Linear)
    * ========================================================================= */
   .desktop-workbench {
-    --sidebar-col: var(--sidebar-w, 256px);
+    --sidebar-col: var(--sidebar-w, 248px);
     --inspector-col: 0px;
+    --ls-island-gap: 6px;
+    --ls-island-radius: 11px;
     position: relative;
     flex: 1 1 auto;
     inline-size: 100%;
@@ -356,7 +368,7 @@
     flex-shrink: 0;
   }
 
-  /* L2 Sculpted Workspace Island Canvas (100% opaque + container query root) */
+  /* L2 Sculpted Floating Workspace Island Canvas (100% opaque + container query root) */
   .desktop-main {
     box-sizing: border-box;
     min-inline-size: 0;
@@ -366,16 +378,36 @@
     display: flex;
     flex-direction: column;
     background-color: var(--ls-plain);
+    margin-block: var(--ls-island-gap);
+    margin-inline: 0 var(--ls-island-gap);
+    border-radius: var(--ls-island-radius);
+    border: var(--ls-hairline) solid var(--ls-border);
+    box-shadow: var(--ls-shadow-island), var(--ls-top-rim);
     contain: layout style;
     container-name: main-canvas;
     container-type: inline-size;
   }
 
-  /* Restrained Edge-to-Edge Split Plane:
-     Sidebar rail meets the main canvas along a single crisp hairline with zero outer floating-island
-     framing or shadows, avoiding box-inside-box layering across every workspace view. */
-  .desktop-root:not([data-sidebar-collapsed="true"]) .desktop-main {
-    border-inline-start: var(--ls-hairline) solid var(--ls-border);
+  /* When sidebar is collapsed, keep clean edge inset on browser; on Electron macOS/Windows keep top
+     flush so native traffic lights (y=11) and Windows titleBarOverlay captions stay pixel-aligned. */
+  .desktop-root[data-sidebar-collapsed="true"] .desktop-main {
+    margin-inline-start: var(--ls-island-gap);
+  }
+
+  .desktop-root[data-shell="electron"][data-sidebar-collapsed="true"] .desktop-main,
+  .desktop-root[data-shell="electron"][data-platform="windows"]:not([data-fullscreen="true"]) .desktop-main {
+    margin-block-start: 0;
+    border-start-start-radius: 0;
+    border-start-end-radius: 0;
+    border-block-start: 0;
+  }
+
+  /* Paired Split Island when Right Inspector is open: unified outer silhouette with crisp inner seam */
+  .desktop-root[data-inspector-open="true"] .desktop-main {
+    margin-inline-end: 0;
+    border-start-end-radius: 0;
+    border-end-end-radius: 0;
+    border-inline-end: 0;
   }
 
   .desktop-main-body {
@@ -430,7 +462,7 @@
     border-block-start: var(--ls-hairline) solid var(--ls-border-strong);
   }
 
-  /* L3 Right Inspector Workbench (inline-size container query root) */
+  /* L3 Right Inspector Workbench (paired sculpted island half, inline-size container query root) */
   .desktop-inspector {
     min-inline-size: 0;
     min-block-size: 0;
@@ -438,10 +470,21 @@
     display: flex;
     flex-direction: column;
     background-color: var(--ls-bg);
-    border-inline-start: var(--ls-hairline) solid var(--ls-border);
+    margin-block: var(--ls-island-gap);
+    margin-inline: 0 var(--ls-island-gap);
+    border-radius: 0 var(--ls-island-radius) var(--ls-island-radius) 0;
+    border: var(--ls-hairline) solid var(--ls-border);
+    box-shadow: var(--ls-shadow-island), var(--ls-top-rim);
     contain: layout style;
     container-name: inspector-pane;
     container-type: inline-size;
+  }
+
+  .desktop-root[data-shell="electron"][data-sidebar-collapsed="true"] .desktop-inspector,
+  .desktop-root[data-shell="electron"][data-platform="windows"]:not([data-fullscreen="true"]) .desktop-inspector {
+    margin-block-start: 0;
+    border-start-end-radius: 0;
+    border-block-start: 0;
   }
 
   .desktop-inspector__body {
@@ -453,7 +496,9 @@
   }
 
   .desktop-root:not([data-inspector-open="true"]) .desktop-inspector {
-    border-inline-start: 0;
+    margin: 0;
+    border: 0;
+    box-shadow: none;
     visibility: hidden;
     pointer-events: none;
     content-visibility: hidden;

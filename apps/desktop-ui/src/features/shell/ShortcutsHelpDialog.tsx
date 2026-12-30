@@ -17,8 +17,8 @@ import {
 
 const SECTION_ORDER: readonly { id: ShortcutSectionId; title: DesktopI18nKey }[] = [
   { id: "navigation", title: "desktop.shell.sectionNavigation" },
-  { id: "panes", title: "desktop.shell.sectionPanes" },
   { id: "session", title: "desktop.shell.sectionSession" },
+  { id: "panes", title: "desktop.shell.sectionPanes" },
   { id: "screen", title: "desktop.shell.sectionScreen" },
 ];
 
@@ -60,31 +60,36 @@ export function ShortcutsHelpDialog() {
   const setOpen = useRouter((s) => s.setShortcutSheetOpen);
 
   const sections = shortcutSheetSections(activePlatform);
+  const leftSections = sections.filter((s) => s.id === "navigation" || s.id === "panes");
+  const rightSections = sections.filter((s) => s.id === "session" || s.id === "screen");
+
+  const renderSection = (section: (typeof sections)[number]) => (
+    <div key={section.id} className="shortcuts-section">
+      <div className="shortcuts-section__title">{t(section.title)}</div>
+      {section.rows.map((row) => (
+        <div key={`${row.label}:${row.keys}`} className="shortcuts-row">
+          <span>{t(row.label)}</span>
+          <Kbd>{row.keys.replace(/\.\.\.|…/g, "–")}</Kbd>
+        </div>
+      ))}
+    </div>
+  );
 
   return (
     <Dialog
       open={open}
       onOpenChange={setOpen}
-      size="md"
+      size="lg"
       dismissible
       aria-label={t("desktop.shortcuts")}
     >
-      <DialogHeader>
+      <DialogHeader onClose={() => setOpen(false)}>
         <DialogTitle>{t("desktop.shortcuts")}</DialogTitle>
       </DialogHeader>
       <DialogBody>
         <div className="shortcuts-grid">
-          {sections.map((section) => (
-            <div key={section.id} className="shortcuts-section">
-              <div className="shortcuts-section__title">{t(section.title)}</div>
-              {section.rows.map((row) => (
-                <div key={`${row.label}:${row.keys}`} className="shortcuts-row">
-                  <span>{t(row.label)}</span>
-                  <Kbd>{row.keys}</Kbd>
-                </div>
-              ))}
-            </div>
-          ))}
+          <div className="shortcuts-column">{leftSections.map(renderSection)}</div>
+          <div className="shortcuts-column">{rightSections.map(renderSection)}</div>
         </div>
       </DialogBody>
     </Dialog>

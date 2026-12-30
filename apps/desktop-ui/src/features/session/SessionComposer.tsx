@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  formatConfigOptionDescription,
   computeSubmissionFingerprint,
   emptyView,
-  formatConfigOptionDescription,
   hasHostFeature,
   isToggleConfigOption,
   resolveSubmissionId,
@@ -36,6 +36,7 @@ import {
   diffReviewStore,
   draftKeyFor,
   formatDiffReviewPrompt,
+  formatOptionValueName,
   reportDesktopError,
   routerStore,
   sessionTitle,
@@ -48,21 +49,23 @@ import {
   type Locale,
   type PastedTextBlock,
 } from "@/core";
-import { AgentMark, DesktopIcon } from "@/icons";
+import { DesktopIcon } from "@/icons";
 import {
   Button,
   IconButton,
-  Menu,
-  MenuCheckboxItem,
-  MenuLabel,
-  MenuRadioGroup,
-  MenuRadioItem,
-  MenuSeparator,
   StatusDot,
   Tooltip,
   useDialogs,
 } from "@/primitives";
 import { ComposerBox } from "./ComposerBox";
+import {
+  ComposerEffortPicker,
+  ComposerModePicker,
+  ComposerModelPicker,
+  isEffortConfigOption,
+  resolveFastToggleMeta,
+  type EffortInlineModelSwitch,
+} from "./ComposerConfigPickers";
 import {
   composerQuotes,
   composeTextWithQuotes,
@@ -667,6 +670,49 @@ export const SessionComposer = memo(function SessionComposer({
     () => orderedConfigs.find((opt) => opt.category === "mode" && !isToggleConfigOption(opt)),
     [orderedConfigs],
   );
+
+  const modelOption = useMemo(
+    () => orderedConfigs.find((opt) => opt.category === "model"),
+    [orderedConfigs],
+  );
+  const activeModelLabel = modelOption
+    ? configOptionDisplayLabel(modelOption, locale)
+    : session.model?.trim()
+      ? displayModelName(session.model.trim())
+      : undefined;
+
+  const fastToggleOption = useMemo(
+    () => orderedConfigs.find((opt) => resolveFastToggleMeta(opt) !== null),
+    [orderedConfigs],
+  );
+
+  const inlineModelSwitch: EffortInlineModelSwitch | undefined = useMemo(() => {
+    if (!modelOption || modelOption.values.length < 2) return undefined;
+    return {
+      heading: formatConfigOptionLabel(modelOption, locale),
+      currentValue: modelOption.current,
+      currentLabel: configOptionDisplayLabel(modelOption, locale),
+      defaultBadgeLabel: formatOptionValueName("default", locale),
+      refreshLabel: copy.refreshModels,
+      optionClassName: "composer-chip-option",
+      entries: modelOption.values.map((entry) => ({
+        value: entry.value,
+        label: configValueDisplayName(modelOption, entry, locale),
+        description: formatConfigValueHint(modelOption, entry.value, locale),
+        isDefault: entry.value === "default",
+      })),
+      onRefresh: online
+        ? () => {
+            void connection.store
+              .getState()
+              .agentModels(session.agent, session.cwd)
+              .catch(() => {});
+          }
+        : undefined,
+      onSelect: (value) => void handleSetConfig(modelOption, value),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelOption, locale, copy.refreshModels, online, connection, session.agent, session.cwd]);
 
   // Fold binary on/off toggles (e.g. Plan mode, Fast mode) into the Mode/Permissions menu like Codex
   // instead of showing mysterious unlabeled "⚙ 关" chips on the composer bar.
@@ -1693,9 +1739,18 @@ export const SessionComposer = memo(function SessionComposer({
                     <SessionConfigChipMenu
                       key={option.id}
                       agent={session.agent}
+                      modelLabel={activeModelLabel}
+                      modelSwitch={inlineModelSwitch}
+                      fastToggle={fastToggleOption}
+                      onSelectFastValue={
+                        fastToggleOption
+                          ? (nextVal) => void handleSetConfig(fastToggleOption, nextVal)
+                          : undefined
+                      }
                       option={option}
                       toggles={option.id === modeOption?.id ? foldedToggles : undefined}
                       togglesLabel={t("desktop.composer.modeToggles")}
+                      refreshLabel={copy.refreshModels}
                       locale={locale}
                       disabled={
                         !online ||
@@ -1788,14 +1843,19 @@ export const SessionComposer = memo(function SessionComposer({
 /**
  * Mandatory E2E contract (`apps/windows/scripts/model-ui-e2e.mjs`):
  * - Trigger: `button.composer-chip[data-category={option.category}]`
- * - Menu popup: `<Menu className="composer-chip-menu">` (`[data-state="open"]`)
- * - Option row: `<MenuRadioItem>` (`[role="menuitemradio"]`) -> `<span className="composer-chip-option"><span>{label}</span>...</span>`
+ * - Menu popup: `.composer-chip-menu[data-state="open"]`
+ * - Option row: `[role="menuitemradio"]` -> `<span className="composer-chip-option"><span>{label}</span>...</span>`
  */
 function SessionConfigChipMenu({
   agent,
+  modelLabel,
+  modelSwitch,
+  fastToggle,
+  onSelectFastValue,
   option,
   toggles,
   togglesLabel,
+  refreshLabel,
   locale,
   disabled,
   onOpen,
@@ -1803,93 +1863,82 @@ function SessionConfigChipMenu({
   onToggleOption,
 }: {
   agent: string;
+  modelLabel?: string;
+  modelSwitch?: EffortInlineModelSwitch;
+  fastToggle?: SessionConfigOption;
+  onSelectFastValue?: (value: string) => void;
   option: SessionConfigOption;
   toggles?: readonly SessionConfigOption[];
   togglesLabel?: string;
+  refreshLabel?: string;
   locale: Locale;
   disabled: boolean;
   onOpen?: () => void;
   onSelect: (value: string) => void;
   onToggleOption?: (toggle: SessionConfigOption, nextOn: boolean) => void;
 }) {
-  const baseLabel = configOptionDisplayLabel(option, locale);
-  const activeToggles = toggles?.filter((toggle) => toggle.current === "on") ?? [];
-  const displayLabel =
-    activeToggles.length > 0
-      ? [baseLabel, ...activeToggles.map((toggle) => formatConfigOptionLabel(toggle, locale))].join(" · ")
-      : baseLabel;
-  const iconName = configCategoryIcon(option.category, option.current, option.id);
-  const optionHeading = formatConfigOptionLabel(option, locale);
+  if (option.category === "model") {
+    const heading = formatConfigOptionLabel(option, locale);
+    const defaultBadgeLabel = formatOptionValueName("default", locale);
+    const entries = option.values.map((entry) => ({
+      value: entry.value,
+      label: configValueDisplayName(option, entry, locale),
+      description: formatConfigValueHint(option, entry.value, locale),
+      isDefault: entry.value === "default",
+    }));
+    return (
+      <ComposerModelPicker
+        agent={agent}
+        menuClassName="composer-chip-menu"
+        optionClassName="composer-chip-option"
+        triggerClassName="composer-chip ls-composer-chip"
+        triggerAriaLabel={heading}
+        dataCategory={option.category}
+        heading={heading}
+        currentValue={option.current}
+        currentLabel={configOptionDisplayLabel(option, locale)}
+        entries={entries}
+        disabled={disabled}
+        defaultBadgeLabel={defaultBadgeLabel}
+        refreshLabel={refreshLabel}
+        onRefresh={onOpen}
+        onOpen={onOpen}
+        onSelect={onSelect}
+      />
+    );
+  }
+
+  if (isEffortConfigOption(option)) {
+    return (
+      <ComposerEffortPicker
+        agent={agent}
+        modelLabel={modelLabel}
+        modelSwitch={modelSwitch}
+        fastToggle={fastToggle}
+        onSelectFastValue={onSelectFastValue}
+        menuClassName="composer-chip-menu"
+        triggerClassName="composer-chip ls-composer-chip"
+        option={option}
+        locale={locale}
+        disabled={disabled}
+        onSelect={onSelect}
+      />
+    );
+  }
 
   return (
-    <Menu
-      className="composer-chip-menu"
-      placement="top-start"
-      onOpenChange={(open) => {
-        if (open) onOpen?.();
-      }}
-      trigger={
-        <button
-          type="button"
-          className="composer-chip ls-composer-chip"
-          data-category={option.category}
-          data-active={activeToggles.length > 0 ? "true" : undefined}
-          disabled={disabled}
-          aria-label={optionHeading}
-          title={`${optionHeading}: ${displayLabel}`}
-        >
-          {option.category === "model" ? (
-            <AgentMark agent={agent} size="xs" />
-          ) : (
-            <DesktopIcon name={iconName} size="xs" />
-          )}
-          <span>{displayLabel}</span>
-          <DesktopIcon name="chevron-down" size="xs" />
-        </button>
-      }
-    >
-      <MenuLabel>{optionHeading}</MenuLabel>
-      <MenuRadioGroup value={option.current} onValueChange={onSelect}>
-        {option.values.map((entry) => {
-          const hint = formatConfigValueHint(option, entry.value, locale);
-          return (
-            <MenuRadioItem key={entry.value} value={entry.value}>
-              <span className="composer-chip-option ls-composer-chip-option">
-                <span>{configValueDisplayName(option, entry, locale)}</span>
-                {hint && <span className="ls-composer-chip-desc">{hint}</span>}
-              </span>
-            </MenuRadioItem>
-          );
-        })}
-      </MenuRadioGroup>
-      {toggles && toggles.length > 0 && onToggleOption ? (
-        <>
-          <MenuSeparator />
-          {togglesLabel ? <MenuLabel>{togglesLabel}</MenuLabel> : null}
-          {toggles.map((toggle) => {
-            const isOn = toggle.current === "on";
-            const label = formatConfigOptionLabel(toggle, locale);
-            const hint =
-              formatConfigValueHint(toggle, "on", locale) ??
-              formatConfigOptionDescription(toggle, locale);
-            return (
-              <MenuCheckboxItem
-                key={toggle.id}
-                checked={isOn}
-                keepOpen
-                icon={configCategoryIcon(toggle.category, toggle.current, toggle.id)}
-                onCheckedChange={(checked) => onToggleOption(toggle, checked)}
-              >
-                <span className="composer-chip-option ls-composer-chip-option">
-                  <span>{label}</span>
-                  {hint && <span className="ls-composer-chip-desc">{hint}</span>}
-                </span>
-              </MenuCheckboxItem>
-            );
-          })}
-        </>
-      ) : null}
-    </Menu>
+    <ComposerModePicker
+      menuClassName="composer-chip-menu"
+      optionClassName="composer-chip-option"
+      triggerClassName="composer-chip ls-composer-chip"
+      option={option}
+      toggles={toggles}
+      togglesLabel={togglesLabel}
+      locale={locale}
+      disabled={disabled}
+      onSelect={onSelect}
+      onToggleOption={onToggleOption}
+    />
   );
 }
 

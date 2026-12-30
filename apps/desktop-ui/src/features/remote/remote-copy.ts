@@ -376,11 +376,11 @@ const ZH_COPY = (locale: Locale): RemoteCopy => ({
   screenTryNativeAgain: "重试原生 Metal",
   clarityChoices: {
     auto: "随窗口自动适配",
-    "1280": "1280p (省带宽)",
-    "1600": "1600p (均衡)",
-    "1920": "1080p (标准)",
-    "2560": "1440p (高清)",
-    "3200": "3200p (超清)",
+    "1280": "720p (1280 · 省带宽)",
+    "1600": "900p (1600 · 均衡)",
+    "1920": "1080p (1920 · 标准)",
+    "2560": "1440p (2560 · 高清)",
+    "3200": "3.2K (3200 · 超清)",
     native: "原生物理分辨率",
   },
   fpsChoices: {
@@ -592,11 +592,11 @@ const EN_COPY = (locale: Locale): RemoteCopy => ({
   screenTryNativeAgain: "Retry Native Metal",
   clarityChoices: {
     auto: "Auto (Fit Window)",
-    "1280": "1280p (Data Saver)",
-    "1600": "1600p (Balanced)",
-    "1920": "1080p (Standard)",
-    "2560": "1440p ( Crisp)",
-    "3200": "3200p (Ultra)",
+    "1280": "720p (1280 · Data Saver)",
+    "1600": "900p (1600 · Balanced)",
+    "1920": "1080p (1920 · Standard)",
+    "2560": "1440p (2560 · Crisp)",
+    "3200": "3.2K (3200 · Retina)",
     native: "Native Resolution",
   },
   fpsChoices: {

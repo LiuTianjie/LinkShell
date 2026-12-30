@@ -15,6 +15,7 @@ import {
   DESKTOP_NATIVE_SCREEN_EVENT,
   DESKTOP_SURFACE_EVENT,
   DESKTOP_WINDOW_EVENT,
+  gatewayDeployment,
   getActiveDesktopPlatform,
   getShellOpaqueWindow,
   hasDesktopSidecar,
@@ -68,6 +69,7 @@ import {
   dismissToast,
   EmptyState,
   ErrorBoundary,
+  SessionRunningIcon,
   showToast,
   SplitResizer,
   StatusDot,
@@ -99,6 +101,7 @@ import { ShortcutsHelpDialog } from "./ShortcutsHelpDialog";
 import { Sidebar } from "./Sidebar";
 import { WorkspaceSurfaceTabs } from "./WorkspaceSurfaceTabs";
 import { WorkspaceTopBar } from "./WorkspaceTopBar";
+import { BrowserAuthGate } from "../system";
 
 function RenderSlot({ render }: { render: () => ReactNode }) {
   return <>{render()}</>;
@@ -226,11 +229,14 @@ function WorkspaceHomeHub({
 
   const computers = useStore(engine.state, (s) => s.computers);
   const activeConnection = useStore(engine.state, (s) => s.connection);
+  const account = useStore(engine.state, (s) => s.account);
+  const accountUserId = useStore(engine.state, (s) => s.accountUserId);
   const names = useStore(computerNames.store);
   const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
   const activeOnline = useConnectionStore(activeConnection, (s) => s.status === "online");
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
   const sessionsLoaded = useConnectionStore(activeConnection, (s) => s.sessionsLoaded);
+  const [refreshingComputers, setRefreshingComputers] = useState(false);
   useMinuteTick();
 
   const activeComputerKey = activeComputer?.key ?? DESKTOP_LOCAL;
@@ -243,24 +249,90 @@ function WorkspaceHomeHub({
     !mgmt.snapshot &&
     !mgmt.starting &&
     !mgmt.problem;
+  const signedIn = Boolean(accountUserId || account);
+  const selfHostedBrowser = !hasDesktopSidecar() && gatewayDeployment() === "self-hosted";
 
   if (emptyBrowser) {
     return (
-      <div className="shell-page shell-page--centered">
-        <EmptyState
-          icon="computer-pc"
-          title={t("desktop.fleet.connectComputer")}
-          description={t("desktop.shell.fleetEmpty")}
-          actions={
-            <Button
-              variant="primary"
-              leadingIcon="pair-qr"
-              onClick={() => routerStore.getState().setConnectModalOpen(true)}
-            >
-              {t("desktop.fleet.connectComputer")}
-            </Button>
-          }
-        />
+      <div className="shell-page shell-page--centered shell-page--welcome">
+        <div className="welcome-stage">
+          <img
+            src="/favicon.png"
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+            width={44}
+            height={44}
+            className="welcome-stage__logo"
+          />
+          <h1 className="welcome-stage__title">
+            {signedIn ? t("desktop.auth.waitingComputerTitle") : "LinkShell"}
+          </h1>
+          <p className="welcome-stage__desc">
+            {signedIn
+              ? t("desktop.auth.waitingComputerDesc", {
+                  account: account ?? accountUserId ?? "",
+                })
+              : t("desktop.shell.fleetEmpty")}
+          </p>
+          <div className="welcome-stage__actions">
+            {signedIn ? (
+              <>
+                <Button
+                  size="lg"
+                  variant="primary"
+                  leadingIcon="refresh"
+                  loading={refreshingComputers}
+                  onClick={() => {
+                    setRefreshingComputers(true);
+                    void engine
+                      .refreshComputers()
+                      .catch(() => undefined)
+                      .finally(() => setRefreshingComputers(false));
+                  }}
+                >
+                  {t("desktop.shell.refresh")}
+                </Button>
+                <Button
+                  size="lg"
+                  variant="secondary"
+                  leadingIcon="pair-qr"
+                  onClick={() => routerStore.getState().setConnectModalOpen(true, "pair")}
+                >
+                  {t("desktop.auth.pairComputer")}
+                </Button>
+              </>
+            ) : !selfHostedBrowser ? (
+              <>
+                <Button
+                  size="lg"
+                  variant="primary"
+                  leadingIcon="user"
+                  onClick={() => routerStore.getState().setConnectModalOpen(true, "account")}
+                >
+                  {t("desktop.auth.signInAccount")}
+                </Button>
+                <Button
+                  size="lg"
+                  variant="secondary"
+                  leadingIcon="pair-qr"
+                  onClick={() => routerStore.getState().setConnectModalOpen(true, "pair")}
+                >
+                  {t("desktop.fleet.connectComputer")}
+                </Button>
+              </>
+            ) : (
+              <Button
+                size="lg"
+                variant="primary"
+                leadingIcon="pair-qr"
+                onClick={() => routerStore.getState().setConnectModalOpen(true, "pair")}
+              >
+                {t("desktop.fleet.connectComputer")}
+              </Button>
+            )}
+          </div>
+        </div>
       </div>
     );
   }
@@ -387,14 +459,16 @@ function WorkspaceHomeHub({
                 >
                   <span className="home-recent-row__lead" aria-hidden="true">
                     <AgentMark agent={session.agent} size={15} />
-                    {activity ? (
+                    {activity && activity.kind !== "running" ? (
                       <StatusDot tone={activity.kind} size="sm" className="tree-session__dot" />
                     ) : null}
                   </span>
                   <span className="home-recent-row__title ls-truncate">
                     {sessionTitle(session)}
                   </span>
-                  {activity && activity.kind !== "neutral" ? (
+                  {activity?.kind === "running" ? (
+                    <SessionRunningIcon size="xs" label={activity.label} />
+                  ) : activity && activity.kind !== "neutral" ? (
                     <span className={`tree-session__pill tree-session__pill--${activity.kind}`}>
                       {activity.label}
                     </span>
@@ -458,7 +532,10 @@ export function DesktopAppShell({
   const computers = useStore(engine.state, (s) => s.computers);
   const localComputer = useStore(engine.state, (s) => s.localComputer);
   const activeConnection = useStore(engine.state, (s) => s.connection);
+  const account = useStore(engine.state, (s) => s.account);
+  const accountUserId = useStore(engine.state, (s) => s.accountUserId);
   const locked = useStore(engine.state, (s) => s.locked);
+  const mgmt = useLocalHostState();
   const opaqueWindow = useManagement((state) => state.settings.opaqueWindow);
 
   // The shell needs only the routed session's existence and folder; the whole map changes on
@@ -1255,6 +1332,42 @@ export function DesktopAppShell({
       peekCloseTimerRef.current = null;
     }
   };
+
+  // Keep `:root[data-shell]` aligned with `.desktop-root` so sibling top-layer dialogs/toasts
+  // inherit Electron cursor conventions and browser chrome guards consistently.
+  useLayoutEffect(() => {
+    if (typeof document === "undefined") return;
+    document.documentElement.dataset.shell = isElectronShell ? "electron" : "browser";
+  }, [isElectronShell]);
+
+  const signedIn = Boolean(accountUserId || account);
+  const isOfficialBrowser =
+    !hasDesktopSidecar() &&
+    !isElectronShell &&
+    gatewayDeployment() !== "self-hosted";
+  const emptyBrowserShell =
+    !activeComputer &&
+    !hasDesktopSidecar() &&
+    !mgmt.snapshot &&
+    !mgmt.starting &&
+    !mgmt.problem;
+  const showBrowserAuthGate =
+    isOfficialBrowser && emptyBrowserShell && !signedIn && !locked;
+
+  if (showBrowserAuthGate) {
+    return (
+      <div
+        ref={rootElRef}
+        className="desktop-root"
+        data-shell="browser"
+        data-platform={effectivePlatform}
+        data-auth-gate="true"
+      >
+        <BrowserAuthGate />
+        <ShellNoticeHost />
+      </div>
+    );
+  }
 
   return (
     <div

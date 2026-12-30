@@ -63,6 +63,7 @@ export {
 } from "./Skeleton";
 export { SplitResizer } from "./SplitResizer";
 export {
+  SessionRunningIcon,
   StatusDot,
   type StatusDotTone,
 } from "./StatusDot";

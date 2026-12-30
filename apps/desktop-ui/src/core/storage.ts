@@ -42,6 +42,7 @@ export const STORAGE_KEYS = {
   codeFontSize: "codeFontSize",
   terminalFontSize: "terminalFontSize",
   computerNames: "computer-names",
+  computerProfiles: "desktopComputerProfiles",
   activeSessionsOpen: "desktopActiveSessionsOpen",
   lastRoute: "desktopLastRoute",
   screenPreferences: "screen:linkshell.screen.v2",

@@ -324,6 +324,7 @@ interface RouterState {
   bottomDockHeight: number;
   commandCenterOpen: boolean;
   connectModalOpen: boolean;
+  connectModalTab: "account" | "pair";
   shortcutSheetOpen: boolean;
   /** The active route came from the last run rather than from the user, so it may point at a session deleted since. */
   restoredRoute: boolean;
@@ -346,7 +347,7 @@ interface RouterState {
   toggleBottomDock(open?: boolean): void;
   setBottomDockHeight(height: number): void;
   setCommandCenterOpen(open: boolean): void;
-  setConnectModalOpen(open: boolean): void;
+  setConnectModalOpen(open: boolean, tab?: "account" | "pair"): void;
   setShortcutSheetOpen(open: boolean): void;
   hydrateLayout(): void;
   /** Drops every history entry `shouldDrop` matches; an active match becomes home in place. */
@@ -520,6 +521,7 @@ export function createRouterStore(options: CreateRouterStoreOptions = {}) {
       ),
       commandCenterOpen: false,
       connectModalOpen: false,
+      connectModalTab: "account",
       shortcutSheetOpen: false,
       restoredRoute: Boolean(storedInitialRoute),
 
@@ -692,7 +694,11 @@ export function createRouterStore(options: CreateRouterStoreOptions = {}) {
       },
 
       setCommandCenterOpen: (open) => set({ commandCenterOpen: open }),
-      setConnectModalOpen: (open) => set({ connectModalOpen: open }),
+      setConnectModalOpen: (open, tab) =>
+        set((state) => ({
+          connectModalOpen: open,
+          connectModalTab: open ? (tab ?? "account") : state.connectModalTab,
+        })),
       setShortcutSheetOpen: (open) => set({ shortcutSheetOpen: open }),
 
       hydrateLayout: () => {

@@ -96,6 +96,7 @@ function DesktopWorkspaceRoot() {
   const { locale, t } = useI18n();
   const activeRoute = useRouter((s) => s.activeRoute);
   const connectModalOpen = useRouter((s) => s.connectModalOpen);
+  const connectModalTab = useRouter((s) => s.connectModalTab);
   const setConnectModalOpen = useRouter((s) => s.setConnectModalOpen);
   const [localPairQrOpen, setLocalPairQrOpen] = useState(false);
 
@@ -346,7 +347,8 @@ function DesktopWorkspaceRoot() {
       <ErrorBoundary>
         <SignInPairModal
           open={connectModalOpen}
-          onOpenChange={setConnectModalOpen}
+          initialTab={connectModalTab}
+          onOpenChange={(open) => setConnectModalOpen(open)}
         />
       </ErrorBoundary>
       <ErrorBoundary>

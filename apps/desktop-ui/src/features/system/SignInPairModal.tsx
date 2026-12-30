@@ -9,20 +9,13 @@ import {
 import { decodePairingLink } from "@linkshell/wire";
 import {
   OFFICIAL_GATEWAY,
-  cancelDesktopLoginRequest,
   engine,
   fetchDesktopProMembership,
-  isSidecarEventsConnected,
   logoutDesktopAccount,
   notifyDesktopHostChanged,
   openMembershipPage,
-  pollDesktopLoginState,
   refreshManagement,
-  startDesktopLogin,
-  subscribeSidecarEvents,
   validateGateway,
-  type DesktopSignInMethod,
-  type DesktopSignInRequest,
 } from "../../core";
 import {
   gatewayDeployment,
@@ -31,7 +24,6 @@ import {
   initialBrowserGateway,
   isElectronRuntime,
   onLanHosts,
-  postDesktopMessage,
   refreshLanDiscovery,
   startLanDiscovery,
   stopLanDiscovery,
@@ -58,8 +50,7 @@ import {
 } from "../../primitives";
 import { ReferralSummaryCard, SignInForm } from "./SignInForm";
 import { useSystemI18n } from "./system-i18n";
-
-const LINK_POLL_MS = 400;
+import { useWorkspaceLogin } from "./useWorkspaceLogin";
 
 /**
  * Zero-Jump Sign-In & Pairing Modal (`420px` top-anchored, `#7` §4.2, `#18`):
@@ -97,15 +88,13 @@ export function SignInPairModal(props: {
 
   const [tab, setTab] = useState<"account" | "pair">(effectiveInitialTab);
 
-  // Workspace Account Login Lifecycle
-  const [pendingMethod, setPendingMethod] = useState<DesktopSignInMethod>();
-  const [authLink, setAuthLink] = useState<string>();
-  const [authError, setAuthError] = useState<string>();
+  // Workspace Account Login Lifecycle (shared with full-stage BrowserAuthGate)
+  const login = useWorkspaceLogin({
+    active: open,
+    onSuccess: () => onOpenChange(false),
+  });
   const [accountBusy, setAccountBusy] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
-  const loginRunningRef = useRef(false);
-  const loginCancelledRef = useRef(false);
-  const pendingMethodRef = useRef<DesktopSignInMethod | undefined>(undefined);
 
   // Pairing Form State
   const [codeDigits, setCodeDigits] = useState("");
@@ -123,15 +112,9 @@ export function SignInPairModal(props: {
   const [lanRefreshing, setLanRefreshing] = useState(false);
 
   useEffect(() => {
-    if (!open) {
-      if (loginRunningRef.current) {
-        loginCancelledRef.current = true;
-        void cancelDesktopLoginRequest().catch(() => undefined);
-      }
-      return;
-    }
+    if (!open) return;
     setTab(selfHostedBrowser ? "pair" : initialTab);
-    setAuthError(undefined);
+    login.clearError();
     setPairError({});
     if (!pastedLink) {
       setGatewayUrl(engineState.gateway || initialBrowserGateway(OFFICIAL_GATEWAY));
@@ -197,82 +180,10 @@ export function SignInPairModal(props: {
     }
   };
 
-  useEffect(() => {
-    if (!open) return undefined;
-    return subscribeSidecarEvents({
-      onLogin: (event) => {
-        if (
-          loginRunningRef.current &&
-          event.state === "authorize" &&
-          event.url &&
-          event.method === pendingMethodRef.current
-        ) {
-          setAuthLink(event.url);
-        }
-      },
-    });
-  }, [open]);
-
-  const waitingOnBrowser =
-    pendingMethod !== undefined && pendingMethod !== "password";
-
-  const runWorkspaceLogin = async (request: DesktopSignInRequest) => {
-    if (loginRunningRef.current) return;
-    loginRunningRef.current = true;
-    loginCancelledRef.current = false;
-    pendingMethodRef.current = request.method;
-    setPendingMethod(request.method);
-    setAuthLink(undefined);
-    setAuthError(undefined);
-
-    // Prefer real-time SSE `login` push; only fall back to 400ms polling when SSE isn't active.
-    let pollingLink =
-      (request.method === "github" || request.method === "google") &&
-      !isSidecarEventsConnected();
-    const pollLinkLoop = async () => {
-      while (pollingLink) {
-        await new Promise((resolve) => setTimeout(resolve, LINK_POLL_MS));
-        if (!pollingLink) return;
-        try {
-          const state = await pollDesktopLoginState();
-          if (pollingLink && state?.method === request.method && state.url) {
-            setAuthLink(state.url);
-            return;
-          }
-        } catch {
-          // Next tick retries while PKCE loopback server starts.
-        }
-      }
-    };
-    if (pollingLink) void pollLinkLoop();
-
-    try {
-      await startDesktopLogin(request);
-      if (request.method !== "password") {
-        postDesktopMessage({ action: "focusWindow" });
-      }
-      await engine.connectAccount();
-      notifyDesktopHostChanged();
-      void refreshManagement();
-      onOpenChange(false);
-    } catch (err) {
-      if (!loginCancelledRef.current) {
-        setAuthError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      pollingLink = false;
-      loginRunningRef.current = false;
-      pendingMethodRef.current = undefined;
-      setPendingMethod(undefined);
-      setAuthLink(undefined);
-    }
-  };
+  const waitingOnBrowser = login.waitingOnBrowser;
 
   const handleCancelWorkspaceLogin = () => {
-    loginCancelledRef.current = true;
-    setPendingMethod(undefined);
-    setAuthLink(undefined);
-    void cancelDesktopLoginRequest().catch(() => undefined);
+    login.cancelLogin();
   };
 
   const applyPairingLinkText = (raw: string): boolean => {
@@ -331,7 +242,7 @@ export function SignInPairModal(props: {
       open={open}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) {
-          if (loginRunningRef.current) handleCancelWorkspaceLogin();
+          if (login.isRunning()) handleCancelWorkspaceLogin();
           onOpenChange(false);
         }
       }}
@@ -344,7 +255,7 @@ export function SignInPairModal(props: {
     >
       <DialogHeader
         onClose={() => {
-          if (loginRunningRef.current) handleCancelWorkspaceLogin();
+          if (login.isRunning()) handleCancelWorkspaceLogin();
           onOpenChange(false);
         }}
         closeLabel={ts("modal.close")}
@@ -392,7 +303,7 @@ export function SignInPairModal(props: {
                       onOpenChange(false);
                     })
                     .catch((err: unknown) =>
-                      setAuthError(
+                      login.setAuthError(
                         err instanceof Error ? err.message : String(err),
                       ),
                     )
@@ -404,21 +315,21 @@ export function SignInPairModal(props: {
               />
             ) : (
               <SignInForm
-                pending={pendingMethod}
-                link={authLink}
-                error={authError}
+                pending={login.pendingMethod}
+                link={login.authLink}
+                error={login.authError}
                 disabled={accountBusy || engineState.locked}
                 showZeroLoginNote={desktopSidecar}
                 showBrowserAuth={desktopSidecar}
                 onPassword={(email, password) =>
-                  void runWorkspaceLogin({ method: "password", email, password })
+                  void login.runLogin({ method: "password", email, password })
                 }
                 onProvider={(provider) =>
-                  void runWorkspaceLogin({ method: provider })
+                  void login.runLogin({ method: provider })
                 }
-                onBrowser={() => void runWorkspaceLogin({ method: "web" })}
+                onBrowser={() => void login.runLogin({ method: "web" })}
                 onCancel={handleCancelWorkspaceLogin}
-                onEdit={() => setAuthError(undefined)}
+                onEdit={() => login.clearError()}
               />
             )}
           </div>
@@ -518,12 +429,14 @@ export function SignInPairModal(props: {
 
               <Button
                 type="submit"
+                size="lg"
                 variant="primary"
                 className="ls-system-full-btn"
                 loading={pairingBusy}
+                loadingLabel={ts("pair.submittingBtn")}
                 disabled={pairingBusy || engineState.locked}
               >
-                {pairingBusy ? ts("pair.submittingBtn") : ts("pair.submitBtn")}
+                {ts("pair.submitBtn")}
               </Button>
             </form>
 
@@ -646,7 +559,7 @@ export function SignInPairModal(props: {
               void refreshManagement();
             })
             .catch((err: unknown) =>
-              setAuthError(err instanceof Error ? err.message : String(err)),
+              login.setAuthError(err instanceof Error ? err.message : String(err)),
             )
             .finally(() => {
               setAccountBusy(false);

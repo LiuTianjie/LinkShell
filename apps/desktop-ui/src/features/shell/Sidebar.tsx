@@ -77,6 +77,7 @@ import {
   MenuRadioGroup,
   MenuRadioItem,
   MenuSeparator,
+  SessionRunningIcon,
   Skeleton,
   StatusDot,
   Tooltip,
@@ -502,6 +503,8 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
     }
   };
 
+  const isRunningActivity = activity?.kind === "running";
+
   const leadGlyph = (
     <span className="tree-session__lead" aria-hidden="true">
       {isChild && session.parentId ? (
@@ -511,7 +514,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
       ) : (
         <AgentMark agent={session.agent} size={15} />
       )}
-      {activity ? (
+      {activity && !isRunningActivity ? (
         <StatusDot tone={activity.kind} size="sm" className="tree-session__dot" />
       ) : null}
     </span>
@@ -619,6 +622,14 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
           {title}
         </span>
 
+        {isRunningActivity ? (
+          <SessionRunningIcon
+            size="xs"
+            label={activity.label}
+            className="tree-session__running"
+          />
+        ) : null}
+
         {isPinned ? (
           <span
             className="tree-session__pin"
@@ -668,7 +679,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
               </span>
             ) : null}
 
-            {activity && activity.kind !== "neutral" ? (
+            {activity && activity.kind !== "neutral" && activity.kind !== "running" ? (
               <span className={`tree-session__pill tree-session__pill--${activity.kind}`}>
                 {activity.label}
               </span>

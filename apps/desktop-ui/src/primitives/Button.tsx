@@ -10,6 +10,7 @@ import { cn } from "./utils";
 
 type ButtonVariant =
   | "primary"
+  | "accent"
   | "secondary"
   | "outline"
   | "ghost"
@@ -51,7 +52,7 @@ function renderButtonIcon(
 ): ReactNode {
   if (!icon) return null;
   if (typeof icon === "string") {
-    const iconSize = size === "xs" ? "xs" : "sm";
+    const iconSize = size === "xs" ? "xs" : size === "lg" ? "md" : "sm";
     return <DesktopIcon name={icon as DesktopIconName} size={iconSize} />;
   }
   return icon;

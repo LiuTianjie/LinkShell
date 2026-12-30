@@ -31,42 +31,42 @@ const brandAliases: Palette = {
  * `tertiaryLabel`, with `contrast(secondaryLabel) > contrast(tertiaryLabel) + 1.0`.
  */
 const desktopNeutrals: Palette = {
-  // L0 Warm Stone / Charcoal Window Ground & L1 Sidebar Rail (macOS vibrancy uses translucent L1 in CSS)
-  ground: ["#f3f2ee", "#161615"],
-  sidebar: ["#f3f2ee", "#161615"],
-  sidebarTranslucent: ["rgba(243,242,238,0.78)", "rgba(22,22,21,0.78)"],
-  sidebarAccent: ["rgba(26,25,24,0.055)", "rgba(242,240,234,0.07)"],
+  // L0 Grounded Warm Stone / Deep Obsidian Shell & L1 Sidebar Rail (macOS vibrancy uses translucent L1 in CSS)
+  ground: ["#ebe9e2", "#10100f"],
+  sidebar: ["#ebe9e2", "#10100f"],
+  sidebarTranslucent: ["rgba(235,233,226,0.78)", "rgba(16,16,15,0.78)"],
+  sidebarAccent: ["rgba(23,22,21,0.06)", "rgba(243,241,235,0.075)"],
 
-  // L2 Main Editorial Workspace Canvas (100% opaque to protect text contrast & GPU compositing)
-  plain: ["#fcfbf8", "#1d1d1b"],
+  // L2 Sculpted Floating Workspace Island Canvas (100% opaque to protect text contrast & GPU compositing)
+  plain: ["#fcfbf8", "#1a1a18"],
 
   // L3 Inspector / Split Workbench / Grouped Management Canvas
-  background: ["#f6f5f1", "#1a1a18"],
-  sheet: ["#f6f5f1", "#1f1f1d"],
+  background: ["#f4f3ee", "#161614"],
+  sheet: ["#f5f4ef", "#1d1d1b"],
 
   // L4 Recessed Instrument Well (Code blocks, Diffs, Logs, Segmented control tracks)
-  inset: ["#eeede8", "#161614"],
-  code: ["#f1f0eb", "#171715"],
+  inset: ["#e6e4dd", "#131311"],
+  code: ["#efeee9", "#151513"],
 
-  // L5 Calm Surface Cards (Composer shell, Approval card, Management cards)
-  card: ["#ffffff", "#232320"],
-  cardRaised: ["#faf9f6", "#2a2926"],
-  composerSurface: ["#ffffff", "#252421"],
-  composerToolbar: ["#faf9f6", "#21201e"],
-  userBubble: ["#f2f0ea", "#272623"],
+  // L5 Elevated Tactile Surface Cards (Composer shell, Approval card, Fleet cards)
+  card: ["#ffffff", "#22211f"],
+  cardRaised: ["#faf9f6", "#292825"],
+  composerSurface: ["#ffffff", "#232220"],
+  composerToolbar: ["#faf9f6", "#1f1e1c"],
+  userBubble: ["#f1efe8", "#262522"],
 
   // L6 Floating Top-Layer Surfaces (Menus, Popovers, Command Center, Modals, Tooltips)
-  sheetCard: ["#ffffff", "#282724"],
-  popover: ["#ffffff", "#282724"],
+  sheetCard: ["#ffffff", "#262522"],
+  popover: ["#ffffff", "#262522"],
 
   // Monochrome High-Contrast Primary Keycaps
-  primaryKeycapBg: ["#1a1918", "#f0eee8"],
-  primaryKeycapFg: ["#fcfbf8", "#161615"],
-  primaryKeycapHover: ["#2d2b29", "#ffffff"],
+  primaryKeycapBg: ["#171615", "#f0eee8"],
+  primaryKeycapFg: ["#fcfbf8", "#141413"],
+  primaryKeycapHover: ["#2a2826", "#ffffff"],
 
-  // Quiet Control Surfaces (Header pills, Switchers, Segmented pills)
-  controlBg: ["#ffffff", "#252421"],
-  controlHover: ["#f4f3ee", "#2c2b28"],
+  // Machined Control Surfaces (Header pills, Switchers, Segmented thumbs)
+  controlBg: ["#ffffff", "#242321"],
+  controlHover: ["#f7f6f2", "#2b2a27"],
 
   // Dedicated Warm Terminal Well (Light & Dark calibrated)
   terminal: ["#faf9f6", "#161614"],
@@ -75,26 +75,26 @@ const desktopNeutrals: Palette = {
   terminalChrome: ["#f3f2ee", "#1b1b19"],
 
   // Ink Hierarchy (AA verified >= 4.5:1 across L0–L6 in both Light and Dark)
-  label: ["#1a1918", "#f2f0ea"],
-  secondaryLabel: ["#4a4844", "#bcb9b0"],
-  tertiaryLabel: ["#64615b", "#98958c"],
+  label: ["#171615", "#f3f1eb"],
+  secondaryLabel: ["#464440", "#c2bfb6"],
+  tertiaryLabel: ["#605d57", "#9b988f"],
   // Decorative / disabled-only slot hint; never used for required UI copy
   quaternaryLabel: ["#8c8880", "#6b6861"],
-  placeholder: ["#64615b", "#98958c"],
+  placeholder: ["#605d57", "#9b988f"],
   codeText: ["#1f1e1c", "#ebe8e1"],
 
   // Hairlines & Interactive Fills (real borders so Forced Colors preserves structure)
-  borderSubtle: ["rgba(26,25,24,0.06)", "rgba(242,240,234,0.06)"],
-  separator: ["rgba(26,25,24,0.095)", "rgba(242,240,234,0.09)"],
-  separatorStrong: ["rgba(26,25,24,0.16)", "rgba(242,240,234,0.15)"],
-  hover: ["rgba(26,25,24,0.045)", "rgba(242,240,234,0.055)"],
-  active: ["rgba(26,25,24,0.08)", "rgba(242,240,234,0.09)"],
-  fill: ["rgba(26,25,24,0.05)", "rgba(242,240,234,0.065)"],
-  fillStrong: ["rgba(26,25,24,0.10)", "rgba(242,240,234,0.12)"],
+  borderSubtle: ["rgba(23,22,21,0.065)", "rgba(243,241,235,0.065)"],
+  separator: ["rgba(23,22,21,0.105)", "rgba(243,241,235,0.10)"],
+  separatorStrong: ["rgba(23,22,21,0.17)", "rgba(243,241,235,0.16)"],
+  hover: ["rgba(23,22,21,0.05)", "rgba(243,241,235,0.06)"],
+  active: ["rgba(23,22,21,0.085)", "rgba(243,241,235,0.095)"],
+  fill: ["rgba(23,22,21,0.055)", "rgba(243,241,235,0.07)"],
+  fillStrong: ["rgba(23,22,21,0.105)", "rgba(243,241,235,0.125)"],
 
   // Scrollbar Thumbs (>= 3:1 resting contrast against all surfaces)
-  scrollbarThumb: ["#7d7a74", "#7c7972"],
-  scrollbarThumbHover: ["#5e5b55", "#9a978f"],
+  scrollbarThumb: ["#78756f", "#7e7b74"],
+  scrollbarThumbHover: ["#595651", "#9b988f"],
 };
 
 /** Warm Shiki CSS-variable syntax theme tokens tuned for `#f1f0eb` / `#171715` code wells. */

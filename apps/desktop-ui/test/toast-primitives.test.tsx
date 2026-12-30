@@ -507,14 +507,12 @@ describe("Stage 1 Foundation Primitives & Design Tokens", () => {
       "transition-timing-function: var(--ls-ease-move, var(--ls-ease-out));",
     );
 
-    // 5. Toast top-layer geometry & discrete motion
+    // 5. Toast top-layer geometry & discrete motion (bottom-right avoids covering page header actions)
     expect(primitivesCss).toContain(".ls-toast-host");
     expect(primitivesCss).toContain("inline-size: fit-content;");
     expect(primitivesCss).toContain("max-inline-size: min(400px, calc(100vw - 32px));");
-    expect(primitivesCss).toContain(
-      "inset-block-start: calc(var(--chrome-h, 38px) + 12px);",
-    );
-    expect(primitivesCss).toContain("inset-inline-end: 16px;");
+    expect(primitivesCss).toContain("inset-block-end: 18px;");
+    expect(primitivesCss).toContain("inset-inline-end: 18px;");
 
     // 6. Skeleton shimmer & reduced-motion static fallback
     expect(primitivesCss).toContain("@keyframes ls-skeleton-shimmer");
