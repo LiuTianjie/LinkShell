@@ -1,6 +1,7 @@
 import {
   attachmentsNeedUpload,
   buildPromptContentBlocks,
+  groupModelPickerEntries,
   hasHostFeature,
   isUtf8TextBytes,
   MAX_ATTACHMENT_BYTES,
@@ -1592,20 +1593,67 @@ function ConfigPillMenu({
             : option.category === "effort"
               ? "gauge.medium"
               : undefined,
-      subactions: option.values.map((entry, idx) => {
-        const actionId = `set:${option.id}:${idx}`;
-        map.set(actionId, () => {
-          if (entry.value !== option.current) onSelectConfig(option.id, entry.value);
-        });
-        const formatted = valueLabel(option, entry.value, locale);
-        return {
-          id: actionId,
-          title: entry.group && option.category !== "model" ? `${entry.group} · ${formatted}` : formatted,
-          subtitle: valueHint(option, entry.value, locale) ?? entry.description,
-          state: entry.value === option.current ? ("on" as const) : ("off" as const),
-          attributes: { disabled },
-        };
-      }),
+      subactions: option.category === "model"
+        ? groupModelPickerEntries(
+            option.values.map((entry) => ({
+              value: entry.value,
+              label: valueLabel(option, entry.value, locale),
+              description: valueHint(option, entry.value, locale) ?? entry.description,
+              badge: entry.badge,
+              group: entry.group,
+              isDefault: entry.value === "default",
+            })),
+            option.current,
+            locale,
+          ).map((family, fIdx): MenuAction => {
+            if (!family.hasSubmenu) {
+              const single = family.activeVariant;
+              const actionId = `set:${option.id}:${fIdx}`;
+              map.set(actionId, () => {
+                if (single.value !== option.current) onSelectConfig(option.id, single.value);
+              });
+              return {
+                id: actionId,
+                title: family.inlineVariantLabel ? `${family.familyName} ${family.inlineVariantLabel}` : family.familyName,
+                subtitle: [family.badge, family.info].filter(Boolean).join(" · ") || undefined,
+                state: single.isCurrent ? ("on" as const) : ("off" as const),
+                attributes: { disabled },
+              };
+            }
+            return {
+              id: `fam:${option.id}:${fIdx}`,
+              title: family.familyName,
+              subtitle: [family.inlineVariantLabel, family.badge].filter(Boolean).join(" · ") || undefined,
+              state: family.isCurrent ? ("on" as const) : ("off" as const),
+              subactions: family.variants.map((variant, vIdx) => {
+                const actionId = `set:${option.id}:${fIdx}:${vIdx}`;
+                map.set(actionId, () => {
+                  if (variant.value !== option.current) onSelectConfig(option.id, variant.value);
+                });
+                return {
+                  id: actionId,
+                  title: variant.variantLabel,
+                  subtitle: variant.badge,
+                  state: variant.isCurrent ? ("on" as const) : ("off" as const),
+                  attributes: { disabled },
+                };
+              }),
+            };
+          })
+        : option.values.map((entry, idx) => {
+            const actionId = `set:${option.id}:${idx}`;
+            map.set(actionId, () => {
+              if (entry.value !== option.current) onSelectConfig(option.id, entry.value);
+            });
+            const formatted = valueLabel(option, entry.value, locale);
+            return {
+              id: actionId,
+              title: entry.group && option.category !== "model" ? `${entry.group} · ${formatted}` : formatted,
+              subtitle: valueHint(option, entry.value, locale) ?? entry.description,
+              state: entry.value === option.current ? ("on" as const) : ("off" as const),
+              attributes: { disabled },
+            };
+          }),
     }));
     map.set("__more_settings__", onMoreSettings);
     actions.push({

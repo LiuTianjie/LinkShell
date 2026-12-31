@@ -227,6 +227,7 @@ export function NewSessionWorkspace({
     values: Record<string, string>;
   }>();
   const [modelsRevision, setModelsRevision] = useState(0);
+  const [modelsForceRefresh, setModelsForceRefresh] = useState(0);
 
   const rememberedAgent = remembered.agents[agentId];
   const pickedModelForQuery =
@@ -241,6 +242,7 @@ export function NewSessionWorkspace({
     online && usable,
     pickedModelForQuery,
     modelsRevision,
+    modelsForceRefresh,
   );
 
   // If the agent's provider/config changed since the last saved preference, drop the stale
@@ -896,6 +898,7 @@ export function NewSessionWorkspace({
               {Boolean(listedModels && listedModels.models.length > 0) && (
                 <ComposerModelPicker
                   agent={agentId}
+                  locale={locale}
                   menuClassName="new-session-menu"
                   optionClassName="new-session-option"
                   triggerClassName="ls-composer-chip"
@@ -907,6 +910,7 @@ export function NewSessionWorkspace({
                   }
                   defaultBadgeLabel={formatOptionValueName("default", locale)}
                   refreshLabel={copy.refreshModels}
+                  quotas={listedModels?.quotas}
                   disabled={creating}
                   effort={
                     combinedEffortOption
@@ -928,11 +932,13 @@ export function NewSessionWorkspace({
                       value: entry.value,
                       label,
                       description: entry.description,
+                      badge: entry.badge,
+                      group: entry.group,
                       isDefault:
                         entry.value === listedModels!.current && !label.startsWith(defaultTag),
                     };
                   })}
-                  onRefresh={online ? () => setModelsRevision((v) => v + 1) : undefined}
+                  onRefresh={online ? () => setModelsForceRefresh((v) => v + 1) : undefined}
                   onOpen={online ? () => setModelsRevision((v) => v + 1) : undefined}
                   onSelect={(value) => {
                     setPickedModelState({ agent: agentId, model: value });
@@ -977,12 +983,14 @@ export function NewSessionWorkspace({
                                 value: entry.value,
                                 label,
                                 description: entry.description,
+                                badge: entry.badge,
+                                group: entry.group,
                                 isDefault:
                                   entry.value === listedModels.current &&
                                   !label.startsWith(defaultTag),
                               };
                             }),
-                            onRefresh: online ? () => setModelsRevision((v) => v + 1) : undefined,
+                            onRefresh: online ? () => setModelsForceRefresh((v) => v + 1) : undefined,
                             onSelect: (value) => {
                               setPickedModelState({ agent: agentId, model: value });
                               sessionPreferences.remember(machine?.machineId, agentId, {

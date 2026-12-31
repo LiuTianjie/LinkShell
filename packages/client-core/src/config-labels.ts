@@ -1,5 +1,6 @@
 import { displayModelName, type SessionConfigOption } from "@linkshell/wire";
 import type { Locale } from "./i18n.js";
+import { formatModelVariantLabel, parseModelVariantName } from "./model-picker.js";
 
 type Copy = Record<Locale, string>;
 
@@ -431,7 +432,12 @@ export function formatModelChipLabel(option: SessionConfigOption, locale: Locale
     return current.description;
   }
   if (option.current === "default") return GENERIC_VALUE_LABELS.default![locale];
-  return displayModelName(current?.name ?? option.current);
+  const raw = displayModelName(current?.name ?? option.current);
+  const parsed = parseModelVariantName(raw);
+  if (parsed.rawVariant) {
+    return `${parsed.familyName} ${formatModelVariantLabel(parsed.rawVariant, parsed.familyName, locale)}`;
+  }
+  return raw;
 }
 
 /** Formats a pre-session model menu entry (`agents.models` item) honoring `group` and `locale`. */

@@ -23,6 +23,7 @@ import {
   RpcError,
   displayModelName,
   type AppErrorCode,
+  type ModelQuotaGroup,
   type SessionConfigOption,
   type SessionSummary,
 } from "@linkshell/wire";
@@ -557,6 +558,27 @@ export const SessionComposer = memo(function SessionComposer({
   const showExternalLockBanner =
     multiClientDesktop && externalLockFallback?.sessionId === session.id;
   const [confirmingSend, setConfirmingSend] = useState(false);
+  const [modelQuotas, setModelQuotas] = useState<ModelQuotaGroup[] | undefined>(undefined);
+  const refreshModelsAndQuotas = useCallback(
+    (forceRefresh = false) => {
+      if (!online) return;
+      const state = connection.store.getState();
+      const req = forceRefresh
+        ? state.agentModels(session.agent, session.cwd, undefined, true)
+        : state.agentModels(session.agent, session.cwd);
+      void req
+        .then((res) => {
+          if (Array.isArray(res?.quotas)) {
+            setModelQuotas(res.quotas.length > 0 ? res.quotas : undefined);
+          }
+        })
+        .catch(() => {});
+    },
+    [online, connection, session.agent, session.cwd],
+  );
+  useEffect(() => {
+    setModelQuotas(undefined);
+  }, [connection, session.agent, session.cwd]);
   const [forking, setForking] = useState(false);
   const [rechecking, setRechecking] = useState(false);
 
@@ -700,20 +722,15 @@ export const SessionComposer = memo(function SessionComposer({
         value: entry.value,
         label: configValueDisplayName(modelOption, entry, locale),
         description: formatConfigValueHint(modelOption, entry.value, locale),
+        badge: entry.badge,
+        group: entry.group,
         isDefault: entry.value === "default",
       })),
-      onRefresh: online
-        ? () => {
-            void connection.store
-              .getState()
-              .agentModels(session.agent, session.cwd)
-              .catch(() => {});
-          }
-        : undefined,
+      onRefresh: online ? () => refreshModelsAndQuotas(true) : undefined,
       onSelect: (value) => void handleSetConfig(modelOption, value),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelOption, locale, copy.refreshModels, online, connection, session.agent, session.cwd]);
+  }, [modelOption, locale, copy.refreshModels, online, refreshModelsAndQuotas]);
 
   // Fold binary on/off toggles (e.g. Plan mode, Fast mode) into the Mode/Permissions menu like Codex
   // instead of showing mysterious unlabeled "⚙ 关" chips on the composer bar.
@@ -1775,6 +1792,7 @@ export const SessionComposer = memo(function SessionComposer({
                       toggles={option.id === modeOption?.id ? foldedToggles : undefined}
                       togglesLabel={t("desktop.composer.modeToggles")}
                       refreshLabel={copy.refreshModels}
+                      quotas={option.category === "model" ? modelQuotas : undefined}
                       locale={locale}
                       disabled={
                         !online ||
@@ -1784,12 +1802,12 @@ export const SessionComposer = memo(function SessionComposer({
                       }
                       onOpen={
                         option.category === "model" && online
-                          ? () => {
-                              void connection.store
-                                .getState()
-                                .agentModels(session.agent, session.cwd)
-                                .catch(() => {});
-                            }
+                          ? () => refreshModelsAndQuotas(false)
+                          : undefined
+                      }
+                      onRefresh={
+                        option.category === "model" && online
+                          ? () => refreshModelsAndQuotas(true)
                           : undefined
                       }
                       onSelect={(val) => void handleSetConfig(option, val)}
@@ -1882,9 +1900,11 @@ function SessionConfigChipMenu({
   toggles,
   togglesLabel,
   refreshLabel,
+  quotas,
   locale,
   disabled,
   onOpen,
+  onRefresh,
   onSelect,
   onToggleOption,
 }: {
@@ -1898,9 +1918,11 @@ function SessionConfigChipMenu({
   toggles?: readonly SessionConfigOption[];
   togglesLabel?: string;
   refreshLabel?: string;
+  quotas?: readonly ModelQuotaGroup[];
   locale: Locale;
   disabled: boolean;
   onOpen?: () => void;
+  onRefresh?: () => void;
   onSelect: (value: string) => void;
   onToggleOption?: (toggle: SessionConfigOption, nextOn: boolean) => void;
 }) {
@@ -1911,11 +1933,14 @@ function SessionConfigChipMenu({
       value: entry.value,
       label: configValueDisplayName(option, entry, locale),
       description: formatConfigValueHint(option, entry.value, locale),
+      badge: entry.badge,
+      group: entry.group,
       isDefault: entry.value === "default",
     }));
     return (
       <ComposerModelPicker
         agent={agent}
+        locale={locale}
         menuClassName="composer-chip-menu"
         optionClassName="composer-chip-option"
         triggerClassName="composer-chip ls-composer-chip"
@@ -1925,11 +1950,12 @@ function SessionConfigChipMenu({
         currentValue={option.current}
         currentLabel={configOptionDisplayLabel(option, locale)}
         entries={entries}
+        quotas={quotas}
         disabled={disabled}
         defaultBadgeLabel={defaultBadgeLabel}
         refreshLabel={refreshLabel}
         effort={combinedEffort}
-        onRefresh={onOpen}
+        onRefresh={onRefresh ?? onOpen}
         onOpen={onOpen}
         onSelect={onSelect}
       />

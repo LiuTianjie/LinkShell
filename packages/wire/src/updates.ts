@@ -90,7 +90,15 @@ export const sessionConfigOptionSchema = z.object({
   type: z.enum(["select", "boolean"]).optional(),
   category: z.enum(["model", "model_config", "mode", "effort", "other"]).default("other"),
   current: z.string(),
-  values: z.array(z.object({ value: z.string(), name: z.string(), description: z.string().optional(), group: z.string().optional() })),
+  values: z.array(
+    z.object({
+      value: z.string(),
+      name: z.string(),
+      description: z.string().optional(),
+      badge: z.string().optional(),
+      group: z.string().optional(),
+    }),
+  ),
 });
 export type SessionConfigOption = z.infer<typeof sessionConfigOptionSchema>;
 

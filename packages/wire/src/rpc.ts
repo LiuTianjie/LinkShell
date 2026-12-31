@@ -14,6 +14,7 @@ import {
   machineKeepAwakeSchema,
   machineMetricsSnapshotSchema,
   machineUpgradeStatusSchema,
+  modelQuotaGroupSchema,
   portInfoSchema,
   projectSummarySchema,
   terminalInfoSchema,
@@ -299,13 +300,25 @@ const coreMethods = {
       cwd: z.string().optional(),
       /** Preview settings supported by a selected model without changing the agent's default. */
       model: z.string().optional(),
+      /** Bypass host model/quota caches for an explicit manual refresh. */
+      refresh: z.boolean().optional(),
     }),
     result: z.object({
       /** As a session's model option lists them (`group`: the heading some agents put models under). */
-      models: z.array(z.object({ value: z.string(), name: z.string(), description: z.string().optional(), group: z.string().optional() })),
+      models: z.array(
+        z.object({
+          value: z.string(),
+          name: z.string(),
+          description: z.string().optional(),
+          badge: z.string().optional(),
+          group: z.string().optional(),
+        }),
+      ),
       current: z.string().optional(),
       /** Settings available before the first prompt; omitted by older hosts or agents without a template. */
       config: z.array(sessionConfigOptionSchema).optional(),
+      /** Optional model usage/quota pools reported by the agent (e.g. Antigravity / Codex). */
+      quotas: z.array(modelQuotaGroupSchema).optional(),
       /** Opaque hash of the agent's active provider/config state; clients invalidate remembered models when this changes. */
       configEpoch: z.string().optional(),
     }),

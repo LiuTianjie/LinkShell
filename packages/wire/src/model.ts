@@ -658,3 +658,20 @@ export const gatewayStatusSchema = z.object({
   devices: z.array(z.object({ id: z.string(), name: z.string(), pairedAt: z.number(), online: z.boolean() })),
 });
 export type GatewayStatus = z.infer<typeof gatewayStatusSchema>;
+
+/** One rate-limit or quota window for a model pool (e.g. "Weekly limit", "5h limit"). */
+export const modelQuotaWindowSchema = z.object({
+  label: z.string(),
+  /** Fraction remaining in [0, 1] (e.g. 0.65 -> 65% left). */
+  remainingFraction: z.number().min(0).max(1),
+  /** ISO-8601 timestamp or epoch ms when the quota window resets, when reported. */
+  resetAt: z.union([z.string(), z.number()]).optional(),
+});
+export type ModelQuotaWindow = z.infer<typeof modelQuotaWindowSchema>;
+
+/** Grouped model quota pool (e.g. "Gemini Models", "Claude and GPT models"). */
+export const modelQuotaGroupSchema = z.object({
+  label: z.string(),
+  windows: z.array(modelQuotaWindowSchema),
+});
+export type ModelQuotaGroup = z.infer<typeof modelQuotaGroupSchema>;

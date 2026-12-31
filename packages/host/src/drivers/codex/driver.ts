@@ -2701,12 +2701,16 @@ export class CodexDriver implements AgentDriver {
   }
 
   /** Refresh when a client opens the picker; a long-running host must pick up models added since its first session. */
-  async listModels(cwd?: string, model?: string): Promise<import("@linkshell/wire").MethodResult<"agents.models">> {
+  async listModels(cwd?: string, model?: string, refresh?: boolean): Promise<import("@linkshell/wire").MethodResult<"agents.models">> {
     const installCheck = this.maybeCheckInstallation(false, Math.min(this.installCheckIntervalMs, 10_000));
     if (installCheck) await installCheck;
     const configCheck = this.maybeCheckProviderConfig(cwd);
     if (configCheck) await configCheck;
-    const [models, configured] = await Promise.all([this.loadModels(true, true), this.configuredSettings(cwd)]);
+    const [models, configured, quotas] = await Promise.all([
+      this.loadModels(true, true),
+      this.configuredSettings(cwd),
+      this.readRateLimitQuotas(Boolean(refresh)),
+    ]);
     const listed = newThreadModels(models, configured.model);
     const selected = model && listed.models.some((entry) => entry.value === model) ? model : undefined;
     const configEpoch =
@@ -2716,8 +2720,60 @@ export class CodexDriver implements AgentDriver {
       config: configOptions(configured, selected ? { model: selected } : {}, models).filter(
         (option) => option.category === "mode" || option.category === "effort" || option.category === "model_config",
       ),
+      ...(quotas.length > 0 ? { quotas } : {}),
       ...(configEpoch ? { configEpoch } : {}),
     };
+  }
+
+  private rateLimitQuotasCache?: { at: number; quotas: import("@linkshell/wire").ModelQuotaGroup[] };
+
+  private async readRateLimitQuotas(forceRefresh: boolean): Promise<import("@linkshell/wire").ModelQuotaGroup[]> {
+    const now = Date.now();
+    if (!forceRefresh && this.rateLimitQuotasCache && now - this.rateLimitQuotasCache.at < 30_000) {
+      return this.rateLimitQuotasCache.quotas;
+    }
+    try {
+      const result = await this.rpc<{
+        rateLimits?: {
+          primary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number | string };
+          secondary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number | string };
+        };
+      }>("account/rateLimits/read", {});
+      const windows: import("@linkshell/wire").ModelQuotaWindow[] = [];
+      const addWindow = (
+        bucket: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number | string } | undefined,
+        fallbackLabel: string,
+      ) => {
+        if (!bucket || typeof bucket.usedPercent !== "number" || !Number.isFinite(bucket.usedPercent)) return;
+        const remainingFraction = Math.min(1, Math.max(0, 1 - bucket.usedPercent / 100));
+        const mins = bucket.windowDurationMins;
+        const label =
+          typeof mins === "number" && mins > 0
+            ? mins >= 60 * 24 * 6
+              ? "Weekly limit"
+              : mins >= 60
+                ? `${Math.round(mins / 60)}h limit`
+                : `${mins}m limit`
+            : fallbackLabel;
+        const rawReset = bucket.resetsAt;
+        const resetAt =
+          typeof rawReset === "number" && Number.isFinite(rawReset)
+            ? rawReset < 1e12
+              ? rawReset * 1000
+              : rawReset
+            : typeof rawReset === "string" && rawReset.trim()
+              ? rawReset.trim()
+              : undefined;
+        windows.push({ label, remainingFraction, ...(resetAt !== undefined ? { resetAt } : {}) });
+      };
+      addWindow(result.rateLimits?.secondary, "Weekly limit");
+      addWindow(result.rateLimits?.primary, "5h limit");
+      const quotas = windows.length > 0 ? [{ label: "Codex", windows }] : [];
+      this.rateLimitQuotasCache = { at: Date.now(), quotas };
+      return quotas;
+    } catch {
+      return this.rateLimitQuotasCache?.quotas ?? [];
+    }
   }
 
   /** The model config.toml (with the project's own layers, for `cwd`) gives a new thread; undefined: Codex's default. */

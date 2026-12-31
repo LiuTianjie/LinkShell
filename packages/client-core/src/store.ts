@@ -183,7 +183,7 @@ export interface ClientActions extends LiveActions {
    * (`agents.models`). Empty when the agent can't tell yet or the computer's
    * host is too old to be asked: then there is nothing to choose.
    */
-  agentModels(agent: string, cwd?: string, model?: string): Promise<MethodResult<"agents.models">>;
+  agentModels(agent: string, cwd?: string, model?: string, refresh?: boolean): Promise<MethodResult<"agents.models">>;
   /**
    * `worktree`: start in a new git worktree of the project instead of its working directory.
    * `model`: one of `agentModels`; absent, the agent's own default.
@@ -1289,9 +1289,14 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         dropSide(sessionId, sideId);
       },
 
-      async agentModels(agent, cwd, model) {
+      async agentModels(agent, cwd, model, refresh) {
         try {
-          return await link.call("agents.models", { agent, cwd, ...(model ? { model } : {}) });
+          return await link.call("agents.models", {
+            agent,
+            cwd,
+            ...(model ? { model } : {}),
+            ...(refresh ? { refresh: true } : {}),
+          });
         } catch (error) {
           // Only an older host is a missing feature. Connection or agent errors need a visible retry.
           if (error instanceof RpcError && (error.code === RPC_METHOD_NOT_FOUND || error.appCode === "host_outdated")) return { models: [] };

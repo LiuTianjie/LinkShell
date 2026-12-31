@@ -10,6 +10,7 @@ import {
   cleanAntigravityAgentContent,
   cleanAntigravityUserInput,
   extractAntigravityAuthUrl,
+  extractAntigravityQuotas,
   newTranscriptParseState,
   parseAntigravityTranscript,
   resolveAntigravityLaunch,
@@ -1102,6 +1103,172 @@ describe("Antigravity sub-session leak prevention and Swarm / Teamwork / Boost /
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts grouped Antigravity quotas from clientModelConfigs and GetUserStatus payloads", () => {
+    const nowMs = Date.parse("2026-12-31T10:00:00Z");
+    const quotas = extractAntigravityQuotas(
+      {
+        clientModelConfigs: [
+          {
+            label: "Gemini Neon (XHigh)",
+            modelOrAlias: { model: "MODEL_PLACEHOLDER_NEON" },
+            quotaInfo: {
+              weeklyRemainingFraction: 0.65,
+              weeklyResetTime: "2027-01-05T07:00:00Z",
+              fiveHourRemainingFraction: 0.88,
+              fiveHourResetTime: "2026-12-31T10:46:00Z",
+            },
+          },
+          {
+            label: "Gemini Carbon (High)",
+            modelOrAlias: { model: "MODEL_PLACEHOLDER_CARBON" },
+            quotaInfo: {
+              // Lower remaining fraction in the same pool wins conservatively.
+              weeklyRemainingFraction: 0.62,
+              fiveHourRemainingFraction: 0.92,
+            },
+          },
+          {
+            label: "Claude Opus 5.5 (High)",
+            modelOrAlias: { model: "MODEL_PLACEHOLDER_CLAUDE_OPUS" },
+            quotaInfo: {
+              remainingFraction: 0.03,
+              resetTime: "2027-01-04T10:00:00Z",
+              shortTermRemainingFraction: 1,
+              shortTermResetTime: "2026-12-31T15:00:00Z",
+            },
+          },
+        ],
+      },
+      {
+        userStatus: {
+          quotaGroups: [
+            {
+              label: "Claude and GPT models",
+              windows: [
+                { label: "5h limit", remainingPercent: 100 },
+                { label: "Weekly limit", remainingPercent: 3, resetAt: "2027-01-04T10:00:00Z" },
+              ],
+            },
+          ],
+        },
+      },
+      nowMs,
+    );
+
+    expect(quotas).toEqual([
+      {
+        label: "Gemini Models",
+        windows: [
+          { label: "Weekly limit", remainingFraction: 0.62, resetAt: "2027-01-05T07:00:00Z" },
+          { label: "5h limit", remainingFraction: 0.88, resetAt: "2026-12-31T10:46:00Z" },
+        ],
+      },
+      {
+        label: "Claude and GPT models",
+        windows: [
+          { label: "Weekly limit", remainingFraction: 0.03, resetAt: "2027-01-04T10:00:00Z" },
+          { label: "5h limit", remainingFraction: 1, resetAt: "2026-12-31T15:00:00Z" },
+        ],
+      },
+    ]);
+
+    expect(extractAntigravityQuotas(undefined, undefined, nowMs)).toEqual([]);
+    expect(extractAntigravityQuotas({ clientModelConfigs: [{ label: "Gemini Neon" }] }, {}, nowMs)).toEqual([]);
+  });
+
+  it("maps Antigravity tagTitle to badge (not description) and returns quotas from listModels", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/GetCascadeModelConfigData")) {
+        return new Response(
+          JSON.stringify({
+            clientModelConfigs: [
+              {
+                label: "Gemini Neon (XHigh)",
+                modelOrAlias: { model: "MODEL_NEON_XHIGH" },
+                tagTitle: "New",
+                description: "Deepest reasoning for complex tasks",
+                quotaInfo: {
+                  weeklyRemainingFraction: 0.65,
+                  weeklyResetTime: "2027-01-05T07:00:00Z",
+                  fiveHourRemainingFraction: 0.88,
+                  fiveHourResetTime: "2026-12-31T10:46:00Z",
+                },
+              },
+              {
+                label: "Orchestrator (Neon)",
+                modelOrAlias: { model: "MODEL_ORCH_NEON" },
+                tagTitle: "New",
+              },
+            ],
+            defaultOverrideModelConfig: { modelOrAlias: { model: "MODEL_NEON_XHIGH" } },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/GetUserStatus")) {
+        return new Response(
+          JSON.stringify({
+            userStatus: {
+              quotaGroups: [
+                {
+                  label: "Claude and GPT models",
+                  windows: [{ label: "Weekly limit", remainingFraction: 0.03, resetAt: "2027-01-04T10:00:00Z" }],
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    });
+
+    const driver = new AntigravityDriver({ hostVersion: "test" });
+    (driver as unknown as { desktopMode: boolean }).desktopMode = true;
+    (driver as unknown as { languageServer: () => Promise<unknown> }).languageServer = async () => ({
+      baseUrl: "http://127.0.0.1:1",
+      csrfToken: "csrf",
+      pid: 1,
+    });
+
+    try {
+      const res = await driver.listModels(undefined, undefined, true);
+      expect(res.current).toBe("MODEL_NEON_XHIGH");
+      expect(res.models).toEqual([
+        {
+          value: "MODEL_NEON_XHIGH",
+          name: "Gemini Neon (XHigh)",
+          badge: "New",
+          description: "Deepest reasoning for complex tasks",
+        },
+        {
+          value: "MODEL_ORCH_NEON",
+          name: "Orchestrator (Neon)",
+          badge: "New",
+        },
+      ]);
+      expect(res.quotas).toEqual([
+        {
+          label: "Gemini Models",
+          windows: [
+            { label: "Weekly limit", remainingFraction: 0.65, resetAt: "2027-01-05T07:00:00Z" },
+            { label: "5h limit", remainingFraction: 0.88, resetAt: "2026-12-31T10:46:00Z" },
+          ],
+        },
+        {
+          label: "Claude and GPT models",
+          windows: [
+            { label: "Weekly limit", remainingFraction: 0.03, resetAt: "2027-01-04T10:00:00Z" },
+          ],
+        },
+      ]);
+    } finally {
+      fetchSpy.mockRestore();
+      await driver.stop();
     }
   });
 });

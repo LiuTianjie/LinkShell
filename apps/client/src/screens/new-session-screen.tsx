@@ -1,4 +1,11 @@
+import {
+  formatModelTriggerDisplay,
+  formatQuotaRemaining,
+  formatQuotaResetCountdown,
+  groupModelPickerEntries,
+} from "@linkshell/client-core";
 import { displayModelName, type AgentInfo, type MethodResult } from "@linkshell/wire";
+import type { MenuAction } from "@react-native-menu/menu";
 import { router, useLocalSearchParams } from "expo-router";
 import Storage from "expo-sqlite/kv-store";
 import { randomUUID } from "expo-crypto";
@@ -633,15 +640,69 @@ export function NewSessionScreen() {
                         haptics.selection();
                         if (online) setModelsRevision((v) => v + 1);
                       }}
-                      actions={models.models.map((entry) => ({
-                        id: entry.value,
-                        title: modelLabel(entry),
-                        subtitle: [entry.value === models.current ? pick({ zh: "默认", en: "Default", ja: "デフォルト" }) : undefined, entry.description].filter(Boolean).join(" · ") || undefined,
-                        state: entry.value === model ? ("on" as const) : ("off" as const),
-                        attributes: { disabled: busy },
-                      }))}
+                      actions={[
+                        ...groupModelPickerEntries(
+                          models.models.map((entry) => ({
+                            value: entry.value,
+                            label: modelLabel(entry),
+                            description: entry.description,
+                            badge: entry.badge,
+                            group: entry.group,
+                            isDefault: entry.value === models.current,
+                          })),
+                          model ?? "",
+                          locale,
+                          agentKey,
+                        ).map((family): MenuAction => {
+                          if (!family.hasSubmenu) {
+                            const single = family.activeVariant;
+                            return {
+                              id: single.value,
+                              title: family.inlineVariantLabel ? `${family.familyName} ${family.inlineVariantLabel}` : family.familyName,
+                              subtitle: [single.isDefault ? pick({ zh: "默认", en: "Default", ja: "デフォルト" }) : undefined, family.badge, family.info].filter(Boolean).join(" · ") || undefined,
+                              state: single.isCurrent ? ("on" as const) : ("off" as const),
+                              attributes: { disabled: busy },
+                            };
+                          }
+                          return {
+                            id: family.id,
+                            title: family.familyName,
+                            subtitle: [family.inlineVariantLabel, family.badge].filter(Boolean).join(" · ") || undefined,
+                            state: family.isCurrent ? ("on" as const) : ("off" as const),
+                            subactions: family.variants.map((variant) => ({
+                              id: variant.value,
+                              title: variant.variantLabel,
+                              subtitle: [variant.isDefault ? pick({ zh: "默认", en: "Default", ja: "デフォルト" }) : undefined, variant.badge].filter(Boolean).join(" · ") || undefined,
+                              state: variant.isCurrent ? ("on" as const) : ("off" as const),
+                              attributes: { disabled: busy },
+                            })),
+                          };
+                        }),
+                        ...(models.quotas && models.quotas.length > 0
+                          ? [
+                              {
+                                id: "__quotas__",
+                                title: pick({ zh: "查看用量", en: "View usage", ja: "使用量を表示" }),
+                                image: "gauge.medium",
+                                subactions: models.quotas.flatMap((group) =>
+                                  group.windows.map((win, idx) => ({
+                                    id: `__quota__:${group.label}:${idx}`,
+                                    title: `${group.label} · ${win.label}`,
+                                    subtitle: [
+                                      formatQuotaRemaining(win.remainingFraction, locale),
+                                      formatQuotaResetCountdown(win.resetAt, locale),
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · "),
+                                    attributes: { disabled: true },
+                                  })),
+                                ),
+                              },
+                            ]
+                          : []),
+                      ]}
                       onPressAction={({ nativeEvent }) => {
-                        if (!agentKey) return;
+                        if (!agentKey || !nativeEvent.event || nativeEvent.event.startsWith("family:") || nativeEvent.event.startsWith("__quota")) return;
                         setPickedModel({ link, agent: agentKey, model: nativeEvent.event });
                         sessionPreferences.remember(machine?.machineId, agentKey, {
                           model: nativeEvent.event,
@@ -664,8 +725,13 @@ export function NewSessionScreen() {
                         }}
                       >
                         <Icon sf="cpu" md="memory" size={12} color={colors.secondaryLabel} />
-                        <Text numberOfLines={1} style={[type.caption, { color: colors.label, fontWeight: "600", maxWidth: 140 }]}>
-                          {shownModel ? modelLabel(shownModel) : pick({ zh: "默认模型", en: "Default", ja: "デフォルト" })}
+                        <Text numberOfLines={1} style={[type.caption, { color: colors.label, fontWeight: "600", maxWidth: 160 }]}>
+                          {shownModel
+                            ? (() => {
+                                const fmt = formatModelTriggerDisplay({ value: shownModel.value, label: modelLabel(shownModel), group: shownModel.group }, modelLabel(shownModel), agentKey, locale);
+                                return fmt.variantLabel ? `${fmt.primaryLabel} ${fmt.variantLabel}` : fmt.primaryLabel;
+                              })()
+                            : pick({ zh: "默认模型", en: "Default", ja: "デフォルト" })}
                         </Text>
                         <Icon sf="chevron.down" md="expand_more" size={9} color={colors.tertiaryLabel} weight="semibold" />
                       </View>

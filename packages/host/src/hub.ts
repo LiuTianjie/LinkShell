@@ -901,9 +901,9 @@ export class SessionHub {
   }
 
   /** What a new session of `agent` could run on (see `agents.models`): nothing from a driver that can't tell before a session exists. */
-  async agentModels(agent: string, cwd?: string, model?: string): Promise<MethodResult<"agents.models">> {
+  async agentModels(agent: string, cwd?: string, model?: string, refresh?: boolean): Promise<MethodResult<"agents.models">> {
     const driver = await this.requireDriverFresh(agent);
-    return (await driver.listModels?.(cwd, model)) ?? { models: [] };
+    return (await driver.listModels?.(cwd, model, refresh)) ?? { models: [] };
   }
 
   private pruneRecentCreates(now = Date.now()): void {

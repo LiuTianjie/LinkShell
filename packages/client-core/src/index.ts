@@ -39,6 +39,7 @@ export * from "./attachments.js";
 export * from "./composer.js";
 export * from "./slash-commands.js";
 export * from "./config-labels.js";
+export * from "./model-picker.js";
 export * from "./mcp-bridge-core.js";
 export * from "./file-preview.js";
 export * from "./attention.js";

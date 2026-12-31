@@ -569,7 +569,7 @@ export class HostRpcServer {
       "projects.list": async (params: P<"projects.list">) => ({ projects: await hub.listProjects(params.limit) }),
       "sessions.list": (params: P<"sessions.list">) => hub.listSessions(params),
       "sessions.get": (params: P<"sessions.get">) => ({ session: hub.findSession(params.sessionId) }),
-      "agents.models": (params: P<"agents.models">) => hub.agentModels(params.agent, params.cwd, params.model),
+      "agents.models": (params: P<"agents.models">) => hub.agentModels(params.agent, params.cwd, params.model, params.refresh),
       "sessions.create": async (params: P<"sessions.create">) => ({ session: await hub.createSession(params) }),
       "sessions.fork": async (params: P<"sessions.fork">) => ({ session: await hub.fork(params.sessionId, { itemId: params.itemId, worktree: params.worktree }) }),
       "git.info": async (params: P<"git.info">) => ({ git: await hub.gitInfo(params.path) }),

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   formatModelListItem,
   formatOptionValueName as formatCoreOptionValueName,
@@ -35,9 +35,11 @@ export function useAgentModels(
   ready: boolean,
   model?: string,
   revision = 0,
+  forceRefreshRevision = 0,
 ): (MethodResult<"agents.models"> & { error?: string }) | undefined {
   const scope = JSON.stringify([agent, cwd.trim()]);
-  const key = JSON.stringify([agent, cwd.trim(), model, revision]);
+  const key = JSON.stringify([agent, cwd.trim(), model, revision, forceRefreshRevision]);
+  const lastForceRef = useRef(forceRefreshRevision);
   const [listed, setListed] = useState<
     ({ key: string; scope: string; store: ClientStore; error?: string } & MethodResult<"agents.models">) | undefined
   >();
@@ -45,9 +47,13 @@ export function useAgentModels(
   useEffect(() => {
     if (!store || !ready || !agent) return;
     let alive = true;
-    void store
-      .getState()
-      .agentModels(agent, cwd.trim() || undefined, model)
+    const forceRefresh = forceRefreshRevision > lastForceRef.current;
+    lastForceRef.current = forceRefreshRevision;
+    const state = store.getState();
+    const request = forceRefresh
+      ? state.agentModels(agent, cwd.trim() || undefined, model, true)
+      : state.agentModels(agent, cwd.trim() || undefined, model);
+    void request
       .then(
         (result) => {
           if (!alive) return;
@@ -73,7 +79,7 @@ export function useAgentModels(
     return () => {
       alive = false;
     };
-  }, [store, agent, cwd, ready, model, key, scope]);
+  }, [store, agent, cwd, ready, model, key, scope, forceRefreshRevision]);
 
   // Picking a model asks again (its defaults can differ), but the menu keeps showing the last list
   // for this agent and directory meanwhile instead of collapsing into a loading chip.

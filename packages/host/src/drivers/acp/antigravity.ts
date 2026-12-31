@@ -14,6 +14,8 @@ import {
   type ContentBlock,
   type GoalChange,
   type MethodResult,
+  type ModelQuotaGroup,
+  type ModelQuotaWindow,
   type Question,
   type QuestionAnswer,
   type SessionConfigOption,
@@ -2545,6 +2547,313 @@ function firstUserTitle(transcriptPath: string): string | undefined {
   return undefined;
 }
 
+interface AntigravityRawQuotaWindow {
+  label?: string;
+  name?: string;
+  windowType?: string;
+  type?: string;
+  duration?: string;
+  windowDurationSeconds?: number;
+  windowSeconds?: number;
+  remainingFraction?: number;
+  usedFraction?: number;
+  remainingPercent?: number;
+  usedPercent?: number;
+  resetTime?: string | number;
+  resetAt?: string | number;
+  resetsAt?: string | number;
+}
+
+interface AntigravityRawQuotaInfo {
+  remainingFraction?: number;
+  resetTime?: string | number;
+  resetAt?: string | number;
+  weeklyRemainingFraction?: number;
+  weeklyResetTime?: string | number;
+  shortTermRemainingFraction?: number;
+  shortTermResetTime?: string | number;
+  fiveHourRemainingFraction?: number;
+  fiveHourResetTime?: string | number;
+  windows?: AntigravityRawQuotaWindow[];
+  quotaWindows?: AntigravityRawQuotaWindow[];
+  limits?: AntigravityRawQuotaWindow[];
+}
+
+interface AntigravityClientModelConfig {
+  label?: string;
+  modelOrAlias?: { model?: string; alias?: string };
+  tagTitle?: string;
+  description?: string;
+  tooltip?: string;
+  infoText?: string;
+  isRecommended?: boolean;
+  maxInputTokens?: number;
+  contextWindow?: number;
+  maxContextLength?: number;
+  maxContextTokens?: number;
+  tokenLimit?: number;
+  quotaInfo?: AntigravityRawQuotaInfo;
+}
+
+interface AntigravityModelConfigPayload {
+  clientModelConfigs?: AntigravityClientModelConfig[];
+  clientModelSorts?: {
+    name?: string;
+    groups?: { modelLabels?: string[] }[];
+  }[];
+  defaultOverrideModelConfig?: {
+    modelOrAlias?: { model?: string; alias?: string };
+  };
+  quotaGroups?: unknown[];
+  modelQuotaGroups?: unknown[];
+  quotaBuckets?: unknown[];
+}
+
+function clampFraction(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.min(1, Math.max(0, value));
+}
+
+function normalizeResetAt(raw: unknown): string | number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
+function classifyAntigravityQuotaPool(label: string, modelId?: string): string {
+  const haystack = `${label} ${modelId ?? ""}`.toLowerCase();
+  if (/\bclaude\b|opus|sonnet|haiku|\bgpt\b|openai|\bo[134](?:\b|-)/.test(haystack)) {
+    return "Claude and GPT models";
+  }
+  if (/gemini|neon|carbon|helium|hydrogen|gemma|orchestrator/.test(haystack)) {
+    return "Gemini Models";
+  }
+  return "Other Models";
+}
+
+function inferWindowLabel(
+  explicitLabel: string | undefined,
+  resetAt: string | number | undefined,
+  windowSeconds: number | undefined,
+  nowMs: number,
+): string {
+  const raw = explicitLabel?.trim();
+  if (raw) {
+    const low = raw.toLowerCase();
+    if (low.includes("week") || low.includes("7d") || low.includes("7 day")) return "Weekly limit";
+    if (low.includes("5h") || low.includes("5 h") || low.includes("five") || low.includes("short")) return "5h limit";
+    return raw;
+  }
+  if (typeof windowSeconds === "number" && Number.isFinite(windowSeconds) && windowSeconds > 0) {
+    if (windowSeconds >= 6 * 24 * 3600) return "Weekly limit";
+    if (windowSeconds >= 3600) return `${Math.round(windowSeconds / 3600)}h limit`;
+    return `${Math.max(1, Math.round(windowSeconds / 60))}m limit`;
+  }
+  if (resetAt !== undefined) {
+    const resetMs = typeof resetAt === "number" ? resetAt : Date.parse(resetAt);
+    if (Number.isFinite(resetMs)) {
+      const diffHours = (resetMs - nowMs) / 3_600_000;
+      if (diffHours > 12) return "Weekly limit";
+      if (diffHours > 0) return "5h limit";
+    }
+  }
+  return "5h limit";
+}
+
+function parseRawQuotaWindow(raw: AntigravityRawQuotaWindow, nowMs: number): ModelQuotaWindow | undefined {
+  const remaining =
+    clampFraction(raw.remainingFraction) ??
+    (typeof raw.usedFraction === "number" && Number.isFinite(raw.usedFraction)
+      ? clampFraction(1 - raw.usedFraction)
+      : undefined) ??
+    (typeof raw.remainingPercent === "number" && Number.isFinite(raw.remainingPercent)
+      ? clampFraction(raw.remainingPercent / 100)
+      : undefined) ??
+    (typeof raw.usedPercent === "number" && Number.isFinite(raw.usedPercent)
+      ? clampFraction(1 - raw.usedPercent / 100)
+      : undefined);
+  if (remaining === undefined) return undefined;
+  const resetAt = normalizeResetAt(raw.resetTime ?? raw.resetAt ?? raw.resetsAt);
+  const label = inferWindowLabel(
+    raw.label ?? raw.name ?? raw.windowType ?? raw.type ?? raw.duration,
+    resetAt,
+    raw.windowDurationSeconds ?? raw.windowSeconds,
+    nowMs,
+  );
+  return {
+    label,
+    remainingFraction: remaining,
+    ...(resetAt !== undefined ? { resetAt } : {}),
+  };
+}
+
+function quotaWindowRank(label: string): number {
+  const low = label.toLowerCase();
+  if (low.includes("week")) return 0;
+  if (low.includes("day") || low.includes("24h")) return 1;
+  if (low.includes("5h") || low.includes("hour")) return 2;
+  return 3;
+}
+
+function quotaPoolRank(label: string): number {
+  const low = label.toLowerCase();
+  if (low.includes("gemini")) return 0;
+  if (low.includes("claude") || low.includes("gpt")) return 1;
+  return 2;
+}
+
+/**
+ * Extracts grouped quota windows (e.g. `Gemini Models` / `Claude and GPT models` with
+ * `Weekly limit` & `5h limit`) from Antigravity's `GetCascadeModelConfigData` and
+ * `GetUserStatus` responses. Gracefully ignores unknown or missing fields.
+ */
+export function extractAntigravityQuotas(
+  configData: AntigravityModelConfigPayload | undefined,
+  userStatusData: Record<string, unknown> | undefined,
+  nowMs = Date.now(),
+): ModelQuotaGroup[] {
+  const pools = new Map<string, Map<string, ModelQuotaWindow>>();
+
+  const recordWindow = (poolLabel: string, win: ModelQuotaWindow) => {
+    let byLabel = pools.get(poolLabel);
+    if (!byLabel) {
+      byLabel = new Map();
+      pools.set(poolLabel, byLabel);
+    }
+    const existing = byLabel.get(win.label);
+    if (!existing) {
+      byLabel.set(win.label, win);
+      return;
+    }
+    // Keep the most conservative remaining fraction and preserve a reset timestamp when present.
+    byLabel.set(win.label, {
+      label: win.label,
+      remainingFraction: Math.min(existing.remainingFraction, win.remainingFraction),
+      ...(win.resetAt !== undefined ? { resetAt: win.resetAt } : existing.resetAt !== undefined ? { resetAt: existing.resetAt } : {}),
+    });
+  };
+
+  const ingestStructuredGroupList = (groups: unknown) => {
+    if (!Array.isArray(groups)) return;
+    for (const rawGroup of groups) {
+      if (!rawGroup || typeof rawGroup !== "object") continue;
+      const g = rawGroup as Record<string, unknown>;
+      const label =
+        (typeof g.label === "string" && g.label.trim()) ||
+        (typeof g.name === "string" && g.name.trim()) ||
+        (typeof g.displayName === "string" && g.displayName.trim()) ||
+        (typeof g.poolName === "string" && g.poolName.trim()) ||
+        undefined;
+      if (!label) continue;
+      const rawWindows = g.windows ?? g.quotaWindows ?? g.limits ?? g.buckets;
+      if (Array.isArray(rawWindows)) {
+        for (const w of rawWindows) {
+          if (!w || typeof w !== "object") continue;
+          const parsed = parseRawQuotaWindow(w as AntigravityRawQuotaWindow, nowMs);
+          if (parsed) recordWindow(label, parsed);
+        }
+      } else {
+        const single = parseRawQuotaWindow(g as AntigravityRawQuotaWindow, nowMs);
+        if (single) recordWindow(label, single);
+      }
+    }
+  };
+
+  const ingestModelConfigs = (configs: unknown) => {
+    if (!Array.isArray(configs)) return;
+    for (const raw of configs) {
+      if (!raw || typeof raw !== "object") continue;
+      const entry = raw as AntigravityClientModelConfig;
+      const quota = entry.quotaInfo;
+      if (!quota || typeof quota !== "object") continue;
+      const label = entry.label?.trim() ?? "";
+      const modelId = entry.modelOrAlias?.model ?? entry.modelOrAlias?.alias;
+      if (!label && !modelId) continue;
+      const pool = classifyAntigravityQuotaPool(label, modelId);
+
+      const nested = quota.windows ?? quota.quotaWindows ?? quota.limits;
+      if (Array.isArray(nested) && nested.length > 0) {
+        for (const w of nested) {
+          if (!w || typeof w !== "object") continue;
+          const parsed = parseRawQuotaWindow(w, nowMs);
+          if (parsed) recordWindow(pool, parsed);
+        }
+      }
+
+      const weekly = clampFraction(quota.weeklyRemainingFraction);
+      if (weekly !== undefined) {
+        const resetAt = normalizeResetAt(quota.weeklyResetTime);
+        recordWindow(pool, {
+          label: "Weekly limit",
+          remainingFraction: weekly,
+          ...(resetAt !== undefined ? { resetAt } : {}),
+        });
+      }
+
+      const shortTerm = clampFraction(
+        quota.shortTermRemainingFraction ?? quota.fiveHourRemainingFraction,
+      );
+      if (shortTerm !== undefined) {
+        const resetAt = normalizeResetAt(quota.shortTermResetTime ?? quota.fiveHourResetTime);
+        recordWindow(pool, {
+          label: "5h limit",
+          remainingFraction: shortTerm,
+          ...(resetAt !== undefined ? { resetAt } : {}),
+        });
+      }
+
+      const remaining = clampFraction(quota.remainingFraction);
+      if (remaining !== undefined) {
+        const resetAt = normalizeResetAt(quota.resetTime ?? quota.resetAt);
+        const winLabel = inferWindowLabel(undefined, resetAt, undefined, nowMs);
+        recordWindow(pool, {
+          label: winLabel,
+          remainingFraction: remaining,
+          ...(resetAt !== undefined ? { resetAt } : {}),
+        });
+      }
+    }
+  };
+
+  ingestStructuredGroupList(configData?.quotaGroups ?? configData?.modelQuotaGroups ?? configData?.quotaBuckets);
+  ingestModelConfigs(configData?.clientModelConfigs);
+
+  const userStatus =
+    userStatusData && typeof userStatusData.userStatus === "object" && userStatusData.userStatus
+      ? (userStatusData.userStatus as Record<string, unknown>)
+      : userStatusData;
+  if (userStatus && typeof userStatus === "object") {
+    ingestStructuredGroupList(
+      userStatus.quotaGroups ??
+        userStatus.modelQuotaGroups ??
+        userStatus.quotaBuckets ??
+        userStatus.modelQuotas ??
+        userStatus.rateLimits,
+    );
+    const cascadeData = userStatus.cascadeModelConfigData;
+    if (cascadeData && typeof cascadeData === "object") {
+      const cd = cascadeData as AntigravityModelConfigPayload;
+      ingestStructuredGroupList(cd.quotaGroups ?? cd.modelQuotaGroups ?? cd.quotaBuckets);
+      ingestModelConfigs(cd.clientModelConfigs);
+    }
+  }
+
+  return [...pools.entries()]
+    .sort(([a], [b]) => quotaPoolRank(a) - quotaPoolRank(b))
+    .map(([label, windowsMap]) => ({
+      label,
+      windows: [...windowsMap.values()].sort(
+        (a, b) => quotaWindowRank(a.label) - quotaWindowRank(b.label),
+      ),
+    }))
+    .filter((group) => group.windows.length > 0);
+}
+
 /**
  * Specialized driver for Google Antigravity:
  * - Drives `agy_acp_server.par` / `agy-acp` over ACP when installed.
@@ -2563,7 +2872,11 @@ export class AntigravityDriver extends AcpDriver {
   private readonly desktopWatchers = new Map<string, DesktopWatcher>();
   /** Conversations a device has open: their watchers outlive the turn. */
   private readonly watchedSessions = new Set<string>();
-  private desktopModelsCache?: { at: number; models: { value: string; name: string; description?: string }[] };
+  private desktopModelsCache?: {
+    at: number;
+    models: { value: string; name: string; description?: string; badge?: string }[];
+  };
+  private desktopQuotasCache?: { at: number; quotas: ModelQuotaGroup[] };
   private readonly desktopModelContextWindows = new Map<string, number>();
   private desktopDefaultModel?: string;
   private desktopRowsCache?: { at: number; rows: Map<string, DesktopRow>; parentById: Map<string, string> };
@@ -3307,18 +3620,24 @@ export class AntigravityDriver extends AcpDriver {
    * server, cached) and the model a new conversation gets, chosen as
    * createSession chooses it. Through ACP: what the latest session was told.
    */
-  override async listModels(): Promise<{
-    models: { value: string; name: string; description?: string }[];
+  override async listModels(_cwd?: string, _model?: string, refresh?: boolean): Promise<{
+    models: { value: string; name: string; description?: string; badge?: string }[];
     current?: string;
     config?: SessionConfigOption[];
+    quotas?: ModelQuotaGroup[];
   }> {
     if (!this.desktopMode) return super.listModels();
-    const models = await this.loadDesktopModels();
+    const { models, quotas } = await this.loadDesktopModelsAndQuotas(Boolean(refresh));
     const conn = await this.languageServer();
     const mode = await this.resolveSessionMode("", conn);
     const config: SessionConfigOption[] = [this.desktopModeOption(mode)];
-    if (models.length === 0) return { models: [], config };
-    return { models, current: (await this.resolveSessionModel("", models))?.value, config };
+    if (models.length === 0) return { models: [], config, ...(quotas.length > 0 ? { quotas } : {}) };
+    return {
+      models,
+      current: (await this.resolveSessionModel("", models))?.value,
+      config,
+      ...(quotas.length > 0 ? { quotas } : {}),
+    };
   }
 
   private desktopModeOption(current: AntigravityDesktopMode): SessionConfigOption {
@@ -3356,45 +3675,56 @@ export class AntigravityDriver extends AcpDriver {
     return "request-review";
   }
 
-  private async loadDesktopModels(): Promise<{ value: string; name: string; description?: string }[]> {
-    // New models ship with app updates; a running host picks them up within ten minutes.
-    if (this.desktopModelsCache?.models.length && Date.now() - this.desktopModelsCache.at < 10 * 60_000) return this.desktopModelsCache.models;
+  private async loadDesktopModels(
+    forceRefresh = false,
+  ): Promise<{ value: string; name: string; description?: string; badge?: string }[]> {
+    return (await this.loadDesktopModelsAndQuotas(forceRefresh)).models;
+  }
+
+  private async loadDesktopModelsAndQuotas(forceRefresh = false): Promise<{
+    models: { value: string; name: string; description?: string; badge?: string }[];
+    quotas: ModelQuotaGroup[];
+  }> {
+    const now = Date.now();
+    const modelsFresh =
+      !forceRefresh &&
+      Boolean(this.desktopModelsCache?.models.length) &&
+      now - (this.desktopModelsCache?.at ?? 0) < 10 * 60_000;
+    const quotasFresh =
+      !forceRefresh &&
+      Boolean(this.desktopQuotasCache) &&
+      now - (this.desktopQuotasCache?.at ?? 0) < 30_000;
+    if (modelsFresh && quotasFresh) {
+      return {
+        models: this.desktopModelsCache!.models,
+        quotas: this.desktopQuotasCache!.quotas,
+      };
+    }
     const conn = await this.languageServer();
-    if (!conn) return this.desktopModelsCache?.models ?? [];
+    if (!conn) {
+      return {
+        models: this.desktopModelsCache?.models ?? [],
+        quotas: this.desktopQuotasCache?.quotas ?? [],
+      };
+    }
     try {
-      const data = await callLanguageServer<{
-        clientModelConfigs?: {
-          label?: string;
-          modelOrAlias?: { model?: string; alias?: string };
-          tagTitle?: string;
-          isRecommended?: boolean;
-          maxInputTokens?: number;
-          contextWindow?: number;
-          maxContextLength?: number;
-          maxContextTokens?: number;
-          tokenLimit?: number;
-        }[];
-        clientModelSorts?: {
-          name?: string;
-          groups?: { modelLabels?: string[] }[];
-        }[];
-        defaultOverrideModelConfig?: {
-          modelOrAlias?: { model?: string; alias?: string };
-        };
-      }>(conn, "GetCascadeModelConfigData", {});
+      const [configData, userStatusData] = await Promise.all([
+        callLanguageServer<AntigravityModelConfigPayload>(conn, "GetCascadeModelConfigData", {}),
+        callLanguageServer<Record<string, unknown>>(conn, "GetUserStatus", {}).catch(() => undefined),
+      ]);
 
       const defaultOverride =
-        data.defaultOverrideModelConfig?.modelOrAlias?.model ??
-        data.defaultOverrideModelConfig?.modelOrAlias?.alias;
+        configData.defaultOverrideModelConfig?.modelOrAlias?.model ??
+        configData.defaultOverrideModelConfig?.modelOrAlias?.alias;
       if (defaultOverride) this.desktopDefaultModel = defaultOverride;
 
       const sortOrder = new Map<string, number>();
-      const sortedLabels = data.clientModelSorts?.[0]?.groups?.flatMap((g) => g.modelLabels ?? []) ?? [];
+      const sortedLabels = configData.clientModelSorts?.[0]?.groups?.flatMap((g) => g.modelLabels ?? []) ?? [];
       sortedLabels.forEach((label, idx) => {
         if (!sortOrder.has(label)) sortOrder.set(label, idx);
       });
 
-      const models = (data.clientModelConfigs ?? [])
+      const models = (configData.clientModelConfigs ?? [])
         .map((entry) => {
           const value = entry.modelOrAlias?.model ?? entry.modelOrAlias?.alias;
           const name = entry.label?.trim();
@@ -3412,13 +3742,23 @@ export class AntigravityDriver extends AcpDriver {
             this.desktopModelContextWindows.set(name, tokens);
             this.desktopModelContextWindows.set(name.toLowerCase(), tokens);
           }
+          const badge = entry.tagTitle?.trim() || undefined;
+          const description =
+            entry.description?.trim() ||
+            entry.tooltip?.trim() ||
+            entry.infoText?.trim() ||
+            undefined;
           return {
             value,
             name,
-            ...(entry.tagTitle ? { description: entry.tagTitle } : {}),
+            ...(badge ? { badge } : {}),
+            ...(description ? { description } : {}),
           };
         })
-        .filter((entry): entry is { value: string; name: string; description?: string } => Boolean(entry));
+        .filter(
+          (entry): entry is { value: string; name: string; description?: string; badge?: string } =>
+            Boolean(entry),
+        );
 
       if (sortOrder.size > 0) {
         models.sort((a, b) => {
@@ -3428,10 +3768,19 @@ export class AntigravityDriver extends AcpDriver {
         });
       }
 
-      if (models.length > 0) this.desktopModelsCache = { at: Date.now(), models };
-      return models;
+      const quotas = extractAntigravityQuotas(configData, userStatusData);
+      const stamp = Date.now();
+      if (models.length > 0) this.desktopModelsCache = { at: stamp, models };
+      this.desktopQuotasCache = { at: stamp, quotas };
+      return {
+        models: models.length > 0 ? models : this.desktopModelsCache?.models ?? [],
+        quotas,
+      };
     } catch {
-      return this.desktopModelsCache?.models ?? [];
+      return {
+        models: this.desktopModelsCache?.models ?? [],
+        quotas: this.desktopQuotasCache?.quotas ?? [],
+      };
     }
   }
 

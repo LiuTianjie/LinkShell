@@ -1692,4 +1692,116 @@ describe("session conversation & composer UX redesign", () => {
     expect(css).toContain(".ls-morph-label[data-ready=\"true\"]");
     expect(css).toContain("transition: inline-size var(--ls-dur-base) var(--ls-ease-snappy)");
   });
+
+  it("groups multi-variant Antigravity models into family rows with vendor marks, variant submenu flyout, and usage quota card", () => {
+    const onSelectModel = vi.fn();
+    const now = Date.now();
+    const entries = [
+      { value: "MODEL_NEON_LOW", label: "Gemini Neon (Low)", badge: "New" },
+      { value: "MODEL_NEON_MEDIUM", label: "Gemini Neon (Medium)", badge: "New" },
+      { value: "MODEL_NEON_HIGH", label: "Gemini Neon (High)", badge: "New" },
+      { value: "MODEL_NEON_XHIGH", label: "Gemini Neon (XHigh)", badge: "New" },
+      { value: "MODEL_ORCH_NEON", label: "Orchestrator (Neon)", description: "New" },
+      { value: "MODEL_ORCH_CARBON", label: "Orchestrator (Carbon)", description: "New" },
+      { value: "MODEL_CLAUDE_OPUS_LOW", label: "Claude Opus 5.5 (Low)" },
+      { value: "MODEL_CLAUDE_OPUS_MEDIUM", label: "Claude Opus 5.5 (Medium)" },
+      { value: "MODEL_CLAUDE_OPUS_HIGH", label: "Claude Opus 5.5 (High)" },
+    ];
+    const quotas = [
+      {
+        label: "Gemini Models",
+        windows: [
+          { label: "Weekly limit", remainingFraction: 0.65, resetAt: now + 5 * 24 * 3_600_000 },
+          { label: "5h limit", remainingFraction: 0.88, resetAt: now + 46 * 60_000 },
+        ],
+      },
+      {
+        label: "Claude and GPT models",
+        windows: [
+          { label: "Weekly limit", remainingFraction: 0.03, resetAt: now + 4 * 24 * 3_600_000 },
+          { label: "5h limit", remainingFraction: 1, resetAt: now + 5 * 3_600_000 },
+        ],
+      },
+    ];
+
+    act(() => {
+      root.render(
+        <ComposerModelPicker
+          agent="antigravity"
+          locale="zh"
+          menuClassName="composer-chip-menu"
+          optionClassName="composer-chip-option"
+          triggerClassName="composer-chip ls-composer-chip"
+          triggerAriaLabel="模型"
+          dataCategory="model"
+          heading="模型"
+          currentValue="MODEL_NEON_XHIGH"
+          currentLabel="Gemini Neon (XHigh)"
+          defaultBadgeLabel="默认"
+          entries={entries}
+          quotas={quotas}
+          onSelect={onSelectModel}
+        />,
+      );
+    });
+
+    // Trigger shows Gemini sparkle mark + clean family name + inline localized effort ("极高")
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button.composer-chip[data-category="model"]',
+    )!;
+    expect(trigger.querySelector('[data-model-vendor="gemini"]')).not.toBeNull();
+    expect(trigger.textContent).toContain("Gemini Neon");
+    expect(trigger.querySelector(".ls-composer-chip__effort")?.textContent).toBe("极高");
+    expect(trigger.textContent).not.toContain("(XHigh)");
+
+    // Open menu: 9 flat entries collapse into 3 clean family rows
+    act(() => {
+      trigger.click();
+    });
+    const popover = document.querySelector<HTMLElement>('.composer-chip-menu[data-state="open"]')!;
+    const familyRows = [...popover.querySelectorAll<HTMLButtonElement>(".ls-picker-row--model")];
+    expect(familyRows).toHaveLength(3);
+    expect(familyRows[0]!.querySelector('[data-model-vendor="gemini"]')).not.toBeNull();
+    expect(familyRows[0]!.querySelector(".ls-picker-pill")?.textContent).toBe("新");
+    expect(familyRows[0]!.querySelector(".ls-picker-row__variant")?.textContent).toBe("极高");
+    expect(familyRows[1]!.querySelector('[data-model-vendor="orchestrator"]')).not.toBeNull();
+    expect(familyRows[1]!.querySelector(".ls-picker-pill")?.textContent).toBe("新功能");
+    expect(familyRows[2]!.querySelector('[data-model-vendor="claude"]')).not.toBeNull();
+    expect(familyRows[2]!.querySelector(".ls-picker-row__variant")?.textContent).toBe("中");
+
+    // Clicking Claude family row opens the right-side variant submenu; picking "高" selects MODEL_CLAUDE_OPUS_HIGH
+    act(() => {
+      familyRows[2]!.click();
+    });
+    const variantRows = [
+      ...popover.querySelectorAll<HTMLButtonElement>(".ls-picker-flyout--variants [role='menuitemradio']"),
+    ];
+    expect(variantRows.map((b) => b.textContent)).toEqual(["低", "中", "高"]);
+
+    // Opening "查看用量" displays the floating quota card with remaining % and low-quota warning
+    const quotaBtn = popover.querySelector<HTMLButtonElement>(".ls-picker-quota-trigger")!;
+    expect(quotaBtn.textContent).toContain("查看用量");
+    act(() => {
+      quotaBtn.click();
+    });
+    const quotaCard = popover.querySelector<HTMLElement>(".ls-quota-flyout")!;
+    expect(quotaCard).not.toBeNull();
+    expect(quotaCard.textContent).toContain("Gemini Models");
+    expect(quotaCard.textContent).toContain("剩余 65%");
+    expect(quotaCard.textContent).toContain("Claude and GPT models");
+    expect(quotaCard.querySelector('.ls-quota-row__pct[data-tone="danger"]')?.textContent).toBe("剩余 3%");
+
+    // Re-open Claude submenu and pick "高"
+    act(() => {
+      familyRows[2]!.click();
+    });
+    const claudeHigh = popover.querySelectorAll<HTMLButtonElement>(
+      ".ls-picker-flyout--variants [role='menuitemradio']",
+    )[2]!;
+    act(() => {
+      claudeHigh.click();
+    });
+    expect(onSelectModel).toHaveBeenCalledWith("MODEL_CLAUDE_OPUS_HIGH");
+    expect(document.querySelector('.composer-chip-menu[data-state="open"]')).toBeNull();
+  });
 });

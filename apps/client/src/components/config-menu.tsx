@@ -1,4 +1,5 @@
 import type { MenuAction } from "@react-native-menu/menu";
+import { groupModelPickerEntries } from "@linkshell/client-core";
 import { AppMenu } from "@/components/app-menu";
 import type { SessionConfigOption } from "@linkshell/wire";
 import { View } from "react-native";
@@ -27,14 +28,52 @@ export function ConfigMenu({
     : option.category === "model" || option.category === "effort"
       ? pick({ zh: "从下一条消息开始生效", en: "Applies from the next message", ja: "次のメッセージから適用" })
       : undefined;
-  // One line per choice: its name, and a check on the current one. Descriptions made a menu of six fill half the screen.
-  const actions: MenuAction[] = option.values.map((value) => ({
-    id: value.value,
-    title: value.group ? `${value.group} · ${valueLabel(option, value.value, locale)}` : valueLabel(option, value.value, locale),
-    subtitle: value.description,
-    state: value.value === option.current ? "on" : "off",
-    attributes: { disabled },
-  }));
+
+  const actions: MenuAction[] = option.category === "model"
+    ? groupModelPickerEntries(
+        option.values.map((v) => ({
+          value: v.value,
+          label: valueLabel(option, v.value, locale),
+          description: v.description,
+          badge: v.badge,
+          group: v.group,
+          isDefault: v.value === "default",
+        })),
+        option.current,
+        locale,
+      ).map((family): MenuAction => {
+        if (!family.hasSubmenu) {
+          const single = family.activeVariant;
+          return {
+            id: single.value,
+            title: family.inlineVariantLabel ? `${family.familyName} ${family.inlineVariantLabel}` : family.familyName,
+            subtitle: [family.badge, family.info].filter(Boolean).join(" · ") || undefined,
+            state: single.isCurrent ? "on" : "off",
+            attributes: { disabled },
+          };
+        }
+        return {
+          id: family.id,
+          title: family.familyName,
+          subtitle: [family.inlineVariantLabel, family.badge].filter(Boolean).join(" · ") || undefined,
+          state: family.isCurrent ? "on" : "off",
+          subactions: family.variants.map((variant) => ({
+            id: variant.value,
+            title: variant.variantLabel,
+            subtitle: variant.badge,
+            state: variant.isCurrent ? "on" : "off",
+            attributes: { disabled },
+          })),
+        };
+      })
+    : option.values.map((value) => ({
+        id: value.value,
+        title: value.group ? `${value.group} · ${valueLabel(option, value.value, locale)}` : valueLabel(option, value.value, locale),
+        subtitle: value.description,
+        state: value.value === option.current ? "on" : "off",
+        attributes: { disabled },
+      }));
+
   return (
     <AppMenu
       title={timing ? `${optionLabel(option, locale)} · ${timing}` : optionLabel(option, locale)}
@@ -42,7 +81,9 @@ export function ConfigMenu({
       shouldOpenOnLongPress={false}
       onOpenMenu={() => haptics.selection()}
       onPressAction={({ nativeEvent }) => {
-        if (nativeEvent.event !== option.current) onChange(nativeEvent.event);
+        if (nativeEvent.event && !nativeEvent.event.startsWith("family:") && nativeEvent.event !== option.current) {
+          onChange(nativeEvent.event);
+        }
       }}
     >
       {/* One shape for every setting: the value on the right, a shield before a permission mode (orange when the agent can do anything). */}

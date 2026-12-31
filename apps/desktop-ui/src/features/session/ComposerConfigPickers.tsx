@@ -1,15 +1,24 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { formatConfigOptionDescription } from "@linkshell/client-core";
-import type { SessionConfigOption } from "@linkshell/wire";
+import {
+  formatConfigOptionDescription,
+  formatModelTriggerDisplay,
+  formatQuotaRemaining,
+  formatQuotaResetCountdown,
+  groupModelPickerEntries,
+  quotaWindowTone,
+  type GroupedModelFamily,
+} from "@linkshell/client-core";
+import type { ModelQuotaGroup, SessionConfigOption } from "@linkshell/wire";
 import type { Locale } from "@/core";
-import { AgentMark, DesktopIcon } from "@/icons";
+import { DesktopIcon, ModelVendorMark } from "@/icons";
 import { Popover, PopoverContent, PopoverTrigger } from "@/primitives";
 import {
   configCategoryIcon,
@@ -487,15 +496,54 @@ export interface ModelPickerEntry {
   value: string;
   label: string;
   description?: string;
+  badge?: string;
+  group?: string;
   isDefault?: boolean;
+}
+
+function QuotaProgressRing({
+  fraction,
+  tone,
+}: {
+  fraction: number;
+  tone: "ok" | "warning" | "danger";
+}) {
+  const clamped = Math.min(1, Math.max(0, fraction));
+  const r = 7;
+  const c = 2 * Math.PI * r;
+  const dash = c * clamped;
+  return (
+    <svg
+      viewBox="0 0 18 18"
+      width={18}
+      height={18}
+      className="ls-quota-ring"
+      data-tone={tone}
+      aria-hidden="true"
+    >
+      <circle cx="9" cy="9" r={r} className="ls-quota-ring__track" />
+      {clamped > 0 ? (
+        <circle
+          cx="9"
+          cy="9"
+          r={r}
+          className="ls-quota-ring__fill"
+          strokeDasharray={`${dash} ${c}`}
+          transform="rotate(-90 9 9)"
+        />
+      ) : null}
+    </svg>
+  );
 }
 
 interface ModelListPanelProps {
   agent?: string;
+  locale: Locale;
   optionClassName: "composer-chip-option" | "new-session-option";
   heading: string;
   currentValue: string;
   entries: readonly ModelPickerEntry[];
+  quotas?: readonly ModelQuotaGroup[];
   defaultBadgeLabel: string;
   refreshLabel?: string;
   onBack?: () => void;
@@ -504,12 +552,19 @@ interface ModelListPanelProps {
   active: boolean;
 }
 
+type ActiveFlyout =
+  | { kind: "family"; familyId: string; top: number }
+  | { kind: "quota" }
+  | null;
+
 function ModelListPanel({
   agent,
+  locale,
   optionClassName,
   heading,
   currentValue,
   entries,
+  quotas,
   defaultBadgeLabel,
   refreshLabel,
   onBack,
@@ -517,10 +572,32 @@ function ModelListPanel({
   onSelect,
   active,
 }: ModelListPanelProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const submenuRef = useRef<HTMLDivElement | null>(null);
+  const [flyout, setFlyout] = useState<ActiveFlyout>(null);
+  const [flyoutSide, setFlyoutSide] = useState<"right" | "left">("right");
+  const [refreshSpin, setRefreshSpin] = useState(false);
+
+  const families = useMemo(
+    () => groupModelPickerEntries(entries, currentValue, locale, agent),
+    [entries, currentValue, locale, agent],
+  );
+  const hasQuotas = Boolean(quotas && quotas.length > 0);
+
+  const activeFamily = useMemo<GroupedModelFamily | undefined>(
+    () =>
+      flyout?.kind === "family"
+        ? families.find((f) => f.id === flyout.familyId && f.hasSubmenu)
+        : undefined,
+    [families, flyout],
+  );
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setFlyout(null);
+      return;
+    }
     const container = listRef.current;
     if (!container) return;
     const checked =
@@ -529,7 +606,53 @@ function ModelListPanel({
     checked?.focus({ preventScroll: true });
   }, [active]);
 
-  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+  useEffect(() => {
+    if (!refreshSpin) return undefined;
+    const timer = window.setTimeout(() => setRefreshSpin(false), 600);
+    return () => window.clearTimeout(timer);
+  }, [refreshSpin]);
+
+  const computeFlyoutSide = () => {
+    if (typeof window === "undefined") return "right" as const;
+    const rect = rootRef.current?.getBoundingClientRect();
+    if (!rect || rect.width === 0) return "right" as const;
+    const spaceRight = window.innerWidth - rect.right;
+    const spaceLeft = rect.left;
+    return spaceRight < 264 && spaceLeft > spaceRight ? ("left" as const) : ("right" as const);
+  };
+
+  const openFamilyFlyout = (family: GroupedModelFamily, anchorEl: HTMLElement | null) => {
+    if (!family.hasSubmenu) {
+      setFlyout(null);
+      return;
+    }
+    const rootRect = rootRef.current?.getBoundingClientRect();
+    const rowRect = anchorEl?.getBoundingClientRect();
+    const rawTop =
+      rootRect && rowRect && rootRect.height > 0 ? Math.max(0, rowRect.top - rootRect.top - 6) : 34;
+    const maxTop = rootRect && rootRect.height > 120 ? Math.max(0, rootRect.height - 130) : rawTop;
+    setFlyoutSide(computeFlyoutSide());
+    setFlyout({ kind: "family", familyId: family.id, top: Math.min(rawTop, maxTop) });
+  };
+
+  const openQuotaFlyout = () => {
+    if (!hasQuotas) return;
+    setFlyoutSide(computeFlyoutSide());
+    setFlyout({ kind: "quota" });
+  };
+
+  const focusSubmenu = () => {
+    window.requestAnimationFrame(() => {
+      const box = submenuRef.current;
+      if (!box) return;
+      const target =
+        box.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]') ??
+        box.querySelector<HTMLButtonElement>('[role="menuitemradio"]');
+      target?.focus({ preventScroll: true });
+    });
+  };
+
+  const handleListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     const items = Array.from(
       listRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)') ??
         [],
@@ -538,10 +661,10 @@ function ModelListPanel({
 
     if (event.key >= "1" && event.key <= "9" && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const idx = Number(event.key) - 1;
-      const target = entries[idx];
+      const target = families[idx];
       if (target) {
         event.preventDefault();
-        onSelect(target.value);
+        onSelect(target.activeVariant.value);
       }
       return;
     }
@@ -559,14 +682,67 @@ function ModelListPanel({
     } else if (event.key === "End") {
       event.preventDefault();
       items[items.length - 1]?.focus({ preventScroll: true });
-    } else if (event.key === "ArrowLeft" && onBack) {
-      event.preventDefault();
-      onBack();
+    } else if (event.key === "ArrowRight") {
+      const fam = currentIdx >= 0 ? families[currentIdx] : undefined;
+      if (fam?.hasSubmenu) {
+        event.preventDefault();
+        openFamilyFlyout(fam, items[currentIdx] ?? null);
+        focusSubmenu();
+      }
+    } else if (event.key === "ArrowLeft") {
+      if (flyout) {
+        event.preventDefault();
+        setFlyout(null);
+      } else if (onBack) {
+        event.preventDefault();
+        onBack();
+      }
     }
   };
 
+  const handleSubmenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(
+      submenuRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitemradio"]:not(:disabled)',
+      ) ?? [],
+    );
+    if (items.length === 0) return;
+    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(currentIdx + 1) % items.length]?.focus({ preventScroll: true });
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(currentIdx - 1 + items.length) % items.length]?.focus({ preventScroll: true });
+    } else if (event.key === "ArrowLeft" || event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      const parentId = activeFamily?.id;
+      setFlyout(null);
+      if (parentId) {
+        const escapedId =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(parentId)
+            : parentId.replace(/["\\]/g, "\\$&");
+        listRef.current
+          ?.querySelector<HTMLButtonElement>(`[data-family-id="${escapedId}"]`)
+          ?.focus({ preventScroll: true });
+      }
+    }
+  };
+
+  const usageLabel =
+    locale === "zh" ? "查看用量" : locale === "ja" ? "使用量を表示" : "View usage";
+  const usageHeading = locale === "zh" ? "用量" : locale === "ja" ? "使用量" : "Usage";
+
   return (
-    <>
+    <div
+      ref={rootRef}
+      className="ls-picker-shell"
+      onPointerLeave={(event) => {
+        if (event.pointerType !== "touch") setFlyout(null);
+      }}
+    >
       <div className="ls-picker-header">
         <div className="ls-picker-header__lead">
           {onBack ? (
@@ -585,9 +761,13 @@ function ModelListPanel({
           <button
             type="button"
             className="ls-picker-header__action"
+            data-spinning={refreshSpin ? "true" : undefined}
             aria-label={refreshLabel ?? heading}
             title={refreshLabel ?? heading}
-            onClick={() => onRefresh()}
+            onClick={() => {
+              setRefreshSpin(true);
+              onRefresh();
+            }}
           >
             <DesktopIcon name="refresh" size="xs" />
           </button>
@@ -599,49 +779,208 @@ function ModelListPanel({
         role="menu"
         aria-label={heading}
         className="ls-picker-list"
-        onKeyDown={handleKeyDown}
+        onKeyDown={handleListKeyDown}
       >
-        {entries.map((entry, idx) => {
-          const checked = entry.value === currentValue;
+        {families.map((family) => {
+          const isSubOpen = flyout?.kind === "family" && flyout.familyId === family.id;
           return (
             <button
-              key={entry.value}
+              key={family.id}
               type="button"
               role="menuitemradio"
-              aria-checked={checked}
-              data-checked={checked ? "true" : undefined}
-              className="ls-picker-row"
-              onClick={() => onSelect(entry.value)}
+              aria-checked={family.isCurrent}
+              aria-haspopup={family.hasSubmenu ? "menu" : undefined}
+              aria-expanded={family.hasSubmenu ? isSubOpen : undefined}
+              data-checked={family.isCurrent ? "true" : undefined}
+              data-submenu-open={isSubOpen ? "true" : undefined}
+              data-family-id={family.id}
+              className="ls-picker-row ls-picker-row--model"
+              onPointerEnter={(event) => {
+                if (event.pointerType === "touch") return;
+                if (family.hasSubmenu) {
+                  openFamilyFlyout(family, event.currentTarget);
+                } else {
+                  setFlyout(null);
+                }
+              }}
+              onClick={(event) => {
+                if (!family.hasSubmenu) {
+                  onSelect(family.activeVariant.value);
+                  return;
+                }
+                // Desktop hover already showed the variant submenu: clicking an inactive family
+                // selects its recommended variant immediately; otherwise toggle/open the submenu.
+                if (isSubOpen && !family.isCurrent) {
+                  onSelect(family.activeVariant.value);
+                  return;
+                }
+                if (isSubOpen) {
+                  setFlyout(null);
+                } else {
+                  openFamilyFlyout(family, event.currentTarget);
+                }
+              }}
             >
-              {agent ? (
-                <span className="ls-picker-row__mark" aria-hidden="true">
-                  <AgentMark agent={agent} size={14} />
-                </span>
-              ) : null}
+              <span className="ls-picker-row__mark" aria-hidden="true">
+                <ModelVendorMark
+                  vendor={family.vendor}
+                  fallbackAgent={agent}
+                  size={15}
+                  allowBlankOrchestrator
+                />
+              </span>
 
-              <span className={`${optionClassName} ls-composer-chip-option ls-picker-row__copy`}>
-                <span>{entry.label}</span>
-                {entry.description ? (
-                  <small className="ls-composer-chip-desc">{entry.description}</small>
+              <span
+                className={`${optionClassName} ls-composer-chip-option ls-picker-row__copy ls-picker-row__copy--inline`}
+              >
+                <span className="ls-picker-row__name">{family.familyName}</span>
+                {family.inlineVariantLabel ? (
+                  <span className="ls-picker-row__variant">{family.inlineVariantLabel}</span>
+                ) : null}
+                {family.badge ? <span className="ls-picker-pill">{family.badge}</span> : null}
+                {family.info ? (
+                  <span
+                    className="ls-picker-info-icon"
+                    title={family.info}
+                    aria-label={family.info}
+                  >
+                    <DesktopIcon name="info" size="xs" />
+                  </span>
                 ) : null}
               </span>
 
-              {entry.isDefault ? (
+              {!family.hasSubmenu && family.activeVariant.isDefault ? (
                 <span className="ls-picker-badge">{defaultBadgeLabel}</span>
               ) : null}
 
               <span className="ls-picker-row__trail" aria-hidden="true">
-                {checked ? (
+                {family.isCurrent ? (
                   <DesktopIcon name="check" size="sm" className="ls-picker-row__check" />
-                ) : idx < 9 ? (
-                  <span className="ls-picker-row__index">{idx + 1}</span>
+                ) : family.hasSubmenu ? (
+                  <DesktopIcon name="chevron-right" size="xs" className="ls-picker-row__chevron" />
                 ) : null}
               </span>
             </button>
           );
         })}
       </div>
-    </>
+
+      {hasQuotas ? (
+        <>
+          <div className="ls-picker-separator" role="separator" />
+          <button
+            type="button"
+            className="ls-picker-row ls-picker-quota-trigger"
+            data-submenu-open={flyout?.kind === "quota" ? "true" : undefined}
+            aria-haspopup="dialog"
+            aria-expanded={flyout?.kind === "quota"}
+            onPointerEnter={(event) => {
+              if (event.pointerType !== "touch") openQuotaFlyout();
+            }}
+            onClick={() => {
+              if (flyout?.kind === "quota") {
+                setFlyout(null);
+              } else {
+                openQuotaFlyout();
+              }
+            }}
+          >
+            <span className="ls-picker-row__mark" aria-hidden="true">
+              <DesktopIcon name="usage-meter" size="sm" />
+            </span>
+            <span className="ls-picker-row__copy">{usageLabel}</span>
+            <span className="ls-picker-row__trail" aria-hidden="true">
+              <DesktopIcon name="chevron-right" size="xs" className="ls-picker-row__chevron" />
+            </span>
+          </button>
+        </>
+      ) : null}
+
+      {activeFamily ? (
+        <div
+          ref={submenuRef}
+          role="menu"
+          aria-label={activeFamily.familyName}
+          className="ls-picker-flyout ls-picker-flyout--variants"
+          data-side={flyoutSide}
+          style={{ insetBlockStart: `${flyout?.kind === "family" ? flyout.top : 0}px` }}
+          onKeyDown={handleSubmenuKeyDown}
+        >
+          <div className="ls-picker-flyout__head">
+            <ModelVendorMark
+              vendor={activeFamily.vendor}
+              fallbackAgent={agent}
+              size={14}
+              allowBlankOrchestrator={false}
+            />
+            <span>{activeFamily.familyName}</span>
+          </div>
+          <div className="ls-picker-flyout__list">
+            {activeFamily.variants.map((variant) => (
+              <button
+                key={variant.value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={variant.isCurrent}
+                data-checked={variant.isCurrent ? "true" : undefined}
+                className="ls-picker-row ls-picker-row--variant"
+                onClick={() => onSelect(variant.value)}
+              >
+                <span className="ls-picker-row__copy ls-picker-row__copy--inline">
+                  <span>{variant.variantLabel}</span>
+                  {variant.badge ? <span className="ls-picker-pill">{variant.badge}</span> : null}
+                </span>
+                <span className="ls-picker-row__trail" aria-hidden="true">
+                  {variant.isCurrent ? (
+                    <DesktopIcon name="check" size="sm" className="ls-picker-row__check" />
+                  ) : null}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {flyout?.kind === "quota" && quotas && quotas.length > 0 ? (
+        <div
+          role="region"
+          aria-label={usageHeading}
+          className="ls-picker-flyout ls-quota-flyout"
+          data-side={flyoutSide}
+        >
+          <div className="ls-quota-flyout__title">{usageHeading}</div>
+          <div className="ls-quota-flyout__groups">
+            {quotas.map((group) => (
+              <section key={group.label} className="ls-quota-group">
+                <h4 className="ls-quota-group__title">{group.label}</h4>
+                <div className="ls-quota-group__rows">
+                  {group.windows.map((win) => {
+                    const tone = quotaWindowTone(win.remainingFraction);
+                    const countdown = formatQuotaResetCountdown(win.resetAt, locale);
+                    return (
+                      <div key={`${group.label}:${win.label}`} className="ls-quota-row">
+                        <div className="ls-quota-row__meta">
+                          <span className="ls-quota-row__label">{win.label}</span>
+                          {countdown ? (
+                            <span className="ls-quota-row__reset">{countdown}</span>
+                          ) : null}
+                        </div>
+                        <div className="ls-quota-row__stat">
+                          <span className="ls-quota-row__pct" data-tone={tone}>
+                            {formatQuotaRemaining(win.remainingFraction, locale)}
+                          </span>
+                          <QuotaProgressRing fraction={win.remainingFraction} tone={tone} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -655,6 +994,7 @@ export interface CombinedEffortConfig {
 
 interface ComposerModelPickerProps {
   agent?: string;
+  locale?: Locale;
   menuClassName: "composer-chip-menu" | "new-session-menu";
   optionClassName: "composer-chip-option" | "new-session-option";
   triggerClassName?: string;
@@ -665,6 +1005,7 @@ interface ComposerModelPickerProps {
   currentValue: string;
   currentLabel: string;
   entries: readonly ModelPickerEntry[];
+  quotas?: readonly ModelQuotaGroup[];
   disabled?: boolean;
   defaultBadgeLabel: string;
   refreshLabel?: string;
@@ -685,16 +1026,16 @@ const NOOP_EFFORT_OPTION: SessionConfigOption = {
 const NOOP_SELECT = () => {};
 
 /**
- * Codex Desktop inspired unified Model + Reasoning Effort Picker:
- * - One single composer control (`[Agent] GPT-5.4  高 ⌄`) when both model and effort exist,
- *   with smooth `MorphingLabel` width/text glide so `高` <-> `极高` never snaps or flickers
- * - Single popover exposing both the model list and the tactile 60/120fps draggable effort slider
- *   (plus optional ⚡ Fast toggle & ↻ reset) in one place
- * - Preserves mandatory E2E DOM hooks (`.composer-chip-menu` / `.new-session-menu`,
- *   `[role="menuitemradio"]`, `.composer-chip-option > span` / `.new-session-option > span`).
+ * Unified Antigravity × Codex Desktop Model Picker:
+ * - Groups multi-variant model families (e.g. `Gemini Neon (Low/Medium/High/XHigh)`,
+ *   `Claude Opus 5.5 (Low/Medium/High)`, `Orchestrator (Neon/Carbon)`) into compact family rows
+ *   with vendor brand marks, inline variant preview, pill badges, and floating right-side submenus
+ * - Exposes live quota/usage pools (`查看用量 >`) when reported by the agent
+ * - Keeps Codex/Claude combined draggable effort slider and all mandatory E2E DOM hooks intact.
  */
 export function ComposerModelPicker({
   agent,
+  locale,
   menuClassName,
   optionClassName,
   triggerClassName,
@@ -705,6 +1046,7 @@ export function ComposerModelPicker({
   currentValue,
   currentLabel,
   entries,
+  quotas,
   disabled = false,
   defaultBadgeLabel,
   refreshLabel,
@@ -714,15 +1056,25 @@ export function ComposerModelPicker({
   onSelect,
 }: ComposerModelPickerProps) {
   const [open, setOpen] = useState(false);
+  const resolvedLocale: Locale = locale ?? effort?.locale ?? "zh";
 
   const effortCtrl = useEffortSliderController({
     option: effort?.option ?? NOOP_EFFORT_OPTION,
     fastToggle: effort?.fastToggle,
-    locale: effort?.locale ?? "zh",
+    locale: resolvedLocale,
     open: open && Boolean(effort),
     onSelect: effort?.onSelect ?? NOOP_SELECT,
   });
   const hasEffort = Boolean(effort && effort.option.values.length >= 2);
+
+  const activeEntry = useMemo(
+    () => entries.find((entry) => entry.value === currentValue),
+    [entries, currentValue],
+  );
+  const triggerDisplay = useMemo(
+    () => formatModelTriggerDisplay(activeEntry, currentLabel, agent, resolvedLocale),
+    [activeEntry, currentLabel, agent, resolvedLocale],
+  );
 
   const handleOpenChange = (next: boolean) => {
     setOpen(next);
@@ -732,8 +1084,10 @@ export function ComposerModelPicker({
   const resolvedTitle =
     triggerTitle ??
     (hasEffort
-      ? `${heading}: ${currentLabel} · ${effortCtrl.heading}: ${effortCtrl.currentLabel}`
-      : `${heading}: ${currentLabel}`);
+      ? `${heading}: ${triggerDisplay.primaryLabel} · ${effortCtrl.heading}: ${effortCtrl.currentLabel}`
+      : triggerDisplay.variantLabel
+        ? `${heading}: ${triggerDisplay.primaryLabel} ${triggerDisplay.variantLabel}`
+        : `${heading}: ${triggerDisplay.primaryLabel}`);
 
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>
@@ -747,8 +1101,12 @@ export function ComposerModelPicker({
           aria-label={triggerAriaLabel}
           title={resolvedTitle}
         >
-          {agent ? <AgentMark agent={agent} size={13} /> : <DesktopIcon name="cpu" size="xs" />}
-          <span className="ls-truncate">{currentLabel}</span>
+          {agent || activeEntry ? (
+            <ModelVendorMark vendor={triggerDisplay.vendor} fallbackAgent={agent} size={14} />
+          ) : (
+            <DesktopIcon name="cpu" size="xs" />
+          )}
+          <span className="ls-truncate">{triggerDisplay.primaryLabel}</span>
           {hasEffort ? (
             <span className="ls-composer-chip__effort-wrap">
               {effortCtrl.fastOn ? (
@@ -760,6 +1118,8 @@ export function ComposerModelPicker({
                 className="ls-composer-chip__effort"
               />
             </span>
+          ) : triggerDisplay.variantLabel ? (
+            <span className="ls-composer-chip__effort">{triggerDisplay.variantLabel}</span>
           ) : null}
           <DesktopIcon name="chevron-down" size="xs" className="ls-composer-chip__chevron" />
         </button>
@@ -773,10 +1133,12 @@ export function ComposerModelPicker({
       >
         <ModelListPanel
           agent={agent}
+          locale={resolvedLocale}
           optionClassName={optionClassName}
           heading={heading}
           currentValue={currentValue}
           entries={entries}
+          quotas={quotas}
           defaultBadgeLabel={defaultBadgeLabel}
           refreshLabel={refreshLabel}
           onRefresh={onRefresh}
@@ -939,6 +1301,7 @@ export function ComposerEffortPicker({
         {view === "models" && modelSwitch ? (
           <ModelListPanel
             agent={agent}
+            locale={locale}
             optionClassName={modelSwitch.optionClassName}
             heading={modelSwitch.heading}
             currentValue={modelSwitch.currentValue}

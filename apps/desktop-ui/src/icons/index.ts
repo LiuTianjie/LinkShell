@@ -11,6 +11,8 @@ export {
   normalizeAgentMarkKey,
 } from "./AgentMark";
 
+export { ModelVendorMark } from "./ModelVendorMark";
+
 export {
   SubagentGlyph,
   subagentGlyphIndex,
