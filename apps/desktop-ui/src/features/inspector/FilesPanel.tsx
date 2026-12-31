@@ -9,6 +9,7 @@ import {
   type JSX,
 } from "react";
 import {
+  MAX_ATTACHMENT_BYTES,
   UPLOAD_TIMEOUT_MS,
   uploadAttachmentBase64,
 } from "@linkshell/client-core";
@@ -69,8 +70,6 @@ import {
 } from "./i18n-inspector";
 import { useInstalledEditors } from "../../core/installed-editors";
 import "./FilesPanel.css";
-
-const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 function joinChildPath(parent: string, childName: string): string {
   const sep = parent.includes("\\") ? "\\" : "/";
@@ -463,7 +462,7 @@ export function FilesPanel({
 
       let uploadedCount = 0;
       for (const file of files) {
-        if (file.size > MAX_UPLOAD_BYTES) {
+        if (file.size > MAX_ATTACHMENT_BYTES) {
           await dialogs.alert(ti("uploadTooLarge", { name: file.name }));
           continue;
         }

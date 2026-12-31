@@ -716,9 +716,9 @@ export class HostRpcServer {
         await hub.closeSide(params.sessionId, params.sideId);
         return {};
       },
-      "sessions.preview": (params: P<"sessions.preview">, context) => {
+      "sessions.preview": (params: P<"sessions.preview">) => {
         hub.getSession(params.sessionId);
-        return this.computerPreview.open(params.sessionId, params.direct === true && context.direct.open);
+        return this.computerPreview.open(params.sessionId);
       },
       "desktop.preview.show": (params: P<"desktop.preview.show">) => {
         hub.getSession(params.sessionId);

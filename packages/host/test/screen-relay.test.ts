@@ -107,7 +107,7 @@ function share(relay: () => Promise<TurnCredentials | undefined> | undefined = (
 beforeEach(() => {
   vi.useFakeTimers();
   vi.stubEnv("LINKSHELL_SCREEN_VIDEO", "");
-  vi.stubEnv("LINKSHELL_SCREEN_IDLE_SECONDS", undefined as unknown as string);
+  vi.stubEnv("LINKSHELL_SCREEN_IDLE_SECONDS", "180");
   Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
 });
 
@@ -247,6 +247,17 @@ describe("a relayed picture no one uses", () => {
     socket.receive({ t: "shown" });
     await vi.advanceTimersByTimeAsync(170_000);
     expect(ended(socket)).toBe(false);
+  });
+
+  it("keeps passive viewers on TURN and the gateway connected by default", async () => {
+    vi.stubEnv("LINKSHELL_SCREEN_IDLE_SECONDS", undefined);
+    const { helper, open } = share();
+    const track = await open();
+    helper.say({ t: "rtc.path", relayed: true });
+    const socket = await share().open({ relayed: true, video: false });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(track.readyState).toBe(track.OPEN);
+    expect(socket.readyState).toBe(socket.OPEN);
   });
 
   it("follows LINKSHELL_SCREEN_IDLE_SECONDS, and 0 turns the limit off", async () => {

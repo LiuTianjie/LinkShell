@@ -175,7 +175,7 @@ describe("fs.list", () => {
     writeFileSync(join(root, "huge.log"), "");
     truncateSync(join(root, "huge.log"), 21 * 1024 * 1024);
     writeFileSync(join(root, "huge.png"), "");
-    truncateSync(join(root, "huge.png"), 11 * 1024 * 1024);
+    truncateSync(join(root, "huge.png"), 97 * 1024 * 1024);
     writeFileSync(join(root, "ok.log"), "");
     truncateSync(join(root, "ok.log"), 3 * 1024 * 1024);
     await expect(readFile({ path: join(root, "huge.log"), maxBytes: 1000 })).rejects.toMatchObject({ appCode: "too_large", message: expect.stringContaining("21 MB") });
@@ -397,11 +397,11 @@ it("previews a large image without modifying its original and pages through over
   const root = mkdtempSync(join(tmpdir(), "lsh-preview-"));
   try {
     const path = join(root, "render.png");
-    await sharp({ create: { width: 2400, height: 1900, channels: 3, background: "red" } }).png({ compressionLevel: 0 }).toFile(path);
+    await sharp({ create: { width: 3200, height: 2400, channels: 3, background: "red" } }).png({ compressionLevel: 0 }).toFile(path);
     const image = await readFile({ path, maxBytes: 512_000 });
-    expect(image.size).toBeGreaterThan(13 * 1024 * 1024 - 1024);
+    expect(image.size).toBeGreaterThan(20 * 1024 * 1024);
     expect(image).toMatchObject({ kind: "image", mimeType: "image/webp" });
-    expect(await sharp(Buffer.from(image.data!, "base64")).metadata()).toMatchObject({ width: 1600 });
+    expect(await sharp(Buffer.from(image.data!, "base64")).metadata()).toMatchObject({ width: 2560 });
     const html = join(root, "large.html");
     writeFileSync(html, "<h1>Preview</h1>".padEnd(8192)); truncateSync(html, 22 * 1024 * 1024);
     expect(await readFile({ path: html, maxBytes: 32 })).toMatchObject({ kind: "text", truncated: true, nextOffset: 32 });

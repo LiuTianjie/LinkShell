@@ -340,7 +340,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   }, [focused, commandPicked]);
 
   const addImage = async (camera: boolean) => {
-    const options: ImagePicker.ImagePickerOptions = { mediaTypes: ["images"], base64: true, quality: 0.75, allowsMultipleSelection: !camera, selectionLimit: 4 };
+    const options: ImagePicker.ImagePickerOptions = { mediaTypes: ["images"], base64: true, quality: canUploadFiles ? 1 : 0.75, allowsMultipleSelection: !camera, selectionLimit: 4 };
     const maxBytes = canUploadFiles ? MAX_ATTACHMENT_BYTES : MAX_INLINE_BYTES;
     const limitMb = Math.round(maxBytes / (1024 * 1024));
     try {

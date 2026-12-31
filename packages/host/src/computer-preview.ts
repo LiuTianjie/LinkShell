@@ -7,7 +7,7 @@ import { z } from "zod";
 export const previewCaptureSchema = z.object({ bundleId: z.string().max(256).regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/), title: z.string().min(1).max(512).optional(), app: z.boolean().optional() });
 export type PreviewCaptureTarget = z.infer<typeof previewCaptureSchema>;
 export interface PreviewInput { sourceId: string; target: string; capturedAt: number; dataUrl?: string; capture?: PreviewCaptureTarget }
-interface Saved { sourceId: string; toolSourceId?: string; target: string; frame?: PreviewFrame; relay?: PreviewFrame; capture?: PreviewCaptureTarget }
+interface Saved { sourceId: string; toolSourceId?: string; target: string; frame?: PreviewFrame; capture?: PreviewCaptureTarget }
 interface Persistence {
   load(sessionId: string): string | undefined;
   save(sessionId: string, value: string): void;
@@ -29,7 +29,6 @@ export class ComputerPreviews {
   constructor(private readonly persistence: Persistence) {}
 
   get(sessionId: string): PreviewFrame | undefined { return this.read(sessionId)?.frame; }
-  getRelay(sessionId: string): PreviewFrame | undefined { return this.read(sessionId)?.relay; }
   private read(sessionId: string): Saved | undefined {
     if (!this.persistence.exists(sessionId)) return;
     const cached = this.cache.get(sessionId);
@@ -46,11 +45,8 @@ export class ComputerPreviews {
       if (typeof saved.data !== "string" || typeof saved.sourceId !== "string") return;
       const bytes = Buffer.from(saved.data, "base64");
       if (!bytes.length || bytes.length > PREVIEW_MAX_BYTES) return;
-      const relayInfo = saved.relay ? previewFrameSchema.parse(saved.relay) : info;
-      const relayBytes = typeof saved.relayData === "string" ? Buffer.from(saved.relayData, "base64") : bytes;
-      if (relayBytes.length > PREVIEW_MAX_BYTES) return;
       const capture = saved.capture ? previewCaptureSchema.parse(saved.capture) : undefined;
-      const entry = { target: info.target, sourceId: saved.sourceId, toolSourceId: typeof saved.toolSourceId === "string" ? saved.toolSourceId : saved.sourceId, frame: { ...info, bytes }, relay: { ...relayInfo, bytes: relayBytes }, capture };
+      const entry = { target: info.target, sourceId: saved.sourceId, toolSourceId: typeof saved.toolSourceId === "string" ? saved.toolSourceId : saved.sourceId, frame: { ...info, bytes }, capture };
       this.remember(sessionId, entry);
       return entry;
     } catch { return; }
@@ -83,26 +79,28 @@ export class ComputerPreviews {
       try {
         if (!input.dataUrl && input.capture) {
           const previous = this.read(id);
-          this.remember(id, { sourceId: input.sourceId, toolSourceId: input.sourceId, target: input.target, capture: input.capture, ...(previous?.target === input.target ? { frame: previous.frame, relay: previous.relay } : {}) });
+          this.remember(id, { sourceId: input.sourceId, toolSourceId: input.sourceId, target: input.target, capture: input.capture, ...(previous?.target === input.target ? { frame: previous.frame } : {}) });
           this.persist(id, true); this.startCapture(id);
           continue;
         }
         if (!input.dataUrl || input.dataUrl.length > 4 * 1024 * 1024 || !/^data:image\/(jpeg|png|webp);base64,/.test(input.dataUrl)) continue;
         const source = Buffer.from(input.dataUrl.slice(input.dataUrl.indexOf(",") + 1), "base64");
-        const pipeline = () => sharp(source, { limitInputPixels: 16_000_000, animated: false }).rotate();
-        let result = await pipeline().resize({ width: 480, height: 720, fit: "inside", withoutEnlargement: true }).webp({ quality: 60, effort: 2 }).toBuffer({ resolveWithObject: true });
-        if (result.data.length > PREVIEW_MAX_BYTES) result = await pipeline().resize({ width: 320, height: 480, fit: "inside", withoutEnlargement: true }).webp({ quality: 35, effort: 2 }).toBuffer({ resolveWithObject: true });
-        if (this.closed || !this.persistence.exists(id) || result.data.length > PREVIEW_MAX_BYTES) continue;
-        // If a newer image arrived during decoding, publish that next instead of flashing an old image.
-        if (this.pending.has(id)) continue;
-        let small = await sharp(result.data).resize({ width: 320, height: 480, fit: "inside", withoutEnlargement: true }).webp({ quality: 45, effort: 2 }).toBuffer({ resolveWithObject: true });
-        if (small.data.length > 16_384) small = await sharp(result.data).resize({ width: 200, height: 300, fit: "inside", withoutEnlargement: true }).webp({ quality: 30, effort: 2 }).toBuffer({ resolveWithObject: true });
-        if (small.data.length > 16_384 || this.closed || !this.persistence.exists(id)) continue;
-        const makeFrame = (image: typeof result): PreviewFrame => ({ id: createHash("sha256").update(input.target).update(image.data).digest("hex"), target: input.target, capturedAt: input.capturedAt, width: image.info.width, height: image.info.height, mimeType: "image/webp", bytes: image.data });
-        const frame = makeFrame(result), relay = makeFrame(small), hash = frame.id;
-        const changed = this.read(id)?.frame?.id !== hash;
+        // Stay within the frame size older decoders accept, even on detailed screens.
+        const encode = (width: number, quality: number) => sharp(source, { limitInputPixels: 16_000_000, animated: false })
+          .rotate().resize({ width, height: width * 1.5, fit: "inside", withoutEnlargement: true })
+          .webp({ quality, effort: 2 }).toBuffer({ resolveWithObject: true });
+        let result = await encode(960, 80);
+        if (result.data.length > PREVIEW_MAX_BYTES) result = await encode(640, 60);
+        if (result.data.length > PREVIEW_MAX_BYTES) result = await encode(320, 35);
+        if (this.closed || !this.persistence.exists(id) || result.data.length > PREVIEW_MAX_BYTES || this.pending.has(id)) continue;
+        const frame: PreviewFrame = {
+          id: createHash("sha256").update(input.target).update(result.data).digest("hex"),
+          target: input.target, capturedAt: input.capturedAt, width: result.info.width, height: result.info.height,
+          mimeType: "image/webp", bytes: result.data,
+        };
+        const changed = this.read(id)?.frame?.id !== frame.id;
         const toolSourceId = input.sourceId.startsWith("capture:") ? this.read(id)?.toolSourceId : input.sourceId;
-        this.remember(id, { sourceId: input.sourceId, toolSourceId, target: input.target, frame, relay, capture: input.capture });
+        this.remember(id, { sourceId: input.sourceId, toolSourceId, target: input.target, frame, capture: input.capture });
         // Continuous captures live in memory. Persist at most once every ten seconds, and when viewing ends.
         this.persist(id);
         this.startCapture(id);
@@ -120,12 +118,11 @@ export class ComputerPreviews {
   private persist(id: string, force = false): void {
     const saved = this.cache.get(id);
     if (!saved || !this.persistence.exists(id) || (!force && saved.sourceId.startsWith("capture:") && Date.now() - (this.savedAt.get(id) ?? 0) < 10_000)) return;
-    if (!saved.frame || !saved.relay) {
+    if (!saved.frame) {
       this.persistence.save(id, JSON.stringify(saved)); return;
     }
     const { bytes, ...frame } = saved.frame;
-    const { bytes: relayBytes, ...relay } = saved.relay;
-    this.persistence.save(id, JSON.stringify({ sourceId: saved.sourceId, toolSourceId: saved.toolSourceId, capture: saved.capture, frame, relay, data: Buffer.from(bytes).toString("base64"), relayData: Buffer.from(relayBytes).toString("base64") }));
+    this.persistence.save(id, JSON.stringify({ sourceId: saved.sourceId, toolSourceId: saved.toolSourceId, capture: saved.capture, frame, data: Buffer.from(bytes).toString("base64") }));
     this.savedAt.set(id, Date.now());
   }
   private startCapture(id: string): void {
@@ -173,11 +170,10 @@ export class ComputerPreviews {
 export class ComputerPreviewServer {
   private server?: Server;
   private opening?: Promise<number>;
-  private readonly grants = new Map<string, { sessionId: string; expires: number; direct: boolean }>();
+  private readonly grants = new Map<string, { sessionId: string; expires: number }>();
   private readonly sockets = new Set<Socket>();
-  private relayNextAt = 0;
   constructor(private readonly frames: ComputerPreviews) {}
-  async open(sessionId: string, direct = false): Promise<{ port: number; token: string }> {
+  async open(sessionId: string): Promise<{ port: number; token: string }> {
     const port = await (this.opening ??= new Promise<number>((resolve, reject) => {
       this.server = createServer(socket => this.accept(socket));
       this.server.once("error", reject);
@@ -186,30 +182,21 @@ export class ComputerPreviewServer {
     for (const [token, grant] of this.grants) if (grant.expires < Date.now()) this.grants.delete(token);
     if (this.grants.size >= 128) this.grants.delete(this.grants.keys().next().value!);
     const token = randomBytes(32).toString("hex");
-    this.grants.set(token, { sessionId, expires: Date.now() + 30_000, direct });
+    this.grants.set(token, { sessionId, expires: Date.now() + 30_000 });
     return { port, token };
   }
   private accept(socket: Socket): void {
     if (this.sockets.size >= 32) { socket.destroy(); return; }
     this.sockets.add(socket);
-    let line = "", id: string | undefined, last = "", waiting = false, nextAt = 0, direct = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let line = "", id: string | undefined, last = "", waiting = false;
     let unsubscribe: (() => void) | undefined;
     socket.setTimeout(10_000, () => socket.destroy());
     const send = () => {
-      if (!id || waiting || socket.destroyed || timer) return;
-      const frame = direct ? this.frames.get(id) : this.frames.getRelay(id);
+      if (!id || waiting || socket.destroyed) return;
+      const frame = this.frames.get(id);
       if (!frame || frame.id === last) return;
-      if (!direct && frame.bytes.length > 16_384) return;
-      const delay = Math.max(nextAt, direct ? 0 : this.relayNextAt) - Date.now();
-      if (delay > 0) { timer = setTimeout(() => { timer = undefined; send(); }, delay); return; }
       const bytes = encodePreviewFrame(frame);
       waiting = true; last = frame.id;
-      // Charge twice the payload plus envelope/ack headroom: proxy.data and the
-      // encrypted gateway envelope both use base64. One bounded initial burst.
-      const cost = direct ? bytes.length : bytes.length * 2 + 512;
-      nextAt = Date.now() + Math.max(direct ? 250 : 2000, Math.ceil(cost / (direct ? 96_000 : 4000) * 1000));
-      if (!direct) this.relayNextAt = Date.now() + Math.ceil(cost / 6000 * 1000);
       socket.setTimeout(45_000);
       socket.write(bytes);
     };
@@ -225,7 +212,6 @@ export class ComputerPreviewServer {
             const grant = this.grants.get(hello.token);
             if (!grant || grant.expires < Date.now()) { socket.destroy(); return; }
             this.grants.delete(hello.token); id = grant.sessionId;
-            direct = hello.direct === true && grant.direct;
             last = typeof hello.after === "string" ? hello.after.slice(0, 64) : "";
             unsubscribe = this.frames.subscribe(id, send);
             socket.setTimeout(0); send();
@@ -236,7 +222,7 @@ export class ComputerPreviewServer {
       }
     });
     socket.on("error", () => socket.destroy());
-    socket.on("close", () => { unsubscribe?.(); if (timer) clearTimeout(timer); this.sockets.delete(socket); });
+    socket.on("close", () => { unsubscribe?.(); this.sockets.delete(socket); });
   }
   stop(): void { for (const socket of this.sockets) socket.destroy(); this.grants.clear(); this.server?.close(); this.server = undefined; this.opening = undefined; }
 }

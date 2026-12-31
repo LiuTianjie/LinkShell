@@ -362,7 +362,7 @@ const ZH_COPY = (locale: Locale): RemoteCopy => ({
   screenConnectingDesc: "正在协商最优端到端加密传输路径",
   screenRetryingTitle: "网络波动，正在自动重连画面",
   screenIdlePausedTitle: "画面已因空闲自动休眠",
-  screenIdlePausedDesc: "为节省中继带宽，无人操作一段时间后画面已暂停，点击即可立即恢复。",
+  screenIdlePausedDesc: "已达到电脑设置的空闲时限，点击即可恢复画面。",
   screenTakenTitle: "画面已在其他窗口打开",
   screenErrorTitle: "远程画面连接中断",
   screenTakenDesc: "另一台设备或窗口接管了远程画面，点击可重新接管至当前窗口。",
@@ -576,7 +576,7 @@ const EN_COPY = (locale: Locale): RemoteCopy => ({
   screenRetryingTitle: "Reconnecting remote screen",
   screenIdlePausedTitle: "Screen paused due to inactivity",
   screenIdlePausedDesc:
-    "Relayed video pauses after idle time to save bandwidth. Click to resume immediately.",
+    "The host’s idle timeout was reached. Click to resume.",
   screenTakenTitle: "Screen opened in another window",
   screenErrorTitle: "Remote screen disconnected",
   screenTakenDesc: "Another viewer took over this stream. Click to reclaim it here.",

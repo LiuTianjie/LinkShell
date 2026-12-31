@@ -506,7 +506,6 @@ export function ScreenScreen() {
         <ScrollView style={{ flex: 1 }} contentInsetAdjustmentBehavior="never" contentContainerStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: Math.max(insets.top, fullscreen ? 0 : headerHeight) + 24, paddingBottom: insets.bottom + 24, paddingLeft: insets.left + 24, paddingRight: insets.right + 24, gap: 12 }}>
           <Icon sf="display" md="desktop_access_disabled" size={36} color="rgba(255,255,255,0.45)" />
           <Text style={[type.subhead, { color: "rgba(255,255,255,0.75)", textAlign: "center" }]}>{screenFailureText(failure, locale)}</Text>
-          {failure === SCREEN_IDLE ? <Text style={[type.footnote, { color: "rgba(255,255,255,0.5)", textAlign: "center" }]}>{pick({ zh: "画面经中转传输时，3 分钟没有操作会自动断开，以节省流量", en: "A relayed picture disconnects after 3 minutes without use, to save data", ja: "中継経由の画面は、通信量節約のため 3 分間操作がないと自動的に切断されます" })}</Text> : null}
           <Button title={failure === SCREEN_IDLE ? t("connection.reconnect") : t("common.retry")} variant="tonal" size="small" onPress={retry} />
         </ScrollView>
       ) : !viewer && linkStatus !== "online" && linkStatus !== "connecting" ? (

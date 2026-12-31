@@ -66,7 +66,7 @@ final class ComputerPreview: NSObject, SCStreamOutput, SCStreamDelegate {
         // Chrome may withhold its AX tree when no assistive client is using it.
         // Capture the identified window in that case; never change Chrome's accessibility mode.
         let crop = (self.nativeApp ? nil : Self.webViewport(window)) ?? CGRect(origin: .zero, size: window.frame.size)
-        let scale = min(1, min(480 / crop.width, 720 / crop.height))
+        let scale = min(1, min(960 / crop.width, 1440 / crop.height))
         configuration.width = max(2, Int(crop.width * scale))
         configuration.height = max(2, Int(crop.height * scale))
         configuration.sourceRect = crop
@@ -122,7 +122,7 @@ final class ComputerPreview: NSObject, SCStreamOutput, SCStreamDelegate {
     let image = CIImage(cvPixelBuffer: buffer)
     guard let cg = context.createCGImage(image, from: image.extent) else { return }
     let bitmap = NSBitmapImageRep(cgImage: cg)
-    guard let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.6]), jpeg.count <= 192 * 1024 else { return }
+    guard let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.85]), jpeg.count <= 1536 * 1024 else { return }
     reported = nil
     link.emit(["t": "preview.frame", "v": viewer, "data": jpeg.base64EncodedString()])
   }

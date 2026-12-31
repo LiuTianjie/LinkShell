@@ -10,7 +10,7 @@ import { RpcError, type RelayIceServer, type ScreenMicStatus, type ScreenPrivacy
 import { closeInputApp, inputApp, InputControl, macAppSupported, NO_APP, videoSignal, type ControlState, type NativeVideoOffer, type ScreenMatch, type StreamProfile, type VideoConfigured, type VideoSignal } from "./input.js";
 import { buildLinuxCapturePlan, buildX11CaptureArgs, JpegFrameSplitter, listLinuxDisplays, probeLinuxScreen, spawnLinuxCapture } from "./linux-screen.js";
 import { needsMutterScreenCast, openMutterScreenCast } from "./linux-mutter.js";
-import { LADDER, Pacer, RELAY_LEVEL, rung } from "./screen-pacer.js";
+import { LADDER, Pacer, rung } from "./screen-pacer.js";
 import { SCREEN_IDLE, SCREEN_TAKEN, viewerPage } from "./screen-viewer.js";
 import { screenMeasurementLog } from "./screen-metrics.js";
 import { captureWindows, configureWindowsCapture, WINDOWS_SHARING_DISABLED_MESSAGE, WindowsFrameSplitter, windowsDisplays, windowsHelper, windowsProfile, windowsScreenSharingEnabled } from "./windows-screen.js";
@@ -1604,22 +1604,17 @@ export class ScreenShare {
     let pendingNativeRelayed: boolean | undefined;
     let signals: Promise<void> = Promise.resolve();
     const windows = process.platform === "win32";
-    const best = relayed ? windows ? 1 : RELAY_LEVEL : 0;
     const pacer = new Pacer(Date.now(), windows ? { maxInFlight: 3, behindMs: 280, caughtUpMs: 120, probeMs: 1500 } : {});
     const profileFor = (next: number, configuration: ScreenConfiguration): StreamProfile => ({
       ...fallbackProfile(next, configuration),
       ...(windows ? windowsProfile(next, configuration.width, configuration.maxFps) : {}),
     });
-    let level = best;
+    let level = 0;
     let changing = false;
     let lighter = false;
     let askedForKey = 0;
     let wantsKey = true;
-    // A picture that costs relay traffic is ended once no one has used it for a while: the video track
-    // while it goes through a TURN relay, or frames down this socket when the viewer is reached through the
-    // gateway. A direct path costs no one anything and is never ended for this.
-    // Only for a viewer that knows of it (`turn=1`): an older one, told the picture ended, would try its next path
-    // or show a generic error. It gets the screen as it always did, with no TURN either.
+    // Only opt in for TURN-aware viewers. Older ones would retry another path on an idle end.
     const idleMs = turn ? screenIdleMs() : 0;
     let usedAt = Date.now();
     let videoRelayed = false;
@@ -1811,7 +1806,7 @@ export class ScreenShare {
           head.writeUInt32BE(seq >>> 0, 1);
           ws.send(Buffer.concat([head, unit]));
         } else askForKey();
-        const advice = changing || configuring ? undefined : pacer.advice(now, level > best, level < LADDER.length - 1);
+        const advice = changing || configuring ? undefined : pacer.advice(now, level > 0, level < LADDER.length - 1);
         if (advice) void changeLevel(level + (advice === "down" ? 1 : -1));
       },
       resized: () => tell({ restart: true, level, lighter }),

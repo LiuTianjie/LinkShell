@@ -839,9 +839,9 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     recheckUnlock: "重新检测",
     uploadingPromptLabel: "正在上传并发送",
     desktopDrivenBanner: "此会话当前在电脑终端中操作，接管后即可在此继续对话。",
-    dropFilesHint: "松开以添加附件（单文件上限 20 MB）",
+    dropFilesHint: "松开以添加附件（单文件上限 50 MB）",
     canvasDropFilesTitle: "释放以附加到对话",
-    canvasDropFilesSubtitle: "支持图片与文件（单文件上限 20 MB）",
+    canvasDropFilesSubtitle: "支持图片与文件（单文件上限 50 MB）",
     commandsHeading: "斜杠命令",
     filesHeading: "引用项目文件",
     noMatchingFiles: "未找到匹配文件",
@@ -1044,9 +1044,9 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     recheckUnlock: "Recheck",
     uploadingPromptLabel: "Uploading & sending",
     desktopDrivenBanner: "This session is currently controlled in the local terminal. Take over to reply here.",
-    dropFilesHint: "Drop files to attach (up to 20 MB each)",
+    dropFilesHint: "Drop files to attach (up to 50 MB each)",
     canvasDropFilesTitle: "Drop files to attach",
-    canvasDropFilesSubtitle: "Images and files up to 20 MB each",
+    canvasDropFilesSubtitle: "Images and files up to 50 MB each",
     commandsHeading: "Slash Commands",
     filesHeading: "Project Files",
     noMatchingFiles: "No matching files",
@@ -1249,9 +1249,9 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     recheckUnlock: "再確認",
     uploadingPromptLabel: "アップロードして送信中",
     desktopDrivenBanner: "現在ターミナル側で操作中です。引き継ぐとここから返信できます。",
-    dropFilesHint: "ドロップして添付（1ファイル上限 20 MB）",
+    dropFilesHint: "ドロップして添付（1ファイル上限 50 MB）",
     canvasDropFilesTitle: "ドロップして添付",
-    canvasDropFilesSubtitle: "画像・ファイル（1件あたり最大 20 MB）",
+    canvasDropFilesSubtitle: "画像・ファイル（1件あたり最大 50 MB）",
     commandsHeading: "スラッシュコマンド",
     filesHeading: "プロジェクトファイル",
     noMatchingFiles: "一致するファイルがありません",
@@ -1620,7 +1620,7 @@ export async function prepareComposerAttachment(
     };
   }
 
-  const processed = await shrinkImage(rawFile);
+  const processed = rawFile.size > MAX_ATTACHMENT_BYTES ? await shrinkImage(rawFile) : rawFile;
   coreValidateAttachmentSize(processed, locale);
   const mimeType = processed.type || "application/octet-stream";
   const isImage = /^image\//i.test(mimeType);

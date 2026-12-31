@@ -1043,6 +1043,7 @@ describe("direct Rust UDP native screen transport", () => {
   });
 
   it("enforces TURN idle timeout on native.path(relayed=true) from helper or viewer, resets on activity, and disarms on direct roam-up", async () => {
+    vi.stubEnv("LINKSHELL_SCREEN_IDLE_SECONDS", "180");
     const ended = (s: FakeSocket) => s.messages.some((m) => m.error === SCREEN_IDLE) && s.readyState !== s.OPEN;
 
     // 1. Helper reports native.path(relayed=true): forwarded to viewer and disconnects after 180s idle.

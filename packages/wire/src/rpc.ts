@@ -779,9 +779,8 @@ const coreMethods = {
   /**
    * A file's contents, for viewing. Text comes a part at a time: up to
    * `maxBytes` from `offset`, with `nextOffset` when more follows. A picture
-   * comes whole, as base64. A binary file is only described, and a file too
-   * big to look at on a phone (text over 20 MB, a picture over 10 MB) is
-   * refused with `too_large`.
+   * comes whole as base64 up to 20 MiB. Larger images may return a WebP
+   * preview. Other binary files are only described.
    */
   "fs.read": {
     params: z.object({

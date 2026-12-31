@@ -275,7 +275,7 @@ export interface DesktopInvokeMap {
   copyImage: { params: { dataUrl: string } | { x: number; y: number }; result: { ok: true } };
   /** Files currently placed on the OS clipboard (e.g. Finder / Explorer copy). */
   readClipboardFiles: { params: NoParams; result: { files: DesktopClipboardFile[] } };
-  /** Reads bytes for a file previously authorized by `readClipboardFiles` (<= 20 MiB). */
+  /** Reads bytes for a file previously authorized by `readClipboardFiles` (<= 50 MiB). */
   readLocalFileBytes: {
     params: { path: string };
     result: { name: string; mimeType: string; size: number; base64: string };

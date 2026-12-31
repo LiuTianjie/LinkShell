@@ -148,11 +148,11 @@ macOS 和 Windows 的屏幕媒体连接在原生媒体组件与客户端之间�
 
 coturn 用 `deploy/turn/` 的 Compose 配置部署。使用带公网地址的节点，放行 UDP/TCP 3478 和 UDP 49160–49359。在 `luma.compose.yml` 指定节点，为 `linkshell-turn` 设置 `TURN_SECRET`、`TURN_PUBLIC_IP`、`TURN_PRIVATE_IP`，再运行 `luma compose deploy deploy/turn/luma.compose.yml`。
 
-官方网关的 `TURN_MAX_KBPS=6000` 将发送端视频限制为 6 Mbit/s。官方 coturn 配置为每会话 12 Mbit/s、节点总量 200 Mbit/s，给关键帧和重传留有余量。上表的 3000 Kbps 是网关未指定该值时的默认值。
+官方网关配置 `TURN_MAX_KBPS=50000`，允许发送端最高使用 50 Mbit/s，实际码率随画面和网络状况调整。仓库中的 coturn 配置保留分配数量配额，取消每会话及节点总带宽限制。coturn 独立部署，更新网关不会自动更新 coturn。自建网关未设置该值时仍使用 3000 Kbps。
 
 能直连时几乎不经过中继：中继候选的优先级最低，只有在直连全部失败时才会被选中；没被选中时，中继上只有少量保活包。
 
-**流量与空闲断开。** 经 TURN 中继或经网关 RPC 回退的画面，3 分钟没有任何操作（触摸、点击、滚动、按键、缩放）会自动断开，提示“长时间没有操作，画面已断开”，不会自动换另一条路径。重新连接直接回到上次成功的那条路径。直连的画面不受这个限制。Host 上 `LINKSHELL_SCREEN_IDLE_SECONDS` 改时长（`0` 关闭），`LINKSHELL_TURN=off` 让这台电脑不用 TURN。
+**空闲断开** 默认关闭。若需限制经 TURN 或网关 RPC 回退的观看时长，可在 Host 上设置 `LINKSHELL_SCREEN_IDLE_SECONDS`。例如设为 `180` 时，连续 3 分钟没有触摸、点击、滚动、按键或缩放才会断开。设为 `0` 关闭，直连始终不受此项限制。`LINKSHELL_TURN=off` 让这台电脑不用 TURN。
 
 自建网关不设这两个变量时没有 TURN，行为和以前相同。没更新的客户端（旧版 App、旧版桌面端）连到新版电脑时也和以前一样：不用 TURN，也不会因为空闲被断开。
 

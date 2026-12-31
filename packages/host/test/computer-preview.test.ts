@@ -92,7 +92,7 @@ describe("independent computer preview", () => {
     frames.subscribe("one", () => updates++);
     await frames.put("one", input);
     const frame = frames.get("one")!;
-    expect(frame).toMatchObject({ width: 480, height: 300, mimeType: "image/webp" });
+    expect(frame).toMatchObject({ width: 960, height: 600, mimeType: "image/webp" });
     expect(frame.bytes.length).toBeLessThan(48 * 1024);
     await frames.put("one", { ...input, sourceId: "second" });
     expect(updates).toBe(1);
@@ -115,14 +115,14 @@ describe("independent computer preview", () => {
     bad.write('{"token":"wrong"}\n');
     await waitFor(() => badClosed); expect(leaked).toBe(0);
     const socket = createConnection(grant.port, "127.0.0.1"); cleanup.push(() => socket.destroy());
-    const decoder = new PreviewFrameDecoder(); const ids: string[] = [], times: number[] = [];
-    socket.on("data", chunk => { for (const frame of decoder.push(chunk)) { ids.push(frame.id); times.push(Date.now()); } });
+    const decoder = new PreviewFrameDecoder(); const ids: string[] = [];
+    socket.on("data", chunk => { for (const frame of decoder.push(chunk)) { ids.push(frame.id); } });
     socket.write(JSON.stringify({ token: grant.token }) + "\n");
     await waitFor(() => ids.length === 1);
     await frames.put("one", { ...input, sourceId: "new", target: "tab:2" });
     await new Promise(resolve => setTimeout(resolve, 300)); expect(ids).toHaveLength(1);
     socket.write("ack\n"); await waitFor(() => ids.length === 2);
-    expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(1950);
+    expect(ids[1]).toBe(frames.get("one")!.id);
     socket.write("ack\n"); socket.destroy();
     const again = await server.open("one");
     const reopened = createConnection(again.port, "127.0.0.1"); cleanup.push(() => reopened.destroy());

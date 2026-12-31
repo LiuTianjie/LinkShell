@@ -308,7 +308,8 @@ const IMAGE_TYPES: Record<string, string> = {
 
 /** Preview limits keep the viewer bounded; original downloads use a separate chunked reader. */
 const MAX_TEXT_FILE = 20 * 1024 * 1024;
-const MAX_IMAGE_FILE = 10 * 1024 * 1024;
+// A whole image must fit in one RPC response after base64 encoding.
+const MAX_IMAGE_FILE = 20 * 1024 * 1024;
 // Bound both compressed input and decoded pixels. Never send a 100MB base64 string over the relay.
 const MAX_THUMBNAIL_INPUT = 96 * 1024 * 1024;
 let previewDecoders = 0;
@@ -322,7 +323,7 @@ async function largeImagePreview(path: string, size: number, extension: string):
     const image = sharp(path, { limitInputPixels: 64_000_000, animated: false, failOn: "error" });
     const { format } = await image.metadata();
     if (!format || !["png", "jpeg", "webp", "gif", "heif"].includes(format)) throw unsupported();
-    return await image.rotate().resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true }).webp({ quality: 76, effort: 2 }).timeout({ seconds: 10 }).toBuffer();
+    return await image.rotate().resize({ width: 2560, height: 2560, fit: "inside", withoutEnlargement: true }).webp({ quality: 88, effort: 2 }).timeout({ seconds: 10 }).toBuffer();
   } catch { throw unsupported(); }
   finally { previewDecoders--; }
 }

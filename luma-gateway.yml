@@ -38,10 +38,10 @@ env:
   # (different origin from gateway.itool.tech) is provisioned and routed to this container:
   # WEB_PREVIEW_ORIGIN: https://preview.gateway.itool.tech
   # The coturn on tecent (deploy/turn/): its shared secret and its stun:/turn: addresses, lent to computers for
-  # screen video that finds no direct path. 6000 kbps (6 Mbps) keeps 1080p/1440p desktop text & motion smooth.
+  # screen video that finds no direct path. Allow the full WebRTC sender range. Congestion control chooses the actual rate.
   TURN_SECRET: ${TURN_SECRET}
   TURN_URLS: ${TURN_URLS}
-  TURN_MAX_KBPS: "6000"
+  TURN_MAX_KBPS: "50000"
 healthcheck:
   test:
     - CMD

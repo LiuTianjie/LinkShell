@@ -39,7 +39,7 @@ export class MacPreviewCapture {
       let last = "", problem = "";
       await app.preview(id, target, message => {
         if (released) return;
-        if (message.t === "preview.frame" && typeof message.data === "string" && message.data.length <= 256 * 1024) {
+        if (message.t === "preview.frame" && typeof message.data === "string" && message.data.length <= 2 * 1024 * 1024) {
           const hash = createHash("sha256").update(message.data).digest("hex");
           if (last === hash) return;
           last = hash; frame(`data:image/jpeg;base64,${message.data}`);

@@ -9,8 +9,8 @@ import {
 } from "./fusion/clipboard.js";
 import type { DesktopClipboardFile } from "./ipc-contract.js";
 
-/** Matches `@linkshell/client-core`'s `MAX_ATTACHMENT_BYTES` (20 MiB). */
-export const MAX_LOCAL_CLIPBOARD_FILE_BYTES = 20 * 1024 * 1024;
+/** Matches `@linkshell/client-core`'s `MAX_ATTACHMENT_BYTES` (50 MiB). */
+export const MAX_LOCAL_CLIPBOARD_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_AUTHORIZED_CLIPBOARD_PATHS = 256;
 
 const MIME_BY_EXT: Record<string, string> = {

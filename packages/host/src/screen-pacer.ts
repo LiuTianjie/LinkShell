@@ -7,7 +7,7 @@
 // keyframe once the path has caught up, and moves to a lighter picture when
 // that keeps happening.
 
-/** How the picture is sent, best first (rates in bits a second). A gateway carries messages rather than video: relayed, it starts lower. */
+/** How the picture is sent, best first (rates in bits a second). */
 export const LADDER = [
   { fps: 20, width: 1600, bitrate: 3_000_000, ceiling: 4_000_000 },
   { fps: 15, width: 1440, bitrate: 1_500_000, ceiling: 2_000_000 },
@@ -19,9 +19,6 @@ export type Rung = (typeof LADDER)[number];
 
 /** The rung for a level, whatever number is asked for. */
 export const rung = (level: number): Rung => LADDER[Math.min(Math.max(Math.trunc(level) || 0, 0), LADDER.length - 1)]!;
-
-/** The level a relayed stream starts at, and never goes above. */
-export const RELAY_LEVEL = 2;
 
 /** Behind by this much more than the path's own delay: stop sending. */
 const BEHIND_MS = 450;

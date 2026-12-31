@@ -178,6 +178,7 @@ describe("Windows screen session integration", () => {
     };
     state.nativeEngine = nativeEngine;
 
+    vi.stubEnv("LINKSHELL_SCREEN_IDLE_SECONDS", "180");
     const turnCreds = {
       servers: [
         { urls: ["stun:turn.example.com:3478"] },

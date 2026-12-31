@@ -78,13 +78,13 @@ describe("attachments router & uploader", () => {
   it("enforces attachment size limits with localized messages", () => {
     expect(() => validateAttachmentSize({ name: "ok.pdf", size: MAX_ATTACHMENT_BYTES })).not.toThrow();
     expect(() => validateAttachmentSize({ name: "big.pdf", size: MAX_ATTACHMENT_BYTES + 1 }, "zh")).toThrow(
-      /超过 20 MB/,
+      /超过 50 MB/,
     );
     expect(() => validateAttachmentSize({ name: "big.pdf", size: MAX_ATTACHMENT_BYTES + 1 }, "en")).toThrow(
-      /exceeds the 20 MB/,
+      /exceeds the 50 MB/,
     );
     expect(() => validateAttachmentSize({ name: "big.pdf", size: MAX_ATTACHMENT_BYTES + 1 }, "ja")).toThrow(
-      /20 MB の上限/,
+      /50 MB の上限/,
     );
   });
 

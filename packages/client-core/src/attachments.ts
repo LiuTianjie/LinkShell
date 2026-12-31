@@ -2,17 +2,14 @@ import type { AgentCapabilities, ContentBlock, MethodParams, MethodResult } from
 import type { Locale } from "./i18n.js";
 import { userMessageText } from "./user-message.js";
 
-/**
- * Maximum single attachment size (20 MiB) to stay safely below the Host's 32 MiB and
- * Gateway's 48 MiB encrypted/base64 frame ceilings.
- */
-export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+/** Chunking keeps RPC frames small. Bound the full attachment held in client memory. */
+export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 /** Maximum inline payload size (5 MiB) for image/audio/text blocks embedded directly in prompts. */
 export const MAX_INLINE_BYTES = 5 * 1024 * 1024;
 /** Chunk size in raw bytes (3 MiB -> exact 4 MiB base64 without mid-stream padding). */
 export const UPLOAD_CHUNK_RAW_BYTES = 3 * 1024 * 1024;
 const UPLOAD_CHUNK_BASE64_CHARS = (UPLOAD_CHUNK_RAW_BYTES / 3) * 4;
-/** Relay round trips for a 20 MiB file need more than the default 30 s RPC timeout. */
+/** Relay round trips for large files need more than the default 30 s RPC timeout. */
 export const UPLOAD_TIMEOUT_MS = 180_000;
 
 const NATIVE_IMAGE = /^image\/(png|jpe?g|webp|gif)$/i;
