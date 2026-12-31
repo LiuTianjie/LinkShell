@@ -85,12 +85,13 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ widget 
   const name = widgetName(widget);
   const unavailable = !sessionId || !link;
   return (
-    <View style={{ borderColor: colors.separator, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.control, overflow: "hidden" }}>
-      <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: colors.fill }}>
-        <Pressable accessibilityRole="button" accessibilityLabel={`${action} · ${name}`}
+    <View style={{ borderColor: colors.separator, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
+      <View style={{ flexDirection: "row", alignItems: "center", borderBottomWidth: page ? StyleSheet.hairlineWidth : 0, borderColor: colors.separator }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={`${action} · ${name}`} accessibilityHint={page ? copy.local : undefined}
           accessibilityState={{ expanded: !!page, busy, disabled: unavailable || busy }} disabled={unavailable || busy}
           style={({ pressed }) => ({
-            flex: 1, flexDirection: "row", gap: 8, alignItems: "center", minHeight: 44, paddingHorizontal: 12, opacity: pressed ? 0.55 : 1,
+            flex: 1, flexDirection: "row", gap: 7, alignItems: "center",
+            minHeight: 44, paddingStart: 14, paddingEnd: 8, opacity: pressed ? 0.55 : 1,
           })} onPress={() => void toggle()}>
           {busy ? <ActivityIndicator size="small" color={colors.secondaryLabel} /> :
             <Icon sf={widget.type === "mcp" ? "puzzlepiece.extension" : "chevron.left.forwardslash.chevron.right"}
@@ -99,6 +100,7 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ widget 
           {failed || busy ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{action}</Text> :
             <Icon sf={page ? "chevron.up" : "chevron.down"} md={page ? "expand_less" : "expand_more"} size={13} color={colors.secondaryLabel} />}
         </Pressable>
+        {page ? <Text numberOfLines={1} style={[type.caption, { color: colors.label, opacity: 0.65 }]}>{copy.localLabel}</Text> : null}
         {page ? <Pressable accessibilityRole="button" accessibilityLabel={copy.fullscreen} onPress={() => setLarge(true)}
           style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.55 : 1 })}>
           <Icon sf="arrow.up.left.and.arrow.down.right" md="fullscreen" size={16} color={colors.secondaryLabel} />
@@ -122,7 +124,7 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ widget 
                     onPress={() => setLarge(false)}>
                     <Text style={[type.subhead, { color: colors.accent }]}>{copy.back}</Text>
                   </Pressable>
-                  <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.label }]}>{widgetName(widget)}</Text>
+                  <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.label }]}>{name}</Text>
                 </View>
                 <ResultPage page={page} fullscreen fail={fail} />
                 <LocalNotice>{copy.local}</LocalNotice>
@@ -130,7 +132,6 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ widget 
             </SafeAreaProvider>
           </Modal>
         ) : null}
-        <LocalNotice>{copy.local}</LocalNotice>
       </> : null}
     </View>
   );

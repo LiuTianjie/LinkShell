@@ -18,7 +18,7 @@ export function OptionPreview({ source, label, children }: { source: string; lab
   const preview = useMemo(() => open ? questionPreview(source, theme) : undefined, [source, theme, open]);
   const action = open ? copy.closePreview : copy.preview;
   return (
-    <View style={{ gap: children ? 6 : 0 }}>
+    <View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
         {children ? <View style={{ flex: 1 }}>{children}</View> : null}
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
@@ -27,20 +27,21 @@ export function OptionPreview({ source, label, children }: { source: string; lab
             minHeight: 44, width: children ? 44 : "100%", flexDirection: "row", alignItems: "center", gap: 8,
             justifyContent: children ? "center" : "flex-start", opacity: pressed ? 0.55 : 1,
           })}>
+          {!children ? <Text numberOfLines={2} style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "500" }]}>{label}</Text> : null}
           <Icon sf={open ? "chevron.up" : "eye"} md={open ? "expand_less" : "visibility"}
-            size={17} color={colors.secondaryLabel} />
-          {!children ? <Text numberOfLines={2} style={[type.subhead, { flex: 1, color: colors.label }]}>{label}</Text> : null}
+            size={open ? 14 : 17} color={colors.secondaryLabel} />
         </Pressable>
       </View>
       {preview?.html ? (
-        <View style={{ height: 112, borderRadius: radius.chip, overflow: "hidden" }}>
+        <View style={{ marginStart: children ? 28 : 0, height: 100, borderRadius: radius.chip, overflow: "hidden" }}>
           <WebView source={{ html: preview.html, baseUrl: "about:blank" }} originWhitelist={["*"]}
             style={{ backgroundColor: "transparent" }} containerStyle={{ backgroundColor: "transparent" }}
             javaScriptEnabled={false} domStorageEnabled={false} allowFileAccess={false} allowUniversalAccessFromFileURLs={false}
             nestedScrollEnabled onShouldStartLoadWithRequest={({ url }) => url === "about:blank"} />
         </View>
       ) : preview ? (
-        <ScrollView nestedScrollEnabled style={{ maxHeight: 216, backgroundColor: colors.fill, borderRadius: radius.chip }} contentContainerStyle={{ padding: 10 }}>
+        <ScrollView nestedScrollEnabled style={{ marginStart: children ? 28 : 0, maxHeight: 216, borderStartWidth: 2, borderColor: colors.separator }}
+          contentContainerStyle={{ paddingVertical: 6, paddingHorizontal: 12 }}>
           <ScrollView horizontal>
             <Text selectable style={[type.footnote, { fontFamily: mono, color: colors.label }]}>{preview.text}</Text>
           </ScrollView>

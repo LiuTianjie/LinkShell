@@ -21,7 +21,7 @@ import { formatShortcut } from "@/bridge/shortcuts";
 import { reportDesktopError, useI18n, type Connection } from "@/core";
 import { DesktopIcon } from "@/icons";
 import { getResolvedTheme } from "@/theme";
-import { Badge, Button, Input, Kbd, StatusDot, isImeComposing, useDialogs } from "@/primitives";
+import { Badge, Button, Input, StatusDot, isImeComposing, useDialogs } from "@/primitives";
 import { DiffBlock } from "./DiffBlock";
 import { MarkdownView } from "./MarkdownView";
 import {
@@ -503,12 +503,6 @@ export function ApprovalCard({
       </div>
 
       <div className="ls-approval-actions" data-layout={asks ? "footer" : "choices"}>
-        {asks && !disabled && !validationError ? (
-          <span className="ls-approval-shortcut-hint" aria-hidden="true">
-            <Kbd shortcut="Mod+Enter" />
-            <span>{copy.submitAnswers}</span>
-          </span>
-        ) : null}
         {asks ? (
           <>
             {choices.map((choice) => (
@@ -527,6 +521,8 @@ export function ApprovalCard({
               size="sm"
               loading={busy}
               disabled={disabled || Boolean(validationError)}
+              aria-label={copy.submitAnswers}
+              shortcut="Mod+Enter"
               onClick={() => void submitQuestionAnswers()}
             >
               {copy.submitAnswers}
@@ -771,7 +767,7 @@ export function OptionPreview({ label, source, attached }: { label: string; sour
       <button type="button" className="ls-tool-output-toggle" aria-label={`${action} · ${label}`}
         aria-expanded={open} title={action} onClick={() => setOpen(!open)}>
         <DesktopIcon name={open ? "chevron-up" : "eye"} size="sm" />
-        {attached ? copy.preview : label}
+        {!attached && label}
       </button>
       {preview?.html ? (
         <iframe title={label} sandbox="" referrerPolicy="no-referrer" srcDoc={preview.html} />

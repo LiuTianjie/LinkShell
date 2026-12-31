@@ -5,7 +5,7 @@ import { LinkBase, useLinkBase } from "@/lib/links";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { Icon } from "../icon";
-import { radius, type } from "@/theme/type";
+import { type } from "@/theme/type";
 import { Text } from "../fixed-text";
 import { Markdown } from "../markdown";
 import { useTimelineComposerActions } from "./context";
@@ -41,7 +41,7 @@ export function DocumentQuote({ text, source }: { text: string; source: string }
         ) : null}
       </View>
       {expanded ? (
-        <ScrollView nestedScrollEnabled style={{ maxHeight: 240, backgroundColor: colors.fill, borderRadius: radius.chip }} keyboardShouldPersistTaps="handled">
+        <ScrollView nestedScrollEnabled style={{ maxHeight: 240, borderLeftWidth: 2, borderColor: colors.separator, marginLeft: 6 }} keyboardShouldPersistTaps="handled">
           {sections.map(section => (
             <Pressable key={section.start} accessibilityRole="button"
               style={({ pressed }) => ({
@@ -49,8 +49,8 @@ export function DocumentQuote({ text, source }: { text: string; source: string }
                 backgroundColor: pressed ? colors.fill : "transparent",
               })}
               onPress={() => add(sectionQuote(text, source, section))}>
-              <Text style={[type.caption, { minWidth: 32, color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>L{section.line}</Text>
               <Text numberOfLines={2} style={[type.subhead, { color: colors.label, flex: 1, paddingStart: Math.max(0, section.level - 2) * 12 }]}>{section.title}</Text>
+              <Text style={[type.caption, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>L{section.line}</Text>
             </Pressable>
           ))}
         </ScrollView>

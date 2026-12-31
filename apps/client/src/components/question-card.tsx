@@ -1,7 +1,7 @@
 import { recommendedLabel, type PendingPermission } from "@linkshell/client-core";
 import { questionAnswerError, type Question, type QuestionAnswer } from "@linkshell/wire";
 import { useCallback, useState, useSyncExternalStore, type ReactNode } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import { useConnection } from "@/lib/client";
@@ -64,7 +64,7 @@ function Field({
         ) : many ? (
           <Text style={[type.caption, { color: colors.secondaryLabel }]}>{multiple}</Text>
         ) : null}
-        <Text style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>{question.text}</Text>
+        <Text style={[type.headline, { color: colors.label }]}>{question.text}</Text>
       </View>
       {question.options?.map((option) => {
         const selected = entry.values.includes(option.value);
@@ -76,28 +76,25 @@ function Field({
             onPress={() => pick(option.value)}
             accessibilityRole={many ? "checkbox" : "radio"}
             accessibilityState={{ checked: selected, disabled }}
-            style={{
+            style={({ pressed }) => ({
               flexDirection: "row",
-              alignItems: "center",
+              alignItems: "flex-start",
               gap: 10,
               minHeight: 44,
-              paddingVertical: 9,
-              paddingHorizontal: 12,
-              borderRadius: radius.control,
-              borderCurve: "continuous",
-              backgroundColor: selected ? colors.accentSoft : colors.fill,
-            }}
+              paddingVertical: 10,
+              opacity: pressed ? 0.6 : 1,
+            })}
           >
             <Icon
               sf={many ? (selected ? "checkmark.square.fill" : "square") : selected ? "checkmark.circle.fill" : "circle"}
               md={many ? (selected ? "check_box" : "check_box_outline_blank") : selected ? "radio_button_checked" : "radio_button_unchecked"}
-              size={18}
-              color={selected ? colors.accent : colors.tertiaryLabel}
+              size={18} style={{ marginTop: 1 }}
+              color={selected ? colors.accent : colors.secondaryLabel}
             />
-            <View style={{ flex: 1, gap: 1 }}>
-              <Text style={[type.subhead, { color: colors.label, fontWeight: selected ? "600" : "400" }]}>
+            <View style={{ flex: 1, gap: 3 }}>
+              <Text style={[type.subhead, { color: colors.label, fontWeight: selected ? "600" : "500" }]}>
                 {label.text}
-                {label.recommended ? <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>{`  ${say({ zh: "推荐", en: "Recommended", ja: "おすすめ" })}`}</Text> : null}
+                {label.recommended ? <Text style={[type.caption, { color: colors.label, opacity: 0.65, fontWeight: "400" }]}>{`  ${say({ zh: "推荐", en: "Recommended", ja: "おすすめ" })}`}</Text> : null}
               </Text>
               {option.description ? <Text style={[type.footnote, { color: colors.label, opacity: 0.7 }]}>{option.description}</Text> : null}
             </View>
@@ -212,8 +209,8 @@ export function QuestionCard({
       <QuestionBody contained={contained} maxHeight={maxHeight}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         {/* Waiting on the user, so amber, as the approval card is. */}
-        <Icon sf="questionmark.bubble.fill" md="help" size={15} color={colors.waiting} />
-        <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "600" }]}>
+        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.waiting }} />
+        <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.label, opacity: 0.7, fontWeight: "500" }]}>
           {say({ zh: `${agentName} 想问你`, en: `${agentName} has a question`, ja: `${agentName} からの質問` })}
         </Text>
         {count > 1 ? <Text style={[type.caption, { color: colors.waiting, fontWeight: "600" }]}>1/{count}</Text> : null}
@@ -232,11 +229,14 @@ export function QuestionCard({
       </View>
       {error ? <Text style={[type.caption, { color: colors.danger }]}>{error}</Text> : null}
       {validation && Object.keys(draft).length ? <Text style={[type.caption, { color: colors.danger }]}>{validation}</Text> : null}
-      <View style={{ flexDirection: "row", alignSelf: "stretch", gap: 8 }}>
+      <View style={{
+        flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8,
+        borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.separator, paddingTop: 12,
+      }}>
         {skip ? (
-          <Button title={say({ zh: "跳过", en: "Skip", ja: "スキップ" })} variant="tonal" size="large" wide busy={busy === "skip"} disabled={disabled || busy !== null} onPress={() => void run("skip", () => onChoose(request.requestId, skip.optionId))} />
+          <Button title={say({ zh: "跳过", en: "Skip", ja: "スキップ" })} variant="plain" busy={busy === "skip"} disabled={disabled || busy !== null} onPress={() => void run("skip", () => onChoose(request.requestId, skip.optionId))} />
         ) : null}
-        <Button title={say({ zh: "提交", en: "Submit", ja: "送信" })} variant="primary" size="large" wide busy={busy === "answer"} disabled={disabled || busy !== null || !ready} onPress={() => void submit()} />
+        <Button title={say({ zh: "提交", en: "Submit", ja: "送信" })} variant="primary" style={{ minWidth: 96 }} busy={busy === "answer"} disabled={disabled || busy !== null || !ready} onPress={() => void submit()} />
       </View>
       {stop ? (
         // Last and quiet, as on an approval: 跳过 → 提交 → 停止.
@@ -248,7 +248,7 @@ export function QuestionCard({
 }
 
 function QuestionBody({ children, contained, maxHeight }: { children: ReactNode; contained: boolean; maxHeight: number }) {
-  const content = { padding: 14, gap: 12 };
+  const content = { padding: 16, gap: 12 };
   if (contained) return <View style={content}>{children}</View>;
   return <ScrollView style={{ maxHeight }} contentContainerStyle={content} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" automaticallyAdjustKeyboardInsets={false} nestedScrollEnabled bounces={false}>{children}</ScrollView>;
 }

@@ -99,8 +99,8 @@ function Recording({ path, label, mime, link }: Props & { link?: Connection["lin
           accessibilityLabel={`${action} · ${name}`}
           style={({ pressed }) => ({ flex: 1, minHeight: 44, flexDirection: "row", gap: 10, alignItems: "center", opacity: pressed || !link ? 0.55 : 1 })}
           onPress={() => { stop(); setPercent(0); setFailure(undefined); setOpen(!open); }}>
-          <Icon sf={open ? "xmark.circle" : failure ? "arrow.clockwise.circle" : "play.circle.fill"}
-            md={open ? "cancel" : failure ? "refresh" : "play_circle"} size={24} color={colors.accent} />
+          <Icon sf={open ? "xmark.circle" : failure ? "arrow.clockwise.circle" : "play.circle"}
+            md={open ? "cancel" : failure ? "refresh" : "play_circle"} size={20} color={open || failure ? colors.accent : colors.label} />
           <Text numberOfLines={2} style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "500" }]}>{name}</Text>
           <Text style={[type.caption, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
             {open ? (percent == null ? copy.closePreview : `${percent}%`) : failure ? copy.retry : format}

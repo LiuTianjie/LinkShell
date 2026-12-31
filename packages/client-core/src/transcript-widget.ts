@@ -1,3 +1,4 @@
+import { mcpName } from "./tool-labels.js";
 import type { HostLink } from "./host-link.js";
 import type { Locale } from "./i18n.js";
 import type { TimelineItem } from "./timeline.js";
@@ -80,13 +81,15 @@ export function mcpTranscriptWidget(item: Tool): TranscriptWidget | undefined {
 }
 
 export const widgetCopy = {
-  zh: { panel: "在侧栏查看", fullscreen: "全屏查看", back: "返回", unavailable: "找不到原应用，请刷新或重新选择", incomplete: "历史记录不完整，无法还原交互内容", view: "查看交互内容", snapshot: "查看应用结果", close: "收起", loading: "正在加载…", failed: "无法加载此会话的交互内容", retry: "重新加载", expand: "放大", shrink: "缩小", local: "仅本地交互，不重新运行工具" },
-  en: { panel: "Open in side panel", fullscreen: "Full screen", back: "Back", unavailable: "App unavailable. Refresh or choose another app.", incomplete: "The saved result is incomplete and cannot be replayed.", view: "View interactive content", snapshot: "View app result", close: "Collapse", loading: "Loading…", failed: "Interactive content unavailable for this session", retry: "Reload", expand: "Expand", shrink: "Shrink", local: "Local interaction only. Tools won't run again." },
-  ja: { panel: "サイドパネルで表示", fullscreen: "全画面表示", back: "戻る", unavailable: "アプリが見つかりません。更新するか再選択してください", incomplete: "履歴が不完全なため再現できません", view: "インタラクティブ表示", snapshot: "アプリの結果を表示", close: "閉じる", loading: "読み込み中…", failed: "この会話のコンテンツを読み込めません", retry: "再読み込み", expand: "拡大", shrink: "縮小", local: "ローカル操作のみ。ツールは再実行されません" },
+  zh: { localLabel: "仅本地交互", panel: "在侧栏查看", fullscreen: "全屏查看", back: "返回", unavailable: "找不到原应用，请刷新或重新选择", incomplete: "历史记录不完整，无法还原交互内容", view: "查看交互内容", snapshot: "查看应用结果", close: "收起", loading: "正在加载…", failed: "无法加载此会话的交互内容", retry: "重新加载", expand: "放大", shrink: "缩小", local: "仅本地交互，不重新运行工具" },
+  en: { localLabel: "Local only", panel: "Open in side panel", fullscreen: "Full screen", back: "Back", unavailable: "App unavailable. Refresh or choose another app.", incomplete: "The saved result is incomplete and cannot be replayed.", view: "View interactive content", snapshot: "View app result", close: "Collapse", loading: "Loading…", failed: "Interactive content unavailable for this session", retry: "Reload", expand: "Expand", shrink: "Shrink", local: "Local interaction only. Tools won't run again." },
+  ja: { localLabel: "ローカルのみ", panel: "サイドパネルで表示", fullscreen: "全画面表示", back: "戻る", unavailable: "アプリが見つかりません。更新するか再選択してください", incomplete: "履歴が不完全なため再現できません", view: "インタラクティブ表示", snapshot: "アプリの結果を表示", close: "閉じる", loading: "読み込み中…", failed: "この会話のコンテンツを読み込めません", retry: "再読み込み", expand: "拡大", shrink: "縮小", local: "ローカル操作のみ。ツールは再実行されません" },
 };
 
 export function widgetName(widget: TranscriptWidget): string {
-  return widget.type === "visualization" ? widget.file.split(/[\\/]/).pop() ?? "" : widget.server;
+  if (widget.type === "visualization") return widget.file.split(/[\\/]/).pop() ?? "";
+  const detail = widget.item.detail;
+  return mcpName(widget.server, detail?.type === "mcp" ? detail.tool : "").server;
 }
 
 // The outer view accepts only a failure signal or a bounded layout hint.
@@ -207,11 +210,14 @@ export async function loadTranscriptWidget(
     <meta name="viewport" content="width=device-width,initial-scale=1"><style>
     @layer defaults {
       ${surface}
-      :root{font:14px/1.5 system-ui,sans-serif}body{margin:8px 12px;display:flow-root}*{box-sizing:border-box}
+      :root{font:14px/1.5 system-ui,sans-serif}body{margin:12px 14px;display:flow-root}*{box-sizing:border-box}
       img,svg,canvas,table{max-width:100%}button,select,input{font:inherit}button{cursor:pointer}td,th{padding:4px 8px}
+      :is(main,p,div) + button:not([class],[style]){margin-block-start:10px}
       button:not([class],[style]){
-        color:inherit;background:color-mix(in srgb,currentColor 7%,transparent);border:0;
-        padding:4px 12px;min-height:${platform === "mobile" ? 44 : 30}px;border-radius:8px;font-weight:500
+        color:inherit;background:color-mix(in srgb,currentColor 5%,transparent);
+        border:1px solid color-mix(in srgb,currentColor 12%,transparent);
+        padding:4px 14px;min-height:${platform === "mobile" ? 44 : 30}px;
+        border-radius:${platform === "mobile" ? 22 : 6}px;font:500 13px/1.4 system-ui,sans-serif
       }
       button:not([class],[style]):enabled:is(:hover,:active){background:color-mix(in srgb,currentColor 13%,transparent)}
     }
@@ -221,7 +227,10 @@ export async function loadTranscriptWidget(
         let pending, last = 0;
         const measure = () => {
           pending = false;
-          const height = Math.min(1000, Math.ceil(document.body.getBoundingClientRect().height) + 16);
+          const body = document.body;
+          const style = getComputedStyle(body);
+          const margins = (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0);
+          const height = Math.min(1000, Math.ceil(body.getBoundingClientRect().height + margins));
           if (Math.abs(height - last) < 3) return;
           last = height;
           parent.postMessage("linkshell:height:" + height, "*");

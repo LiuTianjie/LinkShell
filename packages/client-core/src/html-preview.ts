@@ -50,7 +50,7 @@ function renderStaticHtml(source: string, theme: "light" | "dark" | undefined, o
       ? ":root{color-scheme:light}html,body{background:#fff;color:#101014}"
       : ":root{color-scheme:light dark}html,body{background:#fff;color:#101014}@media(prefers-color-scheme:dark){html,body{background:#000;color:#f3f3f6}}";
   const optionCss = option
-    ? "html,body{background:transparent}body{margin:0;font:14px/1.45 system-ui;display:flow-root}p{margin-block:6px}body>div>:last-child{margin-block-end:0}"
+    ? "html,body{background:transparent}body{margin:0;font:14px/1.45 system-ui;display:flow-root}body>div:only-child{box-sizing:border-box;max-width:100%}p{margin-block:6px}body>div>:last-child{margin-block-end:0}"
     : "";
   return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${themeCss}body{font:16px/1.55 system-ui;margin:16px;overflow-wrap:anywhere}img{max-width:100%;height:auto}pre{white-space:pre-wrap}table{border-collapse:collapse}th,td{border:1px solid #8888;padding:.3em}${optionCss}</style>${body}`;
 }

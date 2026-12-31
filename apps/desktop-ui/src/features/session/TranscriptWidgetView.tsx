@@ -109,6 +109,9 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ connect
             <span className="ls-widget-name">{name}</span>
             {failed || busy ? <span>{action}</span> : <DesktopIcon name={page ? "chevron-up" : "chevron-down"} size="xs" />}
           </button>
+          {page && <span className="ls-widget-local" title={copy.local} aria-label={copy.local}>
+            <DesktopIcon name="lock" size="xs" />{copy.localLabel}
+          </span>}
           {!panel && widget.type === "mcp" && (
             <IconButton icon="inspector-toggle" label={copy.panel} onClick={() =>
               openInspectorTab(connection.computer.key, sessionId, {
@@ -126,7 +129,7 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ connect
         <>
           <iframe ref={frame} title={title} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={page}
             data-large={large} />
-          <small><DesktopIcon name="lock" size="xs" />{copy.local}</small>
+          {panel && <small><DesktopIcon name="lock" size="xs" />{copy.local}</small>}
         </>
       )}
     </section>

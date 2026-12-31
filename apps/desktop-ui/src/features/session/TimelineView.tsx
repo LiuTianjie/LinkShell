@@ -4397,8 +4397,8 @@ function DocumentQuote({ connection, sessionId, text, source }: {
           {sections.map(section => (
             <button key={section.start} type="button" className="ls-tool-output-toggle"
               onClick={() => add(sectionQuote(text, source, section))}>
-              <span>L{section.line}</span>
               <span style={{ paddingInlineStart: Math.max(0, section.level - 2) * 12 }}>{section.title}</span>
+              <span>L{section.line}</span>
             </button>
           ))}
         </div>
