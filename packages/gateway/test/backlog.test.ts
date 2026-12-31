@@ -390,10 +390,15 @@ describe("real sockets", () => {
     const frame = "x".repeat(256 * 1024);
     for (let i = 0; i < 48; i++) machine.send(phoneIdentity.id, { k: "data", ch: "c", box: frame });
     await vi.waitFor(() => expect(flows).toContain("slow"), { timeout: 5000 });
-    const health = (await (await fetch(`http://127.0.0.1:${running.port}/healthz`)).json()) as Record<string, number>;
+    // The first slow notification fires at 1 MiB, while more frames may still be in flight.
+    const health = await vi.waitFor(async () => {
+      const response = await fetch(`http://127.0.0.1:${running.port}/healthz`);
+      const stats = (await response.json()) as Record<string, number>;
+      expect(stats.bufferedBytes).toBeGreaterThan(4 * MB);
+      return stats;
+    }, { timeout: 5000 });
     expect(health.slowReceivers).toBe(1);
     expect(health.stallDrops).toBe(0);
-    expect(health.bufferedBytes).toBeGreaterThan(4 * MB);
 
     // It reads again, in short bursts: slow, but moving.
     const reading = setInterval(() => {
