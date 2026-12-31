@@ -1,6 +1,7 @@
 import type { Locale } from "./i18n.js";
 import type { TimelineItem } from "./timeline.js";
-import { askedQuestions, fileName, formatElapsedIn, toolAction, toolLabel, toolPath, type ToolItem, type ToolLabel } from "./tool-labels.js";
+import { hasVisualization, transcriptParts, widgetName } from "./transcript-widget.js";
+import { askedQuestions, fileName, formatElapsedIn, headingOf, proposedPlan, toolAction, toolLabel, toolPath, type ToolItem, type ToolLabel } from "./tool-labels.js";
 
 type Message = Extract<TimelineItem, { kind: "agent" }>;
 export type TranscriptMode = "normal" | "thinking" | "verbose";
@@ -19,6 +20,7 @@ export interface TranscriptAdapter {
   readonly turn: "default" | "phased" | "inline";
   readonly modes: readonly TranscriptMode[];
   readonly showThinking: boolean;
+  artifactPath?(item: ToolItem): string | undefined;
   readonly verbose: boolean;
   planTitle?(item: Extract<TimelineItem, { kind: "plan" }>, locale: Locale): string | undefined;
   message(item: Message): "commentary" | "plan" | undefined;
@@ -30,21 +32,21 @@ export interface TranscriptAdapter {
 
 const copy = {
   zh: {
-    wait: "等待", implementation: "实施计划", walkthrough: "完成说明", tasks: "任务清单",
+    visualization: "交互内容", multiple: "可多选", documents: "产物", quote: "引用到回复", wait: "等待", implementation: "实施计划", walkthrough: "完成说明", tasks: "任务清单",
     view: "会话显示", normal: "普通", thinking: "显示思考", verbose: "详细",
     plan: "拟议计划", cwd: "工作目录", path: "路径", search: "搜索", read: "读取", list: "列目录",
     page: "网页", find: "页内查找", opened: "已打开网页", opening: "正在打开网页", question: "问题",
     focus: "当前任务", artifact: "产物", status: "进度", description: "说明", range: "行号",
   },
   en: {
-    wait: "Wait", implementation: "Implementation plan", walkthrough: "Walkthrough", tasks: "Task list",
+    visualization: "Interactive content", multiple: "Choose any", documents: "Artifacts", quote: "Quote in reply", wait: "Wait", implementation: "Implementation plan", walkthrough: "Walkthrough", tasks: "Task list",
     view: "Transcript view", normal: "Normal", thinking: "Thinking", verbose: "Verbose",
     plan: "Proposed plan", cwd: "Working directory", path: "Path", search: "Search", read: "Read", list: "List files",
     page: "Page", find: "Find in page", opened: "Opened page", opening: "Opening page", question: "Question",
     focus: "Focus", artifact: "Artifact", status: "Progress", description: "Description", range: "Lines",
   },
   ja: {
-    wait: "待機", implementation: "実装計画", walkthrough: "作業レポート", tasks: "タスクリスト",
+    visualization: "インタラクティブ表示", multiple: "複数選択可", documents: "成果物", quote: "返信に引用", wait: "待機", implementation: "実装計画", walkthrough: "作業レポート", tasks: "タスクリスト",
     view: "会話の表示", normal: "標準", thinking: "思考を表示", verbose: "詳細",
     plan: "提案された計画", cwd: "作業ディレクトリ", path: "パス", search: "検索", read: "読み取り", list: "一覧表示",
     page: "ページ", find: "ページ内検索", opened: "ページを開きました", opening: "ページを開いています", question: "質問",
@@ -69,9 +71,10 @@ const fallback: TranscriptAdapter = {
   summary: () => undefined,
 };
 
-function standalone(item: ToolItem): boolean {
+function standalone(item: ToolItem, groupFailures = false): boolean {
+  if (!groupFailures && item.status === "failed") return true;
   if (item.detail?.type === "mcp" && item.detail.app) return true;
-  if (item.content.some(c => c.type === "content" && c.content.type === "audio")) return true;
+  if (item.content.some(c => c.type === "content" && (c.content.type === "audio" || c.content.type === "resource"))) return true;
   const action = toolAction(item);
   return action === "question" || action === "plan" || action === "send_file" || action === "review" ||
     action === "agent" || action === "workflow" ||
@@ -167,14 +170,16 @@ const claude: TranscriptAdapter = {
   ...fallback,
   turn: "inline",
   modes: ["normal", "thinking", "verbose"],
-  group: item => standalone(item) ? undefined : "steps",
+  // Claude's step summary includes the number of failed calls and expands on jump.
+  group: item => standalone(item, true) ? undefined : "steps",
   tool(item, locale) {
     const label = toolLabel(item, locale);
     const words = copy[locale];
     const fields = targetFields(item, locale);
     if (label.action === "question") {
       for (const q of askedQuestions(item)) {
-        fields.push([q.header ?? words.question, [q.question, ...q.options.map(option => `· ${option}`)].join("\n")]);
+        const header = q.header ?? words.question;
+        fields.push([q.multiple ? `${header} · ${words.multiple}` : header, [q.question, ...q.options.map(option => `· ${option}`)].join("\n")]);
       }
     }
     if (this.verbose && item.name && label.outcome !== "pending" && label.subject && label.subject !== item.name) {
@@ -203,13 +208,14 @@ const antigravity: TranscriptAdapter = {
   ...fallback,
   turn: "inline",
   modes: ["normal", "verbose"],
+  artifactPath: artifactOf,
   planTitle(item, locale) {
     if (item.markdown && item.id.startsWith("plan:agy-plan:")) return copy[locale].implementation;
     if (!item.title && item.entries.length) return copy[locale].tasks;
     return item.title;
   },
   group(item) {
-    if (standalone(item) || focusOf(item) || artifactOf(item) || item.status === "failed") return undefined;
+    if (standalone(item) || focusOf(item) || artifactOf(item)) return undefined;
     return toolAction(item).startsWith("agent_") ? "coordination" : "steps";
   },
   tool(item, locale) {
@@ -253,7 +259,7 @@ const gemini: TranscriptAdapter = {
   turn: "inline",
   modes: ["normal", "thinking", "verbose"],
   group(item) {
-    if (standalone(item) || item.status === "failed") return undefined;
+    if (standalone(item)) return undefined;
     switch (item.toolKind) {
       case "read": case "search": return "explore";
       case "fetch": return "web";
@@ -294,6 +300,39 @@ export function transcriptTool(adapter: TranscriptAdapter, item: ToolItem, local
   const result = adapter.tool(item, locale);
   cache[locale].set(item, result);
   return result;
+}
+
+/** Outline entries point to the original item, including each revision of
+ * the same path. No reads of the current file or calls to the original tool. */
+export function transcriptDocument(
+  item: TimelineItem, adapter: TranscriptAdapter, locale: Locale,
+): { title: string; subtitle?: string } | undefined {
+  if (adapter.turn === "default") return;
+  const words = copy[locale];
+  if (item.kind === "plan" && (item.markdown || item.path || item.entries.length)) {
+    const title = adapter.planTitle?.(item, locale) ?? item.title ?? (item.markdown ? words.plan : words.tasks);
+    return { title, subtitle: item.path ?? (item.markdown ? headingOf(item.markdown) : item.entries[0]?.content) };
+  }
+  if (item.kind === "agent" && !item.streaming && adapter.turn === "phased") {
+    if (item.proposedPlan && item.text.trim()) return { title: words.plan, subtitle: headingOf(item.text) };
+    if (hasVisualization(item.text)) {
+      const files = transcriptParts(item.text, false)?.flatMap(part => part.type === "visualization" ? [widgetName(part)] : []);
+      if (files?.length) return { title: words.visualization, subtitle: files.join(", ") };
+    }
+  }
+  if (item.kind !== "tool" || item.status !== "completed" || item.endUnreported) return;
+  if (adapter.artifactPath?.(item)) {
+    const { label } = transcriptTool(adapter, item, locale);
+    return { title: label.verb || words.artifact, subtitle: toolPath(item) };
+  }
+  if (item.detail?.type === "mcp" && item.detail.app) {
+    return { title: item.detail.tool, subtitle: item.detail.server };
+  }
+  if (toolAction(item) === "plan" || (adapter.artifactPath && item.name === "exit_plan_mode")) {
+    const plan = proposedPlan(item);
+    if (plan) return { title: words.plan, subtitle: headingOf(plan) };
+  }
+  return;
 }
 
 // Stable identities double as keys for the completed-turn and streaming prefix caches.

@@ -53,13 +53,32 @@ const WEB_SEARCH_NAMES = /^(websearch|web_search|google_web_search|search_web)$/
 /** Agents' own memory files (Claude's auto-memory, Codex's memories): saving one is remembering. */
 const MEMORY_PATH = /\/\.(claude|codex)\/(.+\/)?memor(y|ies)\/[^/]+\.md$/;
 
-/** The text a call returned (its output, else the text of its content, else a raw output's). */
+// The row, label and outcome all read the same immutable tool snapshot.
+const mcpOutputs = new WeakMap<ToolItem, string>();
+
 export function toolOutput(item: ToolItem): string {
-  if (item.output) return item.output;
+  if (item.detail?.type !== "mcp") return formatOutput(item);
+  const cached = mcpOutputs.get(item);
+  if (cached !== undefined) return cached;
+  const result = formatOutput(item);
+  mcpOutputs.set(item, result);
+  return result;
+}
+
+function formatOutput(item: ToolItem): string {
+  // Codex MCP progress is streamed into output before the actual return value
+  // arrives in content. Keep both, including a final error after a progress line.
+  if (item.output && item.detail?.type !== "mcp") return item.output;
   const said = item.content
     .map((entry) => (entry.type === "content" && entry.content.type === "text" ? entry.content.text : ""))
     .filter(Boolean)
     .join("\n");
+  if (item.output) {
+    const progress = item.output.trimEnd();
+    const result = said.trimEnd();
+    return result && progress !== result && !progress.endsWith(`\n${result}`)
+      ? `${progress}\n${said}` : item.output;
+  }
   if (said) return said;
   const raw = item.rawOutput;
   if (typeof raw === "string") return raw;
@@ -119,7 +138,7 @@ export function changedPaths(item: ToolItem): string[] {
 
 /** A plan the agent proposed (Claude's ExitPlanMode), as Markdown. */
 export function proposedPlan(item: ToolItem): string | undefined {
-  return text(record(item.rawInput).plan);
+  if (!item.hasPlanCard) return text(record(item.rawInput).plan);
 }
 
 function fileAction(item: ToolItem, name: string | undefined): ToolAction {
@@ -188,8 +207,8 @@ function readAction(item: ToolItem): ToolAction {
         return detail.workflow ? "workflow" : SUBAGENT_ACTIONS[detail.action] ?? "agent";
       case "mcp": {
         // The Claude desktop app's own tools (servers `ccd_…`): its session, turn and plan controls.
-        if (detail.tool === "update_plan") return "update_plan";
         if (/^ccd_/.test(detail.server)) {
+          if (detail.tool === "update_plan" && !detail.app) return "update_plan";
           if (detail.tool === "start_session") return "start_session";
           if (detail.tool === "wrap_up") return "wrap_up";
           if (detail.tool === "mark_chapter") return "chapter";
@@ -368,7 +387,13 @@ export function askedQuestions(item: ToolItem): { header?: string; question: str
     const question = record(entry);
     const said = text(question.question) ?? text(question.text);
     if (!said) return [];
-    const options = (Array.isArray(question.options) ? question.options : []).flatMap((option) => text(record(option).label) ?? text(option) ?? []);
+    const options = (Array.isArray(question.options) ? question.options : []).flatMap((option) => {
+      const fields = record(option);
+      const label = text(fields.label) ?? text(option);
+      if (!label) return [];
+      const description = text(fields.description);
+      return description && description !== label ? `${label} — ${description}` : label;
+    });
     return [{ header: text(question.header), question: said, options, multiple: question.multiSelect === true }];
   });
 }

@@ -2803,6 +2803,22 @@ interface TurnFileAttachment {
   icon: DesktopIconName;
   target?: { path: string; line?: number; endLine?: number };
   externalUrl?: string;
+  audio?: Extract<ContentBlock, { type: "audio" }>;
+  text?: string;
+}
+
+function attachmentImagesOf(block: ContentBlock): Extract<ContentBlock, { type: "image" }>[] {
+  if (block.type === "image") return [block];
+  if (block.type === "resource_link" && block.kind !== "skill" && isImageResource(block.uri, block.mimeType)) {
+    return [{ type: "image", mimeType: block.mimeType || "image/*", uri: block.uri }];
+  }
+  if (block.type === "resource") {
+    const { mimeType, blob, assetUri } = block.resource;
+    if (mimeType?.startsWith("image/") && (blob || assetUri)) {
+      return [{ type: "image", mimeType, data: blob, uri: assetUri }];
+    }
+  }
+  return [];
 }
 
 function decodeAttachmentUriName(uri: string): string {
@@ -2859,7 +2875,10 @@ function extractTurnFileAttachments(
             : "paperclip";
       out.push({ label, tooltip, icon, target });
     } else if (block.type === "resource") {
-      const uri = block.resource.uri;
+      const { uri, text, mimeType, blob, assetUri } = block.resource;
+      if (mimeType?.startsWith("image/") && (blob || assetUri) && text === undefined) continue;
+      const audio = mimeType?.startsWith("audio/") && (blob || assetUri)
+        ? { type: "audio" as const, mimeType, data: blob, uri: assetUri } : undefined;
       const isVirtualAttachment = uri.startsWith("attachment:");
       const target = isVirtualAttachment
         ? undefined
@@ -2873,8 +2892,8 @@ function extractTurnFileAttachments(
       out.push({
         label: label || "attachment",
         tooltip,
-        icon: block.resource.text !== undefined ? "file-text" : "paperclip",
-        target,
+        icon: audio ? "volume-2" : text !== undefined ? "file-text" : "paperclip",
+        target, text, audio,
       });
     } else if (block.type === "audio") {
       const label = formatAudioAttachmentLabel(block.mimeType, locale);
@@ -2882,10 +2901,56 @@ function extractTurnFileAttachments(
         label,
         tooltip: block.mimeType || label,
         icon: "volume-2",
+        ...(!block.data && block.uri && /^https:\/\//i.test(block.uri)
+          ? { externalUrl: block.uri, icon: "external-link" as const, tooltip: block.uri }
+          : { audio: block }),
       });
     }
   }
   return out;
+}
+
+// Fetch session media only after an explicit click. Never use a tool-provided
+// URL as an audio source or silently contact a third-party server.
+function AudioChip({ block, label, connection, sessionId }: {
+  block: Extract<ContentBlock, { type: "audio" }>;
+  label: string;
+  connection: Connection;
+  sessionId: string;
+}) {
+  const { locale } = useI18n();
+  const [source, setSource] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const fail = () => {
+    setSource(undefined);
+    setFailed(true);
+  };
+  const open = async () => {
+    setBusy(true);
+    setFailed(false);
+    try {
+      const src = block.data
+        ? `data:${block.mimeType};base64,${block.data}`
+        : block.uri && /^linkshell-event:\d+\/\d+$/.test(block.uri)
+          ? await connection.store.getState().loadImage(sessionId, block.uri)
+          : block.uri;
+      if (src && /^data:audio\/[\w.+-]+;base64,/i.test(src)) setSource(src);
+      else fail();
+    } catch {
+      fail();
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (source) return <audio className="ls-turn-audio" controls preload="none" src={source} aria-label={label} onError={fail} />;
+  const error = locale === "zh" ? "音频无法播放" : locale === "ja" ? "音声を再生できません" : "Unable to play audio";
+  return (
+    <button type="button" className="ls-turn-attachment-chip" disabled={busy} onClick={() => void open()}>
+      <DesktopIcon name={busy ? "spinner" : "volume-2"} size="xs" />
+      <span className="ls-turn-attachment-chip__name">{failed ? `${error} · ${widgetCopy[locale].retry}` : label}</span>
+    </button>
+  );
 }
 
 function TurnAttachmentChips({
@@ -2905,7 +2970,26 @@ function TurnAttachmentChips({
   return (
     <div className={className} data-testid={testId}>
       {attachments.map((entry, idx) =>
-        entry.target ? (
+        entry.audio ? (
+          <AudioChip key={`${sessionId}:${entry.tooltip}:${idx}`} block={entry.audio} label={entry.label}
+            connection={connection} sessionId={sessionId} />
+        ) : entry.text !== undefined ? (
+          <details key={`${entry.tooltip}:${idx}`} className="ls-turn-resource">
+            <summary className="ls-turn-attachment-chip" title={entry.tooltip}>
+              <DesktopIcon name={entry.icon} size="xs" />
+              <span className="ls-turn-attachment-chip__name">{entry.label}</span>
+              <DesktopIcon name="chevron-down" size="xs" />
+            </summary>
+            <pre>{entry.text}</pre>
+            {entry.target && (
+              <button type="button" className="ls-turn-attachment-chip" title={entry.tooltip}
+                onClick={() => openFileInInspector(connection.computer.key, sessionId, entry.target!.path, entry.target!.line, entry.target!.endLine)}>
+                <DesktopIcon name="external-link" size="xs" />
+                <span className="ls-turn-attachment-chip__name">{entry.label}</span>
+              </button>
+            )}
+          </details>
+        ) : entry.target ? (
           <button
             key={`${entry.tooltip}:${idx}`}
             type="button"
@@ -2985,13 +3069,7 @@ const UserTurnRow = memo(function UserTurnRow({
   );
   const imageBlocks = useMemo(
     () =>
-      item.blocks.flatMap((b): Extract<ContentBlock, { type: "image" }>[] => {
-        if (b.type === "image") return [b];
-        if (b.type === "resource_link" && b.kind !== "skill" && isImageResource(b.uri, b.mimeType)) {
-          return [{ type: "image", mimeType: b.mimeType || "image/*", uri: b.uri }];
-        }
-        return [];
-      }),
+      item.blocks.flatMap(attachmentImagesOf),
     [item.blocks],
   );
   const fileBlocks = useMemo(
@@ -3425,13 +3503,7 @@ const AgentTurnRow = memo(function AgentTurnRow({
       : "";
   const attachmentImages = useMemo(
     () =>
-      (item.attachments ?? []).flatMap((b): Extract<ContentBlock, { type: "image" }>[] => {
-        if (b.type === "image") return [b];
-        if (b.type === "resource_link" && b.kind !== "skill" && isImageResource(b.uri, b.mimeType)) {
-          return [{ type: "image", mimeType: b.mimeType || "image/*", uri: b.uri }];
-        }
-        return [];
-      }),
+      (item.attachments ?? []).flatMap(attachmentImagesOf),
     [item.attachments],
   );
   const attachmentFiles = useMemo(
@@ -3461,6 +3533,10 @@ const AgentTurnRow = memo(function AgentTurnRow({
           searchQuery={searchQuery}
           onOpenImage={onOpenImage}
         />
+      )}
+
+      {presentation === "plan" && !item.streaming && cleaned.text && (
+        <DocumentQuote connection={connection} sessionId={sessionId} text={cleaned.text} source={transcriptCopy(locale).plan} />
       )}
 
       {attachmentImages.length > 0 && (
@@ -3634,18 +3710,7 @@ function ToolCallRow({
   );
   const imageOutputs = useMemo(
     () =>
-      item.content.flatMap((c): Extract<ContentBlock, { type: "image" }>[] => {
-        if (c.type !== "content") return [];
-        if (c.content.type === "image") return [c.content];
-        if (
-          c.content.type === "resource_link" &&
-          c.content.kind !== "skill" &&
-          isImageResource(c.content.uri, c.content.mimeType)
-        ) {
-          return [{ type: "image", mimeType: c.content.mimeType || "image/*", uri: c.content.uri }];
-        }
-        return [];
-      }),
+      item.content.flatMap((c) => c.type === "content" ? attachmentImagesOf(c.content) : []),
     [item.content],
   );
   const fileOutputs = useMemo(
@@ -3863,6 +3928,11 @@ function ToolCallRow({
               searchQuery={searchQuery}
               onOpenImage={onOpenImage}
             />
+          )}
+
+          {adapter.turn !== "default" && item.status === "completed" && (planMarkdown || (emphasis === "artifact" && markdown)) && (
+            <DocumentQuote connection={connection} sessionId={sessionId} text={planMarkdown || markdown || ""}
+              source={emphasis === "artifact" && path ? path : transcriptCopy(locale).plan} />
           )}
 
           {(!markdown || emphasis !== "artifact" || adapter.verbose) && diffChanges.map((change, idx) => (
@@ -4289,6 +4359,23 @@ const SubagentSpawnCard = memo(
  * Plan Card, WrapUp Card, Notice, Error & Live Activity
  * ============================================================================ */
 
+function DocumentQuote({ connection, sessionId, text, source }: {
+  connection: Connection;
+  sessionId: string;
+  text: string;
+  source: string;
+}) {
+  const { locale } = useI18n();
+  return (
+    <button type="button" className="ls-tool-output-toggle" onClick={() => {
+      composerQuotes.getState().add(draftKeyFor(connection.computer.key, sessionId), text, source);
+      requestComposerFocus();
+    }}>
+      <DesktopIcon name="quote" size="xs" /> {transcriptCopy(locale).quote}
+    </button>
+  );
+}
+
 function PlanTurnCard({
   item,
   connection,
@@ -4306,7 +4393,8 @@ function PlanTurnCard({
 }) {
   const copy = useSessionCopy();
   const { locale } = useI18n();
-  const title = useContext(Transcript).planTitle?.(item, locale) ?? item.title;
+  const adapter = useContext(Transcript);
+  const title = adapter.planTitle?.(item, locale) ?? item.title;
   const completedCount = item.entries.filter((e) => e.status === "completed").length;
 
   return (
@@ -4323,6 +4411,12 @@ function PlanTurnCard({
         )}
       </div>
 
+      {item.path && (
+        <TurnAttachmentChips
+          attachments={extractTurnFileAttachments([{ type: "resource_link", uri: item.path, name: item.path.split(/[\\/]/).pop() || item.path }], cwd, locale)}
+          className="ls-agent-attachments" testId="plan-attachments" connection={connection} sessionId={sessionId}
+        />
+      )}
       {item.explanation && <div className="ls-plan-explanation">{item.explanation}</div>}
       {item.entries.length > 0 && (
         <div className="ls-plan-entries">
@@ -4356,6 +4450,9 @@ function PlanTurnCard({
             onOpenImage={onOpenImage}
           />
         </div>
+      )}
+      {item.markdown && adapter.turn !== "default" && (
+        <DocumentQuote connection={connection} sessionId={sessionId} text={item.markdown} source={item.path || title || copy.planLabel} />
       )}
     </div>
   );

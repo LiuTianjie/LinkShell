@@ -33,6 +33,7 @@ import { Markdown } from "../markdown";
 import { Attachments, LinkChip } from "./attachments";
 import { GLYPH } from "./tool-call";
 import { TranscriptWidgetView } from "./widget";
+import { DocumentQuote, TranscriptDocument } from "./document";
 import { AgentInbox } from "./agent-inbox";
 import { useTranscript, useTimelineComposerActions, useTimelineFork, useTimelineQuestions, useTimelineSession, useTimelineSide, useTimelineWaiting } from "./context";
 import { useClient } from "@/lib/client";
@@ -390,6 +391,9 @@ export const AgentMessage = memo(function AgentMessage({ item, last = false }: {
         if (part.type === "visualization") return <TranscriptWidgetView key={JSON.stringify([item.id, index, part.file])} widget={part} />;
         return <Markdown key={index} text={part.text} streaming={item.streaming && index === parts.length - 1} menu={menu} variant={variant} />;
       }) : hasText ? <Markdown text={displayText} streaming={item.streaming} menu={menu} variant={variant} /> : null}
+      {presentation === "plan" && !item.streaming && hasText ? (
+        <DocumentQuote text={displayText} source={transcriptCopy(locale).plan} />
+      ) : null}
       {item.attachments?.length ? <Attachments blocks={item.attachments} /> : null}
       {item.questions?.length && !item.streaming ? <AsyncQuestions itemId={item.id} questions={item.questions} titlesShown={!hasText} /> : null}
       {last && hasText && !item.streaming ? <ReplyActions itemId={item.id} text={displayText} /> : null}
@@ -597,7 +601,8 @@ export const PlanCard = memo(function PlanCard({ item, active }: { item: Of<"pla
   // While the agent waits for the user, the step it is on waits too: no spinner.
   const held = useTimelineWaiting().size > 0;
   const { pick, locale } = useLocale();
-  const title = useTranscript().planTitle?.(item, locale) ?? item.title;
+  const adapter = useTranscript();
+  const title = adapter.planTitle?.(item, locale) ?? item.title;
   const done = item.entries.filter((entry) => entry.status === "completed").length;
   const total = item.entries.length;
   return (
@@ -610,7 +615,8 @@ export const PlanCard = memo(function PlanCard({ item, active }: { item: Of<"pla
         </Text> : null}
       </View>
       {item.explanation ? <Text selectable style={[type.subhead, { color: colors.secondaryLabel }]}>{item.explanation}</Text> : null}
-      {item.markdown ? <Markdown text={item.markdown} /> : null}
+      {item.markdown ? adapter.turn === "default" ? <Markdown text={item.markdown} /> :
+        <TranscriptDocument text={item.markdown} source={item.path || title || transcriptCopy(locale).plan} /> : null}
       {item.path ? <LinkChip block={{ type: "resource_link", uri: item.path, name: pick({ zh: "查看计划文件", en: "View plan file", ja: "計画ファイルを表示" }) }} /> : null}
       {total ? <View style={{ height: 4, borderRadius: 2, backgroundColor: colors.fill, overflow: "hidden" }}>
         <View

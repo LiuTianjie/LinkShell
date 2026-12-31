@@ -10,6 +10,11 @@ import {
   isStep,
   MIN_FOLD,
   tallySteps,
+  cardsAtTurnEnd,
+  canReplayWidget,
+  mcpTranscriptWidget,
+  toolOutput,
+  transcriptDocument,
   transcriptAdapter,
   transcriptParts,
   type Step,
@@ -356,10 +361,36 @@ describe("transcript adapters", () => {
     }
   });
 
+  it("keeps the task list and the implementation plan addressable across interleaved updates", () => {
+    let view = emptyView("agy:s");
+    const task = { content: "Review", priority: "medium" } as const;
+    view = applyUpdate(view, { sessionUpdate: "plan", entries: [{ ...task, status: "pending" }] }, 1, "a");
+    view = applyUpdate(view, { sessionUpdate: "plan", planId: "agy-plan:r1", markdown: "# Proposal", entries: [] }, 2, "b");
+    view = applyUpdate(view, { sessionUpdate: "plan", entries: [{ ...task, status: "completed" }] }, 3, "c");
+    expect(view.items).toMatchObject([{ entries: [{ status: "completed" }] }, { markdown: "# Proposal" }]);
+    const reply: TimelineItem = { kind: "agent", id: "reply", text: "Ready", streaming: false, ts: 4 };
+    expect(cardsAtTurnEnd([...view.items, reply])).toEqual([view.items[1], reply, view.items[0]]);
+    expect(view.items.every(item => transcriptDocument(item, transcriptAdapter("antigravity"), "zh"))).toBe(true);
+  });
+
+  it("keeps MCP results visible after progress, even if a same-named tool has an incomplete replay", () => {
+    const item = tool({
+      detail: { type: "mcp", server: "planner", tool: "update_plan", app: { resourceUri: "ui://planner" } },
+      output: "Reading file…\n", content: [{ type: "content", content: { type: "text", text: "Done" } }],
+      rawOutput: { truncated: true, content: [] },
+    });
+    expect(toolOutput(item)).toBe("Reading file…\nDone");
+    expect(canReplayWidget(mcpTranscriptWidget(item)!)).toBe(false);
+    const failed = tool({ ...read("missing"), status: "failed" });
+    const rows = foldTurnTimeline([read("a"), failed, read("b"), item], new Set(), { agent: "gemini" });
+    expect(rows.flatMap(row => row.type === "item" ? [row.item] : [])).toEqual(expect.arrayContaining([failed, item]));
+  });
+
   it("distinguishes Codex references from code examples and preserves surrounding text", () => {
     const ref = '::codex-inline-vis{file="chart.html"}';
     const example = ["```text", ref, "```"].join("\n");
     expect(transcriptParts(example, false)).toBeUndefined();
+    expect(transcriptParts(ref.slice(0, 12), true)).toEqual([{ type: "pending" }]);
     expect(transcriptParts(ref.slice(0, -3), true)).toEqual([{ type: "pending" }]);
     const parts = transcriptParts([example, ref, "Result", '\ue200visualize\ue202{"path":"plot.html"}\ue201'].join("\n"), false);
     expect(parts).toEqual([

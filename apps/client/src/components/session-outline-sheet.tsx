@@ -1,4 +1,4 @@
-import type { TimelineItem } from "@linkshell/client-core";
+import { transcriptAdapter, transcriptCopy, type TimelineItem } from "@linkshell/client-core";
 import { memo, useMemo, useState } from "react";
 import { FlatList, Modal, Platform, Pressable, StyleSheet, View } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
@@ -15,10 +15,12 @@ interface SessionOutlineSheetProps {
   visible: boolean;
   items: readonly TimelineItem[];
   onClose: () => void;
-  onSelectIndex: (timelineIndex: number) => void;
+  agent?: string;
+  onSelectItem: (id: string) => void;
 }
 
 const CATEGORY_META: Record<SessionOutlineEntry["category"], { icon: Pick<IconProps, "sf" | "md">; tint: "accent" | "waiting" | "danger" | "secondary" }> = {
+  documents: { icon: { sf: "doc.text", md: "description" }, tint: "accent" },
   prompts: { icon: { sf: "person.fill", md: "person" }, tint: "accent" },
   agent: { icon: { sf: "sparkles", md: "auto_awesome" }, tint: "secondary" },
   approvals: { icon: { sf: "checkmark.shield.fill", md: "verified_user" }, tint: "waiting" },
@@ -28,15 +30,15 @@ const CATEGORY_META: Record<SessionOutlineEntry["category"], { icon: Pick<IconPr
 const EMPTY_OUTLINE: SessionOutlineEntry[] = [];
 
 export const SessionOutlineSheet = memo(
-  function SessionOutlineSheet({ visible, items, onClose, onSelectIndex }: SessionOutlineSheetProps) {
-    const { t } = useLocale();
+  function SessionOutlineSheet({ visible, items, agent, onClose, onSelectItem }: SessionOutlineSheetProps) {
+    const { t, locale } = useLocale();
     const insets = useSafeAreaInsets();
     const [filter, setFilter] = useState<OutlineCategory>("all");
     const [query, setQuery] = useState("");
 
     const entries = useMemo(
-      () => (visible ? extractSessionOutline(items, filter, query) : EMPTY_OUTLINE),
-      [visible, items, filter, query],
+      () => (visible ? extractSessionOutline(items, filter, query, agent, locale) : EMPTY_OUTLINE),
+      [visible, items, filter, query, agent, locale],
     );
 
   const filters: { key: OutlineCategory; label: string }[] = [
@@ -44,6 +46,7 @@ export const SessionOutlineSheet = memo(
     { key: "prompts", label: t("session.outlinePrompts") },
     { key: "approvals", label: t("session.outlineApprovals") },
     { key: "errors", label: t("session.outlineErrors") },
+    ...(transcriptAdapter(agent).turn !== "default" ? [{ key: "documents" as const, label: transcriptCopy(locale).documents }] : []),
   ];
 
   const tintColor = (tint: "accent" | "waiting" | "danger" | "secondary") => {
@@ -158,7 +161,7 @@ export const SessionOutlineSheet = memo(
               <Pressable
                 onPress={() => {
                   haptics.selection();
-                  onSelectIndex(item.timelineIndex);
+                  onSelectItem(item.id);
                   onClose();
                 }}
                 accessibilityRole="button"
@@ -199,5 +202,5 @@ export const SessionOutlineSheet = memo(
   (prev, next) =>
     prev.visible === next.visible &&
     (!next.visible ||
-      (prev.items === next.items && prev.onClose === next.onClose && prev.onSelectIndex === next.onSelectIndex)),
+      (prev.items === next.items && prev.onClose === next.onClose && prev.agent === next.agent && prev.onSelectItem === next.onSelectItem)),
 );

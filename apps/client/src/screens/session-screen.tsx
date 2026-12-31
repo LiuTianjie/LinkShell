@@ -627,9 +627,8 @@ export function SessionContent({
 
   const openOutline = useCallback(() => setOutlineOpen(true), []);
   const closeOutline = useCallback(() => setOutlineOpen(false), []);
-  const onSelectOutlineIndex = useCallback((timelineIndex: number) => {
-    const targetId = timelineItemsRef.current[timelineIndex]?.id;
-    if (targetId) listRef.current?.scrollToItemId(targetId, true);
+  const onSelectOutlineItem = useCallback((targetId: string) => {
+    listRef.current?.scrollToItemId(targetId, true);
   }, []);
   const handlePreviewProbeState = useCallback((active: boolean, mode: "shown" | "collapsed" | "hidden") => {
     hasComputerPreviewRef.current = active;
@@ -1419,7 +1418,8 @@ export function SessionContent({
             visible={outlineOpen}
             items={timelineItems}
             onClose={closeOutline}
-            onSelectIndex={onSelectOutlineIndex}
+            agent={summary?.agent}
+            onSelectItem={onSelectOutlineItem}
           />
         </View>
       </ContentHeight>

@@ -746,7 +746,9 @@ describe("B. Codex app-server protocol fixes", () => {
     expect(map("item/reasoning/summaryPartAdded", { threadId: "t1", itemId: "r1", summaryIndex: 1 })[0]?.update).toMatchObject({
       sessionUpdate: "agent_thought_chunk", messageId: "r1", content: { type: "text", text: "\n\n" },
     });
-    // Completed on streamed reasoning does NOT duplicate summary
+    // An already complete stream needs no replacement. A missing suffix is
+    // covered by the reconnect case in codex-mapper.test.ts.
+    map("item/reasoning/summaryTextDelta", { threadId: "t1", itemId: "r1", delta: "Second" });
     const doneStreamed = map("item/completed", { threadId: "t1", item: { type: "reasoning", id: "r1", summary: ["First part", "Second"] } });
     expect(doneStreamed.map((e) => e.update.sessionUpdate)).toEqual(["ls_message_done"]);
 

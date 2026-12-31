@@ -1,4 +1,4 @@
-import { transcriptTool, mcpTranscriptWidget, compactionLabel, exitResult, isQuietTool, proposedPlan, startedSession, toolAction, toolCommand, toolLabel, toolOutput, toolOutcome, wrapUpOf, type TimelineItem, type ToolOutcome } from "@linkshell/client-core";
+import { transcriptCopy, transcriptTool, mcpTranscriptWidget, compactionLabel, exitResult, isQuietTool, proposedPlan, startedSession, toolAction, toolCommand, toolLabel, toolOutput, toolOutcome, wrapUpOf, type TimelineItem, type ToolOutcome } from "@linkshell/client-core";
 import type { ContentBlock } from "@linkshell/wire";
 import { memo, useCallback, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent } from "react-native";
@@ -10,6 +10,7 @@ import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { pickLocaleText, type Locale } from "@/lib/locale-text";
 import { TranscriptWidgetView } from "./widget";
+import { TranscriptDocument } from "./document";
 import { useTranscript } from "./context";
 import { useClient } from "@/lib/client";
 import { Markdown } from "../markdown";
@@ -387,7 +388,8 @@ function ToolRow({ item }: { item: ToolItem }) {
   const exitCode = exitCodeOf(item);
   const action = toolAction(item);
   const command = action === "command" ? toolCommand(item) : undefined;
-  const plan = action === "plan" ? proposedPlan(item) : undefined;
+  const plan = action === "plan" || (adapter.artifactPath && item.name === "exit_plan_mode")
+    ? proposedPlan(item) : undefined;
   // Reading a file or listing a directory has nothing more to show; a search shows its matches.
   const details = !!output || !!command || !!plan || !!markdown || links.length > 0 || params.length > 0 || terminal || hasDiff || (collapsedImages && images.length > 0);
   const hasBody = adapter.turn !== "default" ? details : isQuietTool(item)
@@ -468,7 +470,9 @@ function ToolRow({ item }: { item: ToolItem }) {
             </View>
           ))}
           {command ? <CommandBlock item={item} command={command} output={output} /> : null}
-          {plan || markdown ? <Markdown text={plan || markdown || ""} /> : null}
+          {plan || markdown ? adapter.turn !== "default" && item.status === "completed" && (plan || emphasis === "artifact") ? (
+            <TranscriptDocument text={plan || markdown || ""} source={adapter.artifactPath?.(item) ?? transcriptCopy(locale).plan} />
+          ) : <Markdown text={plan || markdown || ""} /> : null}
           {output && !command && !plan && (adapter.turn !== "default" || !hasDiff) ? <OutputBlock text={output} /> : null}
           {terminal && !output ? (
             <Text style={[type.footnote, { color: colors.tertiaryLabel }]}>{pick({ zh: "输出在电脑的终端里", en: "Output is in the computer's terminal", ja: "出力は PC のターミナルにあります" })}</Text>

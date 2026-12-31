@@ -94,7 +94,7 @@ export interface CodexThreadState {
   /** Messages whose text arrived as it was written; one that only arrives whole is sent when it completes. */
   streamed?: Set<string>;
   /** Running SHA-256 digest and char length of uncommitted streamed messages, for retraction and final-text reconciliation. */
-  messageStream?: Map<string, { role: "agent" | "thought"; phase?: MessagePhase; hash: Hash; length: number }>;
+  messageStream?: Map<string, { role: "agent" | "thought"; phase?: MessagePhase; plan?: boolean; hash: Hash; length: number }>;
   /** Number of `agentMessage` / `plan` items that reached `item/completed` in the active turn. */
   completedAgentMessages?: number;
   /** Between a review starting and finishing: the instruction Codex gives itself isn't something the user said. */
@@ -327,25 +327,45 @@ function imageFileContent(path: string | undefined): ToolCallContent | undefined
   return image ? { type: "content", content: image } : undefined;
 }
 
-/** An MCP tool's result: its text and image blocks, or its error. */
+/** Preserve the public result blocks in order. The app snapshot and private
+ * metadata travel separately and are never flattened into the timeline text. */
 function mcpOutput(item: Json): ToolCallContent[] {
   const error = obj(item.error);
   if (error) return str(error.message) ? [{ type: "content", content: { type: "text", text: str(error.message)! } }] : [];
   const out: ToolCallContent[] = [];
-  const texts: string[] = [];
   for (const raw of arr(obj(item.result)?.content)) {
     const entry = obj(raw);
     if (!entry) continue;
+    const audience = obj(entry.annotations)?.audience;
+    if (Array.isArray(audience) && !audience.includes("user")) continue;
     if (entry.type === "image") {
       const image = imageContent(str(entry.data), str(entry.mimeType) ?? "image/png");
       if (image) out.push(image);
     } else if (entry.type === "resource_link" && str(entry.uri)) {
-      out.push({ type: "content", content: { type: "resource_link", uri: str(entry.uri)!, name: str(entry.name) ?? str(entry.uri)! } });
+      const mimeType = str(entry.mimeType);
+      out.push({ type: "content", content: { type: "resource_link", uri: str(entry.uri)!, name: str(entry.name) ?? str(entry.uri)!, ...(mimeType ? { mimeType } : {}) } });
+    } else if (entry.type === "audio") {
+      const mimeType = str(entry.mimeType);
+      const data = str(entry.data);
+      if (data && data.length <= MAX_INLINE_IMAGE && mimeType?.startsWith("audio/")) {
+        out.push({ type: "content", content: { type: "audio", data, mimeType } });
+      }
+    } else if (entry.type === "resource") {
+      const resource = obj(entry.resource);
+      const uri = str(resource?.uri);
+      if (!uri) continue;
+      const text = str(resource?.text);
+      const blob = str(resource?.blob);
+      const mimeType = str(resource?.mimeType);
+      out.push({ type: "content", content: { type: "resource", resource: {
+        uri, mimeType, ...(text !== undefined ? { text } : {}),
+        ...(blob && blob.length <= MAX_INLINE_IMAGE ? { blob } : {}),
+      } } });
     } else if (str(entry.text)) {
-      texts.push(str(entry.text)!);
+      out.push({ type: "content", content: { type: "text", text: str(entry.text)! } });
     }
   }
-  return texts.length > 0 ? [{ type: "content", content: { type: "text", text: texts.join("\n") } }, ...out] : out;
+  return out;
 }
 
 // ── MCP Apps ─────────────────────────────────────────────────────────
@@ -748,6 +768,11 @@ function toolFinish(
   return update;
 }
 
+/** Only explicit summaries are meant for the transcript, search and the live activity row. */
+function publicSummary(item: Json): string {
+  return arr(item.summary).filter((part): part is string => typeof part === "string").join("\n\n");
+}
+
 /** One native item as complete history. */
 export function itemToHistory(raw: Json, lookup?: McpToolLookup): HistoryItem | undefined {
   const id = str(raw.id);
@@ -781,9 +806,7 @@ export function itemToHistory(raw: Json, lookup?: McpToolLookup): HistoryItem | 
       };
     }
     case "reasoning": {
-      const text = [...arr(raw.summary), ...(arr(raw.summary).length === 0 ? arr(raw.content) : [])]
-        .filter((part): part is string => typeof part === "string")
-        .join("\n\n");
+      const text = publicSummary(raw);
       if (!text) return undefined;
       return {
         itemId: id,
@@ -948,7 +971,7 @@ export function mapNotification(
   const out = (update: SessionUpdate, itemId?: string): MappedUpdate => ({ threadId, update, itemId });
   /** False for a message that was already being written when the thread was joined. */
   const fromItsStart = (itemId: string): boolean => !state.midTurn || state.begun?.has(itemId) === true;
-  const recordMessageChunk = (itemId: string, role: "agent" | "thought", delta: string, phase?: MessagePhase): void => {
+  const recordMessageChunk = (itemId: string, role: "agent" | "thought", delta: string, phase?: MessagePhase, plan = false): void => {
     (state.streamed ??= new Set()).add(itemId);
     const streams = (state.messageStream ??= new Map());
     let entry = streams.get(itemId);
@@ -959,12 +982,13 @@ export function mapNotification(
     } else if (phase && !entry.phase) {
       entry.phase = phase;
     }
+    if (plan) entry.plan = true;
     entry.hash.update(delta, "utf8");
     entry.length += delta.length;
   };
   /** Retracts uncommitted streamed items discarded by a stream retry, model reroute, or superseding message. */
   const retractUncommitted = (
-    predicate?: (id: string, entry: { role: "agent" | "thought"; phase?: MessagePhase }) => boolean,
+    predicate?: (id: string, entry: { role: "agent" | "thought"; phase?: MessagePhase; plan?: boolean }) => boolean,
   ): MappedUpdate[] => {
     if (!state.messageStream || state.messageStream.size === 0) return [];
     const retracted: MappedUpdate[] = [];
@@ -1030,15 +1054,27 @@ export function mapNotification(
       const turn = obj(params.turn) as unknown as CodexTurn | undefined;
       const updates: MappedUpdate[] = [];
       if ((turn?.status ?? "completed") === "completed") {
-        const hasCommittedList =
-          Array.isArray(turn?.items) && (turn.items.length > 0 || turn.itemsView === "full");
+        // A reconnect may miss item/completed. Correct a still-open stream
+        // from the final snapshot before deciding which drafts to retract.
+        const hasCommittedList = Array.isArray(turn?.items) &&
+          (turn.itemsView === "full" || (!turn.itemsView && turn.items.length > 0));
+        if (state.messageStream?.size && hasCommittedList) {
+          for (const raw of turn!.items) {
+            const item = obj(raw);
+            if (!item) continue;
+            const id = str(item.id);
+            if (!id || !state.messageStream.has(id) || (item.type !== "agentMessage" && item.type !== "plan")) continue;
+            if (typeof item.text !== "string") continue;
+            updates.push(...mapNotification("item/completed", { threadId, item }, stateOf, lookupFor));
+          }
+        }
         const committedIds = hasCommittedList
           ? new Set(turn!.items.map((it) => str(obj(it)?.id)).filter((id): id is string => Boolean(id)))
           : undefined;
         updates.push(
           ...retractUncommitted((id, entry) =>
             entry.role === "thought" ||
-            (state.completedAgentMessages ?? 0) > 0 ||
+            (!entry.plan && entry.phase !== "partial_answer" && entry.phase !== "final_answer" && (state.completedAgentMessages ?? 0) > 0) ||
             (committedIds !== undefined && !committedIds.has(id)),
           ),
         );
@@ -1201,9 +1237,9 @@ export function mapNotification(
       const itemId = str(params.itemId);
       const delta = str(params.delta);
       if (!itemId || !delta || !fromItsStart(itemId)) return [];
-      const retracted = retractUncommitted((id, entry) => id !== itemId && entry.role === "agent");
+      const retracted = retractUncommitted((id, entry) => id !== itemId && entry.role === "agent" && !entry.plan && entry.phase !== "partial_answer");
       const phase = state.phases?.get(itemId);
-      recordMessageChunk(itemId, "agent", delta, phase);
+      recordMessageChunk(itemId, "agent", delta, phase, method === "item/plan/delta");
       return [
         ...retracted,
         out({
@@ -1215,8 +1251,7 @@ export function mapNotification(
         }),
       ];
     }
-    case "item/reasoning/summaryTextDelta":
-    case "item/reasoning/textDelta": {
+    case "item/reasoning/summaryTextDelta": {
       const itemId = str(params.itemId);
       const delta = str(params.delta);
       if (!itemId || !delta || !fromItsStart(itemId)) return [];
@@ -1277,7 +1312,7 @@ export function mapNotification(
       const itemId = str(item.id);
       const retracted =
         itemId && (item.type === "agentMessage" || item.type === "plan")
-          ? retractUncommitted((id, entry) => id !== itemId && entry.role === "agent")
+          ? retractUncommitted((id, entry) => id !== itemId && entry.role === "agent" && !entry.plan && entry.phase !== "partial_answer")
           : [];
       const phase = messagePhase(item.phase);
       if (item.type === "agentMessage" && phase && itemId) (state.phases ??= new Map()).set(itemId, phase);
@@ -1337,9 +1372,9 @@ export function mapNotification(
           if (!wasStreamed) {
             return fullText || questions?.length ? [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, ...plan, ...(phase ? { phase } : {}), content: { type: "text", text: fullText ?? "" } }), done] : [done];
           }
-          if (stream && fullText !== undefined) {
+          if (fullText !== undefined) {
             const matches =
-              stream.length === fullText.length &&
+              stream && stream.length === fullText.length &&
               stream.hash.digest("hex") === createHash("sha256").update(fullText, "utf8").digest("hex");
             if (!matches) {
               return [
@@ -1361,10 +1396,12 @@ export function mapNotification(
           const done = out({ sessionUpdate: "ls_message_done", messageId: itemId, role: "thought" }, itemId);
           const stream = state.messageStream?.get(itemId);
           state.messageStream?.delete(itemId);
-          if (state.streamed?.delete(itemId) || stream) return [done];
-          const summary = arr(item.summary).filter((part): part is string => typeof part === "string");
-          const text = (summary.length > 0 ? summary : arr(item.content).filter((part): part is string => typeof part === "string")).join("\n\n");
-          return text ? [out({ sessionUpdate: "agent_thought_chunk", messageId: itemId, content: { type: "text", text } }), done] : [done];
+          const streamed = state.streamed?.delete(itemId) || !!stream;
+          const text = publicSummary(item);
+          if (!text || (stream && stream.length === text.length &&
+              stream.hash.digest("hex") === createHash("sha256").update(text, "utf8").digest("hex"))) return [done];
+          return [out({ sessionUpdate: "agent_thought_chunk", messageId: itemId,
+            ...(streamed ? { replace: true } : {}), content: { type: "text", text } }), done];
         }
         default: {
           if (item.type === "exitedReviewMode") state.reviewing = false;

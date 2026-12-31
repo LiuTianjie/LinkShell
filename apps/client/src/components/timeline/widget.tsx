@@ -1,7 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import { Pressable, View, useColorScheme, useWindowDimensions } from "react-native";
 import { WebView } from "react-native-webview";
-import { loadTranscriptWidget, widgetCopy, widgetHeight, widgetName, type TranscriptWidget } from "@linkshell/client-core";
+import { canReplayWidget, loadTranscriptWidget, WIDGET_FAILED, widgetCopy, widgetHeight, widgetName, type TranscriptWidget } from "@linkshell/client-core";
 import { Text } from "@/components/fixed-text";
 import { useOptionalConnection } from "@/lib/client";
 import { useLocale } from "@/lib/locale";
@@ -22,6 +22,13 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ widget 
   const [large, setLarge] = useState(false);
   const [contentHeight, setContentHeight] = useState<number>();
   const source = useMemo(() => page ? { html: page, baseUrl: "about:blank" } : undefined, [page]);
+  if (!canReplayWidget(widget)) return <Text style={[type.caption, { color: colors.secondaryLabel }]}>{copy.incomplete}</Text>;
+  const fail = () => {
+    setPage(undefined);
+    setContentHeight(undefined);
+    setLarge(false);
+    setFailed(true);
+  };
   const toggle = async () => {
     if (page) {
       setPage(undefined);
@@ -62,10 +69,11 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ widget 
             javaScriptCanOpenWindowsAutomatically={false} nestedScrollEnabled
             onShouldStartLoadWithRequest={({ url }) => url === "about:blank" || url === "about:srcdoc"}
             onMessage={({ nativeEvent }) => {
+              if (nativeEvent.data === WIDGET_FAILED) return fail();
               const next = widgetHeight(nativeEvent.data);
-              if (next && !large) setContentHeight(next);
+              if (next) setContentHeight(next);
             }}
-            onError={() => { setPage(undefined); setFailed(true); }} />
+            onError={fail} onContentProcessDidTerminate={fail} onRenderProcessGone={fail} />
         </View>
         <Text style={[type.caption, { color: colors.secondaryLabel, padding: 8 }]}>{copy.local}</Text>
       </> : null}

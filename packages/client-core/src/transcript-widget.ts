@@ -23,7 +23,11 @@ export function hasVisualization(text: string): boolean {
  * Keep ordinary Markdown as a single block, even when the example mentions a directive.
  */
 export function transcriptParts(text: string, streaming: boolean): TranscriptPart[] | undefined {
-  if (!hasVisualization(text)) return undefined;
+  // Hold back a split marker only on the trailing line, and only while streaming.
+  const tailMarker = streaming ? text.slice(-24).split("\n").pop()?.trim() ?? "" : "";
+  const splitMarker = (tailMarker.startsWith("::codex-") && DIRECTIVE.startsWith(tailMarker)) ||
+    (tailMarker.startsWith("\ue200v") && REFERENCE.startsWith(tailMarker));
+  if (!splitMarker && !hasVisualization(text)) return undefined;
   const parts: TranscriptPart[] = [];
   let fence = "";
   let offset = 0;
@@ -43,7 +47,8 @@ export function transcriptParts(text: string, streaming: boolean): TranscriptPar
     }
     if (/^(?: {4}|\t)/.test(line)) continue;
     const ref = trimmed.startsWith(REFERENCE);
-    if (!ref && !trimmed.startsWith(DIRECTIVE)) continue;
+    if (!ref && !trimmed.startsWith(DIRECTIVE) &&
+        !(splitMarker && offset > text.length && trimmed === tailMarker)) continue;
     let file: string | undefined;
     if (ref && trimmed.endsWith("\ue201")) {
       try {
@@ -74,16 +79,17 @@ export function mcpTranscriptWidget(item: Tool): TranscriptWidget | undefined {
 }
 
 export const widgetCopy = {
-  zh: { view: "查看交互内容", snapshot: "查看应用结果", close: "收起", loading: "正在加载…", failed: "无法加载此会话的交互内容", retry: "重新加载", expand: "放大", shrink: "缩小", local: "仅本地交互，不重新运行工具" },
-  en: { view: "View interactive content", snapshot: "View app result", close: "Collapse", loading: "Loading…", failed: "Interactive content unavailable for this session", retry: "Reload", expand: "Expand", shrink: "Shrink", local: "Local interaction only. Tools won't run again." },
-  ja: { view: "インタラクティブ表示", snapshot: "アプリの結果を表示", close: "閉じる", loading: "読み込み中…", failed: "この会話のコンテンツを読み込めません", retry: "再読み込み", expand: "拡大", shrink: "縮小", local: "ローカル操作のみ。ツールは再実行されません" },
+  zh: { incomplete: "历史记录不完整，无法还原交互内容", view: "查看交互内容", snapshot: "查看应用结果", close: "收起", loading: "正在加载…", failed: "无法加载此会话的交互内容", retry: "重新加载", expand: "放大", shrink: "缩小", local: "仅本地交互，不重新运行工具" },
+  en: { incomplete: "The saved result is incomplete and cannot be replayed.", view: "View interactive content", snapshot: "View app result", close: "Collapse", loading: "Loading…", failed: "Interactive content unavailable for this session", retry: "Reload", expand: "Expand", shrink: "Shrink", local: "Local interaction only. Tools won't run again." },
+  ja: { incomplete: "履歴が不完全なため再現できません", view: "インタラクティブ表示", snapshot: "アプリの結果を表示", close: "閉じる", loading: "読み込み中…", failed: "この会話のコンテンツを読み込めません", retry: "再読み込み", expand: "拡大", shrink: "縮小", local: "ローカル操作のみ。ツールは再実行されません" },
 };
 
 export function widgetName(widget: TranscriptWidget): string {
   return widget.type === "visualization" ? widget.file.split(/[\\/]/).pop() ?? "" : widget.server;
 }
 
-// The only message accepted outside the sandbox is a bounded layout hint.
+// The outer view accepts only a failure signal or a bounded layout hint.
+export const WIDGET_FAILED = "linkshell:failed";
 export function widgetHeight(data: unknown): number | undefined {
   if (typeof data !== "string" || data.length > 32 || !/^linkshell:height:\d{1,4}$/.test(data)) return;
   return Math.max(56, Math.min(420, Number(data.slice("linkshell:height:".length))));
@@ -91,6 +97,17 @@ export function widgetHeight(data: unknown): number | undefined {
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function completeResult(item: Tool) {
+  const result = item.rawOutput;
+  if (!record(result) || result.truncated || result._truncated || !Array.isArray(result.content) ||
+      (record(item.rawInput) && item.rawInput._truncated)) return;
+  return result;
+}
+
+export function canReplayWidget(widget: TranscriptWidget): boolean {
+  return widget.type !== "mcp" || !!completeResult(widget.item);
 }
 
 /** A transcript viewer has no Host bridge. The inner sandbox gets only this
@@ -111,11 +128,8 @@ export async function loadTranscriptWidget(
     html = page.html;
   } else {
     const { item, server, uri, connector } = widget;
-    const result = item.rawOutput;
-    if (!record(result) || result.truncated || !Array.isArray(result.content)) throw new Error("Incomplete tool result");
-    const resource = await link.call("mcp.resource", { sessionId, server, uri, connector }, 15_000);
-    if (resource.mimeType && !isAppPage(resource.mimeType)) throw new Error("Unsupported resource");
-    html = resource.text ?? (resource.blob ? decodeBase64Utf8(resource.blob) : "");
+    const result = completeResult(item);
+    if (!result) throw new Error("Incomplete tool result");
     const data = JSON.stringify({
       input: record(item.rawInput) ? item.rawInput : undefined,
       result: { content: result.content, structuredContent: result.structuredContent, _meta: result._meta, isError: result.isError },
@@ -127,18 +141,27 @@ export async function loadTranscriptWidget(
       },
     }).replaceAll("<", "\\u003c");
     if (data.length > 2 * 1024 * 1024) throw new Error("Oversized tool result");
+    const resource = await link.call("mcp.resource", { sessionId, server, uri, connector }, 15_000);
+    if (resource.mimeType && !isAppPage(resource.mimeType)) throw new Error("Unsupported resource");
+    html = resource.text ?? (resource.blob ? decodeBase64Utf8(resource.blob) : "");
     replay = `<script>
       const snapshot = JSON.parse(${JSON.stringify(data)});
       const send = message => frame.contentWindow.postMessage({ jsonrpc: "2.0", ...message }, "*");
-      let sent = false;
+      let initialized = false, sent = false;
+      const deadline = setTimeout(failed, 10000);
       addEventListener("message", event => {
         if (event.source !== frame.contentWindow || event.data?.jsonrpc !== "2.0") return;
         const { id, method } = event.data;
-        if (method === "ui/initialize") send({ id, result: snapshot.host });
-        else if (method === "ui/notifications/initialized" && !sent) {
+        if (method === "ui/initialize" && id != null) {
+          initialized = true;
+          send({ id, result: snapshot.host });
+        } else if (method === "ui/notifications/initialized" && initialized && !sent) {
           sent = true;
+          clearTimeout(deadline);
           if (snapshot.input) send({ method: "ui/notifications/tool-input", params: { arguments: snapshot.input } });
           send({ method: "ui/notifications/tool-result", params: snapshot.result });
+        } else if (method === "ui/notifications/size-changed" && sent) {
+          resize(event.data.params?.height);
         } else if (id != null && method) {
           send(method === "ping" ? { id, result: {} } : { id, error: { code: -32601, message: "Read-only transcript" } });
         }
@@ -165,6 +188,10 @@ export async function loadTranscriptWidget(
           parent.postMessage("linkshell:height:" + height, "*");
         };
         measure();
+        setTimeout(() => {
+          if (!document.body.innerText.trim() && !document.body.querySelector("img,svg,canvas,video,audio,input,button") &&
+              document.body.getBoundingClientRect().height < 1) parent.postMessage("${WIDGET_FAILED}", "*");
+        }, 12000);
         new ResizeObserver(() => {
           if (!pending) pending = setTimeout(measure, 100);
         }).observe(document.body);
@@ -177,10 +204,22 @@ export async function loadTranscriptWidget(
     <iframe sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
     <script>
       const frame = document.querySelector("iframe");
+      const notify = value => ${platform === "mobile" ? 'window.ReactNativeWebView?.postMessage(value)' : 'parent.postMessage(value, "*")'};
+      const failed = () => notify("${WIDGET_FAILED}");
+      let pendingHeight, timer, previousHeight;
+      function resize(height) {
+        if (!Number.isFinite(height) || height <= 0) return;
+        pendingHeight = Math.min(420, Math.max(56, Math.ceil(height)));
+        if (!timer) timer = setTimeout(() => {
+          timer = undefined;
+          if (previousHeight !== pendingHeight) notify("linkshell:height:" + pendingHeight);
+          previousHeight = pendingHeight;
+        }, 80);
+      }
       addEventListener("message", event => {
-        if (event.source !== frame.contentWindow || typeof event.data !== "string" ||
-            event.data.length > 32 || !event.data.startsWith("linkshell:height:")) return;
-        ${platform === "mobile" ? 'window.ReactNativeWebView?.postMessage(event.data)' : 'parent.postMessage(event.data, "*")'}
+        if (event.source !== frame.contentWindow || typeof event.data !== "string" || event.data.length > 32) return;
+        if (event.data === "${WIDGET_FAILED}") failed();
+        else if (/^linkshell:height:[0-9]{1,4}$/.test(event.data)) resize(Number(event.data.slice("linkshell:height:".length)));
       });
     </script>
     ${replay}

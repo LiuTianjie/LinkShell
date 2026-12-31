@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { emptyView, transcriptAdapter, transcriptCopy, userMessageText } from "@linkshell/client-core";
+import { emptyView, transcriptAdapter, transcriptCopy, transcriptDocument, userMessageText } from "@linkshell/client-core";
 import type { GitInfo } from "@linkshell/wire";
 import {
   confirmAndDeleteSession,
@@ -45,11 +45,11 @@ import {
   useSessionUi,
 } from "./session-helpers";
 
-type OutlineFilter = "all" | "questions" | "approvals" | "errors";
+type OutlineFilter = "all" | "questions" | "approvals" | "errors" | "documents";
 
 interface OutlineEntry {
   id: string;
-  kind: "question" | "approval" | "error";
+  kind: "question" | "approval" | "error" | "document";
   label: string;
 }
 
@@ -415,6 +415,10 @@ function OutlinePopoverBody({
   const closePopover = usePopoverClose();
   const view = useClientSelector(connection, (s) => s.views[sessionId], undefined);
   const safeView = view ?? emptyView(sessionId);
+  const { locale } = useI18n();
+  const agent = useClientSelector(connection, (s) => s.sessions[sessionId]?.agent, undefined);
+  const adapter = transcriptAdapter(agent);
+  const words = transcriptCopy(locale);
 
   const outlineEntries = useMemo<OutlineEntry[]>(() => {
     const list: OutlineEntry[] = [];
@@ -434,12 +438,13 @@ function OutlinePopoverBody({
           kind: "approval",
           label: item.title,
         });
-      } else if (item.kind === "error") {
-        list.push({
-          id: item.id,
-          kind: "error",
-          label: item.message,
-        });
+      } else if (item.kind === "error" || (item.kind === "tool" && item.status === "failed")) {
+        list.push({ id: item.id, kind: "error", label: item.kind === "error" ? item.message : item.title });
+      } else {
+        const doc = transcriptDocument(item, adapter, locale);
+        if (doc) {
+          list.push({ id: item.id, kind: "document", label: [doc.title, doc.subtitle].filter(Boolean).join(" · ") });
+        }
       }
     }
     for (const perm of safeView.permissions) {
@@ -450,10 +455,11 @@ function OutlinePopoverBody({
       });
     }
     return list;
-  }, [safeView.items, safeView.permissions]);
+  }, [adapter, locale, safeView.items, safeView.permissions]);
 
   const entries = useMemo(() => {
     if (filter === "all") return outlineEntries;
+    if (filter === "documents") return outlineEntries.filter(e => e.kind === "document");
     if (filter === "questions") {
       return outlineEntries.filter((e) => e.kind === "question");
     }
@@ -468,6 +474,7 @@ function OutlinePopoverBody({
     { id: "questions", label: t("desktop.timeline.outlineQuestions") },
     { id: "approvals", label: t("desktop.timeline.outlineApprovals") },
     { id: "errors", label: t("desktop.timeline.outlineErrors") },
+    ...(adapter.turn !== "default" ? [{ id: "documents" as const, label: words.documents }] : []),
   ];
 
   return (
@@ -510,13 +517,13 @@ function OutlinePopoverBody({
                       : "neutral"
                 }
               >
-                {entry.kind === "error"
+                {entry.kind === "document" ? words.documents : entry.kind === "error"
                   ? t("desktop.timeline.outlineErrors")
                   : entry.kind === "approval"
                     ? t("desktop.timeline.outlineApprovals")
                     : t("desktop.timeline.outlineQuestions")}
               </Badge>
-              <span className="ls-outline-item__label">{entry.label}</span>
+              <span className="ls-outline-item__label" title={entry.label}>{entry.label}</span>
             </button>
           ))
         )}

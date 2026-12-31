@@ -280,6 +280,7 @@ function agentFinished(item: Extract<TimelineItem, { kind: "tool" }>): boolean {
 /** The adapter opts into thinking only on an explicit choice of view. */
 export function isHiddenItem(item: TimelineItem, adapter = transcriptAdapter()): boolean {
   if (item.kind === "thought") return !adapter.showThinking || !item.text.trim();
+  if (item.kind === "tool" && adapter.turn !== "default" && item.status === "failed") return false;
   return (!adapter.verbose && isHiddenTool(item)) || isBareEnd(item);
 }
 
@@ -509,7 +510,7 @@ function phasedTurnRows(items: TimelineItem[], raw: TimelineItem[], active: bool
   const adapter = transcriptAdapter(options.agent, options.mode);
   const interrupted = items.some((it) => it.kind === "turn-end" && it.stopReason !== "end_turn");
   const isFinalCandidate = (it: Extract<TimelineItem, { kind: "agent" }>): boolean =>
-    isVisibleAgentMessage(it) && (interrupted || !it.incomplete);
+    isVisibleAgentMessage(it) && !it.proposedPlan && !it.questions?.length && (interrupted || !it.incomplete);
   const final =
     findLastAgent(items, (it) => isFinalCandidate(it) && it.phase === "final_answer") ??
     (!active

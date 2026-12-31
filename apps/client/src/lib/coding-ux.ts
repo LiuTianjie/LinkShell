@@ -1,4 +1,4 @@
-import { t as translateKey, type Locale, type TimelineItem } from "@linkshell/client-core";
+import { transcriptAdapter, transcriptDocument, t as translateKey, type Locale, type TimelineItem } from "@linkshell/client-core";
 import { plainPreview, type GitDiffFile, type PortInfo } from "@linkshell/wire";
 import Storage from "expo-sqlite/kv-store";
 import { fileChanges, type FileChange } from "./describe";
@@ -154,7 +154,7 @@ export function gitDiffFileToChange(file: GitDiffFile): FileChange {
 
 // ── 4. In-session search & Turn Outline ───────────────────────────────
 
-export type OutlineCategory = "all" | "prompts" | "approvals" | "errors";
+export type OutlineCategory = "all" | "prompts" | "approvals" | "errors" | "documents";
 
 export interface SessionOutlineEntry {
   id: string;
@@ -174,7 +174,7 @@ function timelineItemText(item: TimelineItem): { category: SessionOutlineEntry["
     return { category: "prompts", title: clean || "User prompt" };
   }
   if (item.kind === "agent") {
-    const clean = plainPreview(item.text);
+    const clean = plainPreview(item.text || item.questions?.map(q => q.title).join(" ") || "");
     if (!clean) return { category: null, title: "" };
     return { category: "agent", title: clean };
   }
@@ -198,17 +198,24 @@ export function extractSessionOutline(
   items: readonly TimelineItem[],
   filter: OutlineCategory = "all",
   searchQuery = "",
+  agent?: string,
+  locale: Locale = "zh",
 ): SessionOutlineEntry[] {
+  const adapter = transcriptAdapter(agent);
   const needle = searchQuery.trim().toLowerCase();
   const entries: SessionOutlineEntry[] = [];
   items.forEach((item, index) => {
-    const extracted = timelineItemText(item);
+    const doc = transcriptDocument(item, adapter, locale);
+    const extracted = doc ? { category: "documents" as const, ...doc } : timelineItemText(item);
     if (!extracted.category || !extracted.title) return;
     if (filter !== "all" && extracted.category !== filter) return;
     // Without a search query, "all" acts as a crisp Turn Outline (prompts + approvals + errors + concise agent milestones).
     if (needle) {
       const hay = `${extracted.title} ${extracted.subtitle ?? ""}`.toLowerCase();
-      if (!hay.includes(needle)) return;
+      if (!hay.includes(needle)) {
+        const body = item.kind === "agent" ? item.text : item.kind === "plan" ? item.markdown : undefined;
+        if (!body?.toLowerCase().includes(needle)) return;
+      }
     }
     entries.push({
       id: item.id,

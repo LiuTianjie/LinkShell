@@ -93,6 +93,8 @@ export type TimelineItem =
        * `completed` so nothing shows it as live; a later report of its end replaces this.
        */
       endUnreported?: true;
+      /** An exit_plan_mode result with its own full implementation document. */
+      hasPlanCard?: true;
       /** Made up for a sub-agent whose own events came before (or without) the call that started it. */
       placeholder?: true;
     }
@@ -1201,6 +1203,12 @@ function isWrapUp(item: TimelineItem): boolean {
   return item.kind === "tool" && toolAction(item) === "wrap_up";
 }
 
+/** Implementation documents stay where they were proposed. Only the ongoing
+ * checklist follows subsequent work to the end of the turn. */
+function isTurnPlan(item: TimelineItem): boolean {
+  return item.kind === "plan" && !(item.markdown && item.id.startsWith("plan:agy-plan:"));
+}
+
 /** Something the person wrote, not an event, a note from another session or the app's own context. */
 function saidByPerson(item: TimelineItem): boolean {
   if (item.kind !== "user" || item.agentMessages?.length) return false;
@@ -1218,7 +1226,7 @@ function saidByPerson(item: TimelineItem): boolean {
  * back) go above it. The same array comes back when nothing moves.
  */
 export function cardsAtTurnEnd(items: TimelineItem[], turnBreaks?: readonly string[]): TimelineItem[] {
-  if (!items.some((item) => item.kind === "plan" || isWrapUp(item))) return items;
+  if (!items.some((item) => isTurnPlan(item) || isWrapUp(item))) return items;
   const ends = new Set(turnBreaks);
   // An agent that never says where its turns end: each message of the person's starts one.
   const byMessage = ends.size === 0;
@@ -1234,7 +1242,7 @@ export function cardsAtTurnEnd(items: TimelineItem[], turnBreaks?: readonly stri
     if (wordsOf !== undefined && !words) flush();
     wordsOf = undefined;
     const box = isWrapUp(item);
-    if (box || item.kind === "plan") {
+    if (box || isTurnPlan(item)) {
       (box ? boxes : plans).push(item);
       if (ends.has(item.id)) flush();
       continue;
@@ -1444,6 +1452,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
           id: update.toolCallId,
           title: update.title,
           name: update.name ?? existing?.name,
+          ...(existing?.hasPlanCard ? { hasPlanCard: true as const } : {}),
           toolKind: update.kind,
           status,
           rawInput: update.rawInput ?? existing?.rawInput,
@@ -1525,9 +1534,15 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       // names (one list it keeps working through, turn after turn) has one card, which an update
       // in a later turn takes down to that turn: its latest state is where the reader is.
       const id = update.planId ? `plan:${update.planId}` : view.planId ?? `plan-${key}`;
+      const callId = update.planId?.startsWith("agy-plan:") ? update.planId.slice("agy-plan:".length) : undefined;
+      const implementation = !!(callId && update.markdown && !update.removed);
+      const call = callId ? get(view, callId, "tool") : undefined;
+      if (call?.name === "exit_plan_mode" && !!call.hasPlanCard !== implementation) {
+        view = upsert(view, { ...call, hasPlanCard: implementation || undefined }, batch);
+      }
       if (update.removed) return removeItemInternal(view, id, batch);
       const earlier = get(view, id, "plan");
-      const base = earlier && view.planId !== id ? moveOut(view, id, batch) : view;
+      const base = earlier && !implementation && view.planId !== id ? moveOut(view, id, batch) : view;
       const next = upsert(
         base,
         {
@@ -1542,7 +1557,9 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
         },
         batch,
       );
-      return patchView(next, { planId: id }, batch);
+      // Antigravity emits an implementation document between updates to
+      // the same anonymous checklist. It must not become that list's target.
+      return implementation ? next : patchView(next, { planId: id }, batch);
     }
     case "available_commands_update":
       return patchView(view, { commands: update.availableCommands }, batch);
@@ -2336,7 +2353,7 @@ function joinViews(earlier: SessionView, later: SessionView): SessionView {
       items.push(item);
     }
     // A plan updated in a later turn was taken down there: the later place is its place.
-    else if (item.kind === "plan") moved.set(item.id, items.at(-1)?.id);
+    else if (isTurnPlan(item)) moved.set(item.id, items.at(-1)?.id);
     else {
       items.push(joinItem(item, later.items[at]!, earlierMeta, laterMeta, outMeta));
       joined.add(item.id);
@@ -2359,6 +2376,11 @@ function joinViews(earlier: SessionView, later: SessionView): SessionView {
   const index: Record<string, number> = {};
   items.forEach((item, i) => {
     index[item.id] = i;
+    // A plan and its originating tool call can straddle the page boundary.
+    if (item.kind === "tool" && item.name === "exit_plan_mode" && !item.hasPlanCard &&
+        get(later, `plan:agy-plan:${item.id}`, "plan")?.markdown) {
+      items[i] = { ...item, hasPlanCard: true };
+    }
   });
   // Where the earlier page's turns ended, as well as the later page's.
   const before = (earlier.turnBreaks ?? []).flatMap((id) => (moved.has(id) ? (moved.get(id) ? [moved.get(id)!] : []) : [id]));
