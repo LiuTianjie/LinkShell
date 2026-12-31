@@ -98,6 +98,7 @@ import {
   openFileTabInInspector,
   openFolderInInspectorFiles,
   retargetOpenTabsAfterRename,
+  retargetResolvedFileTab,
   setFileDraft,
 } from "./inspector-tabs-store";
 import {
@@ -105,6 +106,10 @@ import {
   parentOfPath,
   resolveFileHrefTarget,
 } from "../session/session-helpers";
+import {
+  buildOutOfRepoFallbackCandidates,
+  resolveEffectiveFilePath,
+} from "./session-file-resolver";
 import { DesktopIcon } from "@/icons";
 import { MarkdownImage, MarkdownTable } from "../session/MarkdownView";
 import { MermaidBlock } from "../session/MermaidBlock";
@@ -799,6 +804,13 @@ function isPotentialDirectoryReadError(err: unknown): boolean {
   return /\bEISDIR\b|这不是文件|not a file|is a directory/i.test(message);
 }
 
+function isFileNotFoundError(err: unknown): boolean {
+  if (extractRpcErrorCode(err).appCode === "not_found") return true;
+  const message =
+    err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return /\bENOENT\b|找不到文件|not found|no such file/i.test(message);
+}
+
 interface FileViewerTabPanelProps {
   computerKey?: string;
   sessionId?: string;
@@ -851,7 +863,10 @@ export function FileViewerTabPanel({
     () => parseFileSpec(lineSpec ?? filePath),
     [filePath, lineSpec],
   );
-  const effectivePath = parsedAnchor.path || filePath;
+  const effectivePath = useMemo(
+    () => resolveEffectiveFilePath(parsedAnchor.path || filePath, cwd),
+    [cwd, filePath, parsedAnchor.path],
+  );
 
   const [highlightRange, setHighlightRange] = useState<{
     start: number;
@@ -1082,7 +1097,9 @@ export function FileViewerTabPanel({
     const draft = getFileDraft(draftOwner, sessionId, draftTabId);
     const currentLoaded = loadedFileRef.current;
     const switchingPath =
-      currentLoaded !== null && currentLoaded.requestedPath !== effectivePath;
+      currentLoaded !== null &&
+      currentLoaded.requestedPath !== effectivePath &&
+      currentLoaded.path !== effectivePath;
     if (switchingPath) {
       setLoadedFile(null);
       setSourceScrollTop(0);
@@ -1112,9 +1129,75 @@ export function FileViewerTabPanel({
       !switchingPath && currentLoaded && !draft
         ? toCachedFileReadResult(currentLoaded)
         : undefined;
+    const readTargetPath =
+      !switchingPath && currentLoaded ? currentLoaded.path : effectivePath;
+
+    const openResolvedDirectory = async (dirPath: string): Promise<boolean> => {
+      const showHidden = readLocal<boolean>(
+        STORAGE_KEYS.hiddenFilesShown,
+        false,
+      );
+      const listing = await connection.link
+        .call("fs.list", {
+          path: dirPath,
+          files: true,
+          hidden: showHidden,
+        })
+        .catch(() => null);
+      if (seq !== readSeqRef.current) return true;
+      if (!listing) return false;
+      const targetDir = listing.path || dirPath;
+      setLoadedFile(null);
+      setFileLoading(false);
+      if (onOpenFolderRef.current) {
+        onOpenFolderRef.current(targetDir);
+      } else {
+        openFolderInInspectorFiles(draftOwner, sessionId, targetDir, {
+          replaceTabId: draftTabId,
+          initialListing: {
+            path: targetDir,
+            parent: listing.parent,
+            entries: Array.isArray(listing.entries) ? listing.entries : [],
+            truncated: Boolean(listing.truncated),
+            hidden: showHidden,
+          },
+        });
+      }
+      return true;
+    };
+
+    const applyLoadedResult = (res: FileReadResult, requestedPathForState = effectivePath) => {
+      const next = toLoadedFile(res, requestedPathForState);
+      if (draft && next.hasTextSource) {
+        // Compare and save against what the draft was written over, so a change on disk
+        // since then still surfaces as a conflict.
+        next.text = draft.baseText;
+        next.modifiedAt = draft.baseModifiedAt ?? next.modifiedAt;
+      }
+      setLoadedFile((prev) =>
+        prev &&
+        prev.requestedPath === next.requestedPath &&
+        prev.path === next.path &&
+        prev.size === next.size &&
+        prev.modifiedAt === next.modifiedAt &&
+        prev.text === next.text &&
+        prev.data === next.data &&
+        prev.truncated === next.truncated &&
+        prev.nextOffset === next.nextOffset
+          ? prev
+          : next,
+      );
+      setFileLoading(false);
+      if (draft && next.hasTextSource) {
+        setDraftText(draft.text);
+        setEditing(true);
+      } else {
+        setDraftText(next.text);
+      }
+    };
 
     void readFileAtLine(
-      (offset, knownRevision) => readAt(effectivePath, offset, knownRevision),
+      (offset, knownRevision) => readAt(readTargetPath, offset, knownRevision),
       parsedAnchor.endLine ?? parsedAnchor.startLine,
       {
         cached: cachedForRevalidate,
@@ -1123,71 +1206,51 @@ export function FileViewerTabPanel({
     )
       .then((res) => {
         if (seq !== readSeqRef.current) return;
-        const next = toLoadedFile(res, effectivePath);
-        if (draft && next.hasTextSource) {
-          // Compare and save against what the draft was written over, so a change on disk
-          // since then still surfaces as a conflict.
-          next.text = draft.baseText;
-          next.modifiedAt = draft.baseModifiedAt ?? next.modifiedAt;
-        }
-        setLoadedFile((prev) =>
-          prev &&
-          prev.requestedPath === next.requestedPath &&
-          prev.path === next.path &&
-          prev.size === next.size &&
-          prev.modifiedAt === next.modifiedAt &&
-          prev.text === next.text &&
-          prev.data === next.data &&
-          prev.truncated === next.truncated &&
-          prev.nextOffset === next.nextOffset
-            ? prev
-            : next,
-        );
-        setFileLoading(false);
-        if (draft && next.hasTextSource) {
-          setDraftText(draft.text);
-          setEditing(true);
-        } else {
-          setDraftText(next.text);
-        }
+        applyLoadedResult(res);
       })
       .catch(async (err: unknown) => {
         if (seq !== readSeqRef.current) return;
         // An agent links to a folder as readily as to a file: show the folder contents instead of an error.
         if (isPotentialDirectoryReadError(err)) {
-          const showHidden = readLocal<boolean>(
-            STORAGE_KEYS.hiddenFilesShown,
-            false,
+          if (await openResolvedDirectory(readTargetPath)) return;
+        }
+        // When a bare filename or sibling-repo path was resolved against session `cwd` and not found,
+        // seamlessly resolve out-of-repo files mentioned in the session or under sibling directories.
+        if (isFileNotFoundError(err)) {
+          const sessionItems = sessionId
+            ? connection.store.getState().views[sessionId]?.items
+            : undefined;
+          const fallbackCandidates = buildOutOfRepoFallbackCandidates(
+            readTargetPath,
+            cwd,
+            sessionItems,
           );
-          const listing = await connection.link
-            .call("fs.list", {
-              path: effectivePath,
-              files: true,
-              hidden: showHidden,
-            })
-            .catch(() => null);
-          if (seq !== readSeqRef.current) return;
-          if (listing) {
-            const targetDir = listing.path || effectivePath;
-            setLoadedFile(null);
-            setFileLoading(false);
-            if (onOpenFolderRef.current) {
-              onOpenFolderRef.current(targetDir);
-            } else {
-              openFolderInInspectorFiles(draftOwner, sessionId, targetDir, {
-                replaceTabId: draftTabId,
-                initialListing: {
-                  path: targetDir,
-                  parent: listing.parent,
-                  entries: Array.isArray(listing.entries)
-                    ? listing.entries
-                    : [],
-                  truncated: Boolean(listing.truncated),
-                  hidden: showHidden,
-                },
-              });
+          for (const candidatePath of fallbackCandidates) {
+            if (seq !== readSeqRef.current) return;
+            try {
+              const fallbackRes = await readFileAtLine(
+                (offset, knownRevision) =>
+                  readAt(candidatePath, offset, knownRevision),
+                parsedAnchor.endLine ?? parsedAnchor.startLine,
+                { maxBytes: MAX_AUTO_LINE_CHASE_BYTES },
+              );
+              if (seq !== readSeqRef.current) return;
+              applyLoadedResult(fallbackRes, fallbackRes.path || candidatePath);
+              if (tabId) {
+                retargetResolvedFileTab(
+                  draftOwner,
+                  sessionId,
+                  tabId,
+                  fallbackRes.path || candidatePath,
+                );
+              }
+              return;
+            } catch (candidateErr: unknown) {
+              if (seq !== readSeqRef.current) return;
+              if (isPotentialDirectoryReadError(candidateErr)) {
+                if (await openResolvedDirectory(candidatePath)) return;
+              }
             }
-            return;
           }
         }
         setLoadedFile(null);

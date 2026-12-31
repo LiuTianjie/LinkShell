@@ -98,6 +98,26 @@ describe("parseFileLink", () => {
     expect(parseFileLink("docs/guide.md#install", "/Users/dev/app")).toEqual({
       path: "/Users/dev/app/docs/guide.md",
     });
+    expect(parseFileLink("../cuotixia-fe/src/App.tsx#L12", "/Volumes/dev/tifenxia-fe")).toEqual({
+      path: "/Volumes/dev/cuotixia-fe/src/App.tsx",
+      line: 12,
+    });
+    expect(parseFileLink("..\\other-repo\\src\\a.ts:15", "C:\\Projects\\app")).toEqual({
+      path: "C:\\Projects\\other-repo\\src\\a.ts",
+      line: 15,
+    });
+    expect(parseFileLink("/Volumes/dev/tifenxia-fe/../serverx/bench.py")).toEqual({
+      path: "/Volumes/dev/serverx/bench.py",
+    });
+    expect(parseFileLink("bench.py:42", "/Users/dev/app")).toEqual({
+      path: "/Users/dev/app/bench.py",
+      line: 42,
+    });
+    expect(parseFileLink("README.md:10-20", "/Users/dev/app")).toEqual({
+      path: "/Users/dev/app/README.md",
+      line: 10,
+      endLine: 20,
+    });
     expect(parseFileLink("src/a.ts#L42")).toBeUndefined();
     expect(parseFileLink("scripts\\build", undefined, { allowRelativeWithoutBase: true })).toEqual({
       path: "scripts\\build",

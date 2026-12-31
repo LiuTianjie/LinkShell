@@ -1,5 +1,7 @@
 import {
   memo,
+  createContext,
+  useContext,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -10,6 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { useStore } from "zustand";
+import { TranscriptWidgetView } from "./TranscriptWidgetView";
 import {
   ELAPSED_FROM,
   cardsAtTurnEnd,
@@ -21,6 +24,12 @@ import {
   emptyView,
   exitNote,
   foldTurnTimeline,
+  transcriptAdapter,
+  transcriptCopy,
+  transcriptTool,
+  mcpTranscriptWidget,
+  transcriptParts,
+  widgetCopy,
   isImageResource,
   isQuietTool,
   liveActivity,
@@ -521,13 +530,15 @@ function computeEntryOffsetsInto(
   }
 }
 
+const Transcript = createContext(transcriptAdapter());
+
 interface TimelineTailPrefixCache {
   rawItems: TimelineItem[];
   splitRawIdx: number;
   turnBreaks: readonly string[] | undefined;
   turnDurations: Readonly<Record<string, number>> | undefined;
   turnActive: boolean;
-  agent: string;
+  adapter: ReturnType<typeof transcriptAdapter>;
   seams: ReadonlySet<string>;
   openStepKeys: ReadonlySet<string>;
   workflows: WorkflowRecords | undefined;
@@ -564,7 +575,7 @@ function captureTimelinePrefixCache(
     turnBreaks: readonly string[] | undefined;
     turnDurations: Readonly<Record<string, number>> | undefined;
     turnActive: boolean;
-    agent: string;
+    adapter: ReturnType<typeof transcriptAdapter>;
     seams: ReadonlySet<string>;
     openStepKeys: ReadonlySet<string>;
     workflows: WorkflowRecords | undefined;
@@ -692,6 +703,7 @@ export function TimelineView({
   const computerKey = connection.computer.key;
   const sessionKey = sessionKeyOf(computerKey, session.id);
   const ui = useSessionUi(computerKey, session.id);
+  const adapter = transcriptAdapter(session.agent, ui.transcriptMode);
   const rawSearchQuery = ui.searchOpen ? ui.searchQuery.trim() : "";
   const searchQuery = useDeferredValue(rawSearchQuery);
   const lowerSearchQuery = searchQuery.toLowerCase();
@@ -882,11 +894,12 @@ export function TimelineView({
     () => ({
       turnBreaks: view.turnBreaks,
       agent: session.agent,
+      mode: ui.transcriptMode,
       turnDurations: view.turnDurations,
       turnActive,
       seams,
     }),
-    [seams, session.agent, turnActive, view.turnBreaks, view.turnDurations],
+    [seams, session.agent, ui.transcriptMode, turnActive, view.turnBreaks, view.turnDurations],
   );
 
   const tailPrefixCacheRef = useRef<TimelineTailPrefixCache | null>(null);
@@ -909,7 +922,7 @@ export function TimelineView({
       cache.turnBreaks === view.turnBreaks &&
       cache.turnDurations === view.turnDurations &&
       cache.turnActive === turnActive &&
-      cache.agent === session.agent &&
+      cache.adapter === adapter &&
       cache.seams === seams &&
       cache.openStepKeys === openStepKeys &&
       cache.workflows === workflows &&
@@ -1110,7 +1123,7 @@ export function TimelineView({
           turnBreaks: view.turnBreaks,
           turnDurations: view.turnDurations,
           turnActive,
-          agent: session.agent,
+          adapter,
           seams,
           openStepKeys,
           workflows,
@@ -1132,13 +1145,13 @@ export function TimelineView({
       prefixEntryLen: tailPrefixCacheRef.current?.prefixDisplayEntries.length ?? 0,
     };
   }, [
+    adapter,
     copy.yesterdayLabel,
     foldOptions,
     locale,
     lowerSearchQuery,
     openStepKeys,
     seams,
-    session.agent,
     subagents,
     turnActive,
     view.index,
@@ -2213,8 +2226,8 @@ export function TimelineView({
   };
 
   return (
-    <>
-      <div className="ls-timeline-stage">
+    <Transcript.Provider value={adapter}>
+      <div className="ls-timeline-stage" data-transcript={adapter.turn !== "default" ? session.agent : undefined}>
         <div
           ref={scrollerRef}
           className="ls-timeline-scroller"
@@ -2465,7 +2478,7 @@ export function TimelineView({
         }
         onClose={() => setLightboxState(null)}
       />
-    </>
+    </Transcript.Provider>
   );
 }
 
@@ -2617,7 +2630,8 @@ function StepSummaryButton({
 }) {
   const { locale } = useI18n();
   const tally = useMemo(() => tallySteps(steps), [steps]);
-  const summaryText = useMemo(() => describeSteps(tally, locale), [locale, tally]);
+  const adapter = useContext(Transcript);
+  const summaryText = useMemo(() => adapter.summary(steps, locale) ?? describeSteps(tally, locale), [adapter, steps, locale, tally]);
   const failureNote = useMemo(() => describeFailures(tally, locale), [locale, tally]);
   const hasAgentFailure = tally.failedAgents > 0;
   return (
@@ -3399,7 +3413,11 @@ const AgentTurnRow = memo(function AgentTurnRow({
 }) {
   const { locale } = useI18n();
   const copy = useSessionCopy();
+  const adapter = useContext(Transcript);
+  const presentation = adapter.message(item);
   const cleaned = useMemo(() => cleanAgentHeartbeatText(item.text), [item.text]);
+  const parts = useMemo(() => adapter.turn === "phased" ? transcriptParts(cleaned.text, item.streaming) : undefined,
+    [adapter, cleaned.text, item.streaming]);
   const exactTimestamp = item.ts > 0 ? formatExactTimestamp(item.ts, locale) : "";
   const compactTimestamp =
     item.ts > 0
@@ -3422,8 +3440,17 @@ const AgentTurnRow = memo(function AgentTurnRow({
   );
 
   return (
-    <div className="ls-turn-agent">
-      {cleaned.text && (
+    <div className="ls-turn-agent" data-presentation={presentation}>
+      {presentation === "plan" && <strong className="ls-transcript-title">{transcriptCopy(locale).plan}</strong>}
+      {parts ? parts.map((part, index) => {
+        if (part.type === "pending") return <span key={index}>{widgetCopy[locale].loading}</span>;
+        if (part.type === "visualization") return (
+          <TranscriptWidgetView key={JSON.stringify([item.id, index, part.file])} connection={connection} sessionId={sessionId} widget={part} />
+        );
+        return <MarkdownView key={index} text={part.text} streaming={item.streaming && index === parts.length - 1}
+          computerKey={connection.computer.key} connection={connection} sessionId={sessionId} cwd={cwd}
+          searchQuery={searchQuery} onOpenImage={onOpenImage} />;
+      }) : cleaned.text && (
         <MarkdownView
           text={cleaned.text}
           streaming={item.streaming}
@@ -3459,6 +3486,7 @@ const AgentTurnRow = memo(function AgentTurnRow({
         sessionId={sessionId}
       />
 
+      {!showQuestions && !cleaned.text && item.questions?.map((q) => <p key={q.id}>{q.title}</p>)}
       {showQuestions && !item.streaming && item.questions && item.questions.length > 0 && (
         <AsyncQuestionsBar
           questions={item.questions}
@@ -3593,6 +3621,7 @@ function ToolCallRow({
 }) {
   const copy = useSessionCopy();
   const { locale } = useI18n();
+  const adapter = useContext(Transcript);
   const action = toolAction(item);
 
   const diffChanges = useMemo(
@@ -3641,8 +3670,9 @@ function ToolCallRow({
   );
 
   const planMarkdown = proposedPlan(item);
+  const review = item.detail?.type === "review" && item.detail.phase === "finished";
   const defaultOpen =
-    (!compact && (diffChanges.length > 0 || Boolean(planMarkdown))) || Boolean(searchQuery);
+    (!compact && (review || diffChanges.length > 0 || Boolean(planMarkdown))) || Boolean(searchQuery);
   const [hasOpened, setHasOpened] = useState(defaultOpen);
   const [showAllOutput, setShowAllOutput] = useState(false);
 
@@ -3703,7 +3733,12 @@ function ToolCallRow({
     waitingForApproval && rawOutcome === "running"
       ? { ...item, status: "pending" as const }
       : item;
-  const label = toolLabel(labelItem, locale);
+  const { label, fields, emphasis, markdown } = transcriptTool(adapter, labelItem, locale);
+  const widget = adapter.turn !== "default" ? mcpTranscriptWidget(item) : undefined;
+  const viewer = widget?.type === "mcp" && (
+    <TranscriptWidgetView key={JSON.stringify([item.id, widget.server, widget.connector, widget.uri])}
+      sessionId={sessionId} connection={connection} widget={widget} />
+  );
   const parts = toolLabelParts(label);
   const outcome = label.outcome;
   const cmd = toolCommand(item);
@@ -3712,8 +3747,8 @@ function ToolCallRow({
   const note = exitNote(item, locale);
 
   const hasBody =
-    !isQuietTool(item) &&
-    (Boolean(cmd) ||
+    (adapter.turn !== "default" || !isQuietTool(item)) &&
+    (Boolean(markdown) || Boolean(fields?.length) || Boolean(cmd) ||
       Boolean(output.trim()) ||
       Boolean(planMarkdown) ||
       diffChanges.length > 0 ||
@@ -3721,7 +3756,7 @@ function ToolCallRow({
       fileOutputs.length > 0);
 
   const summaryContent: ReactNode = (
-    <span className="ls-tool-row-summary" data-outcome={outcome}>
+    <span className="ls-tool-row-summary" data-tool-emphasis={emphasis} data-outcome={outcome}>
       {outcome === "pending" ? (
         <StatusDot tone="waiting" />
       ) : outcome === "running" ? (
@@ -3767,13 +3802,16 @@ function ToolCallRow({
   );
 
   if (!hasBody) {
-    return <div className="ls-tool-row-inline">{summaryContent}</div>;
+    return <>
+      <div className="ls-tool-row-inline">{summaryContent}</div>
+      {viewer}
+    </>;
   }
 
   const shouldMountBody = hasOpened || defaultOpen || Boolean(searchQuery);
   const trimmedOutput = output.trim();
   const outputTail = (() => {
-    if (!shouldMountBody || !trimmedOutput || diffChanges.length > 0) {
+    if (!shouldMountBody || !trimmedOutput || (adapter.turn === "default" && diffChanges.length > 0)) {
       return { text: "", hiddenLines: 0, totalLines: 0 };
     }
     const lines = output.replace(/\n+$/, "").split("\n");
@@ -3796,6 +3834,7 @@ function ToolCallRow({
   })();
 
   return (
+    <>
     <CollapsibleLog
       className="ls-timeline-tool-log"
       open={searchQuery ? true : undefined}
@@ -3807,9 +3846,16 @@ function ToolCallRow({
     >
       {shouldMountBody ? (
         <div className="ls-tool-body">
-          {planMarkdown && (
+          {fields?.length ? (
+            <dl className="ls-transcript-fields">
+              {fields.map(([key, value], index) => (
+                <div key={index}><dt>{key}</dt><dd>{value}</dd></div>
+              ))}
+            </dl>
+          ) : null}
+          {(planMarkdown || markdown) && (
             <MarkdownView
-              text={planMarkdown}
+              text={planMarkdown ?? markdown ?? ""}
               computerKey={connection.computer.key}
               connection={connection}
               sessionId={sessionId}
@@ -3819,7 +3865,7 @@ function ToolCallRow({
             />
           )}
 
-          {diffChanges.map((change, idx) => (
+          {(!markdown || emphasis !== "artifact" || adapter.verbose) && diffChanges.map((change, idx) => (
             <DiffBlock
               key={idx}
               change={change}
@@ -3836,7 +3882,7 @@ function ToolCallRow({
             </pre>
           )}
 
-          {trimmedOutput && diffChanges.length === 0 && (
+          {outputTail.text && (
             <>
               {(outputTail.hiddenLines > 0 || showAllOutput) && (
                 <button
@@ -3878,6 +3924,8 @@ function ToolCallRow({
         </div>
       ) : null}
     </CollapsibleLog>
+    {viewer}
+    </>
   );
 }
 
@@ -4257,6 +4305,8 @@ function PlanTurnCard({
   onOpenImage: (src: string, alt: string) => void;
 }) {
   const copy = useSessionCopy();
+  const { locale } = useI18n();
+  const title = useContext(Transcript).planTitle?.(item, locale) ?? item.title;
   const completedCount = item.entries.filter((e) => e.status === "completed").length;
 
   return (
@@ -4264,7 +4314,7 @@ function PlanTurnCard({
       <div className="ls-plan-header">
         <span className="ls-plan-title">
           <DesktopIcon name="list-checks" size="sm" />
-          <span>{item.title || copy.planLabel}</span>
+          <span>{title || copy.planLabel}</span>
         </span>
         {item.entries.length > 0 && (
           <Badge tone="neutral">
@@ -4273,6 +4323,7 @@ function PlanTurnCard({
         )}
       </div>
 
+      {item.explanation && <div className="ls-plan-explanation">{item.explanation}</div>}
       {item.entries.length > 0 && (
         <div className="ls-plan-entries">
           {item.entries.map((entry, idx) => (

@@ -152,6 +152,7 @@ export function useClientSelector<T>(
  * ============================================================================ */
 
 export interface SessionUiEntry {
+  transcriptMode?: import("@linkshell/client-core").TranscriptMode;
   searchOpen: boolean;
   searchQuery: string;
   activeSearchItemId?: string;
@@ -165,6 +166,7 @@ export interface SessionUiEntry {
 
 interface SessionUiState {
   byKey: Record<string, SessionUiEntry>;
+  setTranscriptMode(key: string, mode: import("@linkshell/client-core").TranscriptMode): void;
   setSearchOpen(key: string, open: boolean): void;
   toggleSearch(key: string): void;
   setSearchQuery(key: string, query: string): void;
@@ -191,6 +193,9 @@ export function sessionKeyOf(computerKey: string, sessionId: string): string {
 
 export const sessionUiStore = createStore<SessionUiState>((set) => ({
   byKey: {},
+  setTranscriptMode: (key, transcriptMode) => set(({ byKey }) => ({
+    byKey: { ...byKey, [key]: { ...(byKey[key] ?? DEFAULT_UI_ENTRY), transcriptMode } },
+  })),
   setSearchOpen: (key, open) =>
     set((state) => {
       const current = state.byKey[key] ?? DEFAULT_UI_ENTRY;
@@ -1983,6 +1988,8 @@ export function timelineItemSearchText(item: TimelineItem): string {
         .join("\n");
       break;
     case "agent":
+      result = item.text || item.questions?.map(q => q.title).join("\n") || "";
+      break;
     case "thought":
       result = item.text;
       break;
@@ -1995,7 +2002,7 @@ export function timelineItemSearchText(item: TimelineItem): string {
       result = [item.title, item.detail].filter(Boolean).join("\n");
       break;
     case "plan":
-      result = [item.title, item.markdown, ...item.entries.map((entry) => entry.content)]
+      result = [item.title, item.markdown, item.explanation, ...item.entries.map((entry) => entry.content)]
         .filter(Boolean)
         .join("\n");
       break;

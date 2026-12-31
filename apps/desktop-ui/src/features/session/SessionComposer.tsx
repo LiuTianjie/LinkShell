@@ -64,6 +64,7 @@ import {
   ComposerModelPicker,
   isEffortConfigOption,
   resolveFastToggleMeta,
+  type CombinedEffortConfig,
   type EffortInlineModelSwitch,
 } from "./ComposerConfigPickers";
 import {
@@ -716,18 +717,27 @@ export const SessionComposer = memo(function SessionComposer({
 
   // Fold binary on/off toggles (e.g. Plan mode, Fast mode) into the Mode/Permissions menu like Codex
   // instead of showing mysterious unlabeled "⚙ 关" chips on the composer bar.
-  const { primaryConfigs, foldedToggles } = useMemo(() => {
-    if (!modeOption) {
-      return { primaryConfigs: orderedConfigs, foldedToggles: [] as SessionConfigOption[] };
-    }
+  // When both Model and Effort exist, fold Effort into the unified Codex-style Model+Effort picker
+  // so both model & reasoning strength live in one control instead of two separate chips.
+  const { primaryConfigs, foldedToggles, combinedEffortOption } = useMemo(() => {
     const toggles: SessionConfigOption[] = [];
     const primary: SessionConfigOption[] = [];
     for (const opt of orderedConfigs) {
-      if (isToggleConfigOption(opt)) toggles.push(opt);
+      if (modeOption && isToggleConfigOption(opt)) toggles.push(opt);
       else primary.push(opt);
     }
-    return { primaryConfigs: primary, foldedToggles: toggles };
-  }, [modeOption, orderedConfigs]);
+    const pairedEffort = modelOption
+      ? primary.find((opt) => isEffortConfigOption(opt))
+      : undefined;
+    const visiblePrimary = pairedEffort
+      ? primary.filter((opt) => opt.id !== pairedEffort.id)
+      : primary;
+    return {
+      primaryConfigs: visiblePrimary,
+      foldedToggles: toggles,
+      combinedEffortOption: pairedEffort,
+    };
+  }, [modeOption, modelOption, orderedConfigs]);
 
   const hasSendablePayload =
     Boolean(text.trim()) || attachments.length > 0 || pastedBlocks.length > 0 || quotes.length > 0;
@@ -1741,6 +1751,20 @@ export const SessionComposer = memo(function SessionComposer({
                       agent={session.agent}
                       modelLabel={activeModelLabel}
                       modelSwitch={inlineModelSwitch}
+                      combinedEffort={
+                        option.category === "model" && combinedEffortOption
+                          ? {
+                              option: combinedEffortOption,
+                              locale,
+                              fastToggle: fastToggleOption,
+                              onSelectFastValue: fastToggleOption
+                                ? (nextVal) => void handleSetConfig(fastToggleOption, nextVal)
+                                : undefined,
+                              onSelect: (nextVal) =>
+                                void handleSetConfig(combinedEffortOption, nextVal),
+                            }
+                          : undefined
+                      }
                       fastToggle={fastToggleOption}
                       onSelectFastValue={
                         fastToggleOption
@@ -1755,6 +1779,7 @@ export const SessionComposer = memo(function SessionComposer({
                       disabled={
                         !online ||
                         (option.values.length <= 1 &&
+                          !(option.category === "model" && combinedEffortOption) &&
                           !(option.id === modeOption?.id && foldedToggles.length > 0))
                       }
                       onOpen={
@@ -1850,6 +1875,7 @@ function SessionConfigChipMenu({
   agent,
   modelLabel,
   modelSwitch,
+  combinedEffort,
   fastToggle,
   onSelectFastValue,
   option,
@@ -1865,6 +1891,7 @@ function SessionConfigChipMenu({
   agent: string;
   modelLabel?: string;
   modelSwitch?: EffortInlineModelSwitch;
+  combinedEffort?: CombinedEffortConfig;
   fastToggle?: SessionConfigOption;
   onSelectFastValue?: (value: string) => void;
   option: SessionConfigOption;
@@ -1901,6 +1928,7 @@ function SessionConfigChipMenu({
         disabled={disabled}
         defaultBadgeLabel={defaultBadgeLabel}
         refreshLabel={refreshLabel}
+        effort={combinedEffort}
         onRefresh={onOpen}
         onOpen={onOpen}
         onSelect={onSelect}

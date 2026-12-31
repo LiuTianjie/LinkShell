@@ -1,5 +1,7 @@
 export * from "./timeline.js";
 export * from "./steps.js";
+export * from "./transcript.js";
+export * from "./transcript-widget.js";
 export * from "./tool-labels.js";
 export * from "./question-wording.js";
 export * from "./permission-content.js";

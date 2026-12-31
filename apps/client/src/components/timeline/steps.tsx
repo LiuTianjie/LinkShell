@@ -1,4 +1,5 @@
 import { describeFailures, describeSteps, describeTurnWork, tallySteps } from "@linkshell/client-core";
+import { useTranscript } from "./context";
 import type { Step } from "@/lib/timeline-rows";
 import { memo } from "react";
 import { Pressable, View } from "react-native";
@@ -19,7 +20,7 @@ import { GLYPH } from "./tool-call";
 export const StepsSummary = memo(function StepsSummary({ steps, open, onToggle }: { steps: Step[]; open: boolean; onToggle: () => void }) {
   const { locale } = useLocale();
   const t = tallySteps(steps);
-  const label = describeSteps(t, locale);
+  const label = useTranscript().summary(steps, locale) ?? describeSteps(t, locale);
   const failures = describeFailures(t, locale);
   const first = steps[0]!;
   const last = steps[steps.length - 1]!;

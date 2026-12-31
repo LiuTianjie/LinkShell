@@ -1,8 +1,10 @@
 import {
   Children,
   cloneElement,
+  createContext,
   isValidElement,
   memo,
+  useContext,
   useDeferredValue,
   useEffect,
   useMemo,
@@ -680,6 +682,72 @@ interface MarkdownBlockProps {
   onOpenImage?: (src: string, alt: string) => void;
 }
 
+const InsideMarkdownLinkContext = createContext(false);
+
+/** Matches inline-code filenames with optional `:line[-end]` or `#Lline[-Lend]` suffixes. */
+const INLINE_CODE_FILE_RE =
+  /\.[a-z0-9]{1,8}(?::\d+(?::\d+)?(?:-L?\d+(?::\d+)?)?|#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)?$/i;
+
+function MarkdownInlineCode({
+  rawText,
+  computerKey,
+  sessionId,
+  cwd,
+  domMarkQuery,
+  children,
+}: {
+  rawText: string;
+  computerKey?: string;
+  sessionId?: string;
+  cwd?: string;
+  domMarkQuery?: string;
+  children: ReactNode;
+}) {
+  const insideLink = useContext(InsideMarkdownLinkContext);
+  const content = domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children;
+  if (insideLink) {
+    return <code>{content}</code>;
+  }
+  const fileTarget = computerKey ? resolveFileHrefTarget(rawText, cwd) : null;
+  if (
+    fileTarget &&
+    computerKey &&
+    (rawText.includes("/") || rawText.includes("\\") || INLINE_CODE_FILE_RE.test(rawText))
+  ) {
+    return (
+      <code
+        role="button"
+        tabIndex={0}
+        title={formatFileTargetTooltip(fileTarget, cwd)}
+        onClick={() =>
+          openFileInInspector(
+            computerKey,
+            sessionId,
+            fileTarget.path,
+            fileTarget.line,
+            fileTarget.endLine,
+          )
+        }
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            openFileInInspector(
+              computerKey,
+              sessionId,
+              fileTarget.path,
+              fileTarget.line,
+              fileTarget.endLine,
+            );
+          }
+        }}
+      >
+        {content}
+      </code>
+    );
+  }
+  return <code>{content}</code>;
+}
+
 const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
   block,
   streaming,
@@ -725,44 +793,17 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
             />
           );
         }
-        const fileTarget = computerKey ? resolveFileHrefTarget(rawText, cwd) : null;
-        if (
-          fileTarget &&
-          computerKey &&
-          (rawText.includes("/") || rawText.includes("\\") || /\.[a-z]{1,6}(:\d+)?$/i.test(rawText))
-        ) {
-          return (
-            <code
-              role="button"
-              tabIndex={0}
-              title={formatFileTargetTooltip(fileTarget, cwd)}
-              onClick={() =>
-                openFileInInspector(
-                  computerKey,
-                  sessionId,
-                  fileTarget.path,
-                  fileTarget.line,
-                  fileTarget.endLine,
-                )
-              }
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  openFileInInspector(
-                    computerKey,
-                    sessionId,
-                    fileTarget.path,
-                    fileTarget.line,
-                    fileTarget.endLine,
-                  );
-                }
-              }}
-            >
-              {domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}
-            </code>
-          );
-        }
-        return <code>{domMarkQuery ? highlightTextNodes(children, domMarkQuery) : children}</code>;
+        return (
+          <MarkdownInlineCode
+            rawText={rawText}
+            computerKey={computerKey}
+            sessionId={sessionId}
+            cwd={cwd}
+            domMarkQuery={domMarkQuery}
+          >
+            {children}
+          </MarkdownInlineCode>
+        );
       },
       img({ src, alt }) {
         return (
@@ -807,29 +848,31 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
           return <span>{content}</span>;
         }
         return (
-          <a
-            href={safeHref || (fileTarget ? `file://${fileTarget.path}` : "#")}
-            title={fileTarget ? formatFileTargetTooltip(fileTarget, cwd) : undefined}
-            className={fileTarget ? "ls-md-file-link" : undefined}
-            onClick={(event) => {
-              event.preventDefault();
-              if (fileTarget && computerKey) {
-                openFileInInspector(
-                  computerKey,
-                  sessionId,
-                  fileTarget.path,
-                  fileTarget.line,
-                  fileTarget.endLine,
-                );
-                return;
-              }
-              if (isExternal) {
-                openExternalUrl(safeHref);
-              }
-            }}
-          >
-            {content}
-          </a>
+          <InsideMarkdownLinkContext.Provider value={true}>
+            <a
+              href={safeHref || (fileTarget ? `file://${fileTarget.path}` : "#")}
+              title={fileTarget ? formatFileTargetTooltip(fileTarget, cwd) : undefined}
+              className={fileTarget ? "ls-md-file-link" : undefined}
+              onClick={(event) => {
+                event.preventDefault();
+                if (fileTarget && computerKey) {
+                  openFileInInspector(
+                    computerKey,
+                    sessionId,
+                    fileTarget.path,
+                    fileTarget.line,
+                    fileTarget.endLine,
+                  );
+                  return;
+                }
+                if (isExternal) {
+                  openExternalUrl(safeHref);
+                }
+              }}
+            >
+              {content}
+            </a>
+          </InsideMarkdownLinkContext.Provider>
         );
       },
       table({ children }) {

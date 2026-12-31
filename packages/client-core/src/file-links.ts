@@ -21,6 +21,9 @@ const LEADING_SLASH_WINDOWS_DRIVE_RE = /^\/+([A-Za-z]:[\\/])/;
 const LINE_HASH_RE = /^#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
 const TRAILING_LINE_HASH_RE = /^(.*)#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
 const TRAILING_COLON_LINE_RE = /^(.*?):(\d+)(?::\d+)?(?:-L?(\d+)(?::\d+)?)?$/i;
+/** Bare filename with extension + `:line` (e.g. `bench.py:42`, `README.md:10-20`) — not a URI scheme. */
+const BARE_FILE_COLON_LINE_RE =
+  /^[^/\\:]+\.[a-z0-9]{1,8}:\d+(?::\d+)?(?:-L?\d+(?::\d+)?)?$/i;
 const IMAGE_EXTENSION_RE = /\.(?:png|jpe?g|gif|webp|svg|heic|heif|avif|bmp|ico)$/i;
 
 function safeDecodeURIComponent(value: string): string {
@@ -58,13 +61,59 @@ function isAbsoluteHostPath(path: string): boolean {
   );
 }
 
+function normalizeDotSegments(path: string): string {
+  const sep = path.includes("\\") && !path.includes("/") ? "\\" : "/";
+  let prefix = "";
+  let rest = path;
+  const uncMatch = /^\\\\([^\\/]+)[\\/]([^\\/]+)/.exec(path);
+  const winDriveMatch = /^([A-Za-z]:)[\\/]/.exec(path);
+  if (uncMatch) {
+    prefix = `\\\\${uncMatch[1]!}\\${uncMatch[2]!}`;
+    rest = path.slice(uncMatch[0].length);
+  } else if (winDriveMatch) {
+    prefix = `${winDriveMatch[1]!}${sep}`;
+    rest = path.slice(winDriveMatch[0].length);
+  } else if (path === "~" || path.startsWith("~/") || path.startsWith("~\\")) {
+    prefix = "~";
+    rest = path.slice(1);
+  } else if (path.startsWith("/")) {
+    prefix = "/";
+    rest = path.slice(1);
+  }
+
+  const stack: string[] = [];
+  const allowLeadingParent = prefix === "" || prefix === "~";
+  for (const part of rest.split(/[\\/]+/)) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (allowLeadingParent) {
+        stack.push("..");
+      }
+      continue;
+    }
+    stack.push(part);
+  }
+
+  const joined = stack.join(sep);
+  if (!prefix) return joined || ".";
+  if (prefix === "/") return `/${joined}`;
+  if (prefix === "~") return joined ? `~${sep}${joined}` : "~";
+  if (prefix.endsWith(sep)) return `${prefix}${joined}`;
+  return joined ? `${prefix}${sep}${joined}` : prefix;
+}
+
 function joinBasePath(base: string, relPath: string): string {
   const sep = base.includes("\\") ? "\\" : "/";
   const cleanBase = base.replace(/[\\/]+$/, "");
   const strippedRel = relPath.replace(/^\.[\\/]/, "");
   const normalizedRel = sep === "\\" ? strippedRel.replace(/\//g, "\\") : strippedRel;
-  if (!cleanBase) return `${sep}${normalizedRel}`;
-  return `${cleanBase}${sep}${normalizedRel}`;
+  const combined = !cleanBase ? `${sep}${normalizedRel}` : `${cleanBase}${sep}${normalizedRel}`;
+  if (/(?:^|[\\/])\.\.?(?:$|[\\/])/.test(normalizedRel)) {
+    return normalizeDotSegments(combined);
+  }
+  return combined;
 }
 
 /**
@@ -130,8 +179,13 @@ export function parseFileLink(
     }
     rawPath = stripLeadingWindowsSlash(safeDecodeURIComponent(extracted));
   } else {
-    // Reject web/app URI schemes, but never confuse a Windows drive (`D:\` / `D:/`) with a scheme.
-    if (/^[a-z][a-z0-9+.-]*:/i.test(clean) && !WINDOWS_DRIVE_RE.test(clean)) {
+    // Reject web/app URI schemes, but never confuse a Windows drive (`D:\` / `D:/`) or a
+    // bare `file.ext:line` reference (`bench.py:42`, `README.md:10-20`) with a scheme.
+    if (
+      /^[a-z][a-z0-9+.-]*:/i.test(clean) &&
+      !WINDOWS_DRIVE_RE.test(clean) &&
+      !BARE_FILE_COLON_LINE_RE.test(clean)
+    ) {
       return undefined;
     }
     let part = clean;
@@ -190,6 +244,8 @@ export function parseFileLink(
     } else {
       return undefined;
     }
+  } else if (/(?:^|[\\/])\.\.?(?:$|[\\/])/.test(rawPath)) {
+    rawPath = normalizeDotSegments(rawPath);
   }
 
   return {

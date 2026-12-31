@@ -287,18 +287,26 @@ export function NewSessionWorkspace({
     [options],
   );
 
-  const { primaryOptions, foldedToggles } = useMemo(() => {
-    if (!modeOption) {
-      return { primaryOptions: options, foldedToggles: [] as typeof options };
-    }
+  const { primaryOptions, foldedToggles, combinedEffortOption } = useMemo(() => {
     const toggles: typeof options = [];
     const primary: typeof options = [];
     for (const opt of options) {
-      if (isToggleConfigOption(opt)) toggles.push(opt);
+      if (modeOption && isToggleConfigOption(opt)) toggles.push(opt);
       else primary.push(opt);
     }
-    return { primaryOptions: primary, foldedToggles: toggles };
-  }, [modeOption, options]);
+    const hasModelPicker = Boolean(listedModels && listedModels.models.length > 0);
+    const pairedEffort = hasModelPicker
+      ? primary.find((opt) => isEffortConfigOption(opt))
+      : undefined;
+    const visiblePrimary = pairedEffort
+      ? primary.filter((opt) => opt.id !== pairedEffort.id)
+      : primary;
+    return {
+      primaryOptions: visiblePrimary,
+      foldedToggles: toggles,
+      combinedEffortOption: pairedEffort,
+    };
+  }, [listedModels, modeOption, options]);
 
   const updateConfigOption = useCallback(
     (optionId: string, value: string) => {
@@ -900,6 +908,19 @@ export function NewSessionWorkspace({
                   defaultBadgeLabel={formatOptionValueName("default", locale)}
                   refreshLabel={copy.refreshModels}
                   disabled={creating}
+                  effort={
+                    combinedEffortOption
+                      ? {
+                          option: combinedEffortOption,
+                          locale,
+                          fastToggle: fastToggleOption,
+                          onSelectFastValue: fastToggleOption
+                            ? (nextVal) => updateConfigOption(fastToggleOption.id, nextVal)
+                            : undefined,
+                          onSelect: (val) => updateConfigOption(combinedEffortOption.id, val),
+                        }
+                      : undefined
+                  }
                   entries={listedModels!.models.map((entry) => {
                     const label = formatModelOptionLabel(entry, locale);
                     const defaultTag = formatOptionValueName("default", locale);

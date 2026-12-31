@@ -1,4 +1,4 @@
-import type { TimelineItem } from "@linkshell/client-core";
+import { transcriptAdapter, type TranscriptMode, type TimelineItem } from "@linkshell/client-core";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { useHeaderHeight } from "expo-router/react-navigation";
@@ -14,6 +14,7 @@ import { type } from "@/theme/type";
 import { Icon } from "../icon";
 import { AgentMessage, DriverChange, ErrorCard, Notice, PermissionResult, PlanCard, Thought, TimeSeparator, TurnEnd, UserMessage } from "./items";
 import { StepsSummary, TurnWorkSummary } from "./steps";
+import { Transcript } from "./context";
 import { GLYPH, ToolCall } from "./tool-call";
 import { RowBoundary } from "./row-boundary";
 import { FloatingComputerUse } from "../computer-use-preview";
@@ -78,6 +79,7 @@ function EarlierRow({ loading, onPress }: { loading: boolean; onPress: () => voi
 
 interface TimelineProps {
   agent?: string;
+  mode?: TranscriptMode;
   items: TimelineItem[];
   turnBreaks?: readonly string[];
   turnDurations?: Readonly<Record<string, number>>;
@@ -108,7 +110,7 @@ export interface TimelineRef {
 }
 
 export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline(
-  { items, agent, turnBreaks, turnDurations, computerPreview = false, previewHeaderConsumed = false, planId, turnActive, activity, composerInset, keyboardOffset, onFailedMessage, onScroll, header, earlier, anchorEnd = true, alignEnd = anchorEnd },
+  { items, agent, mode, turnBreaks, turnDurations, computerPreview = false, previewHeaderConsumed = false, planId, turnActive, activity, composerInset, keyboardOffset, onFailedMessage, onScroll, header, earlier, anchorEnd = true, alignEnd = anchorEnd },
   ref,
 ) {
   const headerHeight = useHeaderHeight();
@@ -142,6 +144,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   // page that arrives while the list still coasts near its top waits for it to
   // stop, and a page that goes in while the list is still is held in place
   // here, by a row that is on screen before and after.
+  const adapter = transcriptAdapter(agent, mode);
   const shown = useRef(items);
   const seams = useRef(new Set<string>());
   const overdue = useRef(false);
@@ -150,7 +153,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const state = added ? list.current?.getState() : undefined;
   const coasting = momentum.current && !!state && reported.current.y < state.scrollLength;
   if (!added || !coasting || overdue.current) {
-    const first = added ? shown.current.find(visible) : undefined;
+    const first = added ? shown.current.find(item => visible(item, adapter)) : undefined;
     if (first) seams.current.add(first.id);
     shown.current = items;
     overdue.current = false;
@@ -171,12 +174,13 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const rows = useMemo(() => {
     const next = buildRowsCached(rowsCacheRef.current, visibleItems, Date.now(), open, seams.current, turnActive, {
       agent,
+      mode,
       turnBreaks,
       turnDurations,
     });
     rowsCacheRef.current = next;
     return next.rows;
-  }, [visibleItems, open, turnActive, agent, turnBreaks, turnDurations]);
+  }, [visibleItems, open, turnActive, agent, mode, turnBreaks, turnDurations]);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   const pendingScrollItemRef = useRef<{ id: string; animated: boolean } | null>(null);
@@ -510,6 +514,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
 
   return (
     <View style={{ flex: 1 }}>
+    <Transcript.Provider value={adapter}>
     <KeyboardAwareLegendList
       ref={list}
       data={rows}
@@ -570,6 +575,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       scrollEventThrottle={32}
       style={{ flex: 1 }}
     />
+    </Transcript.Provider>
     {computerPreview ? <FloatingComputerUse top={computerUseTopInset(Platform.OS, headerHeight, previewInset, previewHeaderConsumed)} /> : null}
     </View>
   );

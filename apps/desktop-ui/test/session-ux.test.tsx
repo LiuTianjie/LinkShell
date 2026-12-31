@@ -34,7 +34,10 @@ import {
   sessionUiStore,
 } from "../src/features/session";
 import { parseSentSlashCommand } from "../src/features/session/ComposerBox";
-import { ComposerEffortPicker } from "../src/features/session/ComposerConfigPickers";
+import {
+  ComposerEffortPicker,
+  ComposerModelPicker,
+} from "../src/features/session/ComposerConfigPickers";
 import { SessionComposer } from "../src/features/session/SessionComposer";
 import {
   composeTextWithQuotes,
@@ -1586,5 +1589,107 @@ describe("session conversation & composer UX redesign", () => {
       modelRows[0]!.click();
     });
     expect(onSelectModel).toHaveBeenCalledWith("gpt-5.3");
+  });
+
+  it("unifies Model + Effort into one Codex-style control with MorphingLabel width transition and keeps E2E model menu hooks intact", () => {
+    const onSelectModel = vi.fn();
+    const onSelectEffort = vi.fn();
+    const onSelectFast = vi.fn();
+    const effortOption = {
+      id: "reasoning_effort",
+      name: "Reasoning Effort",
+      category: "effort" as const,
+      current: "high",
+      values: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Max" },
+      ],
+    };
+    const fastToggle = {
+      id: "service_tier",
+      name: "Fast",
+      category: "other" as const,
+      current: "default",
+      values: [
+        { value: "default", name: "Standard" },
+        { value: "fast", name: "Fast" },
+      ],
+    };
+
+    act(() => {
+      root.render(
+        <ComposerModelPicker
+          agent="codex"
+          menuClassName="composer-chip-menu"
+          optionClassName="composer-chip-option"
+          triggerClassName="composer-chip ls-composer-chip"
+          triggerAriaLabel="模型"
+          dataCategory="model"
+          heading="模型"
+          currentValue="gpt-5.4"
+          currentLabel="GPT-5.4"
+          defaultBadgeLabel="默认"
+          entries={[
+            { value: "gpt-5.3", label: "GPT-5.3" },
+            { value: "gpt-5.4", label: "GPT-5.4", isDefault: true },
+          ]}
+          effort={{
+            option: effortOption,
+            locale: "zh",
+            fastToggle,
+            onSelectFastValue: onSelectFast,
+            onSelect: onSelectEffort,
+          }}
+          onSelect={onSelectModel}
+        />,
+      );
+    });
+
+    // Single combined chip carries both model name and morphing effort label
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button.composer-chip[data-category="model"]',
+    )!;
+    expect(trigger).not.toBeNull();
+    expect(trigger.dataset.hasEffort).toBe("true");
+    expect(trigger.textContent).toContain("GPT-5.4");
+    expect(trigger.querySelector(".ls-composer-chip__effort")?.textContent).toBe("高");
+    expect(container.querySelector('button[data-category="effort"]')).toBeNull();
+
+    // Clicking opens ONE popover with BOTH model radio rows and draggable effort slider
+    act(() => {
+      trigger.click();
+    });
+    const popover = document.querySelector<HTMLElement>('.composer-chip-menu[data-state="open"]')!;
+    expect(popover).not.toBeNull();
+    const modelRows = popover.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]');
+    expect(modelRows).toHaveLength(2);
+    expect(modelRows[1]!.getAttribute("aria-checked")).toBe("true");
+
+    const slider = popover.querySelector<HTMLDivElement>(".ls-effort-slider")!;
+    expect(slider).not.toBeNull();
+    expect(popover.querySelector(".ls-effort-section__value")?.textContent).toBe("高");
+
+    // Stepping effort from 高 (1 char) -> 超高 (2 chars) updates both popover & trigger smoothly without closing
+    act(() => {
+      slider.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(onSelectEffort).toHaveBeenCalledWith("xhigh");
+    expect(popover.querySelector(".ls-effort-section__value")?.textContent).toBe("超高");
+    expect(trigger.querySelector(".ls-composer-chip__effort")?.textContent).toBe("超高");
+    expect(document.querySelector('.composer-chip-menu[data-state="open"]')).not.toBeNull();
+
+    // Selecting a model invokes onSelectModel and closes the popover (E2E contract)
+    act(() => {
+      modelRows[0]!.click();
+    });
+    expect(onSelectModel).toHaveBeenCalledWith("gpt-5.3");
+    expect(document.querySelector('.composer-chip-menu[data-state="open"]')).toBeNull();
+
+    // CSS guard: MorphingLabel animates inline-size smoothly with reduced-motion fallback
+    const css = readFileSync(SESSION_CSS_PATH, "utf8");
+    expect(css).toContain(".ls-morph-label[data-ready=\"true\"]");
+    expect(css).toContain("transition: inline-size var(--ls-dur-base) var(--ls-ease-snappy)");
   });
 });

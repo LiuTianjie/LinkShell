@@ -386,6 +386,11 @@ const coreMethods = {
     }),
     result: z.object({ events: z.array(sessionEventSchema), startSeq: z.number().int().nonnegative() }),
   },
+  /** A named HTML fragment under the owning Codex thread's visualization directory. */
+  "sessions.visualization": {
+    params: z.object({ sessionId: z.string().min(1), file: z.string().min(1).max(2048) }),
+    result: z.object({ html: z.string() }),
+  },
   /** The sub-agents this session started, newest first, wherever in its history they are. */
   "sessions.subagents": {
     params: z.object({ sessionId: z.string().min(1) }),

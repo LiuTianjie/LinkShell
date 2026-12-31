@@ -4,16 +4,8 @@ import { changedPaths, fileName, formatElapsed, formatElapsedIn, isHiddenTool, t
 import type { Locale } from "./i18n.js";
 import { workflowIsLive } from "./workflows.js";
 
-/**
- * Folding the agent's working steps.
- *
- * The Claude desktop app (our model for every agent) doesn't show every tool call as its own
- * block: the calls between two messages collapse to one sentence ("已编辑 2 个文件，已运行 11 个
- * 命令，已读取 3 个文件，以及另外 3 项操作"), one click from the detail. Messages, calls still
- * running, pictures, cards and dividers break the run and render in full. This module is the
- * platform-agnostic half of that: the mobile and web timelines share these rules; each renders
- * the rows its own way.
- */
+import { hasVisualization } from "./transcript-widget.js";
+import { transcriptAdapter, type TranscriptAdapter, type TranscriptMode } from "./transcript.js";
 
 /** A finished tool call or thought: the agent's work between messages. */
 export type Step = Extract<TimelineItem, { kind: "tool" | "thought" }>;
@@ -285,13 +277,10 @@ function agentFinished(item: Extract<TimelineItem, { kind: "tool" }>): boolean {
   return false;
 }
 
-/**
- * Items the conversation doesn't draw. The agent's thinking: the Claude app shows it only when
- * asked to and Codex never does; while the agent thinks, the live row under the turn says so (and
- * gives the thought's title). And calls whose card already shows what they did (the plan's).
- */
-export function isHiddenItem(item: TimelineItem): boolean {
-  return item.kind === "thought" || isHiddenTool(item) || isBareEnd(item);
+/** The adapter opts into thinking only on an explicit choice of view. */
+export function isHiddenItem(item: TimelineItem, adapter = transcriptAdapter()): boolean {
+  if (item.kind === "thought") return !adapter.showThinking || !item.text.trim();
+  return (!adapter.verbose && isHiddenTool(item)) || isBareEnd(item);
 }
 
 /**
@@ -299,7 +288,8 @@ export function isHiddenItem(item: TimelineItem): boolean {
  * after it started): nothing to show until that page is, when the two become one call again.
  */
 function isBareEnd(item: TimelineItem): boolean {
-  return item.kind === "tool" && item.title === "Tool" && !item.detail && item.content.length === 0 && !item.output && !item.sub && item.status !== "in_progress";
+  return item.kind === "tool" && item.title === "Tool" && !item.name && !item.detail && item.rawInput == null &&
+    !item.locations?.length && item.content.length === 0 && !item.output && !item.sub && item.status !== "in_progress";
 }
 
 /** Items that stand apart from the work: dividers and cards that close a turn. */
@@ -380,6 +370,7 @@ export type TurnTimelineRow =
 
 interface FoldTurnOptions {
   agent?: string;
+  mode?: TranscriptMode;
   turnBreaks?: readonly string[];
   turnDurations?: Readonly<Record<string, number>>;
   turnActive?: boolean;
@@ -410,7 +401,7 @@ export function describeTurnWork(steps: Step[], durationMs?: number, locale: Loc
 }
 
 function isVisibleAgentMessage(item: TimelineItem): item is Extract<TimelineItem, { kind: "agent" }> {
-  return item.kind === "agent" && (item.text.trim().length > 0 || Boolean(item.attachments?.length));
+  return item.kind === "agent" && (item.text.trim().length > 0 || Boolean(item.attachments?.length || item.questions?.length));
 }
 
 function isTurnTrailingCard(item: TimelineItem): boolean {
@@ -428,7 +419,8 @@ function isWorkBarrier(item: TimelineItem): boolean {
   return true;
 }
 
-function emitStepRuns(items: TimelineItem[], open: ReadonlySet<string>, nested: boolean, out: TurnTimelineRow[]): void {
+function emitStepRuns(items: TimelineItem[], open: ReadonlySet<string>, nested: boolean, out: TurnTimelineRow[], adapter = transcriptAdapter()): void {
+  let previous: ReturnType<TranscriptAdapter["group"]> = undefined;
   let run: Step[] = [];
   const flush = () => {
     if (run.length >= MIN_FOLD) {
@@ -443,8 +435,10 @@ function emitStepRuns(items: TimelineItem[], open: ReadonlySet<string>, nested: 
     run = [];
   };
   for (const item of items) {
-    if (isHiddenItem(item)) continue;
-    if (isStep(item)) {
+    const group = item.kind === "tool" && isStep(item) ? adapter.group(item) : undefined;
+    if (group !== previous) flush();
+    previous = group;
+    if (group && item.kind === "tool") {
       run.push(item);
       continue;
     }
@@ -511,11 +505,11 @@ function findLastAgent(
 }
 
 /** Retain answer text (including partial answers and unclassified older messages), approvals and errors in order. */
-function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: boolean, options: FoldTurnOptions, open: ReadonlySet<string>, out: TurnTimelineRow[]): void {
-  const codex = options.agent === "codex";
+function phasedTurnRows(items: TimelineItem[], raw: TimelineItem[], active: boolean, options: FoldTurnOptions, open: ReadonlySet<string>, out: TurnTimelineRow[]): void {
+  const adapter = transcriptAdapter(options.agent, options.mode);
   const interrupted = items.some((it) => it.kind === "turn-end" && it.stopReason !== "end_turn");
   const isFinalCandidate = (it: Extract<TimelineItem, { kind: "agent" }>): boolean =>
-    isVisibleAgentMessage(it) && (!codex || interrupted || !it.incomplete);
+    isVisibleAgentMessage(it) && (interrupted || !it.incomplete);
   const final =
     findLastAgent(items, (it) => isFinalCandidate(it) && it.phase === "final_answer") ??
     (!active
@@ -524,20 +518,23 @@ function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: bool
   const rawFinalIdx = final ? items.indexOf(final) : -1;
   // Drop uncommitted stream drafts superseded by a completed final reply in historical Codex event logs.
   const effectiveItems =
-    codex && !active && !interrupted && rawFinalIdx > 0
+    !active && !interrupted && rawFinalIdx > 0
       ? items.filter(
           (it, idx) =>
             !(
               idx < rawFinalIdx &&
               it.kind === "agent" &&
               it.incomplete &&
+              !it.proposedPlan &&
+              !hasVisualization(it.text) &&
+              it.phase !== "partial_answer" &&
               !it.questions?.length &&
               !it.attachments?.length
             ),
         )
       : items;
   const finalIdx = final ? effectiveItems.indexOf(final) : -1;
-  const fold = codex && !interrupted && (final?.phase === "final_answer" || (!active && (!!final || effectiveItems.some(isResultImage))));
+  const fold = !adapter.verbose && !interrupted && (final?.phase === "final_answer" || (!active && (!!final || effectiveItems.some(isResultImage))));
   const lastWork =
     final && finalIdx > 0
       ? (() => {
@@ -557,29 +554,22 @@ function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: bool
       const durationMs = final && !active && lastWork && work.includes(lastWork)
         ? resolveTurnDuration(raw, effectiveItems, final, steps, options.turnDurations) : undefined;
       out.push({ type: "work", key, items: work, steps, durationMs });
-      // Expanded history keeps the original position of result images; don't show them twice.
-      if (open.has(key) && (group.length > DIRECT_EXPAND_MAX_STEPS || group.some(it => it.kind === "agent"))) {
-        emitStepRuns(group, open, true, out);
-      } else {
-        for (const item of group) if (open.has(key) || isResultImage(item)) out.push({ type: "item", item, nested: !isResultImage(item) });
-      }
-    } else if (!codex && group.length >= MIN_FOLD && steps.length === group.length) {
-      const key = `steps-${group[0]!.id}`;
-      out.push({ type: "steps", key, steps });
-      if (open.has(key)) for (const item of group) out.push({ type: "item", item, nested: true });
-    } else emitStepRuns(group, open, false, out);
+      // One disclosure on both platforms. Images keep their original order when expanded.
+      for (const item of group) if (open.has(key) || isResultImage(item)) out.push({ type: "item", item, nested: !isResultImage(item) });
+    } else emitStepRuns(group, open, false, out, adapter);
     group = [];
   };
   function isNativeWork(item: TimelineItem, idx: number): boolean {
     return (
-      (item.kind === "tool" && toolAction(item) === "compaction" && item.status === "completed") ||
-      isStep(item) ||
+      (item.kind === "tool" && isStep(item) && adapter.group(item) !== undefined) ||
       (fold &&
         ((item.kind === "agent" &&
           !item.streaming &&
+          !item.proposedPlan &&
+          !hasVisualization(item.text) &&
           !item.questions?.length &&
           !item.attachments?.length &&
-          (item.phase === "commentary" || (finalIdx >= 0 && idx < finalIdx && item.phase !== "partial_answer"))) ||
+          (item.phase === "commentary" || (finalIdx >= 0 && idx < finalIdx && !item.phase))) ||
           item.kind === "permission-result"))
     );
   }
@@ -595,18 +585,9 @@ function nativeTurnRows(items: TimelineItem[], raw: TimelineItem[], active: bool
   flush();
 }
 
-/**
- * Mainstream finished-turn folding across every agent (Codex, Claude, ACP):
- * - While a turn is running (`turnActive`), live commentary and tools remain visible (with
- *   consecutive finished runs of ≥ MIN_FOLD compacted via `foldStepRuns`).
- * - Once a turn finishes and ends with a concluding agent answer, all pre-answer work in that
- *   turn (intermediate commentary messages, finished tool calls, and resolved permission rows)
- *   collapses into one quiet `work` row right above the final answer. Errors, notices, live tools,
- *   generated images, plans, and end-of-turn cards stay outside so nothing critical is ever hidden.
- */
 interface CachedFinishedTurn {
   raw: TimelineItem[];
-  agent: string | undefined;
+  adapter: TranscriptAdapter;
   open: ReadonlySet<string>;
   durationValue: number | undefined;
   rows: TurnTimelineRow[];
@@ -628,6 +609,7 @@ export function foldTurnTimeline(
   open: ReadonlySet<string>,
   options: FoldTurnOptions = {},
 ): TurnTimelineRow[] {
+  const adapter = transcriptAdapter(options.agent, options.mode);
   const ends = new Set(options.turnBreaks);
   const seams = options.seams;
 
@@ -687,7 +669,7 @@ export function foldTurnTimeline(
       const cached = finishedTurnCache.get(firstRaw);
       if (
         cached &&
-        cached.agent === options.agent &&
+        cached.adapter === adapter &&
         cached.open === open &&
         cached.durationValue === durationValue &&
         cached.raw.length === raw.length &&
@@ -699,23 +681,24 @@ export function foldTurnTimeline(
     }
 
     const visibleItems = raw.filter((item) => {
-      if (isHiddenItem(item)) return false;
+      if (isHiddenItem(item, adapter)) return false;
       if (item.kind === "agent" && !isVisibleAgentMessage(item)) return false;
       if (item.kind === "turn-end" && item.stopReason === "end_turn") return false;
       return true;
     });
     if (visibleItems.length === 0) {
       if (!isActiveTurn && firstRaw) {
-        finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: [] });
+        finishedTurnCache.set(firstRaw, { raw, adapter, open, durationValue, rows: [] });
       }
       continue;
     }
 
     const segmentStart = out.length;
-    if (options.agent === "codex" || options.agent === "claude") {
-      nativeTurnRows(visibleItems, raw, isActiveTurn, options, open, out);
+    if (adapter.turn !== "default") {
+      if (adapter.turn === "phased") phasedTurnRows(visibleItems, raw, isActiveTurn, options, open, out);
+      else emitStepRuns(visibleItems, open, false, out, adapter);
       if (!isActiveTurn && firstRaw) {
-        finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: out.slice(segmentStart) });
+        finishedTurnCache.set(firstRaw, { raw, adapter, open, durationValue, rows: out.slice(segmentStart) });
       }
       continue;
     }
@@ -731,7 +714,7 @@ export function foldTurnTimeline(
     if (!finalCandidate || !isVisibleAgentMessage(finalCandidate) || finalCandidate.streaming) {
       emitStepRuns(visibleItems, open, false, out);
       if (firstRaw) {
-        finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: out.slice(segmentStart) });
+        finishedTurnCache.set(firstRaw, { raw, adapter, open, durationValue, rows: out.slice(segmentStart) });
       }
       continue;
     }
@@ -748,7 +731,7 @@ export function foldTurnTimeline(
     if (lastToolIdx < 0) {
       emitStepRuns(visibleItems, open, false, out);
       if (firstRaw) {
-        finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: out.slice(segmentStart) });
+        finishedTurnCache.set(firstRaw, { raw, adapter, open, durationValue, rows: out.slice(segmentStart) });
       }
       continue;
     }
@@ -819,7 +802,7 @@ export function foldTurnTimeline(
 
     for (const item of suffix) out.push({ type: "item", item });
     if (firstRaw) {
-      finishedTurnCache.set(firstRaw, { raw, agent: options.agent, open, durationValue, rows: out.slice(segmentStart) });
+      finishedTurnCache.set(firstRaw, { raw, adapter, open, durationValue, rows: out.slice(segmentStart) });
     }
   }
 

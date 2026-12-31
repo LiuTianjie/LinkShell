@@ -214,8 +214,7 @@ const actionGlyph: Partial<Record<ToolAction, Glyph>> = {
 };
 
 /** Lightweight tool description for collapsed rows: avoids running 2D LCS line diffs. */
-export function describeToolSummary(item: ToolItem, locale: Locale = currentLocale()): ToolSummaryDescription {
-  const label = toolLabel(item, locale);
+export function describeToolSummary(item: ToolItem, locale: Locale = currentLocale(), label = toolLabel(item, locale)): ToolSummaryDescription {
   const parts = toolLabelParts(label);
   const automation = item.detail?.type === "mcp" && (item.detail.server === "codex_app" || item.detail.server === "codex_apps") && item.detail.tool === "automation_update";
   return {

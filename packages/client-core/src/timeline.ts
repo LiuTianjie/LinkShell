@@ -55,6 +55,7 @@ export type TimelineItem =
   | {
       kind: "agent";
       phase?: "commentary" | "partial_answer" | "final_answer";
+      proposedPlan?: true;
       id: string;
       text: string;
       /** Images and links the agent sent alongside its text. */
@@ -1360,6 +1361,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       const next: TimelineItem = {
         kind: "agent" as const,
         phase: update.phase ?? existing?.phase,
+        ...(update.proposedPlan || existing?.proposedPlan ? { proposedPlan: true } : {}),
         id: update.messageId,
         text: appendText(update.replace ? "" : (existing?.text ?? ""), update.content),
         ...(existing?.senderSessionId ? { senderSessionId: existing.senderSessionId } : {}),
@@ -2238,6 +2240,7 @@ function joinItem(
     return propagateJoinedSeq(earlier, later, {
       ...later,
       phase: later.phase ?? earlier.phase,
+      ...(later.proposedPlan || earlier.proposedPlan ? { proposedPlan: true } : {}),
       text: replaced ? later.text : earlier.text + later.text,
       attachments: attachments.length ? attachments : undefined,
       ts: earlier.ts,

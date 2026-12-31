@@ -1,5 +1,8 @@
 import {
   isImageResource,
+  transcriptCopy,
+  transcriptParts,
+  widgetCopy,
   permissionOutcomeOf,
   presentError,
   reconnectLabel,
@@ -29,8 +32,9 @@ import { Icon } from "../icon";
 import { Markdown } from "../markdown";
 import { Attachments, LinkChip } from "./attachments";
 import { GLYPH } from "./tool-call";
+import { TranscriptWidgetView } from "./widget";
 import { AgentInbox } from "./agent-inbox";
-import { useTimelineComposerActions, useTimelineFork, useTimelineQuestions, useTimelineSession, useTimelineSide, useTimelineWaiting } from "./context";
+import { useTranscript, useTimelineComposerActions, useTimelineFork, useTimelineQuestions, useTimelineSession, useTimelineSide, useTimelineWaiting } from "./context";
 import { useClient } from "@/lib/client";
 import { automationMessage, cleanAgentHeartbeatText, questionReplies, userEventLabel, userMessageView } from "@/lib/user-message";
 
@@ -354,7 +358,9 @@ export const UserMessage = memo(function UserMessage({
 export const AgentMessage = memo(function AgentMessage({ item, last = false }: { item: Of<"agent">; last?: boolean }) {
   const side = useTimelineSide();
   const composerActions = useTimelineComposerActions();
-  const { pick } = useLocale();
+  const { pick, locale } = useLocale();
+  const adapter = useTranscript();
+  const presentation = adapter.message(item);
   const sideLabel = pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" });
   const quoteLabel = pick({ zh: "引用到输入框", en: "Quote in reply", ja: "入力欄に引用" });
   // Select a passage to quote into the composer or ask about it beside the conversation.
@@ -369,14 +375,23 @@ export const AgentMessage = memo(function AgentMessage({ item, last = false }: {
     return items.length > 0 ? items : undefined;
   }, [composerActions, quoteLabel, side, sideLabel]);
   const { text: displayText } = cleanAgentHeartbeatText(item.text);
+  const parts = useMemo(() => adapter.turn === "phased" ? transcriptParts(displayText, item.streaming) : undefined,
+    [adapter, displayText, item.streaming]);
+  const variant = presentation === "commentary" ? "thought" : "chat";
   const hasText = displayText.trim().length > 0;
-  if (!hasText && !item.attachments?.length) return null;
+  if (!hasText && !item.attachments?.length && !item.questions?.length) return null;
   return (
-    <View style={{ gap: 8 }}>
+    <View style={[{ gap: 8 }, presentation === "plan" && { borderLeftWidth: 2, borderLeftColor: colors.separator, paddingLeft: 12 }]}>
+      {presentation === "plan" ? <Text style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>{transcriptCopy(locale).plan}</Text> : null}
+      {!hasText && item.questions?.map(q => <Text key={q.id} style={[type.chat, { color: colors.label }]}>{q.title}</Text>)}
       {item.senderSessionId || item.recipientSessionId ? <Text selectable style={[type.caption, { color: colors.secondaryLabel }]}>{item.senderSessionId ?? "Agent"} → {item.recipientSessionId ?? pick({ zh: "当前会话", en: "This session", ja: "このセッション" })}</Text> : null}
-      {hasText ? <Markdown text={displayText} streaming={item.streaming} menu={menu} /> : null}
+      {parts ? parts.map((part, index) => {
+        if (part.type === "pending") return <Text key={index} style={[type.subhead, { color: colors.secondaryLabel }]}>{widgetCopy[locale].loading}</Text>;
+        if (part.type === "visualization") return <TranscriptWidgetView key={JSON.stringify([item.id, index, part.file])} widget={part} />;
+        return <Markdown key={index} text={part.text} streaming={item.streaming && index === parts.length - 1} menu={menu} variant={variant} />;
+      }) : hasText ? <Markdown text={displayText} streaming={item.streaming} menu={menu} variant={variant} /> : null}
       {item.attachments?.length ? <Attachments blocks={item.attachments} /> : null}
-      {item.questions?.length && !item.streaming ? <AsyncQuestions itemId={item.id} questions={item.questions} /> : null}
+      {item.questions?.length && !item.streaming ? <AsyncQuestions itemId={item.id} questions={item.questions} titlesShown={!hasText} /> : null}
       {last && hasText && !item.streaming ? <ReplyActions itemId={item.id} text={displayText} /> : null}
     </View>
   );
@@ -386,7 +401,7 @@ export const AgentMessage = memo(function AgentMessage({ item, last = false }: {
  * The questions a message asks without stopping its turn (Codex Desktop): each option sends the answer as a
  * message, as Desktop does. Answered ones (here or on the computer) show what was picked.
  */
-function AsyncQuestions({ itemId, questions }: { itemId: string; questions: NonNullable<Of<"agent">["questions"]> }) {
+function AsyncQuestions({ itemId, questions, titlesShown }: { itemId: string; titlesShown: boolean; questions: NonNullable<Of<"agent">["questions"]> }) {
   const context = useTimelineQuestions();
   const { pick } = useLocale();
   // Scope local answer state to `itemId` so LegendList view recycling never carries state to another message.
@@ -409,7 +424,7 @@ function AsyncQuestions({ itemId, questions }: { itemId: string; questions: NonN
         if (question.options.length === 0 || (context.pending !== undefined && !done)) return null;
         return (
           <View key={question.id} style={{ gap: 8 }}>
-            {questions.length > 1 ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{question.title}</Text> : null}
+            {!titlesShown && questions.length > 1 ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{question.title}</Text> : null}
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
               {question.options.map((option) => {
                 const chosen = given === option;
@@ -581,18 +596,20 @@ export const Thought = memo(function Thought({ item }: { item: Of<"thought"> }) 
 export const PlanCard = memo(function PlanCard({ item, active }: { item: Of<"plan">; active: boolean }) {
   // While the agent waits for the user, the step it is on waits too: no spinner.
   const held = useTimelineWaiting().size > 0;
-  const { pick } = useLocale();
+  const { pick, locale } = useLocale();
+  const title = useTranscript().planTitle?.(item, locale) ?? item.title;
   const done = item.entries.filter((entry) => entry.status === "completed").length;
   const total = item.entries.length;
   return (
     <View style={{ backgroundColor: colors.inset, borderRadius: radius.card, borderCurve: "continuous", padding: 14, gap: 10 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <Icon sf="checklist" md="checklist" size={15} color={colors.accent} />
-        <Text style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "600" }]}>{item.title ?? pick({ zh: "计划", en: "Plan", ja: "計画" })}</Text>
+        <Text style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "600" }]}>{title ?? pick({ zh: "计划", en: "Plan", ja: "計画" })}</Text>
         {total ? <Text style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
           {done}/{total}
         </Text> : null}
       </View>
+      {item.explanation ? <Text selectable style={[type.subhead, { color: colors.secondaryLabel }]}>{item.explanation}</Text> : null}
       {item.markdown ? <Markdown text={item.markdown} /> : null}
       {item.path ? <LinkChip block={{ type: "resource_link", uri: item.path, name: pick({ zh: "查看计划文件", en: "View plan file", ja: "計画ファイルを表示" }) }} /> : null}
       {total ? <View style={{ height: 4, borderRadius: 2, backgroundColor: colors.fill, overflow: "hidden" }}>

@@ -496,6 +496,17 @@ describe("Codex Desktop's async questions", () => {
   };
   const expected = [{ id: JSON.stringify(["request_user_input_async", "call_06bc", 0]), title: "文字是否还会明显先于背景变化？", options: ["已经同步", "仍然文字先变"] }];
 
+  it("keeps an anchor for question-only items in both history and live completion", () => {
+    const item = { ...asked, text: "" };
+    const { map } = mapper();
+    const updates = map("item/completed", { threadId: "t", turnId: "u", item }).map(entry => entry.update);
+    expect(updates).toEqual(itemToHistory(item)?.updates);
+    expect(updates).toMatchObject([
+      { sessionUpdate: "agent_message_chunk", messageId: item.id },
+      { sessionUpdate: "ls_message_done", messageId: item.id, questions: expected },
+    ]);
+  });
+
   it("come with the message in history, quoted by the id Desktop's answer uses", () => {
     expect(itemToHistory(asked)?.updates.at(-1)).toEqual({
       sessionUpdate: "ls_message_done",

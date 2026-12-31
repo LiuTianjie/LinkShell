@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { emptyView, userMessageText } from "@linkshell/client-core";
+import { emptyView, transcriptAdapter, transcriptCopy, userMessageText } from "@linkshell/client-core";
 import type { GitInfo } from "@linkshell/wire";
 import {
   confirmAndDeleteSession,
@@ -22,6 +22,9 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  MenuLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -39,6 +42,7 @@ import {
   useClientSelector,
   useSessionConnection,
   useSessionCopy,
+  useSessionUi,
 } from "./session-helpers";
 
 type OutlineFilter = "all" | "questions" | "approvals" | "errors";
@@ -65,6 +69,8 @@ export function SessionHeaderActions({
   const dialogs = useDialogs();
   const connection = useSessionConnection(computerKey);
   const sessionKey = sessionKeyOf(computerKey, sessionId);
+  const { transcriptMode = "normal" } = useSessionUi(computerKey, sessionId);
+  const words = transcriptCopy(locale);
 
   const online = useClientSelector(connection, (s) => s.status === "online", false);
   const machinePlatform = useClientSelector(
@@ -114,6 +120,7 @@ export function SessionHeaderActions({
   const isLocal = isLocalDesktopConnection(connection);
   const branchName = session.worktree?.branch ?? gitInfo?.branch;
   const driver = viewDriver ?? session.driver;
+  const modes = transcriptAdapter(session.agent).modes;
 
   const openPathWith = async (
     app: "cursor" | "vscode" | "zed" | "reveal" | "terminal",
@@ -249,6 +256,20 @@ export function SessionHeaderActions({
           />
         }
       >
+        {modes.length > 1 && (
+          <>
+            <MenuLabel>{words.view}</MenuLabel>
+            <MenuRadioGroup value={transcriptMode} onValueChange={(value) => {
+              const mode = modes.find((option) => option === value);
+              if (mode) sessionUiStore.getState().setTranscriptMode(sessionKey, mode);
+            }}>
+              {modes.map((mode) => (
+                <MenuRadioItem key={mode} value={mode}>{words[mode]}</MenuRadioItem>
+              ))}
+            </MenuRadioGroup>
+            <MenuSeparator />
+          </>
+        )}
         <MenuItem
           icon="edit"
           disabled={!online}

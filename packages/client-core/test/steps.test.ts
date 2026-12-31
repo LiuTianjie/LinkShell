@@ -10,6 +10,8 @@ import {
   isStep,
   MIN_FOLD,
   tallySteps,
+  transcriptAdapter,
+  transcriptParts,
   type Step,
   type TimelineItem,
 } from "../src/index.js";
@@ -322,5 +324,47 @@ describe("finished-turn work folding across all agents", () => {
       turnActive: cancelled.turnActive,
     });
     expect(cancelledRows.map((r) => (r.type === "item" ? r.item.id : r.type))).toEqual(["u2", "m-cut", "turn-end-15"]);
+  });
+});
+
+describe("transcript adapters", () => {
+  it("retains original positions across display changes and does not reuse stale folded rows", () => {
+    const items: TimelineItem[] = [
+      { kind: "thought", text: "summary", id: "note", streaming: false, ts: 1 },
+      read("one.ts"), read("two.ts"),
+      { kind: "agent", text: "", questions: [{ id: "q", title: "Continue?", options: [] }], streaming: false, id: "ask", ts: 2 },
+    ];
+    const open = new Set<string>();
+    const shown = (agent: string, mode: "normal" | "thinking" | "verbose") =>
+      foldTurnTimeline(items, open, { agent, mode }).map(row => row.type === "item" ? row.item.id : row.type);
+    expect(shown("claude", "normal")).toEqual(["steps", "ask"]);
+    expect(shown("claude", "thinking")).toEqual(["note", "steps", "ask"]);
+    expect(shown("claude", "verbose")).toEqual(items.map(item => item.id));
+    expect(shown("codex", "verbose")).toEqual(items.slice(1).map(item => item.id));
+    expect(transcriptAdapter("unknown", "verbose")).toBe(transcriptAdapter());
+  });
+
+  it("keeps Antigravity focus and deliverables out of ordinary step groups", () => {
+    const focus = tool({ name: "update_focus", rawInput: { focus: "Review" } });
+    const artifact = tool({ name: "write_to_file", toolKind: "edit", rawInput: { IsArtifact: true },
+      content: [{ type: "diff", path: "/project/walkthrough.md", oldText: null, newText: "## Done" }] });
+    const items = [read("a"), read("b"), focus, artifact];
+    for (const agent of ["agy", "antigravity"]) {
+      const rows = foldTurnTimeline(items, new Set(), { agent });
+      expect(rows.map(row => row.type === "item" ? row.item.id : row.type)).toEqual(["steps", focus.id, artifact.id]);
+      expect(transcriptAdapter(agent).tool(artifact, "en")).toMatchObject({ emphasis: "artifact", markdown: "## Done" });
+    }
+  });
+
+  it("distinguishes Codex references from code examples and preserves surrounding text", () => {
+    const ref = '::codex-inline-vis{file="chart.html"}';
+    const example = ["```text", ref, "```"].join("\n");
+    expect(transcriptParts(example, false)).toBeUndefined();
+    expect(transcriptParts(ref.slice(0, -3), true)).toEqual([{ type: "pending" }]);
+    const parts = transcriptParts([example, ref, "Result", '\ue200visualize\ue202{"path":"plot.html"}\ue201'].join("\n"), false);
+    expect(parts).toEqual([
+      { type: "text", text: example + "\n" }, { type: "visualization", file: "chart.html" },
+      { type: "text", text: "Result\n" }, { type: "visualization", file: "plot.html" },
+    ]);
   });
 });

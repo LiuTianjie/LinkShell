@@ -1242,7 +1242,10 @@ function mapAntigravityToolCall(
     const path = str(args.AbsolutePath) ?? str(args.File) ?? str(args.Path);
     const line = typeof args.StartLine === "number" ? args.StartLine : undefined;
     if (path) {
-      rawInput = { file_path: path };
+      rawInput = {
+        file_path: path,
+        ...(line && typeof args.EndLine === "number" ? { EndLine: args.EndLine } : {}),
+      };
       locations = [{ path, ...(line ? { line } : {}) }];
     }
   } else if (name === "list_dir") {
@@ -1265,7 +1268,7 @@ function mapAntigravityToolCall(
     const path = str(args.TargetFile) ?? str(args.Path);
     const line = typeof args.StartLine === "number" ? args.StartLine : undefined;
     if (path) {
-      rawInput = { file_path: path };
+      rawInput = { file_path: path, ...(args.IsArtifact === true ? { IsArtifact: true } : {}) };
       locations = [{ path, ...(line ? { line } : {}) }];
       content = editContent(name, path, args);
     }

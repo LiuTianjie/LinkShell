@@ -1,3 +1,4 @@
+import { readCodexVisualization } from "../drivers/codex/visualization.js";
 import { readSystemArtwork } from "../machine-artwork.js";
 import { UsageStatistics } from "../usage.js";
 import { execFile } from "node:child_process";
@@ -687,6 +688,8 @@ export class HostRpcServer {
       "sessions.tasks": (params: P<"sessions.tasks">) => ({ tasks: hub.tasks(params.sessionId) }),
       "sessions.taskOutput": (params: P<"sessions.taskOutput">) => hub.taskOutput(params.sessionId, params.taskId, params.before, params.limit),
       "sessions.stopTask": (params: P<"sessions.stopTask">) => hub.stopTask(params.sessionId, params.taskId).then(() => ({})),
+      "sessions.visualization": (params: P<"sessions.visualization">) =>
+        readCodexVisualization(hub.getSession(params.sessionId), params.file),
       "sessions.subagents": (params: P<"sessions.subagents">) => ({ subagents: hub.subagents(params.sessionId) }),
       "sessions.cancelSubagent": async (params: P<"sessions.cancelSubagent">) => { await hub.cancelSubagent(params.sessionId, params.nativeSessionId); return {}; },
       "sessions.subagent": (params: P<"sessions.subagent">) => ({

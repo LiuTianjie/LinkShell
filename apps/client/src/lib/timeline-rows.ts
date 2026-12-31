@@ -4,6 +4,8 @@ import {
   isHiddenItem,
   isMarker,
   openWrapUp,
+  transcriptAdapter,
+  type TranscriptMode,
   type Step,
   type TimelineItem,
   type WorkflowRecords,
@@ -22,16 +24,16 @@ export type Row =
 
 interface BuildRowsOptions {
   agent?: string;
+  mode?: TranscriptMode;
   turnBreaks?: readonly string[];
   turnDurations?: Readonly<Record<string, number>>;
 }
 
 const TIME_GAP = 15 * 60_000;
 
-export function visible(item: TimelineItem): boolean {
-  // Thinking shows in the live row while it lasts, not as a row; the plan card shows what its calls changed.
-  if (isHiddenItem(item)) return false;
-  if (item.kind === "agent") return item.text.trim().length > 0 || !!item.attachments?.length;
+export function visible(item: TimelineItem, adapter = transcriptAdapter()): boolean {
+  if (isHiddenItem(item, adapter)) return false;
+  if (item.kind === "agent") return item.text.trim().length > 0 || !!item.attachments?.length || !!item.questions?.length;
   if (item.kind === "turn-end") return item.stopReason !== "end_turn";
   return true;
 }
@@ -73,6 +75,7 @@ export function buildRows(
 ): Row[] {
   const folded = foldTurnTimeline(all, open, {
     agent: options?.agent,
+    mode: options?.mode,
     turnBreaks: options?.turnBreaks,
     turnDurations: options?.turnDurations,
     turnActive,
@@ -145,6 +148,7 @@ export interface RowBuildCache {
   seamsSize: number;
   turnActive: boolean;
   agent?: string;
+  mode?: TranscriptMode;
   turnBreaks?: readonly string[];
   turnDurations?: Readonly<Record<string, number>>;
   rows: Row[];
@@ -170,6 +174,7 @@ export function buildRowsCached(
     prev.seamsSize === seams.size &&
     prev.turnActive === turnActive &&
     prev.agent === options?.agent &&
+    prev.mode === options?.mode &&
     prev.turnBreaks === options?.turnBreaks &&
     prev.turnDurations === options?.turnDurations
   ) {
@@ -183,9 +188,12 @@ export function buildRowsCached(
         nextTail.kind === "thought" &&
         prevTail.id === nextTail.id &&
         prevTail.ts === nextTail.ts &&
-        isHiddenItem(prevTail) &&
-        isHiddenItem(nextTail);
+        !transcriptAdapter(options?.agent, options?.mode).showThinking;
       const prevLastRow = prev.rows[prev.rows.length - 1];
+      const isVisibleThought =
+        prevTail.kind === "thought" && nextTail.kind === "thought" &&
+        prevTail.id === nextTail.id && prevTail.ts === nextTail.ts &&
+        Boolean(nextTail.text.trim()) && prevLastRow?.type === "item" && prevLastRow.item === prevTail;
       const isAgentChunk =
         prevTail.kind === "agent" &&
         nextTail.kind === "agent" &&
@@ -193,13 +201,14 @@ export function buildRowsCached(
         prevTail.ts === nextTail.ts &&
         prevTail.streaming === nextTail.streaming &&
         prevTail.phase === nextTail.phase &&
+        prevTail.proposedPlan === nextTail.proposedPlan &&
         visible(prevTail) &&
         visible(nextTail) &&
         prevLastRow?.type === "item" &&
         !prevLastRow.nested &&
         prevLastRow.item === prevTail;
 
-      if (isThoughtChunk || isAgentChunk) {
+      if (isThoughtChunk || isAgentChunk || isVisibleThought) {
         let prefixSame = true;
         for (let i = len - 2; i >= 0; i -= 1) {
           if (prev.items[i] !== all[i]) {
@@ -211,7 +220,7 @@ export function buildRowsCached(
           if (isThoughtChunk) {
             return { ...prev, items: all };
           }
-          if (isAgentChunk && prevLastRow?.type === "item") {
+          if ((isAgentChunk || isVisibleThought) && prevLastRow?.type === "item") {
             const nextRows = prev.rows.slice();
             nextRows[nextRows.length - 1] = { ...prevLastRow, item: nextTail };
             return { ...prev, items: all, rows: nextRows };
@@ -227,6 +236,7 @@ export function buildRowsCached(
     seamsSize: seams.size,
     turnActive,
     agent: options?.agent,
+    mode: options?.mode,
     turnBreaks: options?.turnBreaks,
     turnDurations: options?.turnDurations,
     rows,

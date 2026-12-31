@@ -1,6 +1,6 @@
-import { compactionLabel, exitResult, isQuietTool, proposedPlan, startedSession, toolAction, toolCommand, toolLabel, toolOutput, toolOutcome, wrapUpOf, type TimelineItem, type ToolOutcome } from "@linkshell/client-core";
+import { transcriptTool, mcpTranscriptWidget, compactionLabel, exitResult, isQuietTool, proposedPlan, startedSession, toolAction, toolCommand, toolLabel, toolOutput, toolOutcome, wrapUpOf, type TimelineItem, type ToolOutcome } from "@linkshell/client-core";
 import type { ContentBlock } from "@linkshell/wire";
-import { memo, useCallback, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View, type LayoutChangeEvent } from "react-native";
 import { router } from "expo-router";
 import { Text } from "@/components/fixed-text";
@@ -9,6 +9,8 @@ import { baseName, duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { pickLocaleText, type Locale } from "@/lib/locale-text";
+import { TranscriptWidgetView } from "./widget";
+import { useTranscript } from "./context";
 import { useClient } from "@/lib/client";
 import { Markdown } from "../markdown";
 import { DiffStat } from "@/components/diff-stat";
@@ -84,10 +86,10 @@ function exitCodeOf(item: ToolItem): number | undefined {
   return raw && typeof raw.exitCode === "number" && raw.exitCode !== 0 ? raw.exitCode : undefined;
 }
 
-function tail(text: string): { text: string; hidden: number } {
+function tail(text: string, limit: number): { text: string; hidden: number } {
   const lines = text.replace(/\n+$/, "").split("\n");
-  if (lines.length <= MAX_OUTPUT_LINES) return { text: lines.join("\n"), hidden: 0 };
-  return { text: lines.slice(-MAX_OUTPUT_LINES).join("\n"), hidden: lines.length - MAX_OUTPUT_LINES };
+  if (lines.length <= limit) return { text: lines.join("\n"), hidden: 0 };
+  return { text: lines.slice(-limit).join("\n"), hidden: lines.length - limit };
 }
 
 export function DiffView({
@@ -360,7 +362,10 @@ function ToolRow({ item }: { item: ToolItem }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const open = openId === item.id;
   const { locale, pick } = useLocale();
-  const described = describeToolSummary(item, locale);
+  const adapter = useTranscript();
+  const { label, fields, emphasis, markdown } = transcriptTool(adapter, item, locale);
+  const described = useMemo(() => describeToolSummary(item, locale, label), [item, locale, label]);
+  const widget = adapter.turn !== "default" ? mcpTranscriptWidget(item) : undefined;
   const { added, removed, hasDiff } = described.changeSummary;
   const output = toolOutput(item);
   const held = useTimelineWaiting().has(item.id);
@@ -372,19 +377,26 @@ function ToolRow({ item }: { item: ToolItem }) {
   const images = media.filter((block) => block.type !== "resource_link");
   const links = media.filter((block) => block.type === "resource_link");
   const collapsedImages = isComputerUse(item);
-  const params = paramsOf(item, described.subject, locale);
+  const params = useMemo(() => {
+    // New adapters only expose selected details. Keep the legacy argument view
+    // for tools without a specialized presentation.
+    if (!fields?.length) return paramsOf(item, described.subject, locale);
+    return fields;
+  }, [item, described.subject, locale, fields]);
   const terminal = item.content.some((entry) => entry.type === "terminal");
   const exitCode = exitCodeOf(item);
   const action = toolAction(item);
   const command = action === "command" ? toolCommand(item) : undefined;
   const plan = action === "plan" ? proposedPlan(item) : undefined;
   // Reading a file or listing a directory has nothing more to show; a search shows its matches.
-  const hasBody = isQuietTool(item)
+  const details = !!output || !!command || !!plan || !!markdown || links.length > 0 || params.length > 0 || terminal || hasDiff || (collapsedImages && images.length > 0);
+  const hasBody = adapter.turn !== "default" ? details : isQuietTool(item)
     ? false
     : EXPLORING.has(action)
       ? !!output
       : (collapsedImages && images.length > 0) || hasDiff || !!output || !!command || !!plan || links.length > 0 || params.length > 0 || (terminal && !output);
-  const changes = open && hasDiff ? fileChanges(item.content) : EMPTY_CHANGES;
+  const showDiff = open && hasDiff && (!markdown || emphasis !== "artifact" || adapter.verbose);
+  const changes = useMemo(() => showDiff ? fileChanges(item.content) : EMPTY_CHANGES, [showDiff, item.content]);
   const tone = waiting ? colors.waiting : running ? colors.running : colors.secondaryLabel;
 
   return (
@@ -404,7 +416,7 @@ function ToolRow({ item }: { item: ToolItem }) {
         <View style={{ width: GLYPH, alignItems: "center" }}>
           <Icon {...described.glyph} size={14} color={tone} weight="medium" />
         </View>
-        <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.secondaryLabel }]}>
+        <Text numberOfLines={emphasis ? 3 : 1} style={[type.subhead, { flex: 1, color: colors.secondaryLabel }, emphasis && { fontWeight: "600" }]}>
           {described.verb ? <Text style={{ color: running ? colors.label : colors.secondaryLabel }}>{described.verb}</Text> : null}
           <Text
             style={
@@ -436,6 +448,7 @@ function ToolRow({ item }: { item: ToolItem }) {
         ) : null}
       </Pressable>
 
+      {widget?.type === "mcp" ? <TranscriptWidgetView key={JSON.stringify([item.id, widget.server, widget.connector, widget.uri])} widget={widget} /> : null}
       {images.length > 0 && (!collapsedImages || open) ? (
         <View style={{ marginLeft: GLYPH + 8 }}>
           <Attachments blocks={images} thumb={96} />
@@ -455,8 +468,8 @@ function ToolRow({ item }: { item: ToolItem }) {
             </View>
           ))}
           {command ? <CommandBlock item={item} command={command} output={output} /> : null}
-          {plan ? <Markdown text={plan} /> : null}
-          {output && !command && !plan && !hasDiff ? <OutputBlock text={output} /> : null}
+          {plan || markdown ? <Markdown text={plan || markdown || ""} /> : null}
+          {output && !command && !plan && (adapter.turn !== "default" || !hasDiff) ? <OutputBlock text={output} /> : null}
           {terminal && !output ? (
             <Text style={[type.footnote, { color: colors.tertiaryLabel }]}>{pick({ zh: "输出在电脑的终端里", en: "Output is in the computer's terminal", ja: "出力は PC のターミナルにあります" })}</Text>
           ) : null}
@@ -503,11 +516,18 @@ function CommandBlock({ item, command, output }: { item: ToolItem; command: stri
 }
 
 function OutputLines({ text }: { text: string }) {
-  const { text: shown, hidden } = tail(text);
+  const [limit, setLimit] = useState(MAX_OUTPUT_LINES);
+  const { text: shown, hidden } = useMemo(() => tail(text, limit), [text, limit]);
   const { pick } = useLocale();
   return (
     <>
-      {hidden ? <Text style={[type.caption, { color: colors.tertiaryLabel, paddingHorizontal: 10 }]}>{pick({ zh: `前面还有 ${hidden} 行`, en: `${hidden} earlier lines`, ja: `前に ${hidden} 行あります` })}</Text> : null}
+      {hidden || limit > MAX_OUTPUT_LINES ? (
+        <Pressable accessibilityRole="button" hitSlop={6} onPress={() => setLimit(hidden ? limit + 200 : MAX_OUTPUT_LINES)}>
+          <Text style={[type.caption, { color: colors.accent, paddingHorizontal: 10, paddingBottom: 6 }]}>
+            {hidden ? pick({ zh: `查看更早的输出（还有 ${hidden} 行）`, en: `Show earlier output (${hidden} lines left)`, ja: `前の出力を表示（残り ${hidden} 行）` }) : pick({ zh: "收起", en: "Collapse", ja: "折りたたむ" })}
+          </Text>
+        </Pressable>
+      ) : null}
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
         <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText, paddingHorizontal: 10 }}>
           {shown}
@@ -518,20 +538,9 @@ function OutputLines({ text }: { text: string }) {
 }
 
 function OutputBlock({ text }: { text: string }) {
-  const { text: shown, hidden } = tail(text);
-  const { pick } = useLocale();
   return (
     <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", paddingVertical: 8 }}>
-      {hidden ? (
-        <Text style={[type.caption, { color: colors.tertiaryLabel, paddingHorizontal: 10, paddingBottom: 4 }]}>
-          {pick({ zh: `前面还有 ${hidden} 行`, en: `${hidden} earlier lines`, ja: `前に ${hidden} 行あります` })}
-        </Text>
-      ) : null}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-        <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText, paddingHorizontal: 10 }}>
-          {shown}
-        </Text>
-      </ScrollView>
+      <OutputLines text={text} />
     </View>
   );
 }

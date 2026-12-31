@@ -1,5 +1,5 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
-import { cardsAtTurnEnd, emptyView } from "@linkshell/client-core";
+import { cardsAtTurnEnd, emptyView, transcriptAdapter } from "@linkshell/client-core";
 import type { SessionNotice, SessionSummary } from "@linkshell/wire";
 import { DESKTOP_LOCAL, DESKTOP_SHORTCUTS, FOCUS_COMPOSER_EVENT, matchesShortcut } from "@/bridge";
 import { isLocalHostUnavailable, useLocalHostState, useT, type Connection } from "@/core";
@@ -395,6 +395,9 @@ function SessionFindBar({
   const t = useT();
   const copy = useSessionCopy();
   const deferredQuery = useDeferredValue(searchQuery);
+  const { transcriptMode } = useSessionUi(connection.computer.key, sessionId);
+  const agent = useClientSelector(connection, (s) => s.sessions[sessionId]?.agent, undefined);
+  const adapter = transcriptAdapter(agent, transcriptMode);
   const view = useClientSelector(
     connection,
     (s) => s.views[sessionId],
@@ -422,8 +425,8 @@ function SessionFindBar({
     [subagents, view, workflows],
   );
   const searchMatches = useMemo(
-    () => collectSessionSearchMatches(orderedItems, deferredQuery),
-    [deferredQuery, orderedItems],
+    () => collectSessionSearchMatches(orderedItems, deferredQuery, adapter),
+    [deferredQuery, orderedItems, adapter],
   );
   const [searchIndex, setSearchIndex] = useState(0);
 

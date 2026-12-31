@@ -954,6 +954,88 @@ export function closeOpenTabsForDeletedPath(
   });
 }
 
+/**
+ * Updates a file tab's path/title after fallback resolution locates the real file on disk
+ * (e.g. an out-of-repo file opened via a bare filename or sibling-repo link). Keeps the tab
+ * mounted seamlessly when no duplicate tab exists, or activates the existing tab if the real
+ * path is already open.
+ */
+export function retargetResolvedFileTab(
+  computerKey: string,
+  sessionId: string | undefined,
+  tabId: string,
+  resolvedPath: string,
+): void {
+  const cleanResolved = resolvedPath.trim();
+  if (!cleanResolved) return;
+  const scopeKey = inspectorScopeKey(computerKey, sessionId);
+  const matchKey = normalizeFileTabMatchKey(cleanResolved);
+
+  inspectorTabsStore.setState((state) => {
+    const scope = state.byScope[scopeKey];
+    if (!scope) return state;
+    const idx = scope.tabs.findIndex((t) => t.id === tabId && t.kind === "file");
+    if (idx < 0) return state;
+    const current = scope.tabs[idx]!;
+    if (current.path && normalizeFileTabMatchKey(current.path) === matchKey) {
+      return state;
+    }
+
+    const suffix = current.lineSpec ? splitFileSpecPath(current.lineSpec).suffix : "";
+    const nextLineSpec = suffix ? `${cleanResolved}${suffix}` : cleanResolved;
+
+    const duplicate = scope.tabs.find(
+      (t) =>
+        t.id !== tabId &&
+        t.kind === "file" &&
+        Boolean(t.path) &&
+        normalizeFileTabMatchKey(t.path!) === matchKey,
+    );
+    if (duplicate) {
+      const nextTabs = scope.tabs
+        .filter((t) => t.id !== tabId)
+        .map((t) =>
+          t.id === duplicate.id
+            ? {
+                ...t,
+                ...(suffix ? { lineSpec: nextLineSpec } : {}),
+                reloadNonce: (t.reloadNonce ?? 0) + 1,
+              }
+            : t,
+        );
+      return {
+        byScope: {
+          ...state.byScope,
+          [scopeKey]: {
+            tabs: nextTabs,
+            activeId: scope.activeId === tabId ? duplicate.id : scope.activeId,
+          },
+        },
+      };
+    }
+
+    const nextTabs = scope.tabs.map((t) =>
+      t.id === tabId
+        ? {
+            ...t,
+            path: cleanResolved,
+            lineSpec: nextLineSpec,
+            title: basenameOfFile(cleanResolved),
+          }
+        : t,
+    );
+    return {
+      byScope: {
+        ...state.byScope,
+        [scopeKey]: {
+          ...scope,
+          tabs: nextTabs,
+        },
+      },
+    };
+  });
+}
+
 export function openFileTabInInspector(
   computerKey: string,
   sessionId: string | undefined,

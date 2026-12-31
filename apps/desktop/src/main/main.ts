@@ -59,7 +59,7 @@ const TRAFFIC_LIGHTS = { x: 14, y: 11 };
 const MAC = process.platform === "darwin";
 const WINDOWS = process.platform === "win32";
 /** The page's own ground where the window is not translucent (`--ls-ground` L0). */
-const ground = () => (nativeTheme.shouldUseDarkColors ? "#161615" : "#f3f2ee");
+const ground = () => (nativeTheme.shouldUseDarkColors ? "#10100f" : "#ebe9e2");
 /** Windows draws its caption buttons over the page's 38 px title row (--chrome-h), dimming cleanly when unfocused. */
 const overlay = (focused = true) => ({
   color: "#00000000",
@@ -792,7 +792,7 @@ function showLoading() {
   if (!window || window.isDestroyed()) return;
   const html = `<!doctype html><html lang="${locale}"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>LinkShell</title><style>
     :root{color-scheme:light dark;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
-    body{margin:0;height:100vh;display:grid;place-items:center;background:light-dark(#f3f2ee,#161615);color:light-dark(rgb(26 25 24/.62),rgb(242 240 234/.62));-webkit-app-region:drag;user-select:none}
+    body{margin:0;height:100vh;display:grid;place-items:center;background:light-dark(#ebe9e2,#10100f);color:light-dark(rgb(26 25 24/.62),rgb(242 240 234/.62));-webkit-app-region:drag;user-select:none}
     main{display:flex;align-items:center;gap:10px;letter-spacing:-.01em}
     .spinner{width:14px;height:14px;border-radius:999px;border:1.5px solid light-dark(rgb(26 25 24/.16),rgb(242 240 234/.2));border-top-color:light-dark(#ac4a2d,#e38466);animation:spin 1s linear infinite}
     @keyframes spin{to{transform:rotate(360deg)}}

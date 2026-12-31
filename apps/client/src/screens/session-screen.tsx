@@ -1,6 +1,6 @@
 import type { AsyncQuestion, ContentBlock, QuestionAnswer, SessionConfigOption } from "@linkshell/wire";
 import { ComputerPreviewVisible, setComputerPreviewMode, useComputerPreview } from "@/lib/use-computer-preview";
-import { answeredQuestions, liveTurnMode, shownQueue, workflowIsLive, type TimelineItem } from "@linkshell/client-core";
+import { transcriptAdapter, transcriptCopy, type TranscriptMode, answeredQuestions, liveTurnMode, shownQueue, workflowIsLive, type TimelineItem } from "@linkshell/client-core";
 import * as Clipboard from "expo-clipboard";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { confirmDelete, renameSession, toggleArchived } from "@/lib/session-actions";
@@ -671,9 +671,22 @@ export function SessionContent({
   const paneOpenTerminal = onOpenTerminal ?? paneHeader?.onOpenTerminal ?? workspace?.openTerminal;
   const paneOpenFiles = onOpenFiles ?? paneHeader?.onOpenFiles ?? workspace?.openFiles;
 
+  const [transcriptMode, setTranscriptMode] = useState<TranscriptMode>("normal");
+  const transcriptModes = transcriptAdapter(summary?.agent).modes;
   const moreMenuItems = useMemo<HeaderMenuItem[]>(() => {
     if (!summaryCwd || summaryNativeId === undefined) return EMPTY_MENU_ITEMS;
     return [
+      ...(transcriptModes.length > 1 ? [{
+        section: "view",
+        title: transcriptCopy(locale).view,
+        subtitle: transcriptCopy(locale)[transcriptMode],
+        icon: { sf: "text.alignleft", md: "subject" } as const,
+        children: transcriptModes.map(mode => ({
+          title: transcriptCopy(locale)[mode],
+          icon: mode === transcriptMode ? { sf: "checkmark", md: "check" } as const : { sf: "text.alignleft", md: "subject" } as const,
+          onPress: () => setTranscriptMode(mode),
+        })),
+      }] : []),
       ...(canAskQuote
         ? [
             {
@@ -886,6 +899,9 @@ export function SessionContent({
       },
     ];
   }, [
+    transcriptModes,
+    transcriptMode,
+    locale,
     summaryCwd,
     summaryNativeId,
     summaryArchived,
@@ -1277,6 +1293,7 @@ export function SessionContent({
                             items={timelineItems}
                             turnBreaks={view?.turnBreaks}
                             agent={summary.agent}
+                            mode={transcriptMode}
                             turnDurations={view?.turnDurations}
                             planId={view?.planId}
                             turnActive={turnActive}

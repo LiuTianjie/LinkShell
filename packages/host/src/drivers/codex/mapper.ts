@@ -16,7 +16,7 @@ import type {
   ToolCallStatus,
   ToolDetail,
 } from "@linkshell/wire";
-import { imageFromPath, inlineImage } from "../images.js";
+import { imageFromPath, inlineImage, MAX_INLINE_IMAGE } from "../images.js";
 import { QUESTION_OPTIONS, formContent, formQuestions } from "../../questions.js";
 import type { DiscoveredSession, HistoryItem } from "../types.js";
 import { arr, obj, str, type Json } from "../../json.js";
@@ -205,6 +205,14 @@ function stopReasonOf(status: CodexTurn["status"]): StopReason {
   }
 }
 
+function audioContent(url: string | undefined): ContentBlock | undefined {
+  if (!url || url.length > MAX_INLINE_IMAGE) return;
+  const inline = /^data:(audio\/[\w.+-]+);base64,/.exec(url);
+  if (inline) return { type: "audio", mimeType: inline[1]!, data: url.slice(inline[0].length) };
+  if (/^https:\/\//i.test(url)) return { type: "audio", mimeType: "audio/*", uri: url };
+  return;
+}
+
 function userContent(item: Json): ContentBlock[] {
   const blocks: ContentBlock[] = [];
   for (const raw of arr(item.content)) {
@@ -226,6 +234,16 @@ function userContent(item: Json): ContentBlock[] {
         } else {
           blocks.push({ type: "image", mimeType: "image/*", uri: url });
         }
+        break;
+      }
+      case "audio": {
+        const audio = audioContent(str(input.url));
+        blocks.push(audio ?? { type: "text", text: "[音频暂不可用]" });
+        break;
+      }
+      case "localAudio": {
+        const path = str(input.path);
+        if (path) blocks.push({ type: "resource_link", uri: path, name: path.split(/[\\/]/).pop() || path, mimeType: "audio/*" });
         break;
       }
       case "localImage":
@@ -453,6 +471,10 @@ function dynamicOutput(item: Json): ToolCallContent[] {
     const entry = obj(raw);
     if (!entry) return [];
     if (entry.type === "inputText" && str(entry.text)) return [{ type: "content", content: { type: "text", text: str(entry.text)! } }];
+    if (entry.type === "inputAudio") {
+      const content = audioContent(str(entry.audioUrl));
+      return content ? [{ type: "content", content }] : [];
+    }
     if (entry.type !== "inputImage") return [];
     const url = str(entry.imageUrl);
     // Keep the same size limit as MCP images; never fetch a tool-supplied URL on the host.
@@ -541,12 +563,24 @@ export function toolStart(item: Json, lookup?: McpToolLookup): Extract<SessionUp
   switch (item.type) {
     case "commandExecution": {
       const { title, kind, path, query } = describeCommand(item);
+      // A compound command can contain several reads/searches. Keep the parser's targets
+      // without duplicating the command or transmitting arbitrary fields from a future server.
+      const actions = arr(item.commandActions);
+      const commandActions = actions.length > 1 ? actions.flatMap((raw) => {
+        const action = obj(raw);
+        if (!action || !["read", "listFiles", "search"].includes(str(action.type) ?? "")) return [];
+        return [{ type: action.type, path: str(action.path) ?? str(action.name), query: str(action.query) }];
+      }) : [];
       return {
         ...base,
         title,
         kind,
         status: commandStatus(item.status),
-        rawInput: { command: unwrapShell(str(item.command) ?? ""), cwd: item.cwd, ...(path ? { path } : {}), ...(query ? { query } : {}) },
+        rawInput: {
+          command: unwrapShell(str(item.command) ?? ""), cwd: item.cwd,
+          ...(path ? { path } : {}), ...(query ? { query } : {}),
+          ...(commandActions.length ? { commandActions } : {}),
+        },
       };
     }
     case "fileChange": {
@@ -594,6 +628,8 @@ export function toolStart(item: Json, lookup?: McpToolLookup): Extract<SessionUp
         content: image ? [image] : undefined,
       };
     }
+    case "sleep":
+      return { ...base, title: "Wait", name: "sleep", kind: "think", status: "completed", rawInput: { durationMs: num(item.durationMs), interruptible: item.interruptible === true } };
     case "contextCompaction":
       return { ...base, title: "Context compacted", kind: "think", status: "completed", detail: { type: "compaction" } };
     case "enteredReviewMode":
@@ -661,6 +697,9 @@ function toolFinish(
     status: item.status === undefined ? "completed" : commandStatus(item.status) === "in_progress" ? "failed" : commandStatus(item.status),
   };
   switch (item.type) {
+    case "exitedReviewMode":
+      if (str(item.review)) update.rawInput = { review: item.review };
+      break;
     case "commandExecution":
       // Keep only metadata in rawOutput; command stdout travels once via outputDelta/appendOutput/replaceOutput.
       update.rawOutput = { exitCode: num(item.exitCode) ?? null, durationMs: num(item.durationMs) ?? null, declined: item.status === "declined" };
@@ -730,13 +769,13 @@ export function itemToHistory(raw: Json, lookup?: McpToolLookup): HistoryItem | 
     case "agentMessage":
     case "plan": {
       const text = str(raw.text) ?? "";
-      if (!text) return undefined;
       const phase = messagePhase(raw.phase);
       const questions = asyncQuestions(raw);
+      if (!text && !questions?.length) return undefined;
       return {
         itemId: id,
         updates: [
-          { sessionUpdate: "agent_message_chunk", messageId: id, ...(phase ? { phase } : {}), content: { type: "text", text } },
+          { sessionUpdate: "agent_message_chunk", messageId: id, ...(phase ? { phase } : {}), ...(raw.type === "plan" ? { proposedPlan: true } : {}), content: { type: "text", text } },
           { sessionUpdate: "ls_message_done", messageId: id, role: "agent", ...(phase ? { phase } : {}), ...(questions ? { questions } : {}) },
         ],
       };
@@ -1170,6 +1209,7 @@ export function mapNotification(
         out({
           sessionUpdate: "agent_message_chunk",
           messageId: itemId,
+          ...(method === "item/plan/delta" ? { proposedPlan: true } : {}),
           ...(phase ? { phase } : {}),
           content: { type: "text", text: delta },
         }),
@@ -1261,7 +1301,7 @@ export function mapNotification(
       }
       const start = toolStart(item, lookup);
       // A compaction item carries no status: begun, it is running until its item/completed.
-      if (start && item.type === "contextCompaction") start.status = "in_progress";
+      if (start && (item.type === "contextCompaction" || item.type === "sleep")) start.status = "in_progress";
       if (start && itemId && start.status !== "completed" && start.status !== "failed") (state.openTools ??= new Map()).set(itemId, str(item.type) ?? "");
       return start ? [...retracted, out(start)] : retracted;
     }
@@ -1293,8 +1333,9 @@ export function mapNotification(
           state.messageStream?.delete(itemId);
           const wasStreamed = state.streamed?.delete(itemId) === true || Boolean(stream);
           const fullText = str(item.text);
+          const plan = item.type === "plan" ? { proposedPlan: true as const } : {};
           if (!wasStreamed) {
-            return fullText ? [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, ...(phase ? { phase } : {}), content: { type: "text", text: fullText } }), done] : [done];
+            return fullText || questions?.length ? [out({ sessionUpdate: "agent_message_chunk", messageId: itemId, ...plan, ...(phase ? { phase } : {}), content: { type: "text", text: fullText ?? "" } }), done] : [done];
           }
           if (stream && fullText !== undefined) {
             const matches =
@@ -1305,6 +1346,7 @@ export function mapNotification(
                 out({
                   sessionUpdate: "agent_message_chunk",
                   messageId: itemId,
+                  ...plan,
                   ...(phase ? { phase } : {}),
                   content: { type: "text", text: fullText },
                   replace: true,

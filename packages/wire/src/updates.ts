@@ -123,6 +123,8 @@ const strictSessionUpdateSchema = z.discriminatedUnion("sessionUpdate", [
   z.object({
     sessionUpdate: z.literal("agent_message_chunk"),
     phase: z.enum(["commentary", "partial_answer", "final_answer"]).optional(),
+    /** A proposed plan is streamed Markdown, distinct from the execution checklist. */
+    proposedPlan: z.literal(true).optional(),
     parentToolCallId: z.string().optional(),
     messageId: z.string(),
     content: contentBlockSchema,

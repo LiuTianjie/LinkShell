@@ -323,6 +323,62 @@
   }
 
   /* Codex Desktop inspired Tactile Draggable Reasoning / Thinking Effort Popover */
+  .ls-picker-popover--combined {
+    inline-size: 288px;
+    min-inline-size: 272px;
+    max-inline-size: min(320px, calc(100vw - 24px));
+  }
+
+  .ls-picker-popover--combined .ls-picker-list {
+    max-block-size: min(220px, 38vh);
+    overflow-y: auto;
+  }
+
+  .ls-effort-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 6px 8px 6px;
+  }
+
+  .ls-effort-section__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-block-size: 24px;
+  }
+
+  .ls-effort-section__lead,
+  .ls-effort-section__trail {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .ls-effort-section__label {
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 500;
+    color: var(--ls-fg-3);
+    user-select: none;
+  }
+
+  .ls-effort-section__value {
+    display: inline-flex;
+    align-items: center;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-accent);
+  }
+
+  .ls-effort-section__icon-btn {
+    inline-size: 24px;
+    block-size: 24px;
+  }
+
   .ls-effort-popover {
     inline-size: 272px;
     min-inline-size: 256px;
@@ -1731,6 +1787,69 @@
     min-inline-size: 0;
     contain: layout style;
   }
+
+  .ls-turn-agent[data-presentation="commentary"] .ls-markdown {
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-turn-agent[data-presentation="plan"] {
+    border-inline-start: 2px solid var(--ls-border-strong);
+    padding-inline-start: 14px;
+  }
+
+  .ls-plan-explanation { color: var(--ls-fg-2); white-space: pre-wrap; }
+
+  .ls-transcript-title,
+  .ls-tool-row-summary[data-tool-emphasis] {
+    color: var(--ls-fg);
+    font-weight: 600;
+  }
+
+  .ls-transcript-widget {
+    margin-block: 6px;
+    border: 1px solid var(--ls-border);
+    border-radius: var(--ls-radius-md);
+    overflow: clip;
+  }
+  .ls-transcript-widget > div {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 12px;
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+  .ls-transcript-widget span { flex: 1; overflow-wrap: anywhere; }
+  .ls-transcript-widget button {
+    color: var(--ls-accent);
+    padding-block: 4px;
+    cursor: pointer;
+    font-weight: 500;
+  }
+  .ls-transcript-widget button:hover { text-decoration: underline; }
+  .ls-transcript-widget iframe { display: block; border: 0; width: 100%; height: var(--ls-widget-height, 96px); max-height: 55vh; }
+  .ls-transcript-widget iframe[data-large="true"] { height: 78vh; max-height: none; }
+  .ls-transcript-widget small { display: block; padding: 6px 12px; color: var(--ls-fg-2); overflow-wrap: anywhere; }
+
+  .ls-transcript-fields {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .ls-transcript-fields > div {
+    display: grid;
+    grid-template-columns: min(32%, 9rem) minmax(0, 1fr);
+    gap: 8px;
+    padding-block: 3px;
+  }
+
+  .ls-transcript-fields dt { color: var(--ls-fg-2); }
+  .ls-transcript-fields dd { margin: 0; white-space: pre-wrap; }
 
   .ls-turn-agent-actions {
     display: flex;
@@ -4722,6 +4841,124 @@
     flex-shrink: 0;
   }
 
+  .ls-composer-chip__effort-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+    transition: color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-composer-chip:hover:not(:disabled) .ls-composer-chip__effort-wrap,
+  .ls-composer-chip[aria-expanded="true"]:not(:disabled) .ls-composer-chip__effort-wrap {
+    color: var(--ls-fg-2);
+  }
+
+  .ls-composer-chip__fast {
+    flex-shrink: 0;
+    color: var(--ls-accent);
+  }
+
+  /* Smooth width + directional cross-fade for inline effort labels (e.g. 高 <-> 极高) */
+  .ls-morph-label {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    overflow: clip;
+    vertical-align: middle;
+    flex-shrink: 0;
+  }
+
+  .ls-morph-label[data-ready="true"] {
+    transition: inline-size var(--ls-dur-base) var(--ls-ease-snappy);
+  }
+
+  .ls-morph-label__current {
+    display: inline-block;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .ls-morph-label__current[data-entering="up"] {
+    animation: ls-morph-in-up var(--ls-dur-base) var(--ls-ease-snappy) both;
+  }
+
+  .ls-morph-label__current[data-entering="down"] {
+    animation: ls-morph-in-down var(--ls-dur-base) var(--ls-ease-snappy) both;
+  }
+
+  .ls-morph-label__exit {
+    position: absolute;
+    inset-inline-start: 0;
+    inset-block-start: 50%;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  .ls-morph-label__exit[data-dir="up"] {
+    animation: ls-morph-out-up var(--ls-dur-fast) var(--ls-ease-out) both;
+  }
+
+  .ls-morph-label__exit[data-dir="down"] {
+    animation: ls-morph-out-down var(--ls-dur-fast) var(--ls-ease-out) both;
+  }
+
+  @keyframes ls-morph-in-up {
+    from {
+      opacity: 0;
+      transform: translateY(3px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes ls-morph-in-down {
+    from {
+      opacity: 0;
+      transform: translateY(-3px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes ls-morph-out-up {
+    from {
+      opacity: 0.9;
+      transform: translateY(-50%);
+    }
+    to {
+      opacity: 0;
+      transform: translateY(calc(-50% - 3px));
+    }
+  }
+
+  @keyframes ls-morph-out-down {
+    from {
+      opacity: 0.9;
+      transform: translateY(-50%);
+    }
+    to {
+      opacity: 0;
+      transform: translateY(calc(-50% + 3px));
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ls-morph-label[data-ready="true"] {
+      transition: none;
+    }
+
+    .ls-morph-label__current[data-entering],
+    .ls-morph-label__exit {
+      animation: none;
+    }
+  }
+
   /* Container-query responsive toolbar compaction for narrow inspector-open panes */
   @container composer-box (max-width: 440px) {
     .ls-composer-footer {
@@ -4742,6 +4979,11 @@
       padding-inline: 6px;
       gap: 4px;
       max-inline-size: 120px;
+    }
+
+    .ls-composer-chip[data-has-effort="true"],
+    .composer-chip[data-has-effort="true"] {
+      max-inline-size: 196px;
     }
 
     .ls-composer-actions {

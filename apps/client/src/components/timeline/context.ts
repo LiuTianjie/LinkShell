@@ -1,5 +1,8 @@
-import type { AsyncQuestion } from "@linkshell/client-core";
+import { transcriptAdapter, type AsyncQuestion } from "@linkshell/client-core";
 import { createContext, useContext } from "react";
+
+export const Transcript = createContext(transcriptAdapter());
+export const useTranscript = () => useContext(Transcript);
 
 /** The session a timeline belongs to, so rows can open session-scoped screens (a sub-agent's sheet). */
 export const TimelineSession = createContext<string | undefined>(undefined);

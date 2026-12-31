@@ -1,4 +1,4 @@
-import type { TimelineItem } from "@linkshell/client-core";
+import { isHiddenItem, type TranscriptAdapter, type TimelineItem } from "@linkshell/client-core";
 import { timelineItemSearchText } from "./session-helpers";
 
 export const FIND_ALL_HIGHLIGHT_NAME = "ls-find-all";
@@ -61,12 +61,14 @@ function cachedLowerSearchText(item: TimelineItem): string {
 export function collectSessionSearchMatches(
   items: readonly TimelineItem[] | undefined,
   query: string,
+  adapter?: TranscriptAdapter,
 ): SessionSearchMatch[] {
   const needle = query.trim().toLowerCase();
   if (!needle || !items || items.length === 0) return [];
   const matches: SessionSearchMatch[] = [];
   const len = needle.length;
   for (const item of items) {
+    if (adapter && isHiddenItem(item, adapter)) continue;
     const lower = cachedLowerSearchText(item);
     if (!lower) continue;
     let cursor = 0;

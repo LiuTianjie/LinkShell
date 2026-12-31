@@ -54,6 +54,7 @@ import {
   takePendingFilesFolder,
   type PendingFilesFolderRequest,
 } from "./inspector-tabs-store";
+import { parentOfPath } from "../session/session-helpers";
 import {
   canOpenOnThisComputer,
   formatByteSize,
@@ -659,6 +660,11 @@ export function FilesPanel({
 
   const displayedEntries = searchHits ?? entries;
   const activeDirPath = currentDir || cwd || "";
+  const effectiveParentDir =
+    parentDir ??
+    (activeDirPath && parentOfPath(activeDirPath) !== activeDirPath
+      ? parentOfPath(activeDirPath)
+      : undefined);
   const isSearching = Boolean(searchHits);
 
   return (
@@ -677,9 +683,9 @@ export function FilesPanel({
             icon="arrow-up"
             size="icon-sm"
             label={ti("parentDir")}
-            disabled={!parentDir || !online}
+            disabled={!effectiveParentDir || !online}
             onClick={() => {
-              if (parentDir) void loadDirectory(parentDir);
+              if (effectiveParentDir) void loadDirectory(effectiveParentDir);
             }}
           />
           <span
