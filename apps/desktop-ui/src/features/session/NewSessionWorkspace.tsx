@@ -875,7 +875,7 @@ export function NewSessionWorkspace({
               {listedModels && listedModels.models.length === 0 && !listedModels.error && (
                 <button
                   type="button"
-                  className="ls-composer-chip ls-composer-chip--model"
+                  className="ls-composer-chip"
                   disabled={creating}
                   title={copy.refreshModels}
                   onClick={() => setModelsRevision((v) => v + 1)}

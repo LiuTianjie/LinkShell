@@ -372,8 +372,8 @@
   }
 
   .ls-effort-card__icon-btn[data-active="true"] {
-    background-color: var(--ls-accent-soft);
-    color: var(--ls-accent);
+    background-color: var(--ls-selection);
+    color: var(--ls-fg);
   }
 
   .ls-effort-card__icon-btn:disabled {
@@ -4700,30 +4700,21 @@
     max-inline-size: 100%;
     min-inline-size: 0;
     white-space: nowrap;
-    min-block-size: 26px;
-    padding-inline: 8px;
+    min-block-size: var(--ls-ctrl-2xs);
+    block-size: var(--ls-ctrl-2xs);
+    padding-inline: 7px;
     border-radius: var(--ls-radius-sm);
     border: 1px solid transparent;
     background: transparent;
+    box-shadow: none;
     color: var(--ls-fg-2);
     font-size: var(--ls-text-sm);
-    font-weight: 500;
+    font-weight: 400;
     line-height: var(--ls-leading-sm);
     cursor: pointer;
     transition:
       background-color var(--ls-dur-fast) var(--ls-ease-out),
-      border-color var(--ls-dur-fast) var(--ls-ease-out),
       color var(--ls-dur-fast) var(--ls-ease-out);
-  }
-
-  .ls-composer-chip--model {
-    background-color: var(--ls-fill);
-    color: var(--ls-fg);
-  }
-
-  .ls-composer-chip--effort[data-elevated="true"] {
-    background-color: var(--ls-fill);
-    color: var(--ls-fg);
   }
 
   .ls-composer-chip__chevron {
@@ -4767,26 +4758,19 @@
   .composer-chip:hover:not(:disabled),
   .ls-composer-chip[aria-expanded="true"]:not(:disabled),
   .composer-chip[aria-expanded="true"]:not(:disabled) {
-    background: var(--ls-fill-strong);
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-composer-chip:active:not(:disabled),
+  .composer-chip:active:not(:disabled) {
+    background-color: var(--ls-active);
     color: var(--ls-fg);
   }
 
   .ls-composer-chip[data-active="true"],
   .composer-chip[data-active="true"] {
-    background: var(--ls-accent-soft);
-    color: var(--ls-accent);
-  }
-
-  .ls-composer-chip[data-tone="warning"],
-  .composer-chip[data-tone="warning"] {
-    background: var(--ls-waiting-soft);
-    color: var(--ls-waiting);
-  }
-
-  .ls-composer-chip[data-tone="warning"]:hover:not(:disabled),
-  .composer-chip[data-tone="warning"]:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--ls-waiting) 18%, transparent);
-    color: var(--ls-waiting);
+    color: var(--ls-fg);
   }
 
   .ls-composer-chip:disabled,
@@ -5758,23 +5742,20 @@
   }
 
   .ls-new-session.ls-start .ls-start-worktree-chip {
-    block-size: 24px;
+    block-size: var(--ls-ctrl-2xs);
     gap: 5px;
-    padding-inline: 8px;
-    border-color: var(--ls-border);
-    font-weight: 500;
+    padding-inline: 7px;
+    border-color: transparent;
+    font-weight: 400;
     white-space: nowrap;
-  }
-
-  .ls-new-session.ls-start .ls-start-worktree-chip:hover {
-    border-color: var(--ls-border-strong);
   }
 
   .ls-new-session.ls-start .ls-start-context-chip[data-active="true"],
   .ls-new-session.ls-start .ls-start-context-chip[aria-pressed="true"] {
-    background: var(--ls-accent-soft);
-    border-color: color-mix(in oklab, var(--ls-accent) 32%, transparent);
-    color: var(--ls-accent);
+    background: var(--ls-selection);
+    border-color: transparent;
+    color: var(--ls-fg);
+    font-weight: 500;
   }
 
   .ls-start-worktree-hint {

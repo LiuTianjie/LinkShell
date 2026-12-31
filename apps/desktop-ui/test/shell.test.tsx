@@ -39,6 +39,7 @@ import {
   routerStore,
   setDesktopLocalePreference,
   setProjectScope,
+  setSidebarSortMode,
   togglePinnedSession,
   type Computer,
   type Connection,
@@ -2836,13 +2837,26 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
       sessionId: "sess-a",
     });
 
-    // 2. Sidebar pin icon + pinned sort order + unsaved draft indicator
-    const rows = Array.from(host.querySelectorAll<HTMLElement>(".desktop-sidebar .tree-session"));
-    expect(rows.map((row) => row.dataset.sessionId)).toEqual(["sess-a", "sess-b"]);
-    expect(rows[0]!.dataset.pinned).toBe("true");
-    expect(rows[0]!.querySelector(".tree-session__pin")).not.toBeNull();
-    expect(rows[0]!.querySelector('[data-draft-indicator="true"]')).not.toBeNull();
-    expect(rows[1]!.querySelector('[data-draft-indicator="true"]')).toBeNull();
+    // 2. Sidebar dedicated Pinned section at top + pin icon in project tree + unsaved draft indicator
+    const pinnedSection = host.querySelector<HTMLElement>(
+      '.desktop-sidebar section[data-section="pinned"]',
+    )!;
+    expect(pinnedSection).not.toBeNull();
+    expect(pinnedSection.textContent).toContain("已置顶 (1)");
+    const pinnedRows = Array.from(pinnedSection.querySelectorAll<HTMLElement>(".tree-session"));
+    expect(pinnedRows.map((row) => row.dataset.sessionId)).toEqual(["sess-a"]);
+    expect(pinnedRows[0]!.dataset.pinned).toBe("true");
+    expect(pinnedRows[0]!.querySelector('[data-draft-indicator="true"]')).not.toBeNull();
+
+    // Project list below stays ordered by recency and marks the pinned row with `.tree-session__pin`
+    const projectRows = Array.from(
+      host.querySelectorAll<HTMLElement>('.desktop-sidebar section[data-sort-mode="project"] .tree-session'),
+    );
+    expect(projectRows.map((row) => row.dataset.sessionId)).toEqual(["sess-b", "sess-a"]);
+    expect(projectRows[1]!.dataset.pinned).toBe("true");
+    expect(projectRows[1]!.querySelector(".tree-session__pin")).not.toBeNull();
+    expect(projectRows[1]!.querySelector('[data-draft-indicator="true"]')).not.toBeNull();
+    expect(projectRows[0]!.querySelector('[data-draft-indicator="true"]')).toBeNull();
 
     // 3. Inline session rename via double-click in WorkspaceTopBar with IME guard
     const topbarTitle = host.querySelector<HTMLElement>(".workspace-title-primary--session")!;
@@ -3077,5 +3091,212 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     } finally {
       window.linkshellDesktop = prevDesktop;
     }
+  });
+
+  it("renders Codex-style hover Pin & Archive buttons and pins sessions into a dedicated top Pinned section across project and recent modes without triggering navigation", async () => {
+    resetDesktopStorageForTests({});
+    setDesktopLocalePreference("zh");
+    setSidebarSortMode("project");
+    clearToasts();
+
+    const sOld = sessionFixture("sess-old", {
+      cwd: "/Users/dev/older-proj",
+      title: "Older Session",
+      updatedAt: 20_000,
+    });
+    const sNew = sessionFixture("sess-new", {
+      cwd: "/Users/dev/newer-proj",
+      title: "Newer Session",
+      updatedAt: 50_000,
+    });
+    const sRunning = sessionFixture("sess-run", {
+      cwd: "/Users/dev/newer-proj",
+      title: "Running Session",
+      state: "running",
+      updatedAt: 60_000,
+    });
+    const conn = makeMockConnection(localMac, { sessions: [sOld, sNew, sRunning] });
+    const archiveSpy = conn.store.getState().archive as ReturnType<typeof vi.fn>;
+    engine.state.setState({
+      computers: [localMac],
+      localComputer: localMac,
+      connection: conn,
+      locked: false,
+    });
+    routerStore.setState({
+      activeRoute: { kind: "home" },
+      history: [{ kind: "home" }],
+      historyIndex: 0,
+      canGoBack: false,
+      canGoForward: false,
+    });
+
+    mount(
+      <DesktopAppShell
+        platformOverride="macos"
+        renderSessionWorkspace={({ sessionId }) => <div>{sessionId}</div>}
+      />,
+    );
+
+    const projectRowFor = (id: string) =>
+      host
+        .querySelector<HTMLButtonElement>(
+          `.desktop-sidebar section[data-sort-mode] .tree-session[data-session-id="${id}"]`,
+        )
+        ?.closest<HTMLElement>(".tree-session-row") ?? null;
+
+    // 1. Both buttons live as siblings of `.tree-session` (never nested `<button>` inside `<button>`)
+    const oldRow = projectRowFor("sess-old")!;
+    expect(oldRow).not.toBeNull();
+    expect(oldRow.dataset.hasActions).toBe("true");
+    expect(oldRow.dataset.singleLine).toBe("true");
+    const oldMainBtn = oldRow.querySelector<HTMLButtonElement>(".tree-session")!;
+    expect(oldMainBtn.querySelector(".tree-session__actions")).toBeNull();
+    const oldPinBtn = oldRow.querySelector<HTMLButtonElement>('.tree-session__action[data-action="pin"]')!;
+    const oldArchiveBtn = oldRow.querySelector<HTMLButtonElement>(
+      '.tree-session__action[data-action="archive"]',
+    )!;
+    expect(oldPinBtn.getAttribute("aria-label")).toBe("置顶会话");
+    expect(oldPinBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(oldArchiveBtn.getAttribute("aria-label")).toBe("归档");
+    expect(oldArchiveBtn.disabled).toBe(false);
+    expect(host.querySelector('.desktop-sidebar section[data-section="pinned"]')).toBeNull();
+
+    // 2. Clicking Pin creates the dedicated top Pinned section ABOVE Active & Projects WITHOUT navigating
+    //    and WITHOUT scrambling the project folder order below
+    act(() => {
+      oldPinBtn.click();
+    });
+    expect(routerStore.getState().activeRoute).toEqual({ kind: "home" });
+    const sidebarSections = Array.from(
+      host.querySelectorAll<HTMLElement>(".desktop-sidebar .sidebar-section"),
+    );
+    expect(sidebarSections[0]!.dataset.section).toBe("pinned");
+    expect(sidebarSections[1]!.dataset.section).toBe("active");
+    expect(sidebarSections[0]!.textContent).toContain("已置顶 (1)");
+    expect(sidebarSections[0]!.textContent).toContain("older-proj");
+
+    const pinnedListRows = Array.from(
+      sidebarSections[0]!.querySelectorAll<HTMLElement>(".tree-session"),
+    );
+    expect(pinnedListRows.map((row) => row.dataset.sessionId)).toEqual(["sess-old"]);
+    // Project folders below stay in chronological order (newer-proj stays above older-proj)
+    const projectNames = Array.from(
+      host.querySelectorAll<HTMLElement>(".desktop-sidebar .tree-project__name"),
+    ).map((el) => el.textContent);
+    expect(projectNames).toEqual(["newer-proj", "older-proj"]);
+
+    const pinnedRowInTop = sidebarSections[0]!.querySelector<HTMLElement>(".tree-session-row")!;
+    const pinnedBtnNow = pinnedRowInTop.querySelector<HTMLButtonElement>(
+      '.tree-session__action[data-action="pin"]',
+    )!;
+    expect(pinnedBtnNow.dataset.pinned).toBe("true");
+    expect(pinnedBtnNow.getAttribute("aria-pressed")).toBe("true");
+    expect(pinnedBtnNow.getAttribute("aria-label")).toBe("取消置顶");
+
+    // 3. Pinning a 2nd session places it #1 in Pinned (pin order), and Recent mode lifts pinned sessions out of Recent with zero duplication
+    act(() => {
+      projectRowFor("sess-new")!
+        .querySelector<HTMLButtonElement>('.tree-session__action[data-action="pin"]')!
+        .click();
+    });
+    const pinnedIdsTwo = Array.from(
+      host.querySelectorAll<HTMLElement>(
+        '.desktop-sidebar section[data-section="pinned"] .tree-session',
+      ),
+    ).map((row) => row.dataset.sessionId);
+    expect(pinnedIdsTwo).toEqual(["sess-new", "sess-old"]);
+
+    act(() => {
+      setSidebarSortMode("recent");
+    });
+    const recentIds = Array.from(
+      host.querySelectorAll<HTMLElement>(".desktop-sidebar .sidebar-recent-list .tree-session"),
+    ).map((row) => row.dataset.sessionId);
+    expect(recentIds).toEqual(["sess-run"]);
+
+    // 4. Unpinning both sessions hides the Pinned section and restores them to Recent
+    act(() => {
+      host
+        .querySelector<HTMLButtonElement>(
+          '.desktop-sidebar section[data-section="pinned"] [data-action="pin"]',
+        )!
+        .click();
+    });
+    act(() => {
+      host
+        .querySelector<HTMLButtonElement>(
+          '.desktop-sidebar section[data-section="pinned"] [data-action="pin"]',
+        )!
+        .click();
+    });
+    expect(host.querySelector('.desktop-sidebar section[data-section="pinned"]')).toBeNull();
+    const recentRestoredIds = Array.from(
+      host.querySelectorAll<HTMLElement>(".desktop-sidebar .sidebar-recent-list .tree-session"),
+    ).map((row) => row.dataset.sessionId);
+    expect(recentRestoredIds).toEqual(["sess-run", "sess-new", "sess-old"]);
+
+    act(() => {
+      setSidebarSortMode("project");
+    });
+
+    // 5. Clicking Archive invokes archive(id, true) with Undo toast WITHOUT navigating
+    const newArchiveBtn = projectRowFor("sess-new")!.querySelector<HTMLButtonElement>(
+      '.tree-session__action[data-action="archive"]',
+    )!;
+    await act(async () => {
+      newArchiveBtn.click();
+      await Promise.resolve();
+    });
+    expect(routerStore.getState().activeRoute).toEqual({ kind: "home" });
+    expect(archiveSpy).toHaveBeenCalledWith("sess-new", true);
+    const undoToast = toastStore
+      .getState()
+      .toasts.find((item) => item.id === `archive:${DESKTOP_LOCAL}:sess-new`);
+    expect(undoToast).toBeDefined();
+    expect(undoToast?.action?.label).toBe("撤销");
+    await act(async () => {
+      undoToast?.action?.onAction();
+      await Promise.resolve();
+    });
+    expect(archiveSpy).toHaveBeenCalledWith("sess-new", false);
+
+    // 6. Inline rename hides row hover actions
+    const titleEl = projectRowFor("sess-old")!.querySelector<HTMLElement>(".tree-session__title")!;
+    act(() => {
+      titleEl.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    const editingRow = host
+      .querySelector<HTMLElement>('.tree-session--editing[data-session-id="sess-old"]')
+      ?.closest<HTMLElement>(".tree-session-row");
+    expect(editingRow?.dataset.hasActions).toBeUndefined();
+    expect(editingRow?.querySelector(".tree-session__actions")).toBeNull();
+    const renameInput = editingRow!.querySelector<HTMLInputElement>(".tree-session__rename-input")!;
+    act(() => {
+      renameInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    // 7. Offline connection keeps Pin enabled and disables Archive
+    act(() => {
+      conn.store.setState({ status: "stopped" });
+    });
+    expect(
+      projectRowFor("sess-old")!.querySelector<HTMLButtonElement>('.tree-session__action[data-action="pin"]')!
+        .disabled,
+    ).toBe(false);
+    expect(
+      projectRowFor("sess-old")!.querySelector<HTMLButtonElement>(
+        '.tree-session__action[data-action="archive"]',
+      )!.disabled,
+    ).toBe(true);
+
+    // 8. CSS swap contract: hovering hides timestamp/pin badge and reserves space for inline actions
+    const shellCss = readFileSync(resolve(testDir, "..", "src", "styles", "shell.css"), "utf8");
+    expect(shellCss).toContain('.tree-session-row[data-has-actions="true"]:hover .tree-session__meta');
+    expect(shellCss).toContain('.tree-session-row[data-has-actions="true"]:hover > .tree-session__actions');
+    expect(shellCss).toContain('.tree-session-row[data-has-actions="true"]:hover .tree-session__top');
+
+    clearToasts();
+    resetDesktopStorageForTests({});
   });
 });

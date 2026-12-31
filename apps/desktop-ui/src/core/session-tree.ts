@@ -966,6 +966,81 @@ export function sortComputerSessionsByRecentActivity(
   return entries;
 }
 
+/**
+ * Resolves live (non-archived) pinned sessions in exact pin order (most recently pinned first)
+ * for the sidebar's dedicated top `Pinned` (`已置顶`) section across single-computer or
+ * cross-computer (`scope === "all"`) scopes, pairing each session with its consolidated
+ * project name without mutating `SessionSummary.cwd`.
+ */
+export function resolvePinnedSidebarEntries(
+  pinnedKeys: readonly string[],
+  inputs: readonly ComputerSessionInput[],
+): RecentSessionEntry[] {
+  if (pinnedKeys.length === 0 || inputs.length === 0) return [];
+  const entriesByKey = new Map<string, RecentSessionEntry>();
+
+  for (const input of inputs) {
+    const live = input.sessions.filter((session) => !session.archived);
+    if (live.length === 0) continue;
+    const prefix = `${input.key}:`;
+    let hasPinnedInComputer = false;
+    for (const pinnedKey of pinnedKeys) {
+      if (pinnedKey.startsWith(prefix)) {
+        hasPinnedInComputer = true;
+        break;
+      }
+    }
+    if (!hasPinnedInComputer) continue;
+
+    const tree = desktopSessionTree(input.projects, input.sessions, {
+      homeDir: input.homeDir,
+    });
+    const projectBySessionId = new Map<string, { name: string; cwd: string }>();
+    for (const group of tree.groups) {
+      for (const session of group.sessions) {
+        projectBySessionId.set(session.id, { name: group.name, cwd: group.cwd });
+      }
+    }
+
+    for (const session of live) {
+      const fullKey = `${input.key}:${session.id}`;
+      const resolved = projectBySessionId.get(session.id);
+      if (resolved) {
+        entriesByKey.set(fullKey, {
+          computerKey: input.key,
+          session,
+          projectName: resolved.name,
+          projectCwd: resolved.cwd,
+        });
+      } else {
+        const fallbackRoot = consolidateProjectRoot(
+          session.worktree?.source ?? session.cwd,
+          undefined,
+          input.homeDir,
+        );
+        entriesByKey.set(fullKey, {
+          computerKey: input.key,
+          session,
+          projectName: fallbackRoot.name,
+          projectCwd: fallbackRoot.cwd,
+        });
+      }
+    }
+  }
+
+  const ordered: RecentSessionEntry[] = [];
+  const seen = new Set<string>();
+  for (const pinnedKey of pinnedKeys) {
+    if (seen.has(pinnedKey)) continue;
+    const entry = entriesByKey.get(pinnedKey);
+    if (entry) {
+      seen.add(pinnedKey);
+      ordered.push(entry);
+    }
+  }
+  return ordered;
+}
+
 interface SessionFamily {
   root: SessionSummary;
   children: SessionSummary[];

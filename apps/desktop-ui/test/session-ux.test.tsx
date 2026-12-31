@@ -379,10 +379,14 @@ describe("session conversation & composer UX redesign", () => {
   it("enforces Stage 2 geometry, anchor-scoped agent pill, sticky code headers, Custom Highlight styles, container queries, drop overlay, and touch visibility in session.css", () => {
     const css = readFileSync(SESSION_CSS_PATH, "utf8");
 
-    // 1. Composer chip uses 6px radius (not 999px pill)
+    // 1. Composer chip uses 6px radius (not 999px pill) and stays unified flat transparent text buttons at rest
     const composerChipBlock = css.match(/\.ls-composer-chip,\s*\n\s*\.composer-chip\s*\{[^}]*\}/)?.[0] ?? "";
     expect(composerChipBlock).toContain("border-radius: var(--ls-radius-sm)");
+    expect(composerChipBlock).toContain("background: transparent");
     expect(composerChipBlock).not.toContain("999px");
+    expect(css).not.toContain(".ls-composer-chip--model");
+    expect(css).not.toContain('.ls-composer-chip--effort[data-elevated="true"]');
+    expect(css).not.toContain('.ls-composer-chip[data-tone="warning"]');
 
     // 2. Agent strip uses constant weight 500 + CSS Anchor Positioning sliding pill + reduced-motion guard
     const selectedPillBlock =

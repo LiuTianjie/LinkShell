@@ -6,6 +6,7 @@ import {
   crossComputerProjects,
   desktopSessionTree,
   recentSessionEntries,
+  resolvePinnedSidebarEntries,
   sessionFamilies,
   sortComputerSessionsByRecentActivity,
   sortSessionsByRecentActivity,
@@ -822,5 +823,63 @@ describe("sidebar sort modes (by project vs by recent activity) & persistence", 
     setSessionPinned("desktop:local", "s-old", false);
     expect(isSessionPinned("desktop:local", "s-old")).toBe(false);
     resetDesktopStorageForTests({});
+  });
+
+  it("resolves live pinned sidebar entries in exact pin order across projects and computers while omitting archived sessions", () => {
+    const localProjects: ProjectSummary[] = [
+      makeProject("/Users/dev/newer-proj", { createdAt: 90_000, lastActiveAt: 90_000 }),
+      makeProject("/Users/dev/older-proj", { createdAt: 10_000, lastActiveAt: 20_000 }),
+    ];
+    const localSessions: SessionSummary[] = [
+      makeSession("s-new", "/Users/dev/newer-proj", 90_000, { updatedAt: 90_000 }),
+      makeSession("s-old", "/Users/dev/older-proj/runs/20261231-a/01", 10_000, {
+        updatedAt: 10_000,
+      }),
+      makeSession("s-arch", "/Users/dev/older-proj", 30_000, {
+        updatedAt: 30_000,
+        archived: true,
+      }),
+    ];
+    const remoteProjects: ProjectSummary[] = [
+      makeProject("C:\\Users\\dev\\win-proj", { createdAt: 5_000, lastActiveAt: 5_000 }),
+    ];
+    const remoteSessions: SessionSummary[] = [
+      makeSession("w-old", "C:\\Users\\dev\\win-proj", 5_000, { updatedAt: 5_000 }),
+    ];
+
+    const entries = resolvePinnedSidebarEntries(
+      [
+        "relay:win:w-old",
+        "desktop:local:s-arch",
+        "desktop:local:s-old",
+        "desktop:local:missing",
+        "desktop:local:s-new",
+      ],
+      [
+        {
+          key: "desktop:local",
+          isLocal: true,
+          online: true,
+          loaded: true,
+          projects: localProjects,
+          sessions: localSessions,
+        },
+        {
+          key: "relay:win",
+          online: true,
+          loaded: true,
+          projects: remoteProjects,
+          sessions: remoteSessions,
+        },
+      ],
+    );
+
+    expect(entries.map((entry) => `${entry.computerKey}:${entry.session.id}`)).toEqual([
+      "relay:win:w-old",
+      "desktop:local:s-old",
+      "desktop:local:s-new",
+    ]);
+    expect(entries[0]?.projectName).toBe("win-proj");
+    expect(entries[1]?.projectName).toBe("older-proj");
   });
 });

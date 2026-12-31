@@ -58,6 +58,7 @@ const desktopZh = {
 
   // Sidebar & Navigation
   "desktop.nav.sessions": "会话",
+  "desktop.nav.pinnedSessions": "已置顶",
   "desktop.nav.activeSessions": "活跃会话",
   "desktop.nav.waitingAcrossComputers": "{computers} 台电脑有 {count} 个会话等你处理",
   "desktop.nav.projects": "项目",
@@ -481,6 +482,7 @@ const desktopEn: Record<DesktopI18nKey, string> = {
   "desktop.platform.fileManager": "File Manager",
 
   "desktop.nav.sessions": "Sessions",
+  "desktop.nav.pinnedSessions": "Pinned",
   "desktop.nav.activeSessions": "Active",
   "desktop.nav.waitingAcrossComputers": "{count} waiting across {computers} computers",
   "desktop.nav.projects": "Projects",
@@ -891,6 +893,7 @@ const desktopJa: Record<DesktopI18nKey, string> = {
   "desktop.platform.fileManager": "ファイルマネージャー",
 
   "desktop.nav.sessions": "セッション",
+  "desktop.nav.pinnedSessions": "ピン留め",
   "desktop.nav.activeSessions": "実行中・待機中",
   "desktop.nav.waitingAcrossComputers": "{computers} 台のコンピュータで {count} 件が対応待ち",
   "desktop.nav.projects": "プロジェクト",

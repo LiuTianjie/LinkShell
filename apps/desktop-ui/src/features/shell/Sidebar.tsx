@@ -41,6 +41,7 @@ import {
   recentSessionEntries,
   refreshConnectionProjects,
   resolveLocalHostPhase,
+  resolvePinnedSidebarEntries,
   revealInFilesLabel,
   revealPathOnDesktop,
   sessionFamilies,
@@ -179,6 +180,7 @@ interface SessionRowProps {
   connection: Connection | undefined;
   isChild?: boolean;
   isPinnedSection?: boolean;
+  isPinnedListRow?: boolean;
   isActiveRoute: boolean;
   projectLabel?: string;
   computerBadge?: string;
@@ -189,8 +191,8 @@ interface SessionRowProps {
 
 /**
  * Session Row:
- * - Inside a project group (`!isPinnedSection && !computerBadge && !projectLabel`): single-line row (`AgentMark` + live `StatusDot` + `Title` + `wt` tag + timestamp) without repeating parent project monogram/slug.
- * - In pinned attention section (`isPinnedSection`), flat recent mode (`projectLabel`), or cross-computer badge (`computerBadge`): shows compact context subline.
+ * - Inside a project group (`!isPinnedSection && !isPinnedListRow && !computerBadge && !projectLabel`): single-line row (`AgentMark` + live `StatusDot` + `Title` + `wt` tag + timestamp) without repeating parent project monogram/slug.
+ * - In pinned section (`isPinnedListRow`), active attention section (`isPinnedSection`), flat recent mode (`projectLabel`), or cross-computer badge (`computerBadge`): shows compact context subline.
  */
 // Memoised: a summary from one session must not re-render every row in the tree. Unchanged
 // sessions keep their object identity in the store, so the shallow prop check holds.
@@ -200,6 +202,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
   connection,
   isChild = false,
   isPinnedSection = false,
+  isPinnedListRow = false,
   isActiveRoute,
   projectLabel,
   computerBadge,
@@ -214,7 +217,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
   const online = status === "online";
   const activity = sessionActivity(session, locale, online);
   const repoSlug = projectLabel || folderBasename(session.cwd);
-  const showSubline = Boolean(isPinnedSection || computerBadge || projectLabel);
+  const showSubline = Boolean(isPinnedListRow || isPinnedSection || computerBadge || projectLabel);
   const actionDialogs = asSessionActionDialogs(dialogs);
 
   const isPinned = useStore(pinnedSessionsStore, (s) =>
@@ -233,19 +236,22 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
 
   const [renaming, setRenaming] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
+  const [archiving, setArchiving] = useState(false);
+  const mountedRef = useRef(true);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameSettledRef = useRef(false);
   const hoverPrefetchRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (hoverPrefetchRef.current) {
         clearTimeout(hoverPrefetchRef.current);
         hoverPrefetchRef.current = null;
       }
-    },
-    [],
-  );
+    };
+  }, []);
 
   useEffect(() => {
     if (!renaming) return;
@@ -302,33 +308,38 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
   };
 
   const handleArchiveToggle = async () => {
-    if (!connection) return;
+    if (!connection || archiving) return;
     const wasArchived = Boolean(session.archived);
-    await connection.store.getState().archive(session.id, !wasArchived);
-    refreshConnectionProjects(connection);
-    if (!wasArchived) {
-      showToast({
-        id: `archive:${computerKey}:${session.id}`,
-        message: t("desktop.toast.sessionArchived", { title }),
-        durationMs: 5_000,
-        action: {
-          label: t("desktop.toast.undo"),
-          onAction: () => {
-            void connection.store
-              .getState()
-              .archive(session.id, false)
-              .then(() => {
-                refreshConnectionProjects(connection);
-                showToast({
-                  id: `restore:${computerKey}:${session.id}`,
-                  message: t("desktop.toast.sessionRestored", { title }),
-                  tone: "ok",
-                });
-              })
-              .catch((error: unknown) => reportShellError(error, locale));
+    setArchiving(true);
+    try {
+      await connection.store.getState().archive(session.id, !wasArchived);
+      refreshConnectionProjects(connection);
+      if (!wasArchived) {
+        showToast({
+          id: `archive:${computerKey}:${session.id}`,
+          message: t("desktop.toast.sessionArchived", { title }),
+          durationMs: 5_000,
+          action: {
+            label: t("desktop.toast.undo"),
+            onAction: () => {
+              void connection.store
+                .getState()
+                .archive(session.id, false)
+                .then(() => {
+                  refreshConnectionProjects(connection);
+                  showToast({
+                    id: `restore:${computerKey}:${session.id}`,
+                    message: t("desktop.toast.sessionRestored", { title }),
+                    tone: "ok",
+                  });
+                })
+                .catch((error: unknown) => reportShellError(error, locale));
+            },
           },
-        },
-      });
+        });
+      }
+    } finally {
+      if (mountedRef.current) setArchiving(false);
     }
   };
 
@@ -582,6 +593,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
       type="button"
       data-session-id={session.id}
       data-pinned-session-id={isPinnedSection ? session.id : undefined}
+      data-pinned-list-session-id={isPinnedListRow ? session.id : undefined}
       data-row-session-id={session.id}
       data-computer-key={computerKey}
       data-pinned={isPinned ? "true" : undefined}
@@ -630,7 +642,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
           />
         ) : null}
 
-        {isPinned ? (
+        {isPinned && !isPinnedListRow ? (
           <span
             className="tree-session__pin"
             title={t("desktop.shell.pinnedSession")}
@@ -690,8 +702,59 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
     </button>
   );
 
+  const pinActionLabel = isPinned
+    ? t("desktop.menu.unpinSession")
+    : t("desktop.menu.pinSession");
+  const archiveActionLabel = session.archived
+    ? t("desktop.menu.unarchive")
+    : t("desktop.menu.archive");
+  const canArchive = online && Boolean(connection) && !archiving;
+
+  const rowActions = (
+    <div className="tree-session__actions">
+      <Tooltip content={pinActionLabel} placement="top">
+        <button
+          type="button"
+          className="tree-session__action"
+          data-action="pin"
+          data-pinned={isPinned ? "true" : undefined}
+          aria-pressed={isPinned}
+          aria-label={pinActionLabel}
+          onClick={(event) => {
+            event.stopPropagation();
+            handleTogglePin();
+          }}
+        >
+          <DesktopIcon name="pin" size="xs" />
+        </button>
+      </Tooltip>
+      <Tooltip content={canArchive ? archiveActionLabel : undefined} placement="top">
+        <button
+          type="button"
+          className="tree-session__action"
+          data-action="archive"
+          disabled={!canArchive}
+          aria-label={archiveActionLabel}
+          onClick={(event) => {
+            event.stopPropagation();
+            run(handleArchiveToggle);
+          }}
+        >
+          <DesktopIcon
+            name={session.archived ? "archive-restore" : "archive"}
+            size="xs"
+          />
+        </button>
+      </Tooltip>
+    </div>
+  );
+
   return (
-    <div className={`tree-session-row${isChild ? " tree-session-row--child" : ""}`}>
+    <div
+      className={`tree-session-row${isChild ? " tree-session-row--child" : ""}`}
+      data-has-actions="true"
+      data-single-line={!showSubline ? "true" : undefined}
+    >
       {isElectronDesktop ? (
         buttonNode
       ) : (
@@ -699,6 +762,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow({
           {buttonNode}
         </ContextMenu>
       )}
+      {rowActions}
     </div>
   );
 });
@@ -711,7 +775,6 @@ interface ProjectTreeBlockProps {
   computerBadge?: string;
   activeSessionId?: string;
   activeComputerKey?: string;
-  pinnedSessionIds?: ReadonlySet<string>;
   onOpenSession: (computerKey: string, sessionId: string) => void;
   onNewInProject: (computerKey: string, cwd: string) => void;
   minuteTick: number;
@@ -740,7 +803,6 @@ const ProjectTreeBlock = memo(function ProjectTreeBlock({
   computerBadge,
   activeSessionId,
   activeComputerKey,
-  pinnedSessionIds,
   onOpenSession,
   onNewInProject,
   minuteTick,
@@ -777,8 +839,8 @@ const ProjectTreeBlock = memo(function ProjectTreeBlock({
   }, [activeRouteKey, collapsed, setCollapsed]);
 
   const families = useMemo(
-    () => sessionFamilies(group.sessions, pinnedSessionIds),
-    [group.sessions, pinnedSessionIds],
+    () => sessionFamilies(group.sessions),
+    [group.sessions],
   );
   const visibleFamilies = showAll ? families : families.slice(0, INITIAL_VISIBLE_SESSIONS);
   const hiddenCount = Math.max(0, families.length - INITIAL_VISIBLE_SESSIONS);
@@ -985,7 +1047,6 @@ interface ComputerTreeBlockProps {
   connection: Connection | undefined;
   activeSessionId?: string;
   activeComputerKey?: string;
-  pinnedSessionIds?: ReadonlySet<string>;
   onOpenSession: (computerKey: string, sessionId: string) => void;
   onNewInProject: (computerKey: string, cwd: string) => void;
   onNewOnComputer: (computerKey: string) => void;
@@ -1003,7 +1064,6 @@ function ComputerTreeBlock({
   connection,
   activeSessionId,
   activeComputerKey,
-  pinnedSessionIds,
   onOpenSession,
   onNewInProject,
   onNewOnComputer,
@@ -1099,7 +1159,6 @@ function ComputerTreeBlock({
                   connection={connection}
                   activeSessionId={activeSessionId}
                   activeComputerKey={activeComputerKey}
-                  pinnedSessionIds={pinnedSessionIds}
                   onOpenSession={onOpenSession}
                   onNewInProject={onNewInProject}
                   minuteTick={minuteTick}
@@ -1152,38 +1211,6 @@ export function Sidebar({
   const activeIsRemote = Boolean(activeComputer && !isLocalComputer(activeComputer));
 
   const pinnedKeySet = useMemo(() => new Set(pinnedKeys), [pinnedKeys]);
-  const pinnedIdsByComputer = useMemo(() => {
-    const byComp = new Map<string, Set<string>>();
-    for (const key of pinnedKeys) {
-      for (const comp of computers) {
-        const prefix = `${comp.key}:`;
-        if (key.startsWith(prefix)) {
-          const sid = key.slice(prefix.length);
-          if (!sid) continue;
-          let set = byComp.get(comp.key);
-          if (!set) {
-            set = new Set<string>();
-            byComp.set(comp.key, set);
-          }
-          set.add(sid);
-        }
-      }
-      const activePrefix = `${activeComputerKey}:`;
-      if (key.startsWith(activePrefix)) {
-        const sid = key.slice(activePrefix.length);
-        if (sid) {
-          let set = byComp.get(activeComputerKey);
-          if (!set) {
-            set = new Set<string>();
-            byComp.set(activeComputerKey, set);
-          }
-          set.add(sid);
-        }
-      }
-    }
-    return byComp;
-  }, [pinnedKeys, computers, activeComputerKey]);
-  const activePinnedIds = pinnedIdsByComputer.get(activeComputerKey);
 
   const sessionsMap = useConnectionStore(activeConnection, (s) => s.sessions);
   const projectsList = useConnectionStore(activeConnection, (s) => s.projects);
@@ -1202,9 +1229,8 @@ export function Sidebar({
     () =>
       desktopSessionTree(projectsList, sessions, {
         homeDir: machineHome,
-        pinnedSessionIds: activePinnedIds,
       }),
-    [projectsList, sessions, machineHome, activePinnedIds],
+    [projectsList, sessions, machineHome],
   );
 
   const isAllScope = scope === "all";
@@ -1229,10 +1255,37 @@ export function Sidebar({
 
   const allTrees = useMemo(() => {
     if (!isAllScope) return null;
-    return computerSessionTrees(computerSessionInputs, {
-      pinnedSessionKeys: pinnedKeySet,
-    });
-  }, [isAllScope, computerSessionInputs, pinnedKeySet]);
+    return computerSessionTrees(computerSessionInputs);
+  }, [isAllScope, computerSessionInputs]);
+
+  const pinnedEntries = useMemo(() => {
+    if (pinnedKeys.length === 0) return [];
+    if (isAllScope) {
+      return resolvePinnedSidebarEntries(pinnedKeys, computerSessionInputs);
+    }
+    return resolvePinnedSidebarEntries(pinnedKeys, [
+      {
+        key: activeComputerKey,
+        isLocal: !activeIsRemote,
+        online: linkStatus === "online",
+        loaded: sessionsLoaded,
+        homeDir: machineHome,
+        projects: projectsList,
+        sessions,
+      },
+    ]);
+  }, [
+    pinnedKeys,
+    isAllScope,
+    computerSessionInputs,
+    activeComputerKey,
+    activeIsRemote,
+    linkStatus,
+    sessionsLoaded,
+    machineHome,
+    projectsList,
+    sessions,
+  ]);
 
   const activeEntries = useMemo(() => {
     if (isAllScope && allTrees) {
@@ -1267,14 +1320,15 @@ export function Sidebar({
 
   const visibleRecentEntries = useMemo(() => {
     if (sortMode !== "recent") return [];
-    return isAllScope
-      ? sortComputerSessionsByRecentActivity(computerSessionInputs, {
-          pinnedSessionKeys: pinnedKeySet,
-        })
+    const entries = isAllScope
+      ? sortComputerSessionsByRecentActivity(computerSessionInputs)
       : recentSessionEntries(activeComputerKey, projectsList, sessions, {
           homeDir: machineHome,
-          pinnedSessionIds: activePinnedIds,
         });
+    if (pinnedKeySet.size === 0) return entries;
+    return entries.filter(
+      (entry) => !pinnedKeySet.has(`${entry.computerKey}:${entry.session.id}`),
+    );
   }, [
     sortMode,
     isAllScope,
@@ -1284,7 +1338,6 @@ export function Sidebar({
     sessions,
     machineHome,
     pinnedKeySet,
-    activePinnedIds,
   ]);
 
   const visibleRecentSlice = showAllRecent
@@ -1741,6 +1794,53 @@ export function Sidebar({
           </div>
         ) : null}
 
+        {/* Status Section 0: Pinned Sessions (always pinned to the very top across projects & computers) */}
+        {pinnedEntries.length > 0 ? (
+          <section
+            className="sidebar-section"
+            data-section="pinned"
+            aria-label={t("desktop.nav.pinnedSessions")}
+          >
+            <div className="sidebar-section__header">
+              <span className="sidebar-section__title">
+                <DesktopIcon name="pin" size="xs" />
+                <span>
+                  {t("desktop.nav.pinnedSessions")} ({pinnedEntries.length})
+                </span>
+              </span>
+            </div>
+            <div className="sidebar-section__cards">
+              {pinnedEntries.map((entry) => {
+                const entryConn =
+                  entry.computerKey === activeConnection?.computer.key
+                    ? activeConnection
+                    : retainedMap[entry.computerKey];
+                const entryComp = computers.find((c) => c.key === entry.computerKey);
+                const entryBadge = isAllScope
+                  ? displayComputerName(entryComp, names, locale)
+                  : undefined;
+                return (
+                  <SidebarSessionRow
+                    key={`pinned-${entry.computerKey}-${entry.session.id}`}
+                    session={entry.session}
+                    computerKey={entry.computerKey}
+                    connection={entryConn}
+                    isPinnedListRow
+                    projectLabel={entry.projectName}
+                    computerBadge={entryBadge}
+                    isActiveRoute={
+                      activeSessionId === entry.session.id &&
+                      activeSessionComputer === entry.computerKey
+                    }
+                    onOpen={handleOpenSession}
+                    minuteTick={minuteTick}
+                  />
+                );
+              })}
+            </div>
+          </section>
+        ) : null}
+
         {/* Status Section 1: Active Sessions (waiting -> running only; hidden when none are active) */}
         {activeEntries.length > 0 ? (
           <section
@@ -1802,8 +1902,10 @@ export function Sidebar({
           </section>
         ) : null}
 
-        {/* Workspaces & Session Tree (By Project or By Recent Activity; omits rows already shown in Active) */}
-        {hasMainListContent || activeEntries.length === 0 ? (
+        {/* Workspaces & Session Tree (By Project or By Recent Activity) */}
+        {hasMainListContent ||
+        (activeEntries.length === 0 && pinnedEntries.length === 0) ||
+        (sortMode === "recent" && pinnedEntries.length > 0) ? (
           <section
             ref={sortSectionRef}
             className="sidebar-section"
@@ -1926,7 +2028,7 @@ export function Sidebar({
                     <Skeleton width="54%" height={12} radius="xs" />
                   </div>
                 </div>
-              ) : isAllScope ? (
+              ) : pinnedEntries.length > 0 ? null : isAllScope ? (
                 <div className="sidebar-empty-hint">{t("desktop.shell.noSessions")}</div>
               ) : (
                 emptyHint
@@ -1949,7 +2051,6 @@ export function Sidebar({
                       connection={conn}
                       activeSessionId={activeSessionId}
                       activeComputerKey={activeSessionComputer}
-                      pinnedSessionIds={pinnedIdsByComputer.get(compTree.key)}
                       onOpenSession={handleOpenSession}
                       onNewInProject={handleNewInProject}
                       onNewOnComputer={handleNewOnComputer}
@@ -1970,7 +2071,6 @@ export function Sidebar({
                   connection={activeConnection}
                   activeSessionId={activeSessionId}
                   activeComputerKey={activeSessionComputer}
-                  pinnedSessionIds={activePinnedIds}
                   onOpenSession={handleOpenSession}
                   onNewInProject={handleNewInProject}
                   minuteTick={minuteTick}

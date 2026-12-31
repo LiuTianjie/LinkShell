@@ -21,8 +21,6 @@ import {
 const ELEVATED_PERMISSION_RE =
   /bypass|full[-_ ]?access|yolo|danger|never|unrestricted|dontask/i;
 
-const HIGH_EFFORT_RE = /high|max|xhigh|extra|deep|extended|ultra/i;
-
 const SLIDER_THUMB_SIZE = 36;
 const SLIDER_THUMB_HALF = SLIDER_THUMB_SIZE / 2;
 
@@ -65,10 +63,6 @@ export function resolveFastToggleMeta(option: SessionConfigOption | undefined): 
     };
   }
   return null;
-}
-
-function isElevatedEffortValue(value: string | undefined): boolean {
-  return Boolean(value && HIGH_EFFORT_RE.test(value));
 }
 
 function ratioFromClientX(clientX: number, rect: DOMRect): number {
@@ -303,11 +297,7 @@ export function ComposerModelPicker({
       <PopoverTrigger>
         <button
           type="button"
-          className={
-            triggerClassName
-              ? `${triggerClassName} ls-composer-chip--model`
-              : "ls-composer-chip ls-composer-chip--model"
-          }
+          className={triggerClassName ?? "ls-composer-chip"}
           data-category={dataCategory}
           disabled={disabled}
           aria-label={triggerAriaLabel}
@@ -432,7 +422,6 @@ export function ComposerEffortPicker({
     ? configValueDisplayName(option, shownEntry, locale)
     : currentLabel;
   const iconName = configCategoryIcon(option.category, effectiveCurrent, option.id);
-  const elevated = isElevatedEffortValue(effectiveCurrent);
   const fastMeta = resolveFastToggleMeta(fastToggle);
   const fastOn = fastMeta?.isOn ?? false;
   const fastLabel = fastToggle ? formatConfigOptionLabel(fastToggle, locale) : undefined;
@@ -574,13 +563,8 @@ export function ComposerEffortPicker({
       <PopoverTrigger>
         <button
           type="button"
-          className={
-            triggerClassName
-              ? `${triggerClassName} ls-composer-chip--effort`
-              : "ls-composer-chip ls-composer-chip--effort"
-          }
+          className={triggerClassName ?? "ls-composer-chip"}
           data-category={option.category}
-          data-elevated={elevated ? "true" : undefined}
           disabled={disabled}
           aria-label={heading}
           title={`${heading}: ${currentLabel}`}
@@ -764,8 +748,6 @@ export function ComposerModePicker({
       : baseLabel;
   const iconName = configCategoryIcon(option.category, option.current, option.id);
   const heading = formatConfigOptionLabel(option, locale);
-  const warningTone =
-    option.category === "mode" && isElevatedPermissionMode(option.current);
 
   useEffect(() => {
     if (!open) return;
@@ -808,7 +790,6 @@ export function ComposerModePicker({
           className={triggerClassName ?? "ls-composer-chip"}
           data-category={option.category}
           data-active={activeToggles.length > 0 ? "true" : undefined}
-          data-tone={warningTone ? "warning" : undefined}
           disabled={disabled}
           aria-label={heading}
           title={`${heading}: ${displayLabel}`}
