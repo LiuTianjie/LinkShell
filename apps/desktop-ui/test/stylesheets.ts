@@ -1,6 +1,6 @@
 // Styles live next to their components; tests that check a rule read them back by module.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src");
@@ -38,7 +38,7 @@ function cssUnder(path: string): string[] {
 export function styleFiles(...modules: StyleModule[]): Array<{ file: string; css: string }> {
   return modules
     .flatMap((module) => MODULES[module].flatMap((path) => cssUnder(join(SRC, path))))
-    .map((path) => ({ file: relative(SRC, path), css: readFileSync(path, "utf8") }));
+    .map((path) => ({ file: relative(SRC, path).split(sep).join("/"), css: readFileSync(path, "utf8") }));
 }
 
 export function readStyles(...modules: StyleModule[]): string {
