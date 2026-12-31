@@ -2,17 +2,17 @@
   <!-- Neutrals are the dark desktopNeutrals of apps/desktop-ui/src/theme.ts (sheet, inset, label,
        secondaryLabel, tertiaryLabel, separatorStrong, fill, fillStrong; Selection is tokens.css
        control-bg). test/theme.test.mjs keeps them equal. -->
-  <SolidColorBrush x:Key="Background" Color="#1F1F1D"/>
-  <SolidColorBrush x:Key="Sidebar" Color="#161614"/>
-  <SolidColorBrush x:Key="Primary" Color="#F2F0EA"/>
-  <SolidColorBrush x:Key="Secondary" Color="#BCB9B0"/>
-  <SolidColorBrush x:Key="Tertiary" Color="#98958C"/>
+  <SolidColorBrush x:Key="Background" Color="#1D1D1B"/>
+  <SolidColorBrush x:Key="Sidebar" Color="#131311"/>
+  <SolidColorBrush x:Key="Primary" Color="#F3F1EB"/>
+  <SolidColorBrush x:Key="Secondary" Color="#C2BFB6"/>
+  <SolidColorBrush x:Key="Tertiary" Color="#9B988F"/>
   <!-- One line colour also draws the progress and switch tracks, so it is the strong separator. -->
-  <SolidColorBrush x:Key="Line" Color="#26F2F0EA"/>
-  <SolidColorBrush x:Key="Selection" Color="#252421"/>
+  <SolidColorBrush x:Key="Line" Color="#29F3F1EB"/>
+  <SolidColorBrush x:Key="Selection" Color="#242321"/>
   <!-- Hover lays Fill over a control, pressing FillStrong (docs/design/visual-system.md). -->
-  <SolidColorBrush x:Key="Fill" Color="#11F2F0EA"/>
-  <SolidColorBrush x:Key="FillStrong" Color="#1FF2F0EA"/>
+  <SolidColorBrush x:Key="Fill" Color="#12F3F1EB"/>
+  <SolidColorBrush x:Key="FillStrong" Color="#20F3F1EB"/>
   <!-- Dark values from apps/client/src/theme/brand-colors.json (the installer is dark only): Accent
        for focus and words, AccentFill under white, which the paler Accent can't carry. -->
   <SolidColorBrush x:Key="Accent" Color="#E38466"/>
