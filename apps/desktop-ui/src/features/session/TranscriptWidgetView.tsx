@@ -1,21 +1,65 @@
-import { memo, useLayoutEffect, useRef, useState } from "react";
-import { canReplayWidget, loadTranscriptWidget, WIDGET_FAILED, widgetCopy, widgetHeight, widgetName, type TranscriptWidget } from "@linkshell/client-core";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
+import {
+  canReplayWidget, findTool, loadTranscriptWidget, mcpAppKey, mcpTranscriptWidget,
+  WIDGET_FAILED, widgetCopy, widgetHeight, widgetName, type TranscriptWidget,
+} from "@linkshell/client-core";
+import { openInspectorTab } from "../inspector/inspector-tabs-store";
 import { useI18n, type Connection } from "@/core";
 import { getResolvedTheme } from "@/theme";
 
+/** Tabs hold identifiers only. If history is no longer loaded, never substitute
+ * an app from the live catalog or run its entry tool. */
+export function TranscriptResultPanel({ connection, sessionId, callId, appKey }: {
+  connection: Connection;
+  sessionId: string;
+  callId: string;
+  appKey?: string;
+}) {
+  const { locale } = useI18n();
+  const item = useStore(connection.store, state => {
+    const view = state.views[sessionId];
+    return view && findTool(view, callId);
+  });
+  const widget = useMemo(() => item && mcpTranscriptWidget(item), [item]);
+  if (widget?.type !== "mcp" || resultAppKey(widget) !== appKey) {
+    return <section className="ls-transcript-widget"><small>{widgetCopy[locale].incomplete}</small></section>;
+  }
+  return <TranscriptWidgetView key={callId} widget={widget} connection={connection} sessionId={sessionId} panel />;
+}
+
+function resultAppKey(widget: Extract<TranscriptWidget, { type: "mcp" }>): string {
+  const { server, connector, uri, item } = widget;
+  return mcpAppKey({ server, connector, resourceUri: uri, tool: item.detail?.type === "mcp" ? item.detail.tool : "" });
+}
+
 /** Created only after an explicit open. Scrolling a history never starts a page or tool. */
-export const TranscriptWidgetView = memo(function TranscriptWidgetView({ connection, sessionId, widget }: {
+export const TranscriptWidgetView = memo(function TranscriptWidgetView({ connection, sessionId, widget, panel = false }: {
   connection: Connection;
   sessionId: string;
   widget: TranscriptWidget;
+  panel?: boolean;
 }) {
   const { locale } = useI18n();
   const copy = widgetCopy[locale];
   const [page, setPage] = useState<string>();
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(panel);
   const [failed, setFailed] = useState(false);
   const [large, setLarge] = useState(false);
   const frame = useRef<HTMLIFrameElement>(null);
+  const replayable = canReplayWidget(widget);
+  useEffect(() => {
+    if (!panel || !replayable) return;
+    let cancelled = false;
+    setBusy(true);
+    setFailed(false);
+    setPage(undefined);
+    void loadTranscriptWidget(connection.link, sessionId, widget, locale, getResolvedTheme(), "desktop").then(
+      result => { if (!cancelled) setPage(result.html("fullscreen")); },
+      () => { if (!cancelled) setFailed(true); },
+    ).finally(() => { if (!cancelled) setBusy(false); });
+    return () => { cancelled = true; };
+  }, [connection, sessionId, widget, locale, panel, replayable]);
   useLayoutEffect(() => {
     if (!page) return;
     const resize = (event: MessageEvent) => {
@@ -32,7 +76,7 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ connect
     window.addEventListener("message", resize);
     return () => window.removeEventListener("message", resize);
   }, [page]);
-  if (!canReplayWidget(widget)) return <section className="ls-transcript-widget"><small>{copy.incomplete}</small></section>;
+  if (!replayable) return <section className="ls-transcript-widget"><small>{copy.incomplete}</small></section>;
   const title = widget.type === "mcp" ? copy.snapshot : copy.view;
   const toggle = async () => {
     if (page) {
@@ -43,7 +87,8 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ connect
     setBusy(true);
     setFailed(false);
     try {
-      setPage(await loadTranscriptWidget(connection.link, sessionId, widget, locale, getResolvedTheme(), "desktop"));
+      const result = await loadTranscriptWidget(connection.link, sessionId, widget, locale, getResolvedTheme(), "desktop");
+      setPage(result.html(panel ? "fullscreen" : "inline"));
     } catch {
       setFailed(true);
     } finally {
@@ -51,13 +96,18 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ connect
     }
   };
   return (
-    <section className="ls-transcript-widget">
+    <section className="ls-transcript-widget" data-panel={panel}>
       <div>
-        <button type="button" aria-expanded={!!page} disabled={busy} onClick={() => void toggle()}>
+        {(!panel || !page) && <button type="button" aria-expanded={!!page} disabled={busy} onClick={() => void toggle()}>
           {busy ? copy.loading : page ? copy.close : failed ? copy.retry : title}
-        </button>
+        </button>}
         <span>{failed ? copy.failed : widgetName(widget)}</span>
-        {page && <button type="button" onClick={() => setLarge(value => !value)}>{large ? copy.shrink : copy.expand}</button>}
+        {!panel && widget.type === "mcp" && <button type="button" onClick={() =>
+          openInspectorTab(connection.computer.key, sessionId, {
+            id: `mcp-result:${widget.item.id}`, kind: "mcp", toolCallId: widget.item.id,
+            appId: resultAppKey(widget), title: `${copy.snapshot} · ${widget.server}`,
+          })}>{copy.panel}</button>}
+        {page && !panel && <button type="button" onClick={() => setLarge(value => !value)}>{large ? copy.shrink : copy.expand}</button>}
       </div>
       {failed && widget.type === "visualization" && <small>{widget.file}</small>}
       {page && (

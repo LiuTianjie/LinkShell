@@ -1831,6 +1831,36 @@
     font-weight: 600;
   }
 
+  .ls-recording { display: block; max-width: 100%; color: var(--ls-fg-2); }
+  .ls-recording-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+  .ls-recording-actions button { text-align: start; overflow-wrap: anywhere; }
+  .ls-recording video { display: block; max-width: 100%; max-height: 60vh; margin-block: 6px; border-radius: var(--ls-radius-md); }
+
+  .ls-option-preview { min-width: 0; overflow-wrap: anywhere; }
+  .ls-option-preview iframe { display: block; width: 100%; height: min(260px, 40vh); border: 0; }
+  .ls-option-preview pre { overflow: auto; max-height: min(260px, 40vh); white-space: pre; }
+  .ls-document-quote {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 16px;
+  }
+  .ls-document-sections {
+    flex-basis: 100%;
+    max-block-size: min(240px, 36vh);
+    overflow: auto;
+  }
+  .ls-document-sections .ls-tool-output-toggle {
+    display: flex;
+    width: 100%;
+    gap: 10px;
+    margin: 0;
+    text-align: start;
+    overflow-wrap: anywhere;
+    padding-block: 6px;
+  }
+  .ls-document-sections span { color: var(--ls-fg-3); font-variant-numeric: tabular-nums; }
+
   .ls-transcript-widget {
     margin-block: 6px;
     border: 1px solid var(--ls-border);
@@ -1839,6 +1869,7 @@
   }
   .ls-transcript-widget > div {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding: 6px 12px;
@@ -1856,6 +1887,14 @@
   .ls-transcript-widget button:hover { text-decoration: underline; }
   .ls-transcript-widget iframe { display: block; border: 0; width: 100%; height: var(--ls-widget-height, 96px); max-height: 55vh; }
   .ls-transcript-widget iframe[data-large="true"] { height: 78vh; max-height: none; }
+  .ls-transcript-widget[data-panel="true"] {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    margin: 0;
+    border: none;
+  }
+  .ls-transcript-widget[data-panel="true"] iframe { flex: 1; min-height: 0; max-height: none; }
   .ls-transcript-widget small { display: block; padding: 6px 12px; color: var(--ls-fg-2); overflow-wrap: anywhere; }
 
   .ls-transcript-fields {

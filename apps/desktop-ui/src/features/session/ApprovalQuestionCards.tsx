@@ -1,6 +1,8 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import {
   permissionContent,
+  questionPreview,
+  transcriptCopy,
   questionOptionName,
   questionTitle,
   recommendedLabel,
@@ -18,6 +20,7 @@ import { openExternalUrl } from "@/bridge/desktop-bridge";
 import { formatShortcut } from "@/bridge/shortcuts";
 import { reportDesktopError, useI18n, type Connection } from "@/core";
 import { DesktopIcon } from "@/icons";
+import { getResolvedTheme } from "@/theme";
 import { Badge, Button, Input, Kbd, StatusDot, isImeComposing, useDialogs } from "@/primitives";
 import { DiffBlock } from "./DiffBlock";
 import { MarkdownView } from "./MarkdownView";
@@ -717,38 +720,60 @@ function QuestionChoiceRow({
 }) {
   const { text, recommended } = recommendedLabel(option.label);
   return (
-    <label className="ls-question-option" data-checked={checked}>
-      <input
-        type={kind}
-        name={name}
-        checked={checked}
-        className="ls-sr-only ls-question-native-input"
-        onChange={(e) => onChange(e.target.checked)}
-      />
-      <span
-        className="ls-question-keycap"
-        data-kind={kind}
-        data-checked={checked ? "true" : undefined}
-        aria-hidden="true"
-      >
-        {checked ? (
-          <DesktopIcon name="check" size="xs" />
-        ) : index <= 9 ? (
-          index
-        ) : null}
-      </span>
-      <span className="ls-question-option-body">
-        <span className="ls-question-option-label">
-          <span>{text}</span>
-          {recommended && (
-            <span className="ls-question-recommended-pill">{recommendedBadge}</span>
+    <>
+      <label className="ls-question-option" data-checked={checked}>
+        <input
+          type={kind}
+          name={name}
+          checked={checked}
+          className="ls-sr-only ls-question-native-input"
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        <span
+          className="ls-question-keycap"
+          data-kind={kind}
+          data-checked={checked ? "true" : undefined}
+          aria-hidden="true"
+        >
+          {checked ? (
+            <DesktopIcon name="check" size="xs" />
+          ) : index <= 9 ? (
+            index
+          ) : null}
+        </span>
+        <span className="ls-question-option-body">
+          <span className="ls-question-option-label">
+            <span>{text}</span>
+            {recommended && (
+              <span className="ls-question-recommended-pill">{recommendedBadge}</span>
+            )}
+          </span>
+          {option.description && (
+            <span className="ls-question-option-desc">{option.description}</span>
           )}
         </span>
-        {option.description && (
-          <span className="ls-question-option-desc">{option.description}</span>
-        )}
-      </span>
-    </label>
+      </label>
+      {option.preview && <OptionPreview label={text} source={option.preview} />}
+    </>
+  );
+}
+
+/** A sibling of the label so inspecting a mockup can never choose an answer. */
+export function OptionPreview({ label, source }: { label: string; source: string }) {
+  const { locale } = useI18n();
+  const copy = transcriptCopy(locale);
+  const [open, setOpen] = useState(false);
+  const theme = getResolvedTheme();
+  const preview = useMemo(() => open ? questionPreview(source, theme) : undefined, [source, theme, open]);
+  return (
+    <div className="ls-option-preview">
+      <button type="button" className="ls-tool-output-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? copy.closePreview : copy.preview} · {label}
+      </button>
+      {preview?.html ? (
+        <iframe title={label} sandbox="" referrerPolicy="no-referrer" srcDoc={preview.html} />
+      ) : preview ? <pre>{preview.text}</pre> : null}
+    </div>
   );
 }
 

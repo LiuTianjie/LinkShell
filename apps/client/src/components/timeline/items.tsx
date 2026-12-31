@@ -616,7 +616,7 @@ export const PlanCard = memo(function PlanCard({ item, active }: { item: Of<"pla
       </View>
       {item.explanation ? <Text selectable style={[type.subhead, { color: colors.secondaryLabel }]}>{item.explanation}</Text> : null}
       {item.markdown ? adapter.turn === "default" ? <Markdown text={item.markdown} /> :
-        <TranscriptDocument text={item.markdown} source={item.path || title || transcriptCopy(locale).plan} /> : null}
+        <TranscriptDocument text={item.markdown} path={item.path} source={item.path || title || transcriptCopy(locale).plan} /> : null}
       {item.path ? <LinkChip block={{ type: "resource_link", uri: item.path, name: pick({ zh: "查看计划文件", en: "View plan file", ja: "計画ファイルを表示" }) }} /> : null}
       {total ? <View style={{ height: 4, borderRadius: 2, backgroundColor: colors.fill, overflow: "hidden" }}>
         <View

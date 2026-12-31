@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { mcpAppKey, resolveMcpApp, widgetCopy } from "@linkshell/client-core";
 import type { ContentBlock, McpApp } from "@linkshell/wire";
 import { openExternalUrl } from "../../bridge/desktop-bridge";
 import type { Connection } from "../../core/connections";
@@ -14,7 +15,6 @@ import {
   appCsp,
   appDocument,
   appResourceMeta,
-  appTabId,
   decodeBase64Utf8,
   isAppPage,
   isSafeExternalUrl,
@@ -43,31 +43,38 @@ export function useMcpAppsDiscovery(params: {
 }): McpAppsDiscoveryState {
   const { connection, online, sessionId, sessionAgent } = params;
   const capable = params.capable ?? sessionAgent === "codex";
-  const [apps, setApps] = useState<McpApp[]>([]);
+  const [catalog, setCatalog] = useState<{ sessionId: string; connection: Connection; apps: McpApp[] }>();
   const [loading, setLoading] = useState(false);
+  const request = useRef<symbol | null>(null);
 
   const refresh = useCallback(async () => {
+    const current = Symbol();
+    request.current = current;
     if (!connection || !online || !sessionId || !capable) {
-      setApps([]);
+      setCatalog(undefined);
+      setLoading(false);
       return;
     }
     setLoading(true);
     try {
       const res = await connection.link.call("mcp.apps", { sessionId });
-      setApps(Array.isArray(res?.apps) ? res.apps : []);
+      if (current === request.current) {
+        setCatalog({ connection, sessionId, apps: Array.isArray(res?.apps) ? res.apps : [] });
+      }
     } catch {
-      setApps([]);
+      if (current === request.current) setCatalog(undefined);
     } finally {
-      setLoading(false);
+      if (current === request.current) setLoading(false);
     }
   }, [capable, connection, online, sessionId]);
 
   useEffect(() => {
     void refresh();
+    return () => { request.current = null; };
   }, [refresh]);
 
-  const safeApps = Array.isArray(apps) ? apps : [];
-
+  const safeApps = online && capable && catalog && catalog.connection === connection && catalog.sessionId === sessionId
+    ? catalog.apps : [];
   const showPluginTab = safeApps.length > 0 || capable;
 
   return {
@@ -114,14 +121,8 @@ export function McpAppPanel({
 
   const safeApps = useMemo(() => (Array.isArray(apps) ? apps : []), [apps]);
 
-  const selectedApp = useMemo(() => {
-    if (safeApps.length === 0) return undefined;
-    return (
-      safeApps.find(
-        (app) => appTabId(app.server, app.resourceUri) === initialAppKey,
-      ) ?? safeApps[0]
-    );
-  }, [safeApps, initialAppKey]);
+  const selectedApp = useMemo(() => resolveMcpApp(safeApps, initialAppKey), [safeApps, initialAppKey]);
+  const selectedKey = selectedApp && mcpAppKey(selectedApp);
 
   useEffect(() => {
     if (!connection || !online || !sessionId || !selectedApp) {
@@ -152,7 +153,7 @@ export function McpAppPanel({
         const meta = appResourceMeta(res.meta);
         const csp = appCsp(meta.csp);
         setLoadedPage({
-          key: appTabId(selectedApp.server, selectedApp.resourceUri),
+          key: mcpAppKey(selectedApp),
           srcDoc: appDocument(html, csp),
         });
       })
@@ -175,10 +176,13 @@ export function McpAppPanel({
     const frameEl = iframeRef.current;
     if (
       !frameEl ||
+      pageLoading ||
       !connection ||
       !sessionId ||
       !selectedApp ||
-      !loadedPage
+      !online ||
+      !loadedPage ||
+      loadedPage.key !== selectedKey
     ) {
       return undefined;
     }
@@ -291,12 +295,15 @@ export function McpAppPanel({
       observer?.disconnect();
       void bridge.teardown().finally(() => bridge.dispose());
     };
-  }, [connection, sessionId, selectedApp, loadedPage, locale, actions]);
+  }, [connection, sessionId, selectedApp, selectedKey, loadedPage, pageLoading, locale, actions, online]);
 
   return (
     <div className="inspector-panel-fill" data-testid="mcp-app-panel">
       <div className="inspector-preview-frame-wrap">
-        {safeApps.length === 0 ? (
+        {!selectedApp && initialAppKey !== undefined && !loading ? (
+          <EmptyState compact icon="puzzle" title={widgetCopy[locale].unavailable}
+            actions={<Button size="sm" variant="secondary" onClick={onRefresh}>{ti("refresh")}</Button>} />
+        ) : !selectedApp ? (
           <EmptyState
             icon="puzzle"
             title={ti("noMcpAppsTitle")}
@@ -317,16 +324,13 @@ export function McpAppPanel({
                 leadingIcon="refresh"
                 loading={loading || pageLoading}
                 disabled={!online || !sessionId}
-                onClick={() => {
-                  setReloadSeq((n) => n + 1);
-                  onRefresh();
-                }}
+                onClick={() => setReloadSeq((n) => n + 1)}
               >
                 {ti("refresh")}
               </Button>
             }
           />
-        ) : loadedPage ? (
+        ) : online && loadedPage && loadedPage.key === selectedKey ? (
           <iframe
             ref={iframeRef}
             key={loadedPage.key}

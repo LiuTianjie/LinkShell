@@ -1,4 +1,4 @@
-import { isImageResource } from "@linkshell/client-core";
+import { isImageResource, recordingMime } from "@linkshell/client-core";
 import type { ContentBlock } from "@linkshell/wire";
 import { Image } from "expo-image";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -35,6 +35,7 @@ import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { OwnedFloatingMenu, type FloatingMenuHandle } from "../app-menu";
 import { ContentBoundary } from "../content-boundary";
+import { RecordingView } from "./recording";
 import { Icon, type IconProps } from "../icon";
 import { PressableFeedback } from "../pressable-feedback";
 import { useTimelineSession } from "./context";
@@ -923,6 +924,11 @@ export const MarkdownImage = memo(function MarkdownImage({ url, alt }: { url: st
   useEffect(() => {
     setFailed(null);
   }, [url]);
+
+  const mime = hostFile && recordingMime(hostFile.path);
+  if (mime && hostFile) {
+    return <RecordingView key={hostFile.path} path={hostFile.path} label={alt?.trim()} mime={mime} />;
+  }
 
   if (failed && hostFile) {
     const label = alt?.trim() || baseName(hostFile.path);

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { emptyView, transcriptAdapter, transcriptCopy, transcriptDocument, userMessageText } from "@linkshell/client-core";
+import { emptyView, transcriptAdapter, transcriptCopy, transcriptDocuments, userMessageText } from "@linkshell/client-core";
 import type { GitInfo } from "@linkshell/wire";
 import {
   confirmAndDeleteSession,
@@ -422,6 +422,7 @@ function OutlinePopoverBody({
 
   const outlineEntries = useMemo<OutlineEntry[]>(() => {
     const list: OutlineEntry[] = [];
+    const documents = transcriptDocuments(safeView.items, adapter, locale);
     for (const item of safeView.items) {
       if (item.kind === "user") {
         const text = userMessageText(item.blocks).trim();
@@ -441,7 +442,7 @@ function OutlinePopoverBody({
       } else if (item.kind === "error" || (item.kind === "tool" && item.status === "failed")) {
         list.push({ id: item.id, kind: "error", label: item.kind === "error" ? item.message : item.title });
       } else {
-        const doc = transcriptDocument(item, adapter, locale);
+        const doc = documents.get(item.id);
         if (doc) {
           list.push({ id: item.id, kind: "document", label: [doc.title, doc.subtitle].filter(Boolean).join(" · ") });
         }

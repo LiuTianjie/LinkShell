@@ -381,20 +381,22 @@ function questionsOf(item: ToolItem): { header?: string; question: string }[] {
 }
 
 /** The questions a call asked (Claude's AskUserQuestion), with what each offered. */
-export function askedQuestions(item: ToolItem): { header?: string; question: string; options: string[]; multiple: boolean }[] {
+export function askedQuestions(item: ToolItem) {
   const raw = record(item.rawInput).questions;
   return (Array.isArray(raw) ? raw : []).flatMap((entry) => {
     const question = record(entry);
     const said = text(question.question) ?? text(question.text);
     if (!said) return [];
+    const previews: { label: string; source: string }[] = [];
     const options = (Array.isArray(question.options) ? question.options : []).flatMap((option) => {
       const fields = record(option);
       const label = text(fields.label) ?? text(option);
       if (!label) return [];
+      if (typeof fields.preview === "string" && fields.preview.trim()) previews.push({ label, source: fields.preview });
       const description = text(fields.description);
       return description && description !== label ? `${label} — ${description}` : label;
     });
-    return [{ header: text(question.header), question: said, options, multiple: question.multiSelect === true }];
+    return [{ header: text(question.header), question: said, options, previews, multiple: question.multiSelect === true }];
   });
 }
 

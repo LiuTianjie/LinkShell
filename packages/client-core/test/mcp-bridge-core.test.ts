@@ -8,11 +8,25 @@ import {
   isAppPage,
   isSafeExternalUrl,
   mcpContentBlocks,
+  mcpAppKey,
+  resolveMcpApp,
   negotiateMcpAppProtocolVersion,
   type McpJsonRpcMessage,
 } from "../src/index.js";
 
 describe("MCP App bridge core (SEP-1865 / M1)", () => {
+  it("keeps a chosen application bound to its connector and entry tool when the catalog changes", () => {
+    const app = { server: "codex_apps", connector: "one", resourceUri: "ui://panel", tool: "view", title: "App", entrypoints: ["thread"] };
+    const other = { ...app, connector: "two" };
+    const edit = { ...app, tool: "edit" };
+    const key = mcpAppKey(app);
+    expect(resolveMcpApp([app], undefined)).toBeUndefined();
+    expect(resolveMcpApp([other, edit, app], key)).toBe(app);
+    expect(resolveMcpApp([other, edit], key)).toBeUndefined();
+    expect(resolveMcpApp([app, other], "codex_apps::ui://panel")).toBeUndefined();
+    expect(resolveMcpApp([app], "codex_apps::ui://panel")).toBe(app);
+  });
+
   it("negotiates only supported protocol versions and never blindly echoes unknown versions", () => {
     expect(negotiateMcpAppProtocolVersion(MCP_APP_PROTOCOL)).toEqual({
       protocolVersion: MCP_APP_PROTOCOL,
@@ -54,6 +68,12 @@ describe("MCP App bridge core (SEP-1865 / M1)", () => {
       { name: "LinkShell", version: "0.10.135" },
     );
 
+    await bridge.receiveMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+    await bridge.receiveMessage({ jsonrpc: "2.0", id: "early", method: "tools/call", params: { name: "search" } });
+    expect(ready).not.toHaveBeenCalled();
+    expect(callTool).not.toHaveBeenCalled();
+    expect(sent.pop()).toMatchObject({ id: "early", error: { code: -32002 } });
+
     // Unknown version must return MCP_APP_PROTOCOL (NOT "2099-01-01") and fire onProtocolMismatch
     await bridge.receiveMessage({
       jsonrpc: "2.0",
@@ -75,6 +95,7 @@ describe("MCP App bridge core (SEP-1865 / M1)", () => {
     // Notifications before ready don't post; initialized flips ready
     bridge.notify("ui/notifications/host-context-changed", { theme: "light" });
     expect(sent).toHaveLength(1);
+    await bridge.receiveMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
     await bridge.receiveMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
     expect(bridge.ready).toBe(true);
     expect(ready).toHaveBeenCalledTimes(1);

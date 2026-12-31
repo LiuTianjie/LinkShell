@@ -1,3 +1,4 @@
+import { parentDirectory, parseFileLink } from "./file-links.js";
 import type { Locale } from "./i18n.js";
 import type { TimelineItem } from "./timeline.js";
 import { hasVisualization, transcriptParts, widgetName } from "./transcript-widget.js";
@@ -12,6 +13,7 @@ export interface TranscriptTool {
   /** Whitelisted details for the disclosure. Never dump arbitrary tool arguments. */
   fields?: [string, string][];
   emphasis?: "focus" | "artifact";
+  previews?: { label: string; source: string }[];
   /** A new Markdown artifact can be read directly, without opening the diff. */
   markdown?: string;
 }
@@ -32,21 +34,24 @@ export interface TranscriptAdapter {
 
 const copy = {
   zh: {
-    visualization: "交互内容", multiple: "可多选", documents: "产物", quote: "引用到回复", wait: "等待", implementation: "实施计划", walkthrough: "完成说明", tasks: "任务清单",
+    preview: "预览", closePreview: "收起预览", video: "查看录像", openFile: "打开文件", videoFailed: "无法读取录像", videoUnsupported: "设备无法播放这段录像，请打开原文件", videoTooLarge: "录像超过 64 MiB，请打开原文件", cancel: "取消", retry: "重试",
+    section: "引用章节", closeSections: "收起章节", snapshot: "全文", patch: "局部变更", record: "记录", visualization: "交互内容", multiple: "可多选", documents: "产物", quote: "引用到回复", wait: "等待", implementation: "实施计划", walkthrough: "完成说明", tasks: "任务清单",
     view: "会话显示", normal: "普通", thinking: "显示思考", verbose: "详细",
     plan: "拟议计划", cwd: "工作目录", path: "路径", search: "搜索", read: "读取", list: "列目录",
     page: "网页", find: "页内查找", opened: "已打开网页", opening: "正在打开网页", question: "问题",
     focus: "当前任务", artifact: "产物", status: "进度", description: "说明", range: "行号",
   },
   en: {
-    visualization: "Interactive content", multiple: "Choose any", documents: "Artifacts", quote: "Quote in reply", wait: "Wait", implementation: "Implementation plan", walkthrough: "Walkthrough", tasks: "Task list",
+    preview: "Preview", closePreview: "Hide preview", video: "View recording", openFile: "Open file", videoFailed: "Unable to load recording", videoUnsupported: "Cannot play this recording on this device. Open the original file.", videoTooLarge: "Recording exceeds 64 MiB. Open the original file.", cancel: "Cancel", retry: "Retry",
+    section: "Quote section", closeSections: "Hide sections", snapshot: "Full text", patch: "Partial change", record: "Entry", visualization: "Interactive content", multiple: "Choose any", documents: "Artifacts", quote: "Quote in reply", wait: "Wait", implementation: "Implementation plan", walkthrough: "Walkthrough", tasks: "Task list",
     view: "Transcript view", normal: "Normal", thinking: "Thinking", verbose: "Verbose",
     plan: "Proposed plan", cwd: "Working directory", path: "Path", search: "Search", read: "Read", list: "List files",
     page: "Page", find: "Find in page", opened: "Opened page", opening: "Opening page", question: "Question",
     focus: "Focus", artifact: "Artifact", status: "Progress", description: "Description", range: "Lines",
   },
   ja: {
-    visualization: "インタラクティブ表示", multiple: "複数選択可", documents: "成果物", quote: "返信に引用", wait: "待機", implementation: "実装計画", walkthrough: "作業レポート", tasks: "タスクリスト",
+    preview: "プレビュー", closePreview: "プレビューを閉じる", video: "録画を見る", openFile: "ファイルを開く", videoFailed: "録画を読み込めません", videoUnsupported: "この端末では再生できません。元のファイルを開いてください", videoTooLarge: "録画が 64 MiB を超えています。元のファイルを開いてください", cancel: "キャンセル", retry: "再試行",
+    section: "セクションを引用", closeSections: "セクションを閉じる", snapshot: "全文", patch: "部分変更", record: "履歴", visualization: "インタラクティブ表示", multiple: "複数選択可", documents: "成果物", quote: "返信に引用", wait: "待機", implementation: "実装計画", walkthrough: "作業レポート", tasks: "タスクリスト",
     view: "会話の表示", normal: "標準", thinking: "思考を表示", verbose: "詳細",
     plan: "提案された計画", cwd: "作業ディレクトリ", path: "パス", search: "検索", read: "読み取り", list: "一覧表示",
     page: "ページ", find: "ページ内検索", opened: "ページを開きました", opening: "ページを開いています", question: "質問",
@@ -176,16 +181,18 @@ const claude: TranscriptAdapter = {
     const label = toolLabel(item, locale);
     const words = copy[locale];
     const fields = targetFields(item, locale);
+    const previews: NonNullable<TranscriptTool["previews"]> = [];
     if (label.action === "question") {
       for (const q of askedQuestions(item)) {
         const header = q.header ?? words.question;
+        for (const preview of q.previews) previews.push({ ...preview, label: q.header ? `${q.header} · ${preview.label}` : preview.label });
         fields.push([q.multiple ? `${header} · ${words.multiple}` : header, [q.question, ...q.options.map(option => `· ${option}`)].join("\n")]);
       }
     }
     if (this.verbose && item.name && label.outcome !== "pending" && label.subject && label.subject !== item.name) {
-      return { label: { ...label, verb: item.name }, fields };
+      return { label: { ...label, verb: item.name }, fields, previews };
     }
-    return { label, fields };
+    return { label, fields, previews };
   },
 };
 
@@ -232,7 +239,10 @@ const antigravity: TranscriptAdapter = {
     const artifact = artifactOf(item);
     if (artifact) {
       const diff = item.content.find(c => c.type === "diff");
-      const markdown = item.status === "completed" && diff?.type === "diff" && diff.oldText == null && /\.md$/i.test(artifact)
+      // Host history can retain only a prefix of a large write (host/slim.ts).
+      const markdown = item.status === "completed" && !item.endUnreported && diff?.type === "diff"
+        && diff.oldText == null && /\.md$/i.test(artifact)
+        && !/\n… \[已(?:省略 \d+ KB，完整内容在电脑上|截断 \d+ KB 超长内容)\]$/.test(diff.newText.slice(-80))
         ? diff.newText : undefined;
       const name = fileName(artifact);
       const file = name.toLowerCase();
@@ -333,6 +343,84 @@ export function transcriptDocument(
     if (plan) return { title: words.plan, subtitle: headingOf(plan) };
   }
   return;
+}
+
+/** Files embedded in a document are relative to that document, including
+ * Walkthrough images beside a plan in the agent's own artifact directory. */
+export function transcriptDocumentBase(path: string | null | undefined, cwd: string | undefined): string | undefined {
+  const file = path && parseFileLink(path, cwd);
+  return (file && parentDirectory(file.path)) || cwd;
+}
+
+type DocumentEntry = { title: string; subtitle?: string };
+
+/** Number only writes of the exact same path in the loaded part of this session.
+ * A partial edit is a change to review, never a reconstructed file snapshot. */
+export function transcriptDocuments(items: readonly TimelineItem[], adapter: TranscriptAdapter, locale: Locale) {
+  const documents = new Map<string, DocumentEntry>();
+  if (adapter.turn === "default") return documents;
+  const groups = new Map<string, DocumentEntry[]>();
+  const words = copy[locale];
+  for (const item of items) {
+    const doc = transcriptDocument(item, adapter, locale);
+    if (!doc) continue;
+    documents.set(item.id, doc);
+    const path = item.kind === "plan" ? item.path : item.kind === "tool" ? adapter.artifactPath?.(item) : undefined;
+    if (!path) continue;
+    const history = groups.get(path) ?? [];
+    history.push(doc);
+    groups.set(path, history);
+    if (item.kind !== "tool") continue;
+    const name = fileName(path);
+    if (doc.title !== name && doc.title === words.artifact) doc.title = name;
+    if (transcriptTool(adapter, item, locale).markdown) doc.title += ` · ${words.snapshot}`;
+    else if (item.content.some(c => c.type === "patch" || (c.type === "diff" && c.oldText != null))) {
+      doc.title += ` · ${words.patch}`;
+    }
+  }
+  for (const history of groups.values()) {
+    if (history.length < 2) continue;
+    history.forEach((entry, index) => {
+      entry.title = `${words.record} ${index + 1}/${history.length} · ${entry.title}`;
+    });
+  }
+  return documents;
+}
+
+/** Keep offsets into one Markdown source. Selecting a parent includes its
+ * subsections, without eagerly copying a long document for every heading. */
+export function documentSections(markdown: string) {
+  const sections: { title: string; line: number; level: number; start: number; end: number }[] = [];
+  const parents: typeof sections = [];
+  let fence = "";
+  let offset = 0;
+  let line = 0;
+  for (const raw of markdown.split("\n")) {
+    const start = offset;
+    offset += raw.length + 1;
+    line++;
+    const delimiter = /^ {0,3}(\x60{3,}|~{3,})/.exec(raw)?.[1];
+    if (fence) {
+      if (delimiter && delimiter[0] === fence[0] && delimiter.length >= fence.length && raw.trim() === delimiter) fence = "";
+      continue;
+    }
+    if (delimiter) { fence = delimiter; continue; }
+    const heading = /^ {0,3}(#{1,6})[ \t]+(.+)/.exec(raw);
+    if (!heading) continue;
+    const title = heading[2]!.trim().replace(/[ \t]+#+$/, "");
+    if (!title) continue;
+    const level = heading[1]!.length;
+    while (parents.length && parents.at(-1)!.level >= level) parents.pop()!.end = start;
+    const section = { title, level, line, start, end: markdown.length };
+    parents.push(section);
+    sections.push(section);
+  }
+  // A lone document heading would duplicate the full quote button.
+  return sections.filter(section => section.start > 0 || section.end < markdown.length);
+}
+
+export function sectionQuote(text: string, source: string, section: ReturnType<typeof documentSections>[number]): string {
+  return `${fileName(source)} · L${section.line}\n${text.slice(section.start, section.end).trimEnd()}`;
 }
 
 // Stable identities double as keys for the completed-turn and streaming prefix caches.

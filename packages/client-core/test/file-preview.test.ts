@@ -6,6 +6,7 @@ import {
   isSameFileRevision,
   readFileAtLine,
   staticHtmlPreview,
+  questionPreview,
   type FileReadResult,
   type KnownFileRevision,
 } from "../src/index.js";
@@ -141,6 +142,16 @@ describe("file preview revision guard (F1)", () => {
       { offset: undefined, known: { size: 200, modifiedAt: 5000 } },
       { offset: 50, known: { size: 200, modifiedAt: 5000 } },
     ]);
+  });
+
+  it("keeps option mockups inert and preserves the spacing of text previews", () => {
+    const input = '<div style="padding:8px;background:url(https://example.org)" onclick="run()">' +
+      '<a href="https://example.org">Choose</a><script>run()</script><iframe src="https://example.org"></iframe></div>';
+    const page = questionPreview(input, "dark").html;
+    expect(page).toContain('<div style="padding:8px">Choose</div>');
+    expect(page).not.toMatch(/run\(|example\.org|<iframe|<script/);
+    expect(staticHtmlPreview(input)).toContain("<div>Choose</div>");
+    expect(questionPreview("```txt\n   +--+\n   |  |\n```", "dark").text).toBe("   +--+\n   |  |");
   });
 
   it("staticHtmlPreview emits explicit dark/light surfaces so dark-mode WebViews never flash white", () => {

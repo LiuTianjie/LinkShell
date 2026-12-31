@@ -1,3 +1,4 @@
+import { mcpAppKey, resolveMcpApp, widgetCopy } from "@linkshell/client-core";
 import type { ContentBlock, McpApp } from "@linkshell/wire";
 import { Stack, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -19,7 +20,6 @@ import {
   isAppPage,
   isSafeExternalUrl,
   McpAppBridgeController,
-  mcpAppTabId,
   mcpAppTitle,
   mcpContentBlocks,
   type AppHostContext,
@@ -34,10 +34,18 @@ interface LoadedMcpPage {
 
 export function McpAppScreen() {
   const { id, app: initialAppKey } = useLocalSearchParams<{ id: string; app?: string }>();
+  const { computer, link } = useConnection();
+  return <McpDirectory key={JSON.stringify([computer.key, id, initialAppKey])} id={id} initialAppKey={initialAppKey} link={link} />;
+}
+
+function McpDirectory({ id, initialAppKey, link }: {
+  id: string;
+  initialAppKey?: string;
+  link: ReturnType<typeof useConnection>["link"];
+}) {
   const insets = usePageInsets();
   const scheme = useColorScheme();
   const { locale, pick } = useLocale();
-  const { link } = useConnection();
   const actions = useActions();
   const online = useClient((state) => state.status === "online");
   const offline = useClient((state) => unreachable(state.status));
@@ -58,33 +66,27 @@ export function McpAppScreen() {
   const [containerSize, setContainerSize] = useState<{ width: number; height: number } | undefined>(undefined);
   const [reportedSize, setReportedSize] = useState<{ width?: number; height?: number } | null>(null);
 
-  const loadApps = useCallback(async () => {
-    if (!online || !id) return;
+  useEffect(() => {
+    setApps([]);
+    setAppsLoaded(false);
     setAppsError(null);
-    try {
-      const res = await link.call("mcp.apps", { sessionId: id }, 20_000);
+    if (!online || !id) return;
+    let cancelled = false;
+    void link.call("mcp.apps", { sessionId: id }, 20_000).then(res => {
+      if (cancelled) return;
       const next = Array.isArray(res?.apps) ? res.apps : [];
       setApps(next);
       setAppsLoaded(true);
-    } catch (reason: unknown) {
+    }, (reason: unknown) => {
+      if (cancelled) return;
       setAppsLoaded(true);
       setAppsError(describeActionError(reason));
-    }
-  }, [id, link, online]);
+    });
+    return () => { cancelled = true; };
+  }, [id, link, online, refreshSeq]);
 
-  useEffect(() => {
-    if (!online || !id) return;
-    void loadApps();
-  }, [id, loadApps, online, refreshSeq]);
-
-  const selectedApp = useMemo(() => {
-    if (apps.length === 0) return undefined;
-    if (selectedKey) {
-      const exact = apps.find((app) => mcpAppTabId(app.server, app.resourceUri) === selectedKey);
-      if (exact) return exact;
-    }
-    return apps[0];
-  }, [apps, selectedKey]);
+  const selectedApp = useMemo(() => resolveMcpApp(apps, selectedKey), [apps, selectedKey]);
+  const pageKey = selectedApp && mcpAppKey(selectedApp);
 
   useEffect(() => {
     if (!online || !id || !selectedApp) {
@@ -126,7 +128,7 @@ export function McpAppScreen() {
         const meta = appResourceMeta(res.meta);
         const csp = appCsp(meta.csp);
         setLoadedPage({
-          key: mcpAppTabId(selectedApp.server, selectedApp.resourceUri),
+          key: mcpAppKey(selectedApp),
           html: appDocument(rawHtml, csp),
         });
       })
@@ -142,7 +144,7 @@ export function McpAppScreen() {
     return () => {
       cancelled = true;
     };
-  }, [id, link, online, pick, refreshSeq, selectedApp]);
+  }, [id, link, online, pick, selectedApp]);
 
   const themeMode: "light" | "dark" = scheme === "dark" ? "dark" : "light";
   const latestContextRef = useRef({
@@ -153,7 +155,7 @@ export function McpAppScreen() {
   latestContextRef.current = { themeMode, locale, containerSize };
 
   useEffect(() => {
-    if (!id || !selectedApp || !loadedPage) {
+    if (!online || !id || !selectedApp || !loadedPage || loadedPage.key !== pageKey) {
       bridgeRef.current?.dispose();
       bridgeRef.current = null;
       return;
@@ -276,7 +278,7 @@ export function McpAppScreen() {
         bridgeRef.current = null;
       }
     };
-  }, [actions, id, link, loadedPage, pick, selectedApp]);
+  }, [actions, id, link, loadedPage, pick, selectedApp, online, pageKey]);
 
   useEffect(() => {
     bridgeRef.current?.setContext({ theme: themeMode });
@@ -322,7 +324,7 @@ export function McpAppScreen() {
         ]}
       />
 
-      {apps.length > 1 ? (
+      {selectedApp && apps.length > 1 ? (
         <View
           style={{
             borderBottomWidth: 0.5,
@@ -336,8 +338,8 @@ export function McpAppScreen() {
             contentContainerStyle={{ paddingHorizontal: 14, paddingVertical: 10, gap: 8 }}
           >
             {apps.map((app) => {
-              const key = mcpAppTabId(app.server, app.resourceUri);
-              const active = selectedApp && mcpAppTabId(selectedApp.server, selectedApp.resourceUri) === key;
+              const key = mcpAppKey(app);
+              const active = pageKey === key;
               return (
                 <Pressable
                   key={key}
@@ -402,6 +404,33 @@ export function McpAppScreen() {
           <ScrollableState>
             <LoadingState label={pick({ zh: "正在加载 MCP 应用…", en: "Loading MCP App...", ja: "読み込み中…" })} />
           </ScrollableState>
+        ) : !selectedApp && apps.length > 0 ? (
+          <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12 }}>
+            <Text style={[type.subhead, { color: colors.secondaryLabel, marginBottom: 8 }]}>
+              {selectedKey === undefined
+                ? pick({ zh: "选择应用后将运行它的入口工具", en: "Select an app to run its entry tool", ja: "アプリを選ぶと起動ツールが実行されます" })
+                : widgetCopy[locale].unavailable}
+            </Text>
+            {apps.map(app => (
+              <Pressable key={mcpAppKey(app)} accessibilityRole="button" onPress={() => {
+                haptics.selection();
+                setSelectedKey(mcpAppKey(app));
+              }} style={({ pressed }) => ({
+                paddingVertical: 12, gap: 4, opacity: pressed ? 0.6 : 1,
+                borderBottomWidth: 0.5, borderBottomColor: colors.separator,
+              })}>
+                <Text style={[type.body, { color: colors.label }]}>{mcpAppTitle(app)}</Text>
+                <Text style={[type.caption, { color: colors.secondaryLabel }]}>
+                  {[app.server, app.connector, app.tool].filter(Boolean).join(" · ")}
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        ) : !selectedApp && selectedKey !== undefined ? (
+          <ScrollableState>
+            <EmptyState icon={{ sf: "puzzlepiece.extension", md: "extension" }} title={widgetCopy[locale].unavailable}
+              action={{ title: widgetCopy[locale].retry, onPress: () => setRefreshSeq(value => value + 1) }} />
+          </ScrollableState>
         ) : apps.length === 0 ? (
           <ScrollableState>
             <EmptyState
@@ -430,7 +459,7 @@ export function McpAppScreen() {
               }}
             />
           </ScrollableState>
-        ) : loadedPage ? (
+        ) : online && loadedPage && loadedPage.key === pageKey ? (
           <View
             style={{
               flex: 1,
@@ -442,7 +471,7 @@ export function McpAppScreen() {
           >
             <WebView
               ref={webRef}
-              key={`${loadedPage.key}-${refreshSeq}`}
+              key={loadedPage.key}
               source={{ html: loadedPage.html }}
               originWhitelist={["about:blank"]}
               javaScriptEnabled

@@ -9,6 +9,7 @@ import {
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import {
+  mcpAppKey,
   subagentDisplay,
   subagentStatus,
   type ClientState,
@@ -30,7 +31,6 @@ import {
   revealOnDesktop,
 } from "../../bridge/desktop-bridge";
 import type { Computer, Connection } from "../../core/connections";
-import { appTabId } from "../../core/mcp-bridge";
 import { routerStore } from "../../core/router-store";
 import { DesktopIcon, SubagentGlyph, type DesktopIconName } from "../../icons";
 import {
@@ -162,6 +162,67 @@ interface InspectorNewTabViewProps {
   swarmSnapshot?: SwarmSnapshot | null;
   onOpenFile: (path: string) => void;
   onOpenTerminal?: () => void;
+}
+
+export function McpAppList({ computerKey, sessionId, mcpApps, replaceTabId }:
+  Pick<InspectorNewTabViewProps, "computerKey" | "sessionId" | "mcpApps"> & { replaceTabId: string }) {
+  const { ti } = useInspectorI18n();
+  return (
+    <section
+      className="ls-newtab__section ls-newtab__mcp"
+      data-testid="inspector-newtab-mcp"
+    >
+      <div className="ls-newtab__section-head">
+        <span className="ls-newtab__section-title">
+          <span>{ti("mcpPluginsSection")}</span>
+          <Badge variant="count" tone="neutral">
+            {mcpApps.length}
+          </Badge>
+        </span>
+      </div>
+
+      <div className="ls-newtab__subagent-list">
+        {mcpApps.map((app) => {
+          const key = mcpAppKey(app);
+          const label = app.title || app.tool || app.server;
+          return (
+            <button
+              key={key}
+              type="button"
+              className="ls-newtab__subagent-row"
+              data-mcp-key={key}
+              onClick={() =>
+                openInspectorTab(
+                  computerKey,
+                  sessionId,
+                  {
+                    id: `mcp:${key}`,
+                    kind: "mcp",
+                    appId: key,
+                    title: label,
+                  },
+                  { replaceTabId },
+                )
+              }
+            >
+              <DesktopIcon name="puzzle" size="sm" />
+              <span className="ls-newtab__subagent-body">
+                <span className="ls-newtab__subagent-title ls-truncate">
+                  {label}
+                </span>
+                {app.server && (app.server !== label || app.connector || app.tool !== label) ? (
+                  <span className="ls-newtab__subagent-task ls-truncate">
+                    {[app.server, app.connector, app.tool !== label && app.tool].filter(Boolean).join(" · ")}
+                  </span>
+                ) : null}
+              </span>
+              <DesktopIcon name="chevron-right" size="xs" />
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
 }
 
 export function InspectorNewTabView({
@@ -660,7 +721,7 @@ export function InspectorNewTabView({
             <MenuLabel>{ti("mcpPluginsGroup")}</MenuLabel>
             {mcpApps.length > 0 ? (
               mcpApps.map((app) => {
-                const key = appTabId(app.server, app.resourceUri);
+                const key = mcpAppKey(app);
                 const label = app.title || app.tool || app.server;
                 return (
                   <MenuItem
@@ -807,60 +868,7 @@ export function InspectorNewTabView({
 
       {/* Direct 1-Click MCP Plugins Section (when MCP apps exist) */}
       {mcpApps.length > 0 ? (
-        <section
-          className="ls-newtab__section ls-newtab__mcp"
-          data-testid="inspector-newtab-mcp"
-        >
-          <div className="ls-newtab__section-head">
-            <span className="ls-newtab__section-title">
-              <span>{ti("mcpPluginsSection")}</span>
-              <Badge variant="count" tone="neutral">
-                {mcpApps.length}
-              </Badge>
-            </span>
-          </div>
-
-          <div className="ls-newtab__subagent-list">
-            {mcpApps.map((app) => {
-              const key = appTabId(app.server, app.resourceUri);
-              const label = app.title || app.tool || app.server;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className="ls-newtab__subagent-row"
-                  data-mcp-key={key}
-                  onClick={() =>
-                    openInspectorTab(
-                      computerKey,
-                      sessionId,
-                      {
-                        id: `mcp:${key}`,
-                        kind: "mcp",
-                        appId: key,
-                        title: label,
-                      },
-                      { replaceTabId: "new-tab" },
-                    )
-                  }
-                >
-                  <DesktopIcon name="puzzle" size="sm" />
-                  <span className="ls-newtab__subagent-body">
-                    <span className="ls-newtab__subagent-title ls-truncate">
-                      {label}
-                    </span>
-                    {app.server && app.server !== label ? (
-                      <span className="ls-newtab__subagent-task ls-truncate">
-                        {app.server}
-                      </span>
-                    ) : null}
-                  </span>
-                  <DesktopIcon name="chevron-right" size="xs" />
-                </button>
-              );
-            })}
-          </div>
-        </section>
+        <McpAppList computerKey={computerKey} sessionId={sessionId} mcpApps={mcpApps} replaceTabId="new-tab" />
       ) : null}
 
       {/* Row 4: Borderless Environment & Context */}

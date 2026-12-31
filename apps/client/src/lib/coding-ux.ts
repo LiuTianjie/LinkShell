@@ -1,4 +1,4 @@
-import { transcriptAdapter, transcriptDocument, t as translateKey, type Locale, type TimelineItem } from "@linkshell/client-core";
+import { transcriptAdapter, transcriptDocuments, t as translateKey, type Locale, type TimelineItem } from "@linkshell/client-core";
 import { plainPreview, type GitDiffFile, type PortInfo } from "@linkshell/wire";
 import Storage from "expo-sqlite/kv-store";
 import { fileChanges, type FileChange } from "./describe";
@@ -201,11 +201,11 @@ export function extractSessionOutline(
   agent?: string,
   locale: Locale = "zh",
 ): SessionOutlineEntry[] {
-  const adapter = transcriptAdapter(agent);
+  const documents = transcriptDocuments(items, transcriptAdapter(agent), locale);
   const needle = searchQuery.trim().toLowerCase();
   const entries: SessionOutlineEntry[] = [];
   items.forEach((item, index) => {
-    const doc = transcriptDocument(item, adapter, locale);
+    const doc = documents.get(item.id);
     const extracted = doc ? { category: "documents" as const, ...doc } : timelineItemText(item);
     if (!extracted.category || !extracted.title) return;
     if (filter !== "all" && extracted.category !== filter) return;

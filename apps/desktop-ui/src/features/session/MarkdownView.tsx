@@ -18,6 +18,7 @@ import renderMarkdown, { type Components, type Options as MarkdownOptions } from
 import remarkGfm from "remark-gfm";
 import {
   HostImageCache,
+  recordingMime,
   isMermaidLanguage,
 } from "@linkshell/client-core";
 import { openExternalUrl } from "@/bridge/desktop-bridge";
@@ -42,6 +43,7 @@ import {
   toggleSwarmInspectorTab,
 } from "../inspector/inspector-tabs-store";
 import { useSwarmDiscovery } from "../inspector/swarm-discovery";
+import { RecordingView } from "./RecordingView";
 import { CopyImageButton, downloadImageFile } from "./ImageLightboxDialog";
 import { MermaidBlock } from "./MermaidBlock";
 import { supportsCustomHighlights } from "./session-search";
@@ -495,6 +497,19 @@ export function MarkdownImage({
   );
   const resolvedConnection =
     connection ?? (computerKey ? engine.connectionForKey(computerKey) : undefined);
+  const mime = hostTarget && recordingMime(hostTarget.path);
+  if (mime && hostTarget && resolvedConnection) {
+    return <RecordingView key={JSON.stringify([resolvedConnection.computer.key, sessionId, hostTarget.path])}
+      connection={resolvedConnection} sessionId={sessionId} path={hostTarget.path} label={alt?.trim()} mime={mime} />;
+  }
+  return <ImageEmbed cleanSrc={cleanSrc} isDirect={isDirect} hostTarget={hostTarget} resolvedConnection={resolvedConnection}
+    alt={alt} computerKey={computerKey} sessionId={sessionId} onOpenImage={onOpenImage} />;
+}
+
+function ImageEmbed({ cleanSrc, isDirect, hostTarget, resolvedConnection, alt, computerKey, sessionId, onOpenImage }:
+  Pick<MarkdownImageProps, "alt" | "computerKey" | "sessionId" | "onOpenImage"> & {
+    cleanSrc: string; isDirect: boolean; hostTarget: ReturnType<typeof resolveFileHrefTarget>; resolvedConnection?: Connection;
+  }) {
   const cacheKey =
     hostTarget && resolvedConnection
       ? `${resolvedConnection.computer.key}\0${hostTarget.path}`

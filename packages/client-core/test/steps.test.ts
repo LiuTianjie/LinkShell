@@ -15,6 +15,10 @@ import {
   mcpTranscriptWidget,
   toolOutput,
   transcriptDocument,
+  transcriptDocuments,
+  transcriptDocumentBase,
+  documentSections,
+  sectionQuote,
   transcriptAdapter,
   transcriptParts,
   type Step,
@@ -384,6 +388,27 @@ describe("transcript adapters", () => {
     const failed = tool({ ...read("missing"), status: "failed" });
     const rows = foldTurnTimeline([read("a"), failed, read("b"), item], new Set(), { agent: "gemini" });
     expect(rows.flatMap(row => row.type === "item" ? [row.item] : [])).toEqual(expect.arrayContaining([failed, item]));
+  });
+
+  it("keeps same-name artifacts in different folders separate and quotes a section with its nested code", () => {
+    const path = "/brain/a/walkthrough.md";
+    const other = "/brain/b/walkthrough.md";
+    const source = ["# Report", "## Review", "```md", "## Example", "```", "### Result", "OK", "## Next", "Later"].join("\n");
+    const artifacts = [write(path), write(other), edit(path)].map(item => ({ ...item, rawInput: { IsArtifact: true } }));
+    const docs = [...transcriptDocuments(artifacts, transcriptAdapter("antigravity"), "en").values()];
+    expect(docs[0]?.title).toContain("1/2");
+    expect(docs[1]?.title).not.toContain("1/2");
+    expect(docs[2]?.title).toContain("2/2");
+    const partial = tool({ toolKind: "edit", content: [{ type: "diff", path, oldText: null,
+      newText: "## Report\n… [已省略 48 KB，完整内容在电脑上]" }] });
+    expect(transcriptAdapter("agy").tool({ ...partial, rawInput: { IsArtifact: true } }, "en").markdown).toBeUndefined();
+    expect(transcriptDocumentBase("file:///brain/a/walkthrough.md", "/project")).toBe("/brain/a");
+    const sections = documentSections(source);
+    expect(sections.map(s => s.title)).toEqual(["Review", "Result", "Next"]);
+    const quote = sectionQuote(source, path, sections[0]!);
+    expect(quote).toContain("walkthrough.md · L2");
+    expect(quote).toContain("### Result\nOK");
+    expect(quote).not.toContain("## Next");
   });
 
   it("distinguishes Codex references from code examples and preserves surrounding text", () => {

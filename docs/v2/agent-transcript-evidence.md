@@ -67,6 +67,7 @@
 
 [Claude Code 桌面说明](https://code.claude.com/docs/en/desktop#switch-view-modes)给出了三种消息视图。Normal 折叠工具，保留完整回答。Thinking 在此基础上展示可用的思考信息，当前会话产生相应内容后才出现。Verbose 还展开工具和过程。旧版 Summary 已有迁移说明。桌面文档同时覆盖审阅、评论、后台任务等界面。
 
+- [AskUserQuestion 选项预览](https://code.claude.com/docs/en/agent-sdk/user-input#option-previews-typescript)与本机 SDK 的 `previewFormat` 声明区分 Markdown 和 HTML。检查 [Host 表单映射](../../packages/host/src/questions.ts) 的 `_claude/askUserQuestionOption`，历史工具则从 `questions[].options[].preview` 读取。缺少字段时保持原有选项。
 - 本机 `/Applications/Claude.app`，标识 `com.anthropic.claudefordesktop`，版本 `20.10192.1`。`Contents/Resources/ion-dist.asar` 可检索到 `transcript_view`、`tool_use_summary`、`tool_use_id`、`tool_result`、`AskUserQuestion`、`TaskCreate / Update / List / Stop`、`tool_progress`、`task_progress`、`EnterPlanMode / ExitPlanMode`、`redacted_thinking`、`compact_boundary` 和 L12 的桌面工具名。应用包有多个界面共用的资源，逐个确认 Code 会话能否触发。
 - 样式候选有 `--transcript-measure` 的 `768 / 960 / 1280px`，以及 `--chat-turn-gap`、`--cds-assistant-message-text-inset`、`.code-transcript-padding`。这些值作为测量入口，不能直接指定为 LinkShell 宽度。
 - 本机 Claude Code CLI `2.1.353`，项目安装的 `@anthropic-ai/claude-agent-sdk` 为 `0.3.352`。从 `packages/host/node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts` 的 `SDKMessage` 联合类型提取下表，省略统一的 SDK 前缀。它是排查遗漏的目录。每项还要分别核对桌面 JSONL、ACP 和 LinkShell 事件，不能推断每种消息都应在正文独立成行。
@@ -90,7 +91,7 @@ Google 的[产品迁移公告](https://developers.googleblog.com/an-important-up
 |---|---|---|
 | [Artifacts](https://antigravity.google/docs/artifacts)、[Implementation Plan](https://antigravity.google/docs/implementation-plan/) | 计划卡、侧栏、评论、反馈与修订。策略和入口影响是否出现 Proceed。即使没有按钮，用户也可能仍需回复 | A03–A06 |
 | [Walkthrough](https://antigravity.google/docs/walkthrough/)、[Review Changes](https://antigravity.google/docs/review-changes/) | 完成后的说明和可审阅的变更。Walkthrough 是结果说明，不能套上计划的阻塞审批 | A07–A08 |
-| [Browser](https://antigravity.google/docs/browser/)、[Screenshots](https://antigravity.google/docs/screenshots/) | 浏览器操作与截图、录制等可查看证据 | A07、A10 |
+| [Browser](https://antigravity.google/docs/browser/)、[Screenshots](https://antigravity.google/docs/screenshots/) | 浏览器子代理可能生成 WebM，CLI 也可能生成 MP4。完成说明通过 Markdown 引用产物目录的媒体。只加载明确引用的文件 | A07、A10 |
 | [Subagents](https://antigravity.google/docs/subagents/)、[Swarm](https://antigravity.google/docs/swarm/) | 活动、空闲、重新唤醒、停止、协作看板与成员状态 | A11–A12 |
 | [MCP Apps](https://antigravity.google/docs/mcp-apps/) | 官方展示内嵌、侧栏、完整页面和文件查看器等形态。这些形态需要分别判断当前数据入口能否支持 | V14、V18、A13 |
 | [ACP](https://antigravity.google/docs/ide/extensions/acp/)、[权限](https://antigravity.google/docs/permissions/) | CLI / IDE 集成与桌面应用的能力应分别确认 | A01、A14 |

@@ -72,16 +72,17 @@ export function transcriptParts(text: string, streaming: boolean): TranscriptPar
 }
 
 export function mcpTranscriptWidget(item: Tool): TranscriptWidget | undefined {
-  if (item.detail?.type !== "mcp" || item.status !== "completed" || item.endUnreported) return;
+  if (item.detail?.type !== "mcp" || item.endUnreported) return;
+  if (item.status !== "completed" && !(item.status === "failed" && record(item.rawOutput) && item.rawOutput.isError === true)) return;
   const app = item.detail.app;
   if (!app?.resourceUri.startsWith("ui://")) return;
   return { type: "mcp", item, server: item.detail.server, uri: app.resourceUri, connector: app.connector };
 }
 
 export const widgetCopy = {
-  zh: { incomplete: "历史记录不完整，无法还原交互内容", view: "查看交互内容", snapshot: "查看应用结果", close: "收起", loading: "正在加载…", failed: "无法加载此会话的交互内容", retry: "重新加载", expand: "放大", shrink: "缩小", local: "仅本地交互，不重新运行工具" },
-  en: { incomplete: "The saved result is incomplete and cannot be replayed.", view: "View interactive content", snapshot: "View app result", close: "Collapse", loading: "Loading…", failed: "Interactive content unavailable for this session", retry: "Reload", expand: "Expand", shrink: "Shrink", local: "Local interaction only. Tools won't run again." },
-  ja: { incomplete: "履歴が不完全なため再現できません", view: "インタラクティブ表示", snapshot: "アプリの結果を表示", close: "閉じる", loading: "読み込み中…", failed: "この会話のコンテンツを読み込めません", retry: "再読み込み", expand: "拡大", shrink: "縮小", local: "ローカル操作のみ。ツールは再実行されません" },
+  zh: { panel: "在侧栏查看", fullscreen: "全屏查看", back: "返回", unavailable: "找不到原应用，请刷新或重新选择", incomplete: "历史记录不完整，无法还原交互内容", view: "查看交互内容", snapshot: "查看应用结果", close: "收起", loading: "正在加载…", failed: "无法加载此会话的交互内容", retry: "重新加载", expand: "放大", shrink: "缩小", local: "仅本地交互，不重新运行工具" },
+  en: { panel: "Open in side panel", fullscreen: "Full screen", back: "Back", unavailable: "App unavailable. Refresh or choose another app.", incomplete: "The saved result is incomplete and cannot be replayed.", view: "View interactive content", snapshot: "View app result", close: "Collapse", loading: "Loading…", failed: "Interactive content unavailable for this session", retry: "Reload", expand: "Expand", shrink: "Shrink", local: "Local interaction only. Tools won't run again." },
+  ja: { panel: "サイドパネルで表示", fullscreen: "全画面表示", back: "戻る", unavailable: "アプリが見つかりません。更新するか再選択してください", incomplete: "履歴が不完全なため再現できません", view: "インタラクティブ表示", snapshot: "アプリの結果を表示", close: "閉じる", loading: "読み込み中…", failed: "この会話のコンテンツを読み込めません", retry: "再読み込み", expand: "拡大", shrink: "縮小", local: "ローカル操作のみ。ツールは再実行されません" },
 };
 
 export function widgetName(widget: TranscriptWidget): string {
@@ -103,11 +104,18 @@ function completeResult(item: Tool) {
   const result = item.rawOutput;
   if (!record(result) || result.truncated || result._truncated || !Array.isArray(result.content) ||
       (record(item.rawInput) && item.rawInput._truncated)) return;
+  if (result.content.some(entry => record(entry) &&
+      (entry.omitted || (record(entry.resource) && entry.resource.omitted)))) return;
   return result;
 }
 
 export function canReplayWidget(widget: TranscriptWidget): boolean {
   return widget.type !== "mcp" || !!completeResult(widget.item);
+}
+
+/** Both presentations share one fetched document, even when going full screen offline. */
+export interface TranscriptPage {
+  html(mode: "inline" | "fullscreen"): string;
 }
 
 /** A transcript viewer has no Host bridge. The inner sandbox gets only this
@@ -120,7 +128,7 @@ export async function loadTranscriptWidget(
   locale: Locale,
   theme: "light" | "dark",
   platform: "desktop" | "mobile",
-): Promise<string> {
+): Promise<TranscriptPage> {
   let html: string;
   let replay = "";
   if (widget.type === "visualization") {
@@ -137,7 +145,7 @@ export async function loadTranscriptWidget(
         protocolVersion: MCP_APP_PROTOCOL,
         hostInfo: { name: "LinkShell", version: "1" },
         hostCapabilities: {},
-        hostContext: { theme, locale, platform, displayMode: "inline", availableDisplayModes: ["inline"] },
+        hostContext: { theme, locale, platform },
       },
     }).replaceAll("<", "\\u003c");
     if (data.length > 2 * 1024 * 1024) throw new Error("Oversized tool result");
@@ -147,19 +155,35 @@ export async function loadTranscriptWidget(
     replay = `<script>
       const snapshot = JSON.parse(${JSON.stringify(data)});
       const send = message => frame.contentWindow.postMessage({ jsonrpc: "2.0", ...message }, "*");
-      let initialized = false, sent = false;
+      const context = snapshot.host.hostContext;
+      context.displayMode = document.documentElement.dataset.mode;
+      context.availableDisplayModes = [context.displayMode];
+      const size = () => ({ width: innerWidth, height: innerHeight });
+      let initialized = false, sent = false, scheduled = false;
+      addEventListener("resize", () => {
+        if (!sent || scheduled) return;
+        scheduled = true;
+        requestAnimationFrame(() => {
+          scheduled = false;
+          send({ method: "ui/notifications/host-context-changed", params: { containerDimensions: size() } });
+        });
+      });
       const deadline = setTimeout(failed, 10000);
       addEventListener("message", event => {
         if (event.source !== frame.contentWindow || event.data?.jsonrpc !== "2.0") return;
         const { id, method } = event.data;
+        if (id != null && typeof id !== "number" && typeof id !== "string") return;
         if (method === "ui/initialize" && id != null) {
           initialized = true;
+          context.containerDimensions = size();
           send({ id, result: snapshot.host });
         } else if (method === "ui/notifications/initialized" && initialized && !sent) {
           sent = true;
           clearTimeout(deadline);
           if (snapshot.input) send({ method: "ui/notifications/tool-input", params: { arguments: snapshot.input } });
           send({ method: "ui/notifications/tool-result", params: snapshot.result });
+        } else if (method === "ui/request-display-mode" && sent && id != null) {
+          send({ id, result: { mode: context.displayMode } });
         } else if (method === "ui/notifications/size-changed" && sent) {
           resize(event.data.params?.height);
         } else if (id != null && method) {
@@ -197,7 +221,7 @@ export async function loadTranscriptWidget(
         }).observe(document.body);
       });
     </script>${html}`;
-  return `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+  const documentBody = `<meta charset="utf-8"><meta name="referrer" content="no-referrer">
     <meta http-equiv="Content-Security-Policy" content="${policy}; frame-src about:">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <style>html,body,iframe{width:100%;height:100%;border:0;margin:0;display:block}</style>
@@ -224,4 +248,5 @@ export async function loadTranscriptWidget(
     </script>
     ${replay}
     <script>frame.srcdoc = ${JSON.stringify(body).replaceAll("<", "\\u003c")};</script>`;
+  return { html: mode => `<!doctype html><html data-mode="${mode}">${documentBody}</html>` };
 }

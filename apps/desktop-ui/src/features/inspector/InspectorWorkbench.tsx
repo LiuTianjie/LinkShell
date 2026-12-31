@@ -24,7 +24,7 @@ import {
   matchesShortcut,
   useDesktopCommand,
 } from "../../bridge/shortcuts";
-import { appTabId } from "../../core/mcp-bridge";
+import { TranscriptResultPanel } from "../session/TranscriptWidgetView";
 import {
   INSPECTOR_DEFAULT_WIDTH,
   INSPECTOR_MAX_WIDTH,
@@ -67,7 +67,7 @@ import {
   useConnectionTargetPlatform,
   useInspectorI18n,
 } from "./i18n-inspector";
-import { InspectorNewTabView } from "./InspectorNewTabView";
+import { InspectorNewTabView, McpAppList } from "./InspectorNewTabView";
 import {
   activateInspectorTab,
   closeInspectorTab,
@@ -465,24 +465,8 @@ export function InspectorWorkbench({
 
   const openRouterTab = useCallback(
     (target: InspectorTab) => {
-      if (target === "mcp") {
-        const first = mcpDiscovery.apps[0];
-        if (first) {
-          const key = appTabId(first.server, first.resourceUri);
-          openInspectorTab(
-            computerKey,
-            sessionId,
-            {
-              id: `mcp:${key}`,
-              kind: "mcp",
-              appId: key,
-              title: first.title || first.tool || first.server,
-            },
-            { openPanel: false },
-          );
-          return;
-        }
-      }
+      // A restored "mcp" tab doesn't identify a tool or even distinguish a
+      // historical result from a live app. Show the chooser until one is selected.
       openInspectorTab(
         computerKey,
         sessionId,
@@ -490,7 +474,7 @@ export function InspectorWorkbench({
         { openPanel: false },
       );
     },
-    [computerKey, mcpDiscovery.apps, sessionId],
+    [computerKey, sessionId],
   );
 
   // Only an explicit request (the router bumps its seq) opens a tab; switching sessions must
@@ -1437,6 +1421,16 @@ export function InspectorWorkbench({
                       cwd={cwd}
                       subagents={subagents}
                     />
+                  ) : tab.toolCallId !== undefined ? (
+                    connection && sessionId ? (
+                      <TranscriptResultPanel connection={connection} sessionId={sessionId}
+                        callId={tab.toolCallId} appKey={tab.appId} />
+                    ) : null
+                  ) : tab.appId === undefined && mcpDiscovery.apps.length > 0 ? (
+                    <div className="ls-newtab inspector-panel-scroll">
+                      <McpAppList computerKey={computerKey} sessionId={sessionId}
+                        mcpApps={mcpDiscovery.apps} replaceTabId={tab.id} />
+                    </div>
                   ) : (
                     <MemoMcpAppPanel
                       connection={connection}

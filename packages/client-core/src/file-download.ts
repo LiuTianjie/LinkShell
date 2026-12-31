@@ -20,6 +20,24 @@ export function mediaKind(path: string): "photo" | "video" | undefined {
   return undefined;
 }
 
+// Players hold the complete movie locally for seeking. Larger files still
+// open through the normal file viewer and streaming download path.
+export const MAX_RECORDING_BYTES = 64 * 1024 * 1024;
+
+export function recordingMime(path: string) {
+  if (/\.webm$/i.test(path)) return "video/webm";
+  if (/\.(mp4|m4v)$/i.test(path)) return "video/mp4";
+  if (/\.mov$/i.test(path)) return "video/quicktime";
+  return undefined;
+}
+
+export class DownloadSizeLimitError extends Error {
+  constructor() {
+    super("文件过大，请使用支持选择保存位置的浏览器（如 Chrome 或 Edge）下载。");
+    this.name = "DownloadSizeLimitError";
+  }
+}
+
 export function downloadAborted(): Error {
   return Object.assign(new Error("已取消下载"), { name: "AbortError" });
 }
@@ -106,7 +124,7 @@ export async function downloadFile(
   );
   check();
   if (options.maxBytes !== undefined && firstPart.size > options.maxBytes) {
-    throw new Error("文件过大，请使用支持选择保存位置的浏览器（如 Chrome 或 Edge）下载。");
+    throw new DownloadSizeLimitError();
   }
   const revision = firstPart.revision;
   const totalSize = firstPart.size;

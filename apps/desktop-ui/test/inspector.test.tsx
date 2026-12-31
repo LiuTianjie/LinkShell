@@ -1715,16 +1715,18 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     expect(logPanel.getAttribute("hidden")).toBeNull();
     expect(logPanel.textContent).toContain("built in 412ms");
 
-    // 1-click MCP Plugins in `+ 新标签页` open two separate `mcp:<key>` tabs with ZERO `.ls-mcp-bar` (#104 §2.3)
+    // Restored MCP routes have no app identity. Only choosing an app may load its page.
+    await act(async () => {
+      routerStore.getState().setInspectorTab("mcp");
+    });
+    await flushAsync();
+    expect(rig.callSpy.mock.calls.some(([method]) => method === "mcp.resource" || method === "mcp.call")).toBe(false);
+
+    // Choosing here and in `+ 新标签页` opens two separate tabs (#104 §2.3).
     const newTabBtn = container.querySelector<HTMLButtonElement>(
       "button.ls-inspector-newtab-btn",
     )!;
     expect(newTabBtn).not.toBeNull();
-    await act(async () => {
-      newTabBtn.click();
-    });
-    await flushAsync();
-
     const mcpRows1 = container.querySelectorAll<HTMLButtonElement>(
       '[data-testid="inspector-newtab-mcp"] .ls-newtab__subagent-row',
     );

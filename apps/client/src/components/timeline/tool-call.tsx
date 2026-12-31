@@ -14,6 +14,7 @@ import { TranscriptDocument } from "./document";
 import { useTranscript } from "./context";
 import { useClient } from "@/lib/client";
 import { Markdown } from "../markdown";
+import { OptionPreview } from "../option-preview";
 import { DiffStat } from "@/components/diff-stat";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
@@ -364,7 +365,7 @@ function ToolRow({ item }: { item: ToolItem }) {
   const open = openId === item.id;
   const { locale, pick } = useLocale();
   const adapter = useTranscript();
-  const { label, fields, emphasis, markdown } = transcriptTool(adapter, item, locale);
+  const { label, fields, emphasis, markdown, previews } = transcriptTool(adapter, item, locale);
   const described = useMemo(() => describeToolSummary(item, locale, label), [item, locale, label]);
   const widget = adapter.turn !== "default" ? mcpTranscriptWidget(item) : undefined;
   const { added, removed, hasDiff } = described.changeSummary;
@@ -461,6 +462,7 @@ function ToolRow({ item }: { item: ToolItem }) {
         // Room under an opened body, so the next step doesn't sit on it.
         <View style={{ marginLeft: GLYPH + 8, gap: 8, paddingBottom: 6 }}>
           {params.length ? <ParamsBlock entries={params} prose={item.detail?.type === "question"} /> : null}
+          {previews?.map((preview, index) => <OptionPreview key={index} {...preview} />)}
           {changes.map((change) => (
             <View key={change.path} style={{ gap: 4 }}>
               {changes.length > 1 ? (
@@ -471,7 +473,7 @@ function ToolRow({ item }: { item: ToolItem }) {
           ))}
           {command ? <CommandBlock item={item} command={command} output={output} /> : null}
           {plan || markdown ? adapter.turn !== "default" && item.status === "completed" && (plan || emphasis === "artifact") ? (
-            <TranscriptDocument text={plan || markdown || ""} source={adapter.artifactPath?.(item) ?? transcriptCopy(locale).plan} />
+            <TranscriptDocument text={plan || markdown || ""} path={adapter.artifactPath?.(item)} source={adapter.artifactPath?.(item) ?? transcriptCopy(locale).plan} />
           ) : <Markdown text={plan || markdown || ""} /> : null}
           {output && !command && !plan && (adapter.turn !== "default" || !hasDiff) ? <OutputBlock text={output} /> : null}
           {terminal && !output ? (

@@ -100,6 +100,19 @@ export function mcpAppTabId(server: string, resourceUri: string, callId?: string
   return callId ? `${server}::${resourceUri}::${callId}` : `${server}::${resourceUri}`;
 }
 
+/** A single resource can serve several tools, even on different connectors.
+ * A missing or ambiguous bookmark must never start a different tool. */
+export function mcpAppKey(app: Pick<McpApp, "server" | "connector" | "resourceUri" | "tool">): string {
+  return JSON.stringify([app.server, app.connector ?? null, app.resourceUri, app.tool]);
+}
+
+export function resolveMcpApp(apps: readonly McpApp[], key: string | undefined): McpApp | undefined {
+  if (typeof key !== "string") return;
+  if (key.startsWith("[")) return apps.find(app => mcpAppKey(app) === key);
+  const legacy = apps.filter(app => mcpAppTabId(app.server, app.resourceUri) === key);
+  return legacy.length === 1 ? legacy[0] : undefined;
+}
+
 export function mcpAppTitle(app: Pick<McpApp, "title" | "tool">): string {
   return app.title?.trim() || app.tool;
 }
@@ -278,6 +291,7 @@ export class McpAppBridgeCore {
   private readonly waiting = new Map<string | number, (message: McpJsonRpcMessage) => void>();
   private initialized = false;
   private disposed = false;
+  private closing = false;
   private lastNegotiation?: McpProtocolNegotiation;
 
   constructor(
@@ -339,7 +353,9 @@ export class McpAppBridgeCore {
   }
 
   async teardown(): Promise<void> {
-    if (this.initialized && !this.disposed) {
+    if (this.closing || this.disposed) return;
+    this.closing = true;
+    if (this.initialized) {
       await this.request("ui/resource-teardown", {}, 500);
     }
   }
@@ -362,7 +378,7 @@ export class McpAppBridgeCore {
       return;
     }
 
-    if (typeof message.method !== "string") return;
+    if (this.closing || typeof message.method !== "string") return;
     const params = asObject(message.params) ?? {};
     if (message.id === undefined) {
       this.handleNotification(message.method, params);
@@ -374,11 +390,13 @@ export class McpAppBridgeCore {
 
   private handleNotification(method: string, params: Record<string, unknown>): void {
     if (method === "ui/notifications/initialized") {
+      // A repeated notification must not launch the entry tool twice.
+      if (!this.lastNegotiation || this.initialized) return;
       this.initialized = true;
       this.handlers.ready();
       return;
     }
-    if (method === "ui/notifications/size-changed") {
+    if (this.initialized && method === "ui/notifications/size-changed") {
       const width = positiveFinite(params.width);
       const height = positiveFinite(params.height);
       if (width !== undefined || height !== undefined) {
@@ -411,6 +429,9 @@ export class McpAppBridgeCore {
     method: string,
     params: Record<string, unknown>,
   ): Promise<unknown> {
+    if (!this.initialized && method !== "ui/initialize" && method !== "ping") {
+      throw new McpBridgeError(-32002, "MCP App has not initialized");
+    }
     switch (method) {
       case "ui/initialize": {
         const negotiation = negotiateMcpAppProtocolVersion(params.protocolVersion);
@@ -445,7 +466,7 @@ export class McpAppBridgeCore {
         return this.handlers.readResource(params.uri);
       }
       case "ui/request-display-mode":
-        return { mode: "fullscreen" };
+        return { mode: this.context.displayMode };
       case "ui/open-link": {
         if (typeof params.url !== "string" || !isSafeExternalUrl(params.url)) {
           throw new McpBridgeError(-32602, "链接地址无效或不受支持");

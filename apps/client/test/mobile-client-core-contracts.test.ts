@@ -20,6 +20,7 @@ import {
 
 // Lightweight RN/Expo mocks so we can directly unit-test exported pure helpers from screen/component modules.
 vi.mock("react-native-webview", () => ({ WebView: "WebView" }));
+vi.mock("react-native-safe-area-context", () => ({ SafeAreaProvider: "SafeAreaProvider", SafeAreaView: "SafeAreaView" }));
 vi.mock("expo-web-browser", () => ({
   WebBrowserPresentationStyle: { PAGE_SHEET: "pageSheet" },
   openBrowserAsync: vi.fn(),

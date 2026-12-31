@@ -26,6 +26,9 @@ import {
   foldTurnTimeline,
   transcriptAdapter,
   transcriptCopy,
+  transcriptDocumentBase,
+  documentSections,
+  sectionQuote,
   transcriptTool,
   mcpTranscriptWidget,
   transcriptParts,
@@ -99,7 +102,7 @@ import {
   StatusDot,
   Tooltip,
 } from "@/primitives";
-import { ApprovalCard, AsyncQuestionsBar } from "./ApprovalQuestionCards";
+import { ApprovalCard, AsyncQuestionsBar, OptionPreview } from "./ApprovalQuestionCards";
 import { parseSentSlashCommand, slashTagIcon } from "./ComposerBox";
 import { composerQuotes } from "./composer-quotes";
 import { DiffBlock, DiffStatBadge } from "./DiffBlock";
@@ -3798,7 +3801,7 @@ function ToolCallRow({
     waitingForApproval && rawOutcome === "running"
       ? { ...item, status: "pending" as const }
       : item;
-  const { label, fields, emphasis, markdown } = transcriptTool(adapter, labelItem, locale);
+  const { label, fields, emphasis, markdown, previews } = transcriptTool(adapter, labelItem, locale);
   const widget = adapter.turn !== "default" ? mcpTranscriptWidget(item) : undefined;
   const viewer = widget?.type === "mcp" && (
     <TranscriptWidgetView key={JSON.stringify([item.id, widget.server, widget.connector, widget.uri])}
@@ -3918,13 +3921,14 @@ function ToolCallRow({
               ))}
             </dl>
           ) : null}
+          {previews?.map((preview, index) => <OptionPreview key={index} {...preview} />)}
           {(planMarkdown || markdown) && (
             <MarkdownView
               text={planMarkdown ?? markdown ?? ""}
               computerKey={connection.computer.key}
               connection={connection}
               sessionId={sessionId}
-              cwd={cwd}
+              cwd={emphasis === "artifact" ? transcriptDocumentBase(path, cwd) : cwd}
               searchQuery={searchQuery}
               onOpenImage={onOpenImage}
             />
@@ -4366,13 +4370,36 @@ function DocumentQuote({ connection, sessionId, text, source }: {
   source: string;
 }) {
   const { locale } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const sections = useMemo(() => documentSections(text), [text]);
+  const words = transcriptCopy(locale);
+  const add = (quote: string) => {
+    composerQuotes.getState().add(draftKeyFor(connection.computer.key, sessionId), quote, source);
+    setExpanded(false);
+    requestComposerFocus();
+  };
   return (
-    <button type="button" className="ls-tool-output-toggle" onClick={() => {
-      composerQuotes.getState().add(draftKeyFor(connection.computer.key, sessionId), text, source);
-      requestComposerFocus();
-    }}>
-      <DesktopIcon name="quote" size="xs" /> {transcriptCopy(locale).quote}
-    </button>
+    <div className="ls-document-quote">
+      <button type="button" className="ls-tool-output-toggle" onClick={() => add(text)}>
+        <DesktopIcon name="quote" size="xs" /> {words.quote}
+      </button>
+      {sections.length > 0 && (
+        <button type="button" className="ls-tool-output-toggle" aria-expanded={expanded}
+          onClick={() => setExpanded(value => !value)}>
+          {words.section} <DesktopIcon name={expanded ? "chevron-up" : "chevron-down"} size="xs" />
+        </button>
+      )}
+      {expanded && (
+        <div className="ls-document-sections">
+          {sections.map(section => (
+            <button key={section.start} type="button" className="ls-tool-output-toggle"
+              onClick={() => add(sectionQuote(text, source, section))}>
+              <span>L{section.line}</span> {section.title}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -4445,7 +4472,7 @@ function PlanTurnCard({
             computerKey={connection.computer.key}
             connection={connection}
             sessionId={sessionId}
-            cwd={cwd}
+            cwd={adapter.turn === "default" ? cwd : transcriptDocumentBase(item.path, cwd)}
             searchQuery={searchQuery}
             onOpenImage={onOpenImage}
           />
