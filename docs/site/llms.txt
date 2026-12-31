@@ -1,35 +1,37 @@
 # LinkShell
 
-> LinkShell lets you follow, steer and approve the coding agents running on your computer (Claude Code, Codex, Gemini CLI, GitHub Copilot, Cursor CLI, and ACP agents) from an iPhone, Android phone, or Apple Watch, with native remote desktop for Mac and Windows, a terminal, and local web previews. Fusion Mode opens another computer's apps alongside your own. Windows Fusion is in preview. Traffic between phone and computer is end-to-end encrypted (`Ed25519` + `X25519` + `XChaCha20-Poly1305`); the relay gateway is open source (MIT) and can be self-hosted free.
+> LinkShell is a full-platform, end-to-end encrypted AI coding workspace and remote computing command center. Manage Claude Code, OpenAI Codex, Gemini CLI, Antigravity, GitHub Copilot, Cursor, Grok, OpenCode, Cline, Kilo Code, Qwen Code, Kimi Code, TRAE, DeepSeek, GLM, and 20+ coding agents—plus native hardware-accelerated remote desktops and cross-OS Fusion Mode—from Mac and Windows desktop apps, a zero-install browser workspace (https://gateway.itool.tech/), iPhone, iPhone Duo, Android, and Apple Watch. Every feature is free forever when self-hosted (MIT core).
 
 - Website: https://linkshell.itool.tech/ (English: https://linkshell.itool.tech/en/)
+- Zero-Install Browser Workspace: https://gateway.itool.tech/
 - Full Technical & GEO Reference: https://linkshell.itool.tech/llms-full.txt
 - Docs: https://linkshell.itool.tech/en/docs/ (Chinese: https://linkshell.itool.tech/docs/)
-- Pricing: https://linkshell.itool.tech/en/pricing/
-- Guides:
+- Pricing: https://linkshell.itool.tech/en/pricing/ (Chinese: https://linkshell.itool.tech/pricing/)
+- Guides & Deep Links:
+  - [Mac & Windows Desktop Workspace](https://linkshell.itool.tech/desktop-workspace/) (Chinese: https://linkshell.itool.tech/zh/desktop-workspace/)
+  - [Zero-Install Browser Workspace](https://linkshell.itool.tech/browser-workspace/) (Chinese: https://linkshell.itool.tech/zh/browser-workspace/)
   - [Control Claude Code & Codex from iPhone, Android & Watch](https://linkshell.itool.tech/claude-code-mobile-remote/)
-  - [Claude Code from your phone](https://linkshell.itool.tech/en/claude-code/) (Chinese: https://linkshell.itool.tech/claude-code/, Japanese: https://linkshell.itool.tech/ja/claude-code/)
-  - [Codex from your phone](https://linkshell.itool.tech/en/codex/) (Chinese: https://linkshell.itool.tech/codex/, Japanese: https://linkshell.itool.tech/ja/codex/)
-  - [Windows & WSL2 Claude Code Remote Control](https://linkshell.itool.tech/windows-wsl-claude-code/)
+  - [Claude Code Remote Control](https://linkshell.itool.tech/en/claude-code/) (Chinese: https://linkshell.itool.tech/claude-code/, Japanese: https://linkshell.itool.tech/ja/claude-code/)
+  - [Codex Remote Control](https://linkshell.itool.tech/en/codex/) (Chinese: https://linkshell.itool.tech/codex/, Japanese: https://linkshell.itool.tech/ja/codex/)
+  - [Windows & WSL2 Claude Code Remote Control](https://linkshell.itool.tech/windows-wsl-claude-code/) (Chinese: https://linkshell.itool.tech/zh/windows-wsl-claude-code/)
   - [Apple Watch & Lock Screen Approvals](https://linkshell.itool.tech/apple-watch-claude-code/)
 - Source: https://github.com/LiuTianjie/LinkShell
-- iPhone app (U.S. App Store): https://apps.apple.com/us/app/linkshell/id6761547516
+- iPhone & Apple Watch App (U.S. App Store): https://apps.apple.com/us/app/linkshell/id6761547516
 - Android APK: https://linkshell.itool.tech/en/docs/#d-mobile-download
-- Mac and Windows desktop downloads: https://linkshell.itool.tech/en/docs/#d-install
+- Mac & Windows Desktop Downloads: https://linkshell.itool.tech/en/docs/#d-install
 
-## How it works
+## All 6 Client Surfaces & 3 Host OSes
 
-- **Host** (`linkshell host`): daemon on macOS, Windows 10/11, WSL2, or Linux that owns agent sessions, PTY terminals, localhost port previews, and the desktop screen stream.
-- **Clients**: native iOS + watchOS app, Android APK, standalone macOS/Windows desktop workspace, and E2E-encrypted web console.
-- **Encryption & Gateway**: peers authenticate via `Ed25519` signatures and establish ephemeral `X25519` + `XChaCha20-Poly1305` E2E tunnels. The gateway sees only ciphertext. Self-host `nickname4th/linkshell-gateway` free (MIT), or sign in with LinkShell Pro to use the managed global gateway + TURN screen relay.
-- **Fusion Mode**: remote apps appear in the Dock and Command-Tab on Mac and in the taskbar and Alt-Tab on Windows. Windows Fusion is in preview. Clipboard formats are negotiated by both desktops.
+- **Mac Desktop App** (macOS 13+, Apple Silicon & Intel): unified multi-machine workbench, native hardware-accelerated remote desktop with audio and system shortcuts, full Fusion Mode (remote apps in Dock & Command-Tab), 24/7 background service mode, built-in runtime (no Node required).
+- **Windows Desktop App** (Windows 10/11, x64 & ARM64, Installer & Portable ZIP): unified multi-machine workbench, hardware-accelerated remote desktop with stereo audio, bundled virtual display driver (headless/closed-lid & resolution matching), optional system control service (lock screen, UAC & admin windows), and Fusion Mode (preview).
+- **Browser Workspace** (`https://gateway.itool.tech/` or self-hosted gateway `/`): zero-install full desktop workspace inside Chrome, Safari, Edge, or Firefox with full in-browser end-to-end encryption, remote desktop with audio, drag-and-drop file upload, code diffs, file editing, real terminals, and local web previews.
+- **iPhone, iPhone Duo, Android & Apple Watch**: Lock Screen Live Activities, Dynamic Island & standalone/companion Apple Watch approvals, mid-turn steering queue, foldable dual-pane layout, native pocket remote desktop, and Codex Computer Use live preview.
+- **Supported Host Computers**: macOS 13+, Windows 10/11 (including WSL2), and Linux servers (`npm i -g linkshell-cli`).
 
-## Install
+## Built-in Coding Agents (20+)
 
-- Desktop app (macOS Apple silicon/Intel and Windows x64/ARM64): https://linkshell.itool.tech/en/docs/#d-install
-- CLI: `npm i -g linkshell-cli`, `brew install LiuTianjie/linkshell/linkshell`, or `curl -fsSL https://liutianjie.github.io/LinkShell/install.sh | sh`
-- One-time setup: `linkshell setup`
+Claude Code, OpenAI Codex, Gemini CLI, Antigravity, AGY CLI, GitHub Copilot, Cursor, Grok, OpenCode, Cline, Kilo Code, Qwen Code, Kimi Code, TRAE, DeepSeek, GLM, CodeBuddy, Qoder, MiniMax Code, Comate, plus any custom ACP agent or CLI tool.
 
 ## Pricing
 
-Every feature is free forever when paired with your own self-hosted MIT gateway. LinkShell Pro provides the zero-config global E2E relay + TURN screen streaming for $12/month or $99/year USD via international cards (¥9.9/mo or ¥49/yr CNY via Alipay), or choose the All-Access Annual Pass at $199/year USD (¥99/yr CNY) unlocking all 7 overseas iTool apps including StupidMirror Pro ($149/yr) — tax included. Subscribe at https://www.itool.tech/en/pro?product=linkshell&method=creem.
+Every feature across Desktop, Browser, Phone, and Watch is free forever when paired with your own self-hosted MIT gateway (`docker run nickname4th/linkshell-gateway` or `linkshell gateway`) or over local Wi-Fi. LinkShell Pro provides the managed global end-to-end encrypted relay, ready-to-use browser workspace, automatic multi-machine sync without QR codes, and managed video relay streaming for $12/month or $99/year USD via international cards (¥9.9/mo or ¥49/yr CNY via Alipay). The All-Access Annual Pass ($199/year USD or ¥99/yr CNY) unlocks LinkShell Pro, StupidMirror Pro, and all 7 overseas (8 China) iTool apps. Tax included. Subscribe at https://www.itool.tech/en/pro?product=linkshell&method=creem.

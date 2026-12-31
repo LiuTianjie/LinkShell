@@ -56,40 +56,40 @@ SWITCH_LABEL = {"zh": "中文", "en": "EN", "ja": "日本語"}
 
 META = {
     ("zh", "home"): {
-        "title": "LinkShell | 手机远程控制 Claude Code、Codex 编程 Agent",
-        "description": "LinkShell 让 Claude Code、Codex、Gemini CLI 等编程 Agent 留在电脑上运行，你在 iPhone、Android 或手表上看进度、审批和插话。还能远程控制 Mac 或 Windows，并用融合模式打开另一台电脑的应用。端到端加密，可自建网关。",
-        "keywords": "LinkShell, 手机远程控制 Claude Code, Codex 手机, 编程 Agent, AI 编程助手, 远程桌面, Mac 远程控制, 融合模式, Mac 应用串流, 远程终端, iOS, Android, 端到端加密, 自建网关",
-        "image_alt": "LinkShell 首页：离开电脑，Agent 接着干，手机上收到 Claude 的审批请求",
+        "title": "LinkShell | 全端 AI 编程工作台：Mac / Windows 桌面端、网页版与手机掌控全部电脑",
+        "description": "LinkShell 用一套全端加密工作台统一掌控你的全部电脑与 20+ 编程 AI。支持 Mac 与 Windows 桌面端、免安装浏览器工作台（gateway.itool.tech）、iPhone、Android 与 Apple Watch，内置原画质远程桌面与跨系统融合模式。核心开源免费自建，官方高速通道 ¥9.9/月起。",
+        "keywords": "LinkShell, AI 编程工作台, Mac 桌面工作台, Windows 桌面工作台, 浏览器工作台, 网页端控制 Claude Code, 手机远程控制 Claude Code, Codex, Gemini CLI, 远程桌面, 融合模式, 跨电脑应用, 端到端加密, 自建网关",
+        "image_alt": "LinkShell 全端工作台：Mac、Windows 桌面端、浏览器工作台与手机手表，统一掌控全部电脑与 AI",
     },
     ("zh", "docs"): {
-        "title": "LinkShell 文档 | 安装、连接手机、自建网关",
-        "description": "LinkShell 文档：安装 Mac / Windows 桌面 App 或 CLI，启动 Host，用局域网、官方网关或自建网关连接手机，远程桌面，在终端里用 linkshell claude / codex 接力，以及常见问题。",
-        "keywords": "LinkShell 文档, LinkShell 安装, 自建网关, linkshell claude, linkshell codex, 远程桌面, 连接手机",
-        "image_alt": "LinkShell：在手机上继续电脑里的编程 Agent",
+        "title": "LinkShell 文档 | Mac / Windows 桌面端、浏览器工作台与自建指南",
+        "description": "LinkShell 文档：下载 Mac / Windows 桌面端，打开免安装浏览器工作台，连接手机与手表，体验远程桌面、融合模式，以及一条命令自建私有中继。",
+        "keywords": "LinkShell 文档, LinkShell 安装, Mac 桌面版, Windows 桌面版, 浏览器工作台, 自建网关, 远程桌面, 融合模式",
+        "image_alt": "LinkShell 文档：一分钟配置全端 AI 与多电脑工作台",
     },
     ("zh", "pricing"): {
-        "title": "LinkShell 定价 | 免费使用，iTool 会员提供官方网关",
-        "description": "LinkShell 全部功能免费，自建网关即可使用。iTool 会员提供官方网关：单品 ¥49/年或 ¥9.9/月，全产品年包 ¥99/年，价格已含税，前往 iTool 官网购买。连接始终端到端加密。",
-        "keywords": "LinkShell 定价, iTool 会员, 官方网关, 免费, 自建网关",
-        "image_alt": "LinkShell：在手机上继续电脑里的编程 Agent",
+        "title": "LinkShell 定价 | 核心免费自建，LinkShell Pro 官方高速通道 ¥9.9/月起",
+        "description": "LinkShell 全端全部功能支持免费自建。LinkShell Pro 提供零配置官方加密高速通道、开箱即用网页工作台与全端自动同步：¥49/年或 ¥9.9/月，全产品年包 ¥99/年，已含税。",
+        "keywords": "LinkShell 定价, LinkShell Pro, iTool 会员, 官方高速通道, 浏览器工作台, 免费自建",
+        "image_alt": "LinkShell 定价：自建免费，官方高速通道按需开通",
     },
     ("en", "home"): {
-        "title": "LinkShell: Control Claude Code and Codex from Your Phone",
-        "description": "Follow Claude Code and Codex from your phone, with a terminal, localhost previews and remote desktop control for Mac and Windows. Steer mid-turn or self-host the encrypted gateway.",
-        "keywords": "LinkShell, Claude Code mobile, Codex on phone, remote control coding agent, AI coding agent, remote desktop, remote Mac, Fusion Mode, remote Mac apps, remote terminal, iOS, Android, end-to-end encryption, self-hosted gateway",
-        "image_alt": "LinkShell's home page: leave your desk, your agents keep going, with a request from Claude on the phone",
+        "title": "LinkShell — Desktop, Browser & Mobile Workspace for Every Computer & AI",
+        "description": "Command Claude Code, Codex, and 20+ coding agents from Mac, Windows, any web browser (gateway.itool.tech), iPhone, Android, or Apple Watch. Includes native remote desktop and cross-OS Fusion Mode. End-to-end encrypted and free to self-host.",
+        "keywords": "LinkShell, AI coding workspace, Mac desktop app, Windows desktop app, browser workspace, web app for Claude Code, Codex remote control, 20+ coding agents, remote desktop, Fusion Mode, iOS, Android, Apple Watch, end-to-end encryption, self-hosted",
+        "image_alt": "LinkShell workspace across Mac, Windows, browser, phone and watch: every computer and every AI within reach",
     },
     ("en", "docs"): {
-        "title": "LinkShell Docs: Install, Connect Your Phone, Self-Host",
-        "description": "Install LinkShell on Mac, Windows or Linux, connect your phone over local Wi-Fi or through a gateway, and hand off Claude Code and Codex sessions.",
-        "keywords": "LinkShell docs, install LinkShell, self-hosted gateway, linkshell claude, linkshell codex, remote screen, pair phone",
-        "image_alt": "LinkShell: follow the coding agents on your computer from your phone",
+        "title": "LinkShell Docs: Mac & Windows Desktop, Browser Workspace, Mobile & Self-Hosting",
+        "description": "Install LinkShell on Mac, Windows or Linux, launch the zero-install browser workspace, pair iPhone, Android or Apple Watch, and configure remote desktop or Fusion Mode.",
+        "keywords": "LinkShell docs, install LinkShell, Mac desktop, Windows desktop, browser workspace, self-hosted gateway, remote screen, Fusion Mode",
+        "image_alt": "LinkShell docs: set up desktop, browser and mobile access in a minute",
     },
     ("en", "pricing"): {
-        "title": "LinkShell Pricing: Free Self-Hosted, or Cloud Relay from $12/mo",
-        "description": "Every LinkShell feature is free with your own gateway. LinkShell Pro adds the managed end-to-end encrypted relay and TURN screen streaming for $12/month or $99/year — or unlock all 7 iTool apps with the $199/year All-Access Pass. Tax included.",
-        "keywords": "LinkShell pricing, LinkShell Pro, official gateway, free self-hosted, All-Access Pass",
-        "image_alt": "LinkShell: follow the coding agents on your computer from your phone",
+        "title": "LinkShell Pricing: Free Forever Self-Hosted, or Pro Cloud Relay from $12/mo",
+        "description": "Every feature across Mac, Windows, browser, phone and watch is free forever with your own server. LinkShell Pro adds the managed encrypted relay, instant browser workspace and high-speed remote desktop streaming for $12/mo or $99/yr — or unlock all 7 iTool apps for $199/yr.",
+        "keywords": "LinkShell pricing, LinkShell Pro, browser workspace, official cloud relay, free self-hosted, All-Access Pass",
+        "image_alt": "LinkShell pricing: self-host free forever or upgrade to Pro",
     },
     ("zh", "claude-code"): {
         "title": "手机远程控制 Claude Code：iPhone、Android 上审批和插话 | LinkShell",
@@ -130,9 +130,34 @@ META = {
 }
 
 APP_DESCRIPTION = {
-    "zh": "在手机上关注、审批和指挥电脑上运行的编程 Agent（Claude Code、Codex、Gemini CLI、GitHub Copilot 等），并提供远程桌面、终端和本地网页预览。端到端加密，可自建网关。",
-    "en": "Follow, steer and approve the coding agents running on your computer (Claude Code, Codex, Gemini CLI, GitHub Copilot and more) from your phone, with remote desktop control, a terminal and local web previews. End-to-end encrypted, with a self-hostable gateway.",
-    "ja": "パソコンで動くコーディングエージェント（Claude Code、Codex、Gemini CLI、GitHub Copilot など）を、スマートフォンから追い、承認し、指示を送れます。Mac のリモートデスクトップ、ターミナル、ローカル Web のプレビューにも対応。通信はエンドツーエンドで暗号化され、ゲートウェイはセルフホストできます。",
+    "zh": "全端加密 AI 编程与多电脑控制工作台：支持 Mac / Windows 原生桌面端、免安装浏览器工作台（gateway.itool.tech）、iPhone、Android 与 Apple Watch，内置 20+ 编程 AI、原画质远程桌面、跨系统融合模式、终端与本地网页预览。核心开源，可免费自建。",
+    "en": "End-to-end encrypted multi-machine AI coding workspace across Mac, Windows, any web browser (gateway.itool.tech), iPhone, Android and Apple Watch. Built-in support for 20+ coding agents, native remote desktop, cross-OS Fusion Mode, real terminals and local web previews. Open-source core, free to self-host.",
+    "ja": "Mac・Windows デスクトップ、インストール不要のブラウザワークスペース、iPhone・Android・Apple Watch からパソコン上のコーディングエージェント（Claude Code、Codex、Gemini CLI、GitHub Copilot など 20 種類以上）とリモートデスクトップを操作。エンドツーエンド暗号化、セルフホスト無料。",
+}
+FEATURE_LIST = {
+    "zh": [
+        "Mac（Apple Silicon / Intel）与 Windows（x64 / ARM64）原生桌面工作台",
+        "免安装端到端加密浏览器工作台（https://gateway.itool.tech/）",
+        "内置 20+ 主流编程 AI（Claude Code、Codex、Gemini CLI、Antigravity、Copilot、Cursor、Grok、Qwen Code、Kimi Code、TRAE、DeepSeek 等）",
+        "跨电脑融合模式（Mac ↔ Mac 与 Mac ↔ Windows 独立应用窗口与跨机剪贴板）",
+        "原画质硬件加速远程桌面、桌面声音同步、拖拽传文件与 Windows 虚拟屏支持",
+        "iPhone、iPhone Duo 折叠双栏、Android 与 Apple Watch 锁屏与腕上审批",
+    ],
+    "en": [
+        "Native Mac (Apple Silicon & Intel) and Windows (x64 & ARM64) Desktop Workspace",
+        "Zero-install end-to-end encrypted Browser Workspace (https://gateway.itool.tech/)",
+        "20+ built-in coding agents including Claude Code, Codex, Gemini CLI, Antigravity, GitHub Copilot, Cursor, Grok, OpenCode, Cline, Kilo Code, Qwen Code, Kimi Code, TRAE, DeepSeek and GLM",
+        "Cross-OS Fusion Mode for standalone remote app windows in Dock/Taskbar with shared clipboard",
+        "Hardware-accelerated native Remote Desktop with system audio, drag-and-drop file upload and Windows virtual display",
+        "iPhone, iPhone Duo dual-pane, Android and Apple Watch Lock Screen approvals and mid-turn steering",
+    ],
+    "ja": [
+        "Mac・Windows ネイティブデスクトップワークスペース",
+        "インストール不要・エンドツーエンド暗号化ブラウザワークスペース（https://gateway.itool.tech/）",
+        "Claude Code・Codex・Gemini CLI・Cursor・GitHub Copilot など 20 以上のエージェントに対応",
+        "リモートデスクトップ・Fusion モード・ターミナル・ローカルプレビュー",
+        "iPhone・Android・Apple Watch からのリアルタイム承認と指示",
+    ],
 }
 CRUMB = {
     "zh": {"home": "首页", "docs": "文档", "pricing": "定价", "claude-code": "Claude Code", "codex": "Codex"},
@@ -244,12 +269,18 @@ def text_of(fragment: str) -> str:
 def faq(page: str, view: str) -> list:
     if view == "docs":
         section = page[page.index('<h2 id="d-faq">'):page.index("</article>")]
+    elif view == "home" and 'id="home-faq"' in page:
+        section = page[page.index('id="home-faq"'):]
+        section = section[:section.index("</section>")]
     elif view == "pricing" or view in LANDING:
         section = page[page.index('<section class="faq'):]
         section = section[:section.index("</section>")]
     else:
         return []
-    return [(text_of(q), text_of(a)) for q, a in re.findall(r"<h3>(.*?)</h3>\s*<p>(.*?)</p>", section, re.S)]
+    pairs = re.findall(r"<h3>(.*?)</h3>\s*<p>(.*?)</p>", section, re.S)
+    if not pairs:
+        pairs = re.findall(r"<summary[^>]*>(.*?)</summary>\s*(?:<div[^>]*>)?\s*<p[^>]*>(.*?)</p>", section, re.S)
+    return [(text_of(q), text_of(a)) for q, a in pairs]
 
 
 def structured_data(lang: str, view: str, page: str) -> dict:
@@ -321,7 +352,8 @@ def structured_data(lang: str, view: str, page: str) -> dict:
             "name": "LinkShell",
             "description": APP_DESCRIPTION[lang],
             "applicationCategory": "DeveloperApplication",
-            "operatingSystem": "iOS, Android, macOS, Windows, Linux",
+            "operatingSystem": "macOS, Windows, Web Browser, iOS, Android, watchOS, Linux",
+            "featureList": FEATURE_LIST[lang],
             "url": site("home"),
             "downloadUrl": site("docs") + "#d-install",
             "installUrl": APP_STORE,
@@ -349,6 +381,18 @@ def structured_data(lang: str, view: str, page: str) -> dict:
         })
     if view == "home":
         graph.append({
+            "@type": "WebApplication",
+            "@id": BASE + "#web-app",
+            "name": "LinkShell Browser Workspace",
+            "url": "https://gateway.itool.tech/",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Any (Chrome, Safari, Edge, Firefox)",
+            "browserRequirements": "Requires a modern web browser (Chrome, Safari, Edge, or Firefox)",
+            "isAccessibleForFree": True,
+            "isPartOf": {"@id": software_id},
+            "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+        })
+        graph.append({
             "@type": "MobileApplication",
             "@id": BASE + "#ios-app",
             "name": "LinkShell",
@@ -365,7 +409,7 @@ def structured_data(lang: str, view: str, page: str) -> dict:
             "@type": "VideoObject",
             "@id": here + "#film",
             "name": film["name"],
-            "description": html.unescape(still_alt.group(1)),
+            "description": html.unescape(still_alt.group(1)) if still_alt else meta["image_alt"],
             "thumbnailUrl": BASE + film["still"],
             "contentUrl": BASE + film["video"],
             "uploadDate": film["uploaded"],
@@ -417,12 +461,7 @@ def head(lang: str, view: str, page: str) -> str:
         f'<meta name="twitter:image:alt" content="{e(meta["image_alt"])}" />',
     ]
     if view == "home":
-        # The film's still is the largest thing painted: fetch the one <picture> will choose first.
-        tall = "assets/promo/film-vertical.jpg" if lang == "zh" else "assets/promo/film-en-vertical.jpg"
-        lines += [
-            f'<link rel="preload" as="image" href="/{FILM[lang]["still"]}" media="(min-width: 701px)" fetchpriority="high" />',
-            f'<link rel="preload" as="image" href="/{tall}" media="(max-width: 700px)" fetchpriority="high" />',
-        ]
+        lines += []
     data = json.dumps(structured_data(lang, view, page), ensure_ascii=False, indent=2).replace("</", "<\\/")
     lines.append('<script type="application/ld+json">\n' + data + "\n</script>")
     return "\n".join("  " + line for line in lines) + "\n"
@@ -441,9 +480,9 @@ def build(source: str, lang: str, view: str) -> str:
         return match.group(0).replace(match.group(1), "") if view in match.group(2).split() else ""
     page = re.sub(r'  <style( data-views="([^"]*)")>.*?</style>\n', scoped, page, flags=re.S)
     if view != "home":
-        # The iPhone Duo viewer lives on the home page only.
-        page = replace_one(r'  <link rel="stylesheet" href="assets/duo/viewer\.css[^"]*" />\n', "", page)
-        page = replace_one(r'  <script src="assets/duo/viewer\.js[^"]*" defer></script>\n', "", page)
+        # Drop optional home-only duo viewer references when present.
+        page = re.sub(r'  <link rel="stylesheet" href="assets/duo/viewer\.css[^"]*" />\n', "", page, count=1)
+        page = re.sub(r'  <script src="assets/duo/viewer\.js[^"]*" defer></script>\n', "", page, count=1)
 
     # One language per address.
     page = pick_language(page, lang)
@@ -516,15 +555,15 @@ NOT_FOUND = """<!doctype html>
     /* Served for any missing address, at any depth: all links stay root-relative. */
     :root { color-scheme: dark; }
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #09090b; color: #f4f4f5;
-      font: 17px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif; }
+      font: 16px/1.6 "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif; }
     main { max-width: 560px; padding: 32px 24px; }
     img { border-radius: 10px; }
-    h1 { margin: 24px 0 8px; font-size: 34px; line-height: 1.2; letter-spacing: -.02em; font-weight: 600; }
+    h1 { margin: 24px 0 8px; font-size: 32px; line-height: 1.2; letter-spacing: -.03em; font-weight: 600; }
     p { margin: 0 0 6px; color: #a1a1aa; }
     nav { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
-    a { display: inline-flex; align-items: center; height: 44px; padding: 0 20px; border-radius: 999px; background: #18181b; color: #f4f4f5; text-decoration: none; }
-    a:hover, a:focus-visible { background: #222226; }
-    a.primary { background: #f4f4f5; color: #09090b; }
+    a { display: inline-flex; align-items: center; height: 42px; padding: 0 18px; border-radius: 12px; border: 1px solid rgba(255,255,255,.14); background: #111113; color: #f4f4f5; font-size: 14px; font-weight: 500; text-decoration: none; }
+    a:hover, a:focus-visible { background: #18181b; }
+    a.primary { background: #f4f4f5; border-color: transparent; color: #09090b; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -535,10 +574,10 @@ NOT_FOUND = """<!doctype html>
     <p lang="en">Nothing lives at this address; it may have moved.</p>
     <nav>
       <a class="primary" href="/">LinkShell 首页</a>
+      <a href="https://gateway.itool.tech/">网页工作台 ↗</a>
       <a href="/docs/">文档</a>
       <a href="/pricing/">定价</a>
       <a href="/en/" lang="en">English</a>
-      <a href="/en/docs/" lang="en">Docs</a>
     </nav>
   </main>
 </body>
