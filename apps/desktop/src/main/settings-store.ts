@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { normalizeKeepAwakeMode } from "./keep-awake.js";
 import { WorkspacePolicy } from "./policy.js";
+import { summonChoices, summonShortcut } from "./summon.js";
 
 /**
  * Typed, atomically persisted desktop shell settings (`userData/desktop.json`).
@@ -37,7 +38,7 @@ export class SettingsStore {
 
   appearance(): "light" | "dark" | "system" {
     const value = this.values.get("appearance");
-    return WorkspacePolicy.validAppearance(value) ? value : "dark";
+    return WorkspacePolicy.validAppearance(value) ? value : "system";
   }
 
   opaqueWindow(): boolean {
@@ -73,6 +74,8 @@ export class SettingsStore {
       updateChannel: this.updateChannel(),
       keepAwake: normalizeKeepAwakeMode(this.values.get("keepAwake")),
       notifications: this.notifications(),
+      summonShortcut: summonShortcut(this.values.get("summonShortcut"), process.platform),
+      summonChoices: [...summonChoices(process.platform)],
       ...(mode ? { hostMode: mode } : {}),
     };
   }

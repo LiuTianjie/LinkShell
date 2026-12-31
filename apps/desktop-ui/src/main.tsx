@@ -1,3 +1,5 @@
+// First, so the cascade layer order is declared before any component stylesheet.
+import "./styles/index.css";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { getDesktopCapability } from "./bridge";
@@ -13,7 +15,6 @@ import { ErrorBoundary } from "./primitives/ErrorBoundary";
 import { applyDesktopAppearance } from "./theme";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
-import "./styles/index.css";
 
 // Capture `#desktop=<capability>` and apply initial theme synchronously before first paint.
 const desktopCapability = getDesktopCapability();

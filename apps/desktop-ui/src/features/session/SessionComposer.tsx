@@ -108,6 +108,7 @@ import {
   type ComposerAttachment,
   type DroppedFileItem,
 } from "./session-helpers";
+import "./SessionComposer.css";
 
 const EMPTY_SUBAGENTS: NonNullable<ClientState["subagents"][string]> = [];
 const EMPTY_COMMANDS: SessionView["commands"] = [];

@@ -1,0 +1,250 @@
+@layer components {
+  /* Flat high-contrast monochrome primary action button */
+  .inspector-keycap-btn {
+    background-color: var(--ls-primary-bg);
+    color: var(--ls-primary-fg);
+    border: var(--ls-hairline) solid transparent;
+    box-shadow: none;
+    font-weight: 500;
+  }
+
+  .inspector-keycap-btn:hover:not(:disabled) {
+    background-color: var(--ls-primary-hover);
+    color: var(--ls-primary-fg);
+  }
+
+  .inspector-panel-fill {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .inspector-panel-fill[hidden] {
+    display: none;
+  }
+
+  .inspector-panel-scroll {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    overflow-x: clip;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+    padding: 10px 10px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Flush edge-to-edge layout for Changes tree + Diff sections (zero card-in-pane nesting) */
+  .inspector-panel-scroll:has(> .inspector-change-tree, > .inspector-diff-card) {
+    padding: 0 0 18px;
+    gap: 0;
+  }
+
+  .inspector-subbar {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-block-size: var(--inspector-subbar-h);
+    padding: 0 12px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-plain);
+    flex-shrink: 0;
+  }
+
+  .inspector-subbar-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .inspector-segmented {
+    display: inline-flex;
+    align-items: center;
+    padding: 0;
+    gap: 2px;
+    border-radius: var(--ls-radius-sm);
+    background-color: transparent;
+    border: 0;
+  }
+
+  .inspector-segmented-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    block-size: var(--ls-ctrl-2xs);
+    padding-inline: 8px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    line-height: var(--ls-leading-sm);
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .inspector-segmented-btn:not([aria-pressed="true"]):not([aria-selected="true"]):not([data-active="true"]):hover {
+    color: var(--ls-fg);
+    background-color: var(--ls-hover);
+  }
+
+  .inspector-segmented-btn[aria-pressed="true"],
+  .inspector-segmented-btn[aria-selected="true"],
+  .inspector-segmented-btn[data-active="true"] {
+    background-color: var(--ls-selection);
+    color: var(--ls-fg);
+    box-shadow: none;
+  }
+
+  .inspector-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--ls-radius-md);
+    background-color: var(--ls-card);
+    border: var(--ls-hairline) solid var(--ls-border);
+  }
+
+  .inspector-banner[data-tone="danger"] {
+    background-color: var(--ls-danger-soft);
+    border-color: var(--ls-danger);
+  }
+
+  .inspector-banner[data-tone="accent"] {
+    background-color: var(--ls-card);
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-preview-errors-banner__head > .inspector-subbar-group {
+    flex-shrink: 0;
+  }
+
+  .inspector-change-branchbar .inspector-segmented {
+    flex-shrink: 0;
+  }
+
+  .inspector-commit-input {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
+  @container ls-file-header (max-width: 440px) {
+    .ls-file-tab-header .inspector-segmented-btn {
+      padding-inline: 6px;
+    }
+  }
+
+  @container ls-file-header (min-width: 441px) and (max-width: 560px) {
+    .ls-file-tab-header:has(.inspector-segmented)
+      .ls-file-tab-header__actions
+      .ls-btn:has(.ls-btn__icon),
+    .ls-file-tab-header .inspector-segmented-btn {
+      padding-inline: 6px;
+    }
+  }
+
+  .ls-file-tab-body > .inspector-banner {
+    margin: 8px 10px 0;
+    flex-shrink: 0;
+  }
+
+  .inspector-code-editor {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    background-color: var(--ls-code);
+  }
+
+  /* While CodeMirror loads, the text is already there. */
+  .inspector-code-editor--loading {
+    margin: 0;
+    padding: 8px 12px;
+    overflow: auto;
+    color: var(--ls-code-fg);
+    font-family: var(--font-mono);
+    font-size: var(--ls-code-font-size, 13px);
+    line-height: var(--ls-code-line-height);
+  }
+
+  .inspector-preview-frame-wrap {
+    position: relative;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-plain);
+  }
+
+  .inspector-preview-frame-wrap[data-viewport]:not([data-viewport="responsive"]) {
+    overflow: auto;
+    padding: 16px;
+    background-color: var(--ls-inset);
+    align-items: center;
+  }
+
+  .inspector-preview-iframe,
+  .inspector-mcp-iframe {
+    flex: 1 1 auto;
+    inline-size: 100%;
+    block-size: 100%;
+    border: 0;
+    background-color: var(--ls-plain);
+  }
+
+  .inspector-item-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .ls-subagent-turn,
+  .ls-sidechat-msg__assistant {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-swarm-mode-switch .inspector-segmented-btn {
+    block-size: 20px;
+    padding-inline: 8px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+  }
+
+  .ls-swarm-mode-switch .inspector-segmented-btn:hover {
+    color: var(--ls-fg);
+  }
+
+  .ls-swarm-mode-switch .inspector-segmented-btn[aria-pressed="true"] {
+    background-color: var(--ls-card);
+    color: var(--ls-fg);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+}

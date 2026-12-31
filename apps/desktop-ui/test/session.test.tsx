@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { Profiler, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createStore } from "zustand/vanilla";
@@ -48,6 +46,7 @@ import {
   inspectorTabsStore,
   resetInspectorTabsForTests,
 } from "../src/features/inspector";
+import { readStyles } from "./stylesheets";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -373,10 +372,7 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
   });
 
   it("enforces `@layer components`, zero `!important`, `field-sizing: content`, `content-visibility: auto`, and scroll-state container queries in session.css", () => {
-    const css = readFileSync(
-      resolve(__dirname, "../src/styles/session.css"),
-      "utf8",
-    );
+    const css = readStyles("session");
     expect(css).toContain("@layer components");
     expect(css).not.toContain("!important");
     expect(css).not.toContain("overflow: hidden");
@@ -3949,5 +3945,33 @@ describe("Slice 2B-2: New Session, Streaming Timeline, Approvals/Questions & Cod
     const toolChips = container.querySelectorAll<HTMLElement>('[data-testid="tool-call-attachments"] .ls-turn-attachment-chip');
     expect(toolChips).toHaveLength(1);
     expect(toolChips[0]!.textContent?.trim()).toBe("ACP Prompt Spec");
+  });
+
+  it("renders Antigravity carousel fenced blocks as interactive slide decks with images and code", async () => {
+    const md = [
+      "````carousel",
+      "![First Slide](data:image/png;base64,iVBORw0KGgo=)",
+      "<!-- slide -->",
+      "Second slide text",
+      "````",
+    ].join("\n");
+
+    await act(async () => {
+      root.render(<MarkdownView text={md} />);
+    });
+    await flushAsync();
+
+    const carousel = container.querySelector<HTMLElement>(".ls-carousel");
+    expect(carousel).not.toBeNull();
+    expect(carousel?.querySelector(".ls-carousel__counter")?.textContent?.trim()).toBe("1 / 2");
+    expect(carousel?.querySelector("img")?.getAttribute("alt")).toBe("First Slide");
+
+    const nextBtn = carousel?.querySelectorAll<HTMLButtonElement>(".ls-carousel__controls button")[1];
+    expect(nextBtn).not.toBeNull();
+    await act(async () => {
+      nextBtn!.click();
+    });
+    expect(carousel?.querySelector(".ls-carousel__counter")?.textContent?.trim()).toBe("2 / 2");
+    expect(carousel?.textContent).toContain("Second slide text");
   });
 });

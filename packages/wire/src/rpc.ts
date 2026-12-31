@@ -263,6 +263,18 @@ const coreMethods = {
     params: z.object({ limit: z.number().int().positive().max(200).optional() }),
     result: z.object({ projects: z.array(projectSummarySchema) }),
   },
+  /**
+   * Sessions whose messages contain `query` (ASCII case-insensitive), newest first, each with its latest
+   * matching message. Hosts advertising `capabilities.contentSearch`.
+   */
+  "sessions.search": {
+    params: z.object({ query: z.string().trim().min(1).max(200), limit: z.number().int().positive().max(50).optional() }),
+    result: z.object({
+      results: z.array(z.object({ sessionId: z.string(), seq: z.number().int(), ts: z.number(), role: z.enum(["user", "agent"]), snippet: z.string() })),
+      /** It stopped early (many sessions): older ones may match too. */
+      truncated: z.boolean().optional(),
+    }),
+  },
   "sessions.list": {
     params: z.object({
       limit: z.number().int().positive().max(200).optional(),

@@ -25,6 +25,27 @@ export function isOpenPathApp(value: unknown): value is OpenPathApp {
   return typeof value === "string" && (OPEN_PATH_APPS as readonly string[]).includes(value);
 }
 
+type EditorApp = "vscode" | "cursor" | "zed" | "xcode";
+
+/**
+ * The editors installed here: one that registered its URL scheme, or, on a Mac, one in an
+ * Applications folder (Xcode registers none we use).
+ */
+export function installedEditors(
+  platform: NodeJS.Platform,
+  handlerFor: (url: string) => string,
+  exists: (path: string) => boolean,
+  home: string,
+): EditorApp[] {
+  const inApplications = (name: string) =>
+    platform === "darwin" && (exists(`/Applications/${name}.app`) || exists(`${home}/Applications/${name}.app`));
+  const found: EditorApp[] = (["vscode", "cursor", "zed"] as const).filter(
+    (app) => Boolean(handlerFor(`${URL_SCHEMES[app]}://`)) || inApplications(MAC_APPS[app]!),
+  );
+  if (inApplications("Xcode")) found.push("xcode");
+  return found;
+}
+
 /**
  * How to open `path` in `app`, never through a shell: the path is always one argv entry or a
  * URL-encoded file URL, so nothing in it can be read as a command.

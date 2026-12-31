@@ -1,0 +1,59 @@
+@layer components {
+  .ls-recording { display: block; max-width: 100%; color: var(--ls-fg-2); }
+
+  .ls-recording-actions {
+    display: flex;
+    align-items: center;
+    padding-inline: 6px;
+    margin-inline: -6px;
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-recording-actions:hover { background: var(--ls-hover); }
+
+  .ls-recording-toggle {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    text-align: start;
+    gap: 10px;
+    padding-block: 5px;
+    padding-inline-end: 6px;
+    cursor: pointer;
+  }
+
+  .ls-recording-icon {
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    color: var(--ls-fg-2);
+    border: var(--ls-hairline) solid var(--ls-border);
+    border-radius: 50%;
+  }
+
+  .ls-recording-toggle:is(:hover, [aria-expanded="true"]) .ls-recording-icon {
+    border-color: currentColor;
+    color: var(--ls-accent);
+  }
+
+  .ls-recording-name {
+    flex: 1;
+    overflow-wrap: anywhere;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    color: var(--ls-fg);
+  }
+
+  .ls-recording-meta {
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-recording video { display: block; max-width: 100%; max-height: 60vh; margin-block: 6px; border-radius: var(--ls-radius-md); }
+}

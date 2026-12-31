@@ -4,6 +4,7 @@ import {
   splitMarkdownDisplayMath,
   splitMarkdownImages,
   splitMarkdownMermaid,
+  unwrapMarkdownCarousels,
   type MarkdownSegment,
 } from "@linkshell/client-core";
 import { memo, use, useCallback, useMemo, useRef, type ComponentProps } from "react";
@@ -144,7 +145,7 @@ function splitSwarmSidecarPills(markdown: string): RichMarkdownSegment[] {
 
 function parseRichMarkdownSegments(raw: string): RichMarkdownSegment[] {
   if (!raw) return [];
-  const normalized = normalizeMarkdownForDisplay(raw);
+  const normalized = unwrapMarkdownCarousels(normalizeMarkdownForDisplay(raw));
   const mermaidSegments = splitMarkdownMermaid(normalized);
   const out: RichMarkdownSegment[] = [];
   for (const mSeg of mermaidSegments) {

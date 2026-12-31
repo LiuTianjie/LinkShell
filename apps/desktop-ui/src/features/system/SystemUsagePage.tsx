@@ -19,6 +19,7 @@ import {
   type DataTableColumn,
 } from "../../primitives";
 import { useSystemI18n } from "./system-i18n";
+import "./SystemUsagePage.css";
 
 type UsageDays = 1 | 7 | 30;
 type UsageMetric = "tokens" | "records";

@@ -2,6 +2,7 @@ import type { HTMLAttributes, ReactNode } from "react";
 import { DesktopIcon, type DesktopIconName } from "../icons";
 import { StatusDot, type StatusDotTone } from "./StatusDot";
 import { cn } from "./utils";
+import "./Badge.css";
 
 export type BadgeTone =
   | "neutral"

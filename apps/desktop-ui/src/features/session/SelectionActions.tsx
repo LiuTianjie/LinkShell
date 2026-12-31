@@ -7,6 +7,7 @@ import { showToast } from "@/primitives";
 import { askInSideChat } from "../inspector/side-chat-store";
 import { composerQuotes } from "./composer-quotes";
 import { useSessionCopy } from "./session-helpers";
+import "./SelectionActions.css";
 
 /** Long enough for a passage worth asking about; a whole transcript belongs in a file. */
 const MAX_QUOTE_CHARS = 6000;

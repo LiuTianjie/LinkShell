@@ -15,6 +15,7 @@ import {
 } from "react";
 import { registerOverlayOpen } from "../bridge/top-layer-registry";
 import { cn, mergeRefs, toCssAnchorName, useAnchorPositionFallback } from "./utils";
+import "./Popover.css";
 
 export type PopoverPlacement =
   | "bottom-start"

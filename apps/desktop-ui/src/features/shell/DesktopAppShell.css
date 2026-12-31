@@ -1,0 +1,653 @@
+@layer components {
+  /*
+   * Root Desktop Frame & Platform Material Adaptation
+   * Preserves .desktop-root[data-shell="electron"][data-platform="windows"|"macos"|"linux"]
+   * invariants verified by apps/windows/scripts/smoke.mjs.
+   */
+  .desktop-root {
+    position: relative;
+    inline-size: 100vw;
+    block-size: 100vh;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-ground);
+    color: var(--ls-fg);
+  }
+
+  .desktop-root[data-auth-gate="true"] > .desktop-main {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background-color: var(--ls-auth-canvas);
+  }
+
+  /* macOS vibrancy: paint the translucent L0 tint once across the whole shell so the docked sidebar
+     and the 6px perimeter gutter around the floating main/inspector islands share one seamless surface
+     with zero corner notch or color seam; L2 main canvas stays 100% opaque. */
+  .desktop-root[data-platform="macos"][data-translucent="true"] {
+    background-color: var(--ls-sidebar-translucent);
+  }
+
+  .desktop-root[data-platform="macos"][data-translucent="true"] > .desktop-workbench > .desktop-sidebar {
+    background-color: transparent;
+  }
+
+  /* Collapsed Sidebar Left Clearance: 84px on macOS (clears traffic lights cleanly with no dead gap) */
+  .desktop-root[data-platform="macos"][data-sidebar-collapsed="true"]:not([data-fullscreen="true"]) {
+    --titlebar-left-inset: 84px;
+  }
+
+  .desktop-root[data-platform="macos"][data-sidebar-collapsed="true"][data-fullscreen="true"],
+  .desktop-root:not([data-platform="macos"])[data-sidebar-collapsed="true"] {
+    --titlebar-left-inset: 12px;
+  }
+
+  /* Windows titleBarOverlay Safe Zone (~138px caption buttons + 12px breathing room) */
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"]) {
+    --ls-win-caption-w: 138px;
+    --caption-inset: max(
+      calc(12px + var(--ls-win-caption-w, 138px)),
+      calc(
+        100vw - env(titlebar-area-x, 0px) -
+          env(titlebar-area-width, calc(100vw - var(--ls-win-caption-w, 138px))) + 12px
+      )
+    );
+  }
+
+  .desktop-root[data-platform="macos"]:not([data-fullscreen="true"]) .modal-window-drag-strip {
+    inset-inline-start: 80px;
+  }
+
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"]) .modal-window-drag-strip {
+    inset-inline-end: 148px;
+  }
+
+  .desktop-root[data-shell="browser"][data-platform="macos"][data-sidebar-collapsed="true"]:not([data-fullscreen="true"]) {
+    --titlebar-left-inset: 12px;
+  }
+
+  .desktop-root[data-shell="browser"][data-platform="windows"]:not([data-fullscreen="true"]) {
+    --ls-win-caption-w: 0px;
+    --caption-inset: 12px;
+  }
+
+  :is(:root, .desktop-root)[data-shell="browser"] .modal-window-drag-strip {
+    display: none;
+    pointer-events: none;
+  }
+
+  .desktop-sidebar-backdrop {
+    display: none;
+  }
+
+  /* Unified 3-Column Sculpted Floating Island Workbench (Codex × Linear) */
+  .desktop-workbench {
+    --sidebar-col: var(--sidebar-w, 248px);
+    --inspector-col: 0px;
+    --ls-island-gap: 6px;
+    --ls-island-radius: 11px;
+    position: relative;
+    flex: 1 1 auto;
+    inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: grid;
+    grid-template-columns: var(--sidebar-col) minmax(0, 1fr) var(--inspector-col);
+  }
+
+  .desktop-root[data-sidebar-collapsed="true"] .desktop-workbench {
+    --sidebar-col: 0px;
+  }
+
+  .desktop-root[data-inspector-open="true"] .desktop-workbench {
+    --inspector-col: clamp(
+      280px,
+      var(--inspector-w, 400px),
+      max(280px, calc(100% - var(--sidebar-col) - 320px))
+    );
+  }
+
+  /* Fullscreen Remote Screen Stage: collapse workbench chrome so stage fills (0, 0, 100vw, 100vh) */
+  .desktop-root[data-screen-fullscreen="true"]
+    :is(
+      .desktop-sidebar-edge-sensor,
+      .desktop-sidebar-peek,
+      .desktop-col-sash,
+      .desktop-sidebar,
+      .desktop-main-header,
+      .desktop-surface-tabs,
+      .desktop-bottom-dock-slot,
+      .desktop-bottom-dock,
+      .desktop-inspector
+    ) {
+    display: none;
+  }
+
+  .desktop-root[data-screen-fullscreen="true"] .desktop-workbench {
+    grid-template-columns: minmax(0, 1fr);
+    transition: none;
+  }
+
+  .desktop-root[data-screen-fullscreen="true"] .desktop-main {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  /* L2 Sculpted Floating Workspace Island Canvas (100% opaque + container query root) */
+  .desktop-main {
+    box-sizing: border-box;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-plain);
+    margin-block: var(--ls-island-gap);
+    margin-inline: 0 var(--ls-island-gap);
+    border-radius: var(--ls-island-radius);
+    border: var(--ls-hairline) solid var(--ls-border);
+    box-shadow: var(--ls-shadow-island), var(--ls-top-rim);
+    contain: layout style;
+    container-name: main-canvas;
+    container-type: inline-size;
+  }
+
+  /* When sidebar is collapsed, keep clean edge inset on browser; on Electron macOS/Windows keep top
+     flush so native traffic lights (y=11) and Windows titleBarOverlay captions stay pixel-aligned. */
+  .desktop-root[data-sidebar-collapsed="true"] .desktop-main {
+    margin-inline-start: var(--ls-island-gap);
+  }
+
+  .desktop-root[data-shell="electron"][data-sidebar-collapsed="true"] .desktop-main,
+  .desktop-root[data-shell="electron"][data-platform="windows"]:not([data-fullscreen="true"]) .desktop-main {
+    margin-block-start: 0;
+    border-start-start-radius: 0;
+    border-start-end-radius: 0;
+    border-block-start: 0;
+  }
+
+  /* Paired Split Island when Right Inspector is open: unified outer silhouette with crisp inner seam */
+  .desktop-root[data-inspector-open="true"] .desktop-main {
+    margin-inline-end: 0;
+    border-start-end-radius: 0;
+    border-end-end-radius: 0;
+    border-inline-end: 0;
+  }
+
+  .desktop-main-body {
+    box-sizing: border-box;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Keyed Route / Tab Stage Wrapper: NEVER carries a resting transform so position: fixed descendants stay anchored */
+  .desktop-stage-enter {
+    box-sizing: border-box;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Dockable Bottom Terminal Drawer Slot inside L2 (clipped outer height avoids 60fps xterm reflow) */
+  .desktop-bottom-dock-slot {
+    flex: 0 0 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .desktop-bottom-dock-slot[data-open="true"] {
+    block-size: var(--bottom-dock-h, 260px);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  /* L3 Right Inspector Workbench (paired sculpted island half, inline-size container query root) */
+  .desktop-inspector {
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-bg);
+    margin-block: var(--ls-island-gap);
+    margin-inline: 0 var(--ls-island-gap);
+    border-radius: 0 var(--ls-island-radius) var(--ls-island-radius) 0;
+    border: var(--ls-hairline) solid var(--ls-border);
+    box-shadow: var(--ls-shadow-island), var(--ls-top-rim);
+    contain: layout style;
+    container-name: inspector-pane;
+    container-type: inline-size;
+  }
+
+  .desktop-root[data-shell="electron"][data-sidebar-collapsed="true"] .desktop-inspector,
+  .desktop-root[data-shell="electron"][data-platform="windows"]:not([data-fullscreen="true"]) .desktop-inspector {
+    margin-block-start: 0;
+    border-start-end-radius: 0;
+    border-block-start: 0;
+  }
+
+  .desktop-inspector__body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .desktop-root:not([data-inspector-open="true"]) .desktop-inspector {
+    margin: 0;
+    border: 0;
+    box-shadow: none;
+    visibility: hidden;
+    pointer-events: none;
+    content-visibility: hidden;
+  }
+
+  /*
+   * 60/120fps Desktop Workbench & Stage Motion System (all durations <= 200ms)
+   * - Column tracks snap in a single layout pass (no per-frame text reflow);
+   *   panels themselves enter/exit via GPU-composited opacity + transform.
+   * - Keyed stage entrance (160ms) ending at transform: none.
+   */
+  @keyframes ls-stage-enter {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes ls-stage-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .desktop-inspector {
+      opacity: 1;
+      transform: translateX(0);
+      transition-property: opacity, transform, visibility;
+      transition-duration: var(--ls-dur-base);
+      transition-timing-function: var(--ls-ease-out);
+      transition-behavior: allow-discrete;
+    }
+
+    .desktop-inspector__body {
+      opacity: 1;
+      transform: translateX(0);
+      transition:
+        opacity var(--ls-dur-base) var(--ls-ease-out),
+        transform var(--ls-dur-base) var(--ls-ease-out);
+    }
+
+    @starting-style {
+      .desktop-root[data-inspector-open="true"] .desktop-inspector,
+      .desktop-root[data-inspector-open="true"] .desktop-inspector__body {
+        opacity: 0;
+        transform: translateX(8px);
+      }
+    }
+
+    .desktop-root:not([data-inspector-open="true"]) .desktop-inspector {
+      opacity: 0;
+      transform: translateX(8px);
+    }
+
+    .desktop-stage-enter:not([data-stage-kind="screen"]) {
+      animation: ls-stage-enter var(--ls-dur-base) var(--ls-ease-out);
+    }
+
+    .desktop-stage-enter[data-stage-kind="screen"] {
+      animation: ls-stage-fade var(--ls-dur-fast) var(--ls-ease-out);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .desktop-bottom-dock-slot,
+    .desktop-inspector {
+      transition: opacity var(--ls-dur-hover) var(--ls-ease-out);
+    }
+  }
+
+  /* Responsive Tablet / Mobile Browser Layout (< 900px Inspector sheet, < 768px Sidebar drawer) */
+  @media (max-width: 900px) {
+    .desktop-root[data-shell="browser"][data-inspector-open="true"] .desktop-workbench {
+      --inspector-col: 0px;
+    }
+
+    .desktop-root[data-shell="browser"][data-inspector-open="true"] .desktop-inspector {
+      position: fixed;
+      inset-block: 0;
+      inset-inline-end: 0;
+      inline-size: min(420px, 100vw);
+      margin: 0;
+      border-radius: 0;
+      z-index: 38;
+      box-shadow: var(--ls-shadow-popover);
+    }
+  }
+
+  @media (max-width: 767px) {
+    .desktop-root[data-shell="browser"] {
+      block-size: 100dvh;
+    }
+
+    .desktop-root[data-shell="browser"] .desktop-workbench {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
+    }
+
+    .desktop-root[data-shell="browser"] .desktop-main {
+      grid-area: 1 / 1;
+      margin: 0;
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
+    }
+
+    .desktop-root[data-shell="browser"]:not([data-inspector-open="true"]) .desktop-inspector {
+      display: none;
+    }
+
+    .desktop-root[data-shell="browser"] .desktop-col-sash,
+    .desktop-root[data-shell="browser"] .desktop-sidebar-edge-sensor {
+      display: none;
+    }
+
+    .desktop-root[data-shell="browser"]:not([data-sidebar-collapsed="true"]) .desktop-sidebar-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 41;
+      display: block;
+      background-color: var(--ls-backdrop);
+    }
+  }
+}
+
+@layer primitives {
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"]) dialog.ls-dialog[data-size="system"] {
+    block-size: min(680px, calc(100dvh - 96px));
+  }
+
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"]) dialog.ls-dialog[data-size="lightbox"] {
+    block-size: min(92dvh, calc(100dvh - 96px));
+  }
+
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"]) dialog.ls-dialog[data-size="sm"] {
+    margin-block-start: max(48px, 18dvh);
+  }
+
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"]) dialog.ls-dialog[data-size="md"] {
+    margin-block-start: max(48px, 16dvh);
+  }
+
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"]) dialog.ls-dialog[data-size="palette"] {
+    margin-block-start: max(48px, 14dvh);
+  }
+
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"]) dialog.ls-dialog[data-size="lg"] {
+    margin-block-start: max(48px, 12dvh);
+  }
+
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"])
+    dialog.ls-dialog:is([data-size="sm"], [data-size="md"], [data-size="palette"], [data-size="lg"])
+    > .ls-dialog__surface {
+    max-block-size: calc(100dvh - 96px);
+  }
+}
+
+@layer components {
+  /* Left-Edge Hover Peek Drawer (when Sidebar is collapsed) */
+  .desktop-sidebar-edge-sensor {
+    position: fixed;
+    inset-block-start: var(--chrome-h);
+    inset-block-end: 0;
+    inset-inline-start: 0;
+    inline-size: 8px;
+    z-index: 35;
+    background: transparent;
+  }
+
+  .desktop-root:not([data-sidebar-collapsed="true"]) .desktop-sidebar-edge-sensor {
+    display: none;
+    pointer-events: none;
+  }
+
+  /* The open inspector carries its own toggle at the same window edge; one is enough.
+     Keep the topbar toggle visible whenever the inspector is closed (even while kept warm in DOM). */
+  .desktop-root[data-inspector-open="true"]:has(.ls-inspector-header) .workspace-topbar__inspector-toggle {
+    display: none;
+  }
+
+  .welcome-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 12px;
+    max-inline-size: 420px;
+    padding: 32px 24px;
+  }
+
+  .welcome-stage__logo {
+    inline-size: 44px;
+    block-size: 44px;
+    object-fit: contain;
+    display: block;
+    user-select: none;
+    pointer-events: none;
+    margin-block-end: 4px;
+  }
+
+  .welcome-stage__title {
+    margin: 0;
+    font-size: var(--ls-text-2xl);
+    line-height: var(--ls-leading-2xl);
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    color: var(--ls-fg);
+  }
+
+  .welcome-stage__desc {
+    margin: 0;
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    color: var(--ls-fg-2);
+    text-wrap: balance;
+  }
+
+  .welcome-stage__actions {
+    margin-block-start: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+
+  .shell-new-session-host {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .home-fusion-row__icon {
+    color: var(--ls-accent);
+  }
+
+  /* Calm, Concise Workspace Home Hub */
+  .home-hub {
+    max-inline-size: 740px;
+    gap: 24px;
+  }
+
+  .home-compact-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-block-end: 16px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .home-fusion-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .home-fusion-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 0;
+    border-radius: 0;
+    border: 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
+    flex-wrap: wrap;
+  }
+
+  .home-fusion-row__body {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+  }
+
+  .home-fusion-row__title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .home-fusion-row__subtitle {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+  }
+
+  /* Sidebar Column Split Sash Wrapper */
+  .desktop-col-sash {
+    position: absolute;
+    inset-block: 0;
+    z-index: 25;
+    display: flex;
+    transition: none;
+  }
+
+  .desktop-col-sash--sidebar {
+    inset-inline-start: var(--sidebar-col, var(--sidebar-w, 256px));
+  }
+
+  /* Loading / offline state for the selected computer (home hub, projects) */
+  .home-state {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 16px 12px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-2);
+  }
+
+  .home-state__hint {
+    flex-basis: 100%;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  /* Fullscreen Remote Screen Stage: collapse workbench chrome so stage fills (0, 0, 100vw, 100vh) */
+  .desktop-root[data-screen-fullscreen="true"]
+    :is(
+      .desktop-sidebar-edge-sensor,
+      .desktop-sidebar-peek,
+      .desktop-col-sash,
+      .desktop-sidebar,
+      .desktop-main-header,
+      .desktop-surface-tabs,
+      .desktop-bottom-dock,
+      .desktop-inspector
+    ),
+  .desktop-root:has(.ls-remote-workspace[data-fullscreen-stage="true"])
+    :is(
+      .desktop-sidebar-edge-sensor,
+      .desktop-sidebar-peek,
+      .desktop-col-sash,
+      .desktop-sidebar,
+      .desktop-main-header,
+      .desktop-surface-tabs,
+      .desktop-bottom-dock,
+      .desktop-inspector
+    ) {
+    display: none;
+  }
+
+  .desktop-root[data-screen-fullscreen="true"] .desktop-workbench,
+  .desktop-root:has(.ls-remote-workspace[data-fullscreen-stage="true"]) .desktop-workbench {
+    grid-template-columns: minmax(0, 1fr);
+    transition: none;
+  }
+
+  .desktop-root[data-screen-fullscreen="true"] .desktop-main,
+  .desktop-root:has(.ls-remote-workspace[data-fullscreen-stage="true"]) .desktop-main {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  /*
+   * First-Screen Official Browser Sign-In Stage (`BrowserAuthGate`)
+   * Matches the clean iTool auth craft: calm precision dot-grid backdrop,
+   * top brand + language/preferences chrome, elevated auth card, and a
+   * quiet secondary pairing-code action underneath.
+   */
+  .desktop-main.desktop-auth-gate {
+    position: relative;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    background-color: var(--ls-auth-canvas);
+    color: var(--ls-fg);
+  }
+}

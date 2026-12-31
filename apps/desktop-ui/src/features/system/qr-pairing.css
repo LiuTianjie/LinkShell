@@ -1,0 +1,95 @@
+@layer components {
+  /*
+   * High-Contrast Light-Chip QR Pairing Surface & Countdown
+   * - `#ffffff` chip + 4-module quiet zone even in Dark mode for phone cameras!
+   */
+  .ls-qr-offer {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    padding: 16px;
+    background-color: var(--ls-card-raised);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .ls-qr-offer--dialog {
+    border-block-start: 0;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
+  }
+
+  .ls-qr-chip {
+    display: grid;
+    place-items: center;
+    inline-size: 148px;
+    block-size: 148px;
+    padding: 6px;
+    border-radius: var(--ls-radius-md);
+    background-color: #ffffff;
+    color: #1a1918;
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    flex-shrink: 0;
+  }
+
+  .ls-qr-chip svg {
+    inline-size: 100%;
+    block-size: 100%;
+    display: block;
+    fill: #1a1918;
+  }
+
+  .ls-qr-chip--expired {
+    background-color: var(--ls-inset);
+    color: var(--ls-fg-3);
+    border-color: var(--ls-border);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    text-align: center;
+    padding: 12px;
+  }
+
+  .ls-qr-offer__copy {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-inline-size: 0;
+    flex: 1 1 auto;
+  }
+
+  .ls-qr-offer__title {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .ls-qr-offer__code-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .ls-qr-offer__code {
+    display: inline-block;
+    padding: 5px 11px;
+    border-radius: var(--ls-radius-sm);
+    background-color: var(--ls-inset);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-xl);
+    line-height: var(--ls-leading-xl);
+    font-weight: 600;
+    letter-spacing: 0.18em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ls-fg);
+  }
+
+  .ls-qr-offer__timer {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+}

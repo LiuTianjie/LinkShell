@@ -68,6 +68,14 @@ export type DesktopFusionTunnelMessage =
   | { action: "fusionTunnel"; tunnelId: string; connId: string; type: "data"; data: string }
   | { action: "fusionTunnel"; tunnelId: string; connId: string; type: "close" };
 
+export interface DesktopNotificationApproval {
+  requestId: string;
+  /** What would run, shown whole in the notification. */
+  text: string;
+  allow: { optionId: string; label: string };
+  reject: { optionId: string; label: string };
+}
+
 export type DesktopMessage =
   | { action: "renderer-ready" }
   | { action: "appearance"; value: DesktopAppearance }
@@ -76,7 +84,8 @@ export type DesktopMessage =
   | { action: "hostMode"; value: DesktopHostMode | undefined }
   | { action: "closeWindow" }
   | { action: "focusWindow" }
-  | { action: "notify"; id: string; computerKey: string; sessionId: string; title: string; body: string }
+  /** `approval`: Allow and Deny on the notification itself; the answer comes back as a `respond-permission` command. */
+  | { action: "notify"; id: string; computerKey: string; sessionId: string; title: string; body: string; approval?: DesktopNotificationApproval }
   | { action: "notifyClear"; id: string }
   | { action: "badge"; count: number }
   | ({ action: "setWindowMeta" } & DesktopWindowMeta)
@@ -154,10 +163,14 @@ export interface DesktopWindowSettings {
   updateChannel: "stable" | "beta";
   keepAwake: DesktopKeepAwakeMode;
   notifications: boolean;
+  /** Electron accelerator that shows or hides the window from any app; "" is off. */
+  summonShortcut: string;
+  /** The accelerators this system offers for it. */
+  summonChoices: string[];
   hostMode?: DesktopHostMode;
 }
 
-export type DesktopSettingKey = "opaqueWindow" | "autoCheck" | "updateChannel" | "keepAwake" | "notifications";
+export type DesktopSettingKey = "opaqueWindow" | "autoCheck" | "updateChannel" | "keepAwake" | "notifications" | "summonShortcut";
 
 export interface DesktopUpdateState {
   checking: boolean;
@@ -275,6 +288,8 @@ export interface DesktopInvokeMap {
   contextMenu: { params: { items: NativeContextMenuItem[]; at?: { x: number; y: number } }; result: { id?: string } };
   openPath: { params: { path: string; app?: DesktopOpenPathApp; line?: number; column?: number }; result: { ok: boolean } };
   reveal: { params: { path: string }; result: NoResult };
+  /** The editors installed here, for the "open in" menus. */
+  editors: { params: NoParams; result: { apps: Extract<DesktopOpenPathApp, "vscode" | "cursor" | "zed" | "xcode">[] } };
   fusionStart: {
     params: { computerKey: string; name: string; port: number; token: string; hosts: string[]; launchBundle?: string };
     result: FusionStartReply;

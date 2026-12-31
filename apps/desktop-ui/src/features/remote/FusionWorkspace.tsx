@@ -56,6 +56,7 @@ import {
   resolveLocalDesktopEnv,
   useRemoteComputer,
 } from "./use-remote-computer";
+import "./FusionWorkspace.css";
 
 interface FusionWorkspaceProps {
   computerKey: string;

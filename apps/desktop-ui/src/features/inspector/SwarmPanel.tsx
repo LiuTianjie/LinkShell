@@ -71,6 +71,7 @@ import {
   useSwarmDiscovery,
   type SwarmDiscoveryEntry,
 } from "./swarm-discovery";
+import "./SwarmPanel.css";
 
 export {
   countActiveSwarmMembers,

@@ -59,6 +59,7 @@ const HOST_CAPABILITIES: HostFeatureCapabilities = {
   worktreeTriState: true,
   screenStructuredErrors: true,
   externalLockObservation: true,
+  contentSearch: true,
   live: process.platform === "darwin",
 };
 
@@ -574,21 +575,28 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     keepAwakeManager.start();
     rpcServer.refreshKeepAwakeMetrics();
 
-    const tcpPort = rpcServer.tcpAddress();
-    const configuredLanPort = readConfiguredLanPort(paths.home, options.lanPort);
-    const mdnsPort = tcpPort !== undefined && !rpcServer.isTcpLoopbackOnly() ? tcpPort : configuredLanPort;
-    const shouldAdvertiseMdns =
-      mdnsPort !== undefined &&
-      options.mdns !== false &&
-      process.env.LINKSHELL_MDNS !== "off" &&
-      (options.mdns === true || Boolean(options.spawnMdnsProcess) || !process.env.VITEST);
-    if (shouldAdvertiseMdns && mdnsPort !== undefined) {
+    let advertised: number | undefined;
+    /** Advertises on the local network while LAN mode is on; it can be switched while running. */
+    const syncMdns = () => {
+      const tcpPort = rpcServer.tcpAddress();
+      const port = tcpPort !== undefined && !rpcServer.isTcpLoopbackOnly() ? tcpPort : readConfiguredLanPort(paths.home, options.lanPort);
+      const wanted =
+        options.mdns !== false &&
+        process.env.LINKSHELL_MDNS !== "off" &&
+        (options.mdns === true || Boolean(options.spawnMdnsProcess) || !process.env.VITEST)
+          ? port
+          : undefined;
+      if (wanted === advertised) return;
+      void mdns?.stop();
+      mdns = undefined;
+      advertised = wanted;
+      if (wanted === undefined) return;
       // Ensure identity.json exists before computing the mDNS fingerprint so first-boot LAN
       // discovery matches the real gateway identity instead of falling back to machineId.
       ensureIdentity(paths.home);
       mdns = new MdnsAdvertiser({
-        port: mdnsPort,
-        hostPort: mdnsPort,
+        port: wanted,
+        hostPort: wanted,
         machineId,
         machineName: machineName.value,
         fingerprint: hostFingerprint(paths.home, machineId),
@@ -597,12 +605,13 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
         log,
       });
       mdns.start();
-    }
+    };
 
     const chosen = options.gateway;
     /** Follows the gateway choice: connects, moves or disconnects; an unchanged one signs in again. */
     const syncGateway = (): GatewayStatus => {
       const url = typeof chosen?.url === "function" ? chosen.url() : chosen?.url;
+      syncMdns();
       if (gateway && gateway.url === url) {
         gateway.reauthenticate();
         return gateway.status();

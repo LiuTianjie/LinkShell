@@ -27,6 +27,7 @@ import {
   formatConfigOptionLabel,
   formatConfigValueHint,
 } from "./session-helpers";
+import "./ComposerConfigPickers.css";
 
 const ELEVATED_PERMISSION_RE =
   /bypass|full[-_ ]?access|yolo|danger|never|unrestricted|dontask/i;

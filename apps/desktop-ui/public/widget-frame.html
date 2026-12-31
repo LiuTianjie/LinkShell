@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<script>
+  // Shows one page an agent made (an MCP app, a chat widget). It is a document of its own, served with a
+  // sandbox of its own, so those pages can run their scripts while the workspace allows none inline.
+  addEventListener("message", function show(event) {
+    if (event.source !== parent || !event.data || event.data.type !== "linkshell:document") return;
+    removeEventListener("message", show);
+    document.open();
+    document.write(event.data.html);
+    document.close();
+  });
+  parent.postMessage({ type: "linkshell:frame-ready" }, "*");
+</script>

@@ -1,0 +1,134 @@
+@layer primitives {
+  /*
+   * Anchored Popovers, Menus & Toolbars (`popover="auto"`, `focusgroup`)
+   * - Logical `position-area` keywords ONLY (`viewport-aware-dropdowns`)
+   */
+  .ls-popover {
+    margin: 6px 0;
+    padding: 6px;
+    min-inline-size: 180px;
+    max-inline-size: min(400px, calc(100vw - 24px));
+    max-block-size: min(440px, calc(100vh - 32px));
+    overflow-y: auto;
+    overflow-x: clip;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-popover);
+    color: var(--ls-fg);
+    box-shadow: var(--ls-shadow-popover);
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline;
+    -webkit-app-region: no-drag;
+  }
+
+  /* A menu shows its every action when the window has the room: scrolling to find "archive" or
+     "delete" in a list that fits the screen is a hidden action. */
+  .ls-popover.ls-menu-popover {
+    max-block-size: min(560px, calc(100vh - 64px));
+  }
+
+  .ls-popover[data-match-width="true"] {
+    min-inline-size: anchor-size(inline);
+  }
+
+  .ls-popover[data-placement="bottom-start"] {
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline;
+    transform-origin: top left;
+    --ls-pop-offset-y: -3px;
+    --ls-pop-offset-x: 0px;
+  }
+
+  .ls-popover[data-placement="bottom"] {
+    position-area: block-end;
+    position-try-fallbacks: flip-block;
+    transform-origin: top center;
+    --ls-pop-offset-y: -3px;
+    --ls-pop-offset-x: 0px;
+  }
+
+  .ls-popover[data-placement="bottom-end"] {
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline;
+    transform-origin: top right;
+    --ls-pop-offset-y: -3px;
+    --ls-pop-offset-x: 0px;
+  }
+
+  .ls-popover[data-placement="top-start"] {
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline;
+    transform-origin: bottom left;
+    --ls-pop-offset-y: 3px;
+    --ls-pop-offset-x: 0px;
+  }
+
+  .ls-popover[data-placement="top"] {
+    position-area: block-start;
+    position-try-fallbacks: flip-block;
+    transform-origin: bottom center;
+    --ls-pop-offset-y: 3px;
+    --ls-pop-offset-x: 0px;
+  }
+
+  .ls-popover[data-placement="top-end"] {
+    position-area: block-start span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline;
+    transform-origin: bottom right;
+    --ls-pop-offset-y: 3px;
+    --ls-pop-offset-x: 0px;
+  }
+
+  .ls-popover[data-placement="right-start"] {
+    margin: 0 6px;
+    position-area: inline-end span-block-end;
+    position-try-fallbacks: flip-inline, flip-block;
+    transform-origin: left top;
+    --ls-pop-offset-y: 0px;
+    --ls-pop-offset-x: -3px;
+  }
+
+  .ls-popover[data-placement="left-start"] {
+    margin: 0 6px;
+    position-area: inline-start span-block-end;
+    position-try-fallbacks: flip-inline, flip-block;
+    transform-origin: right top;
+    --ls-pop-offset-y: 0px;
+    --ls-pop-offset-x: 3px;
+  }
+
+  @starting-style {
+    .ls-popover:popover-open {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .ls-popover {
+      transform: translate3d(var(--ls-pop-offset-x, 0px), var(--ls-pop-offset-y, -3px), 0) scale(0.97);
+      transition-property: opacity, transform, overlay, display;
+      transition-duration: var(--ls-dur-fast);
+      transition-timing-function: var(--ls-ease-exit);
+      transition-behavior: allow-discrete;
+    }
+
+    .ls-popover:popover-open,
+    .ls-popover[data-state="open"] {
+      transform: none;
+      transition-duration: var(--ls-dur-base);
+      transition-timing-function: var(--ls-ease-enter);
+    }
+
+    @starting-style {
+      .ls-popover:popover-open {
+        transform: translate3d(var(--ls-pop-offset-x, 0px), var(--ls-pop-offset-y, -3px), 0) scale(0.97);
+      }
+    }
+  }
+
+  @media (forced-colors: active) {
+    .ls-popover {
+      border: 1px solid CanvasText;
+    }
+  }
+}

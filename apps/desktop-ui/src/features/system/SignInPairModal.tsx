@@ -51,6 +51,7 @@ import {
 import { ReferralSummaryCard, SignInForm } from "./SignInForm";
 import { useSystemI18n } from "./system-i18n";
 import { useWorkspaceLogin } from "./useWorkspaceLogin";
+import "./SignInPairModal.css";
 
 /**
  * Zero-Jump Sign-In & Pairing Modal (`420px` top-anchored, `#7` §4.2, `#18`):

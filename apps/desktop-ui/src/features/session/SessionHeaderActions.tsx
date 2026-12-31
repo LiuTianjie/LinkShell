@@ -44,6 +44,8 @@ import {
   useSessionCopy,
   useSessionUi,
 } from "./session-helpers";
+import { useInstalledEditors } from "@/core/installed-editors";
+import "./SessionHeaderActions.css";
 
 type OutlineFilter = "all" | "questions" | "approvals" | "errors" | "documents";
 
@@ -112,6 +114,7 @@ export function SessionHeaderActions({
 
   const [outlineFilter, setOutlineFilter] = useState<OutlineFilter>("all");
   const [outlineOpen, setOutlineOpen] = useState(false);
+  const editors = useInstalledEditors();
 
   if (!connection || !session) {
     return <div className="ls-session-header-actions" />;
@@ -313,15 +316,21 @@ export function SessionHeaderActions({
         )}
         {isLocal && (
           <>
-            <MenuItem icon="code" onSelect={() => void openPathWith("cursor")}>
-              {copy.openInCursor}
-            </MenuItem>
-            <MenuItem icon="code" onSelect={() => void openPathWith("vscode")}>
-              {copy.openInVsCode}
-            </MenuItem>
-            <MenuItem icon="code" onSelect={() => void openPathWith("zed")}>
-              {copy.openInZed}
-            </MenuItem>
+            {editors.includes("cursor") ? (
+              <MenuItem icon="code" onSelect={() => void openPathWith("cursor")}>
+                {copy.openInCursor}
+              </MenuItem>
+            ) : null}
+            {editors.includes("vscode") ? (
+              <MenuItem icon="code" onSelect={() => void openPathWith("vscode")}>
+                {copy.openInVsCode}
+              </MenuItem>
+            ) : null}
+            {editors.includes("zed") ? (
+              <MenuItem icon="code" onSelect={() => void openPathWith("zed")}>
+                {copy.openInZed}
+              </MenuItem>
+            ) : null}
             <MenuItem icon="folder-open" onSelect={() => void openPathWith("reveal")}>
               {revealInFilesLabel(
                 locale,

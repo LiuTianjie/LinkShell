@@ -1,0 +1,35 @@
+@layer components {
+  /* Default Fusion Status Badge / Trigger */
+  .shell-fusion-badge {
+    block-size: 26px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding-inline: 8px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-control-bg);
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .shell-fusion-badge[data-phase="connected"] {
+    border-color: color-mix(in srgb, var(--ls-ok) 40%, var(--ls-border));
+    color: var(--ls-fg);
+  }
+
+  .shell-fusion-badge[data-phase="error"] {
+    border-color: color-mix(in srgb, var(--ls-danger) 42%, var(--ls-border));
+    color: var(--ls-danger);
+  }
+
+  .shell-fusion-badge:hover {
+    background-color: var(--ls-control-hover);
+  }
+}

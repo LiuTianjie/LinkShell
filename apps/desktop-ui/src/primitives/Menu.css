@@ -1,0 +1,149 @@
+@layer primitives {
+  /* Zero-size fixed placeholder for pointer-coordinate context menus (`menu` MWG guide) */
+  .ls-menu-point-anchor {
+    position: fixed;
+    inline-size: 0;
+    block-size: 0;
+    pointer-events: none;
+  }
+
+  .ls-menu-popover {
+    padding: 4px;
+    min-inline-size: 196px;
+  }
+
+  .ls-menu {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    outline: none;
+  }
+
+  .ls-menu__group {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .ls-menu__label {
+    padding: 6px 8px 4px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    color: var(--ls-fg-3);
+    user-select: none;
+  }
+
+  .ls-menu__separator {
+    block-size: var(--ls-hairline);
+    margin: 4px 6px;
+    background-color: var(--ls-border);
+  }
+
+  .ls-menu__item {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    inline-size: 100%;
+    min-block-size: var(--ls-ctrl-sm);
+    padding: 3px 8px;
+    border: 0;
+    border-radius: var(--ls-radius-sm);
+    background-color: transparent;
+    color: var(--ls-fg);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 400;
+    text-align: start;
+    cursor: pointer;
+    user-select: none;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-menu__item:hover:not(:disabled),
+  :root[data-focus-modality="keyboard"] .ls-menu__item:focus-visible:not(:disabled) {
+    background-color: var(--ls-hover);
+    outline: none;
+  }
+
+  .ls-menu__item[data-destructive="true"] {
+    color: var(--ls-fg-2);
+  }
+
+  .ls-menu__item[data-destructive="true"]:hover:not(:disabled),
+  :root[data-focus-modality="keyboard"] .ls-menu__item[data-destructive="true"]:focus-visible:not(:disabled) {
+    background-color: var(--ls-danger-soft);
+    color: var(--ls-danger);
+  }
+
+  .ls-menu__item:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .ls-menu__item:has(.ls-composer-chip-desc) {
+    align-items: flex-start;
+    padding-block: 6px;
+  }
+
+  .ls-menu__item:has(.ls-composer-chip-desc) .ls-menu__check,
+  .ls-menu__item:has(.ls-composer-chip-desc) .ls-menu__icon {
+    margin-block-start: 2px;
+  }
+
+  .ls-menu__check {
+    inline-size: 14px;
+    block-size: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ls-accent);
+    flex-shrink: 0;
+  }
+
+  .ls-menu__icon {
+    inline-size: 16px;
+    block-size: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ls-fg-2);
+    flex-shrink: 0;
+  }
+
+  .ls-menu__item[data-destructive="true"]:hover .ls-menu__icon,
+  :root[data-focus-modality="keyboard"] .ls-menu__item[data-destructive="true"]:focus-visible .ls-menu__icon {
+    color: inherit;
+  }
+
+  .ls-menu__item-label {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-menu__badge {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-menu__kbd {
+    margin-inline-start: auto;
+  }
+
+  .ls-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    min-inline-size: 0;
+    -webkit-app-region: no-drag;
+  }
+}

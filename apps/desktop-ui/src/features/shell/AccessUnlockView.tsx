@@ -11,6 +11,7 @@ import {
 import { DesktopIcon } from "../../icons";
 import { Button, Field, Input } from "../../primitives";
 import { displayComputerName } from "./shell-helpers";
+import "./AccessUnlockView.css";
 
 interface AccessUnlockViewProps {
   connection: Connection;

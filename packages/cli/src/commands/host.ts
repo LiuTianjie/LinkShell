@@ -11,6 +11,7 @@ import {
 } from "@linkshell/wire";
 import { drainAccountRefreshOnExit, getCachedToken, isLoggedIn, loadAuth } from "../auth.js";
 import * as daemon from "../utils/daemon.js";
+import { isLanGateway } from "../utils/lan-gateway.js";
 import { displayWidth, padDisplay, stderrStyle, stdoutStyle, type TtyReadable } from "../utils/format.js";
 
 // node:sqlite prints an ExperimentalWarning on load; it is expected here and
@@ -163,9 +164,7 @@ export function configureLanGateway(
   const readGatewayPid = deps.readGatewayPid ?? (() => daemon.readPid("gateway"));
   const readGatewayLaunch = deps.readGatewayLaunch ?? ((pid?: number) => daemon.readGatewayLaunch(pid));
   const stopGatewayDaemon = deps.stopGatewayDaemon ?? (() => daemon.stopDaemon("gateway"));
-  const spawnGatewayDaemon =
-    deps.spawnGatewayDaemon ??
-    ((port: number) => daemon.spawnDaemon("gateway", ["gateway", "--_foreground-gw", "--port", String(port)]));
+  const spawnGatewayDaemon = deps.spawnGatewayDaemon ?? spawnLanGatewayDaemon;
 
   const current = readHostConfig(home);
   if (option === "off") {
@@ -204,6 +203,32 @@ export function configureLanGateway(
   writeHostConfig(home, { ...current, gateway: gatewayUrl, lanPort: option });
   process.env.LINKSHELL_LAN_PORT = String(option);
   return { gatewayUrl, startedLocalGateway, port: option };
+}
+
+/**
+ * LAN mode's gateway is this computer's own: nothing else starts it again after the computer
+ * restarts, and its address moves with the network. Whoever is about to connect to it calls this.
+ */
+export function ensureLanGateway(
+  home: string,
+  deps: {
+    readGatewayPid?: () => number | null;
+    spawnGatewayDaemon?: (port: number) => number;
+    findLanIp?: () => string | undefined;
+  } = {},
+): { url: string; started: boolean } | undefined {
+  const config = readHostConfig(home);
+  const port = config.lanPort;
+  if (port === undefined || !isLanGateway(config.gateway, port)) return undefined;
+  const url = `ws://${(deps.findLanIp ?? findLanIpv4)() ?? "127.0.0.1"}:${port}`;
+  if (url !== config.gateway) writeHostConfig(home, { ...config, gateway: url });
+  if ((deps.readGatewayPid ?? (() => daemon.readPid("gateway")))()) return { url, started: false };
+  (deps.spawnGatewayDaemon ?? spawnLanGatewayDaemon)(port);
+  return { url, started: true };
+}
+
+function spawnLanGatewayDaemon(port: number): number {
+  return daemon.spawnDaemon("gateway", ["gateway", "--_foreground-gw", "--port", String(port)]);
 }
 
 export function describePowerAndKeepAwake(
@@ -465,7 +490,15 @@ export async function runHostForeground(version: string): Promise<void> {
       return checkRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway }, { env });
     },
     gateway: {
-      url: () => resolveGateway(home),
+      // Asked before each connection, so a LAN gateway that isn't up (after a restart) is started first.
+      url: () => {
+        try {
+          if (ensureLanGateway(home)?.started) log("[host] started the LAN gateway");
+        } catch (error) {
+          log(`[host] LAN gateway could not start: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        return resolveGateway(home);
+      },
       // The account is LinkShell's, so its token goes to LinkShell's gateway and to no other: a
       // gateway of one's own has no accounts, and would refuse a computer that offered one.
       // Never blocks: the cached token (even expired) goes out at once so a slow account service can't

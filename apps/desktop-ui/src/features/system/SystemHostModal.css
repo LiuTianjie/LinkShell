@@ -1,0 +1,249 @@
+@layer components {
+  /*
+   * Unified System & Host Control Modal (`960×680`)
+   * - Non-unmounting top-layer `<dialog data-size="system">`
+   * - 2-column frame: `224px` warm rail + `1fr` plain canvas
+   */
+  .ls-system-modal-shell {
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr);
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+  }
+
+  @media (max-width: 720px) {
+    .ls-system-modal-shell {
+      grid-template-columns: 180px minmax(0, 1fr);
+    }
+  }
+
+  .ls-system-rail {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 14px 10px 12px;
+    background-color: var(--ls-sidebar);
+    border-inline-end: var(--ls-hairline) solid var(--ls-border);
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    user-select: none;
+  }
+
+  .ls-system-machine-card {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 10px 6px;
+    border-radius: 0;
+    background-color: transparent;
+    border: 0;
+    min-inline-size: 0;
+  }
+
+  .ls-system-machine-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-inline-size: 0;
+  }
+
+  .ls-system-machine-copy strong {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ls-fg);
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-system-machine-copy span {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-system-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+  }
+
+  .ls-system-nav-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    inline-size: 100%;
+    min-block-size: 32px;
+    padding: 6px 10px;
+    border: var(--ls-hairline) solid transparent;
+    border-radius: var(--ls-radius-sm);
+    background-color: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    text-align: start;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-system-nav-item[data-gap="true"] {
+    margin-block-start: 12px;
+  }
+
+  .ls-system-nav-item[data-gap="true"]::before {
+    content: "";
+    position: absolute;
+    inset-inline: 8px;
+    inset-block-start: -7px;
+    block-size: var(--ls-hairline);
+    background-color: var(--ls-border-subtle);
+    pointer-events: none;
+  }
+
+  .ls-system-nav-item:hover:not(:disabled) {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-system-nav-item[data-active="true"] {
+    background-color: var(--ls-selection);
+    color: var(--ls-fg);
+  }
+
+  .ls-system-nav-item:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-system-nav-label {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Purely visual update dot so `.management-nav-item` textContent stays exact `"更新"` for E2E */
+  .ls-system-nav-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 999px;
+    background-color: var(--ls-ok);
+    flex-shrink: 0;
+  }
+
+  /* Right Pane */
+  .ls-system-pane {
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+    min-block-size: 0;
+    background-color: var(--ls-plain);
+  }
+
+  .ls-system-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-block-size: 52px;
+    padding: 12px 28px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-plain);
+    flex-shrink: 0;
+  }
+
+  .ls-system-header__titles {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-inline-size: 0;
+    flex-wrap: wrap;
+  }
+
+  .ls-system-header__title {
+    margin: 0;
+    font-size: var(--ls-text-lg);
+    line-height: 22px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--ls-fg);
+  }
+
+  .ls-system-header__subtitle {
+    min-inline-size: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-system-header__actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .ls-system-scroll {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    padding: 20px 28px 32px;
+  }
+
+  @supports (container-type: scroll-state) {
+    .ls-system-scroll:not(.ls-system-scroll--flush) {
+      container-type: scroll-state;
+    }
+
+    .ls-system-scroll:not(.ls-system-scroll--flush)::before {
+      content: "";
+      position: sticky;
+      inset-block-start: -20px;
+      display: block;
+      block-size: var(--ls-hairline);
+      margin-block-end: calc(var(--ls-hairline) * -1);
+      margin-inline: -28px;
+      background-color: transparent;
+      box-shadow: none;
+      pointer-events: none;
+      z-index: 4;
+      transition:
+        background-color var(--ls-dur-fast) var(--ls-ease-out),
+        box-shadow var(--ls-dur-fast) var(--ls-ease-out);
+    }
+
+    @container scroll-state(scrollable: block-start) {
+      .ls-system-scroll:not(.ls-system-scroll--flush)::before {
+        background-color: var(--ls-border);
+        box-shadow: 0 1px 4px color-mix(in srgb, var(--ls-fg) 6%, transparent);
+      }
+    }
+  }
+
+  .ls-system-scroll--flush {
+    display: flex;
+    flex-direction: column;
+    overflow: clip;
+    padding: 14px 24px 18px;
+  }
+}

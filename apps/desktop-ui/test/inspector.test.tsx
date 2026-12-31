@@ -67,6 +67,8 @@ import {
   requestCloseInspectorTab,
 } from "../src/features/inspector/inspector-tabs-store";
 import { DialogProvider } from "../src/primitives";
+import { EditorView } from "@codemirror/view";
+import { readStyles } from "./stylesheets";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -439,6 +441,21 @@ async function flushAsync(): Promise<void> {
   });
 }
 
+/** The CodeMirror view of the file editor, once its lazy chunk has mounted it. */
+async function codeEditor(root: ParentNode): Promise<EditorView> {
+  for (let i = 0; i < 50; i += 1) {
+    const dom = root.querySelector<HTMLElement>(".inspector-code-editor .cm-editor");
+    if (dom) return EditorView.findFromDOM(dom)!;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+  }
+  throw new Error("the file editor did not mount");
+}
+const hasEditor = (root: ParentNode) => root.querySelector(".inspector-code-editor .cm-editor") !== null;
+const replaceAll = (view: EditorView, text: string) =>
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text }, userEvent: "input.type" });
+const press = (view: EditorView, init: KeyboardEventInit) =>
+  view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+
 describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Standalone Tools", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -486,8 +503,7 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
   });
 
   it("enforces CSS @layer components, content-visibility virtualization, and zero banned icon/UI imports", () => {
-    const cssPath = resolve(__dirname, "../src/styles/inspector.css");
-    const cssText = readFileSync(cssPath, "utf8");
+    const cssText = readStyles("inspector");
     expect(cssText.trimStart().startsWith("@layer components {")).toBe(true);
     expect(cssText).not.toContain("!important");
     expect(cssText).not.toMatch(/\bscale\(/);
@@ -506,10 +522,10 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     expect(cssText).not.toContain("--ls-rim-light");
     expect(cssText).not.toContain("--ls-shadow-control");
     expect(cssText).not.toContain("light-dark(");
-    expect(cssText).toContain(".ls-diff-inline-add");
-    expect(cssText).toContain(".ls-diff-inline-del");
-    expect(cssText).toContain("var(--ls-diff-add-inline)");
-    expect(cssText).toContain("var(--ls-diff-del-inline)");
+    expect(readStyles("session")).toContain(".ls-diff-inline-add");
+    expect(readStyles("session")).toContain(".ls-diff-inline-del");
+    expect(readStyles("session")).toContain("var(--ls-diff-add-inline)");
+    expect(readStyles("session")).toContain("var(--ls-diff-del-inline)");
 
     // Compact folder tree & extension badge helpers
     expect(
@@ -1081,30 +1097,16 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
       editBtn.click();
     });
 
-    const editorArea = container.querySelector<HTMLTextAreaElement>(
-      "textarea.inspector-editor-textarea",
-    )!;
+    const editorView = await codeEditor(container);
     expect(hasUnsavedWork()).toBe(false);
 
     await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(
-        HTMLTextAreaElement.prototype,
-        "value",
-      )?.set;
-      setter?.call(editorArea, "const alpha = 100;\n");
-      editorArea.dispatchEvent(new Event("input", { bubbles: true }));
-      editorArea.dispatchEvent(new Event("change", { bubbles: true }));
+      replaceAll(editorView, "const alpha = 100;\n");
     });
     expect(hasUnsavedWork()).toBe(true);
 
     await act(async () => {
-      editorArea.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "s",
-          metaKey: true,
-          bubbles: true,
-        }),
-      );
+      press(editorView, { key: "s", metaKey: true });
     });
     await flushAsync();
 
@@ -1742,9 +1744,17 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     )!;
     expect(mcpIframe).not.toBeNull();
     expect(mcpIframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
-    expect(mcpIframe.srcdoc).toContain("Content-Security-Policy");
-    expect(mcpIframe.srcdoc).toContain("https://api.example.com");
-    expect(mcpIframe.srcdoc).toContain("Inspector MCP Ready");
+    // A page of its own sandbox (not srcdoc, which would inherit the workspace's policy and run nothing).
+    expect(mcpIframe.getAttribute("src")).toBe("/widget-frame.html");
+    const handed = vi.spyOn(mcpIframe.contentWindow!, "postMessage").mockImplementation(() => undefined);
+    await act(async () => {
+      window.dispatchEvent(new MessageEvent("message", { source: mcpIframe.contentWindow, data: { type: "linkshell:frame-ready" } }));
+    });
+    const page = (handed.mock.calls[0]![0] as { html: string }).html;
+    handed.mockRestore();
+    expect(page).toContain("Content-Security-Policy");
+    expect(page).toContain("https://api.example.com");
+    expect(page).toContain("Inspector MCP Ready");
 
     // Click `+` again and open the second MCP plugin (`StupidMirror`) in 1 click -> BOTH `mcp:<key>` tabs coexist!
     await act(async () => {
@@ -2159,10 +2169,9 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     await act(async () => {
       editBtn.click();
     });
-    const editor = container.querySelector<HTMLTextAreaElement>("textarea.inspector-editor-textarea")!;
+    const editor = await codeEditor(container);
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(editor, "draft text\n");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
+      replaceAll(editor, "draft text\n");
     });
     expect(hasUnsavedWork()).toBe(true);
     const tabId = "file:/Users/dev/project/src/index.ts";
@@ -2170,10 +2179,10 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
 
     // Switching sessions unmounts the panel; the draft and its guard survive.
     await renderFor("sess-2");
-    expect(container.querySelector("textarea.inspector-editor-textarea")).toBeNull();
+    expect(hasEditor(container)).toBe(false);
     expect(hasUnsavedWork()).toBe(true);
     await renderFor("sess-1");
-    expect(container.querySelector<HTMLTextAreaElement>("textarea.inspector-editor-textarea")?.value).toBe("draft text\n");
+    expect((await codeEditor(container)).state.doc.toString()).toBe("draft text\n");
 
     // Cancel keeps the tab.
     let closed: Promise<boolean> | undefined;
@@ -2235,13 +2244,12 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     await act(async () => {
       Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === "编辑")!.click();
     });
-    const editor = container.querySelector<HTMLTextAreaElement>("textarea.inspector-editor-textarea")!;
+    const editor = await codeEditor(container);
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(editor, "mine\n");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
+      replaceAll(editor, "mine\n");
     });
     await act(async () => {
-      editor.dispatchEvent(new KeyboardEvent("keydown", { key: "s", metaKey: true, bubbles: true }));
+      press(editor, { key: "s", metaKey: true });
     });
     await flushAsync();
     expect(rig.callSpy).toHaveBeenCalledWith(
@@ -2283,13 +2291,12 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     await act(async () => {
       Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === "编辑")!.click();
     });
-    const editor = container.querySelector<HTMLTextAreaElement>("textarea.inspector-editor-textarea")!;
+    const editor = await codeEditor(container);
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(editor, "x\n");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
+      replaceAll(editor, "x\n");
     });
     await act(async () => {
-      editor.dispatchEvent(new KeyboardEvent("keydown", { key: "s", metaKey: true, bubbles: true }));
+      press(editor, { key: "s", metaKey: true });
     });
     await flushAsync();
     // codex is installed but is not an ACP agent: no agents.editor attempt.
@@ -2851,10 +2858,9 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
   });
 
   it("enforces calm neutral focus rings, physics-aware motion tokens, origin-aware popovers, and smooth bottom dock CSS invariants", () => {
-    const stylesDir = resolve(process.cwd(), "src/styles");
-    const tokensCss = readFileSync(resolve(stylesDir, "tokens.css"), "utf8");
-    const primitivesCss = readFileSync(resolve(stylesDir, "primitives.css"), "utf8");
-    const inspectorCss = readFileSync(resolve(stylesDir, "inspector.css"), "utf8");
+    const tokensCss = readStyles("tokens");
+    const primitivesCss = readStyles("primitives", "global");
+    const inspectorCss = readStyles("inspector", "terminal");
 
     // Req #3: calm warm-ink focus indicator (no harsh solid var(--ls-accent) ring)
     expect(tokensCss).not.toContain("--ls-focus-ring: 0 0 0 2px var(--ls-accent);");

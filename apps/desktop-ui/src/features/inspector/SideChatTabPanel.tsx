@@ -19,6 +19,7 @@ import {
   useSideChatDraft,
 } from "./side-chat-store";
 import type { InspectorSessionActions } from "./use-inspector-connection";
+import "./SideChatTabPanel.css";
 
 interface SideChatTabPanelProps {
   computerKey?: string;

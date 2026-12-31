@@ -62,6 +62,17 @@ import {
 import { applyDesktopAppearance, type ThemeMode } from "../../theme";
 import type { SystemConfirmAction } from "./SystemOverviewPage";
 import { useSystemI18n } from "./system-i18n";
+import "./SystemSettingsPage.css";
+
+/** An Electron accelerator as the system writes it: ⌥⌘L on a Mac, Ctrl+Alt+L elsewhere. */
+function acceleratorLabel(accelerator: string, isMac: boolean): string {
+  const keys = accelerator.split("+");
+  if (!isMac) return keys.map((key) => (key === "Control" ? "Ctrl" : key)).join("+");
+  // macOS writes modifiers in this order, then the key: ⌃⌥⇧⌘L.
+  const order = ["Control", "Alt", "Shift", "Command"];
+  const rank = (key: string) => (order.includes(key) ? order.indexOf(key) : order.length);
+  return keys.sort((a, b) => rank(a) - rank(b)).map((key) => ["⌃", "⌥", "⇧", "⌘"][order.indexOf(key)] ?? key).join("");
+}
 
 function readAppearanceMode(): ThemeMode {
   const fromShell = getShellAppearance();
@@ -405,6 +416,27 @@ export function SystemSettingsPage({
                 >
                   {ts("settings.openLoginItems")}
                 </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {state.settings.summonChoices.length ? (
+            <div className="ls-system-row">
+              <div className="ls-system-row__copy">
+                <span className="ls-system-row__title">{ts("settings.summon")}</span>
+                <span className="ls-system-row__detail">{ts("settings.summonDesc")}</span>
+              </div>
+              <div className="ls-system-row__controls">
+                <Select
+                  size="sm"
+                  ariaLabel={ts("settings.summon")}
+                  value={state.settings.summonShortcut || "off"}
+                  onValueChange={(next) => void setDesktopSetting("summonShortcut", next === "off" ? "" : next)}
+                  options={[
+                    { value: "off", label: ts("settings.summonOff") },
+                    ...state.settings.summonChoices.map((value) => ({ value, label: acceleratorLabel(value, isMac) })),
+                  ]}
+                />
               </div>
             </div>
           ) : null}

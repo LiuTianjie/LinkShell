@@ -1,0 +1,118 @@
+@layer primitives {
+  .ls-sr-only {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: clip;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .ls-input {
+    box-sizing: border-box;
+    inline-size: 100%;
+    min-inline-size: 0;
+    block-size: var(--ls-ctrl-md);
+    min-block-size: var(--ls-ctrl-md);
+    padding-inline: 9px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-control-bg);
+    box-shadow: var(--ls-elev-well);
+    color: var(--ls-fg);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    transition: border-color var(--ls-dur-hover) var(--ls-ease-out), box-shadow var(--ls-dur-hover) var(--ls-ease-out), background-color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-input[data-size="sm"] {
+    block-size: var(--ls-ctrl-sm);
+    min-block-size: var(--ls-ctrl-sm);
+    padding-inline: 8px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-input[data-size="lg"] {
+    block-size: var(--ls-ctrl-lg);
+    min-block-size: var(--ls-ctrl-lg);
+    padding-inline: 11px;
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-input::placeholder {
+    color: var(--ls-placeholder);
+  }
+
+  .ls-input:focus-visible {
+    outline: none;
+    border-color: var(--ls-border-strong);
+    box-shadow: var(--ls-input-focus-ring);
+  }
+
+  .ls-input:user-invalid {
+    border-color: var(--ls-danger);
+  }
+
+  .ls-input:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .ls-input-wrap > .ls-input {
+    flex: 1 1 0%;
+    inline-size: auto;
+    min-inline-size: 0;
+    block-size: 100%;
+    min-block-size: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    outline: none;
+  }
+
+  .ls-input-wrap > .ls-input:disabled {
+    opacity: 1;
+  }
+
+  .ls-popover,
+  .ls-tooltip,
+  select.ls-select::picker(select) {
+    opacity: 0;
+    transition-property: opacity, overlay, display;
+    transition-duration: var(--ls-dur-hover);
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
+  }
+
+  .ls-popover:popover-open,
+  .ls-popover[data-state="open"],
+  .ls-tooltip:popover-open,
+  .ls-tooltip[data-open="true"],
+  select.ls-select:open::picker(select) {
+    opacity: 1;
+  }
+}
+
+@layer utilities {
+  .ls-popover[data-state="closed"],
+  .ls-tooltip[data-state="closed"],
+  .ls-toast-host[data-state="closed"] {
+    pointer-events: none !important;
+  }
+
+  /* Inner <input> inside .ls-input-wrap never receives a duplicate nested border/padding/shadow from @layer components */
+  .ls-input-wrap > .ls-input {
+    padding: 0 !important;
+    border: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    outline: none !important;
+  }
+}

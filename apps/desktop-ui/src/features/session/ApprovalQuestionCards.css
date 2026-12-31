@@ -1,0 +1,462 @@
+@layer components {
+  .ls-question-with-preview {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 16px;
+  }
+
+  .ls-question-with-preview .ls-question-option { min-width: 0; }
+
+  .ls-question-with-preview .ls-option-preview { display: contents; }
+
+  .ls-question-with-preview .ls-option-preview > button {
+    margin: 4px 0 0;
+    min-width: var(--ls-ctrl-md);
+    min-height: var(--ls-ctrl-md);
+    justify-content: center;
+  }
+
+  .ls-option-preview { min-width: 0; overflow-wrap: anywhere; }
+
+  .ls-option-preview :is(iframe, pre) {
+    grid-column: 1 / -1;
+    display: block;
+    width: 100%;
+    min-width: 0;
+    margin: 6px 0;
+    border: 0;
+    border-radius: var(--ls-radius-md);
+  }
+
+  .ls-question-with-preview .ls-option-preview :is(iframe, pre) {
+    margin-inline-start: 30px;
+    width: calc(100% - 30px);
+  }
+
+  .ls-option-preview iframe { height: min(100px, 40vh); }
+
+  .ls-option-preview pre {
+    padding: 6px 12px;
+    border-inline-start: 2px solid var(--ls-border);
+    border-radius: 0;
+    background: transparent;
+    overflow: auto;
+    max-height: min(260px, 40vh);
+    white-space: pre;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  /*
+   * In-Chat Approval & Question Prompts (1:1 Claude Code Desktop pattern)
+   * - Lives cleanly inside the conversation stream (decoupled from Composer)
+   * - Single quiet hairline container, zero left highlight bar, zero chunky buttons
+   * - Full-width numbered choice rows (`1 允许`, `2 总是允许`, `3 拒绝`)
+   */
+  .ls-approval-card,
+  .ls-async-question-card {
+    border-radius: var(--ls-radius-xl);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background: var(--ls-card);
+    box-shadow: var(--ls-elev-card), var(--ls-top-rim);
+    overflow: clip;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    outline: none;
+  }
+
+  .ls-approval-card:focus-visible,
+  .ls-async-question-card:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: 2px;
+  }
+
+  .ls-approval-header,
+  .ls-async-question-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 14px 8px;
+    background: transparent;
+    min-inline-size: 0;
+  }
+
+  .ls-approval-status {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .ls-approval-title {
+    font-size: var(--ls-text-base);
+    line-height: 20px;
+    font-weight: 500;
+    color: var(--ls-fg);
+    min-inline-size: 0;
+  }
+
+  .ls-approval-body,
+  .ls-async-question-body {
+    padding: 0 14px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .ls-async-question-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* A question title can run to two lines; the badge stays on the first. */
+  .ls-async-question-header {
+    align-items: flex-start;
+  }
+
+  .ls-async-question-header .ls-approval-status {
+    margin-block-start: 6px;
+  }
+
+  .ls-async-question-header .ls-approval-title {
+    flex: 1 1 auto;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-async-question-badge {
+    margin-inline-start: auto;
+  }
+
+  .ls-async-question-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  /* Options are agent text, sometimes a whole sentence: wrap inside the card instead of being
+     clipped by its `overflow: clip`. */
+  .ls-btn.ls-async-question-option {
+    flex-shrink: 1;
+    max-inline-size: 100%;
+    block-size: auto;
+    min-block-size: 28px;
+    padding-block: 4px;
+    white-space: normal;
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-btn.ls-async-question-option .ls-btn__body {
+    justify-content: flex-start;
+  }
+
+  .ls-async-question-reply {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .ls-approval-pre {
+    margin: 0;
+    padding: 9px 12px;
+    max-block-size: 240px;
+    overflow: auto;
+    border-radius: var(--ls-radius-md);
+    border: 0;
+    background: var(--ls-code);
+    color: var(--ls-code-fg);
+    font-family: var(--font-mono);
+    font-variant-ligatures: none;
+    font-size: max(11px, calc(var(--ls-code-font-size, 13px) - 1px));
+    line-height: max(18px, calc(var(--ls-code-line-height, 20px) - 2px));
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .ls-approval-raw > summary {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .ls-approval-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 8px 12px;
+    background: transparent;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  /* 1:1 Claude Code Desktop vertical numbered choice list (zero chunky buttons in chat) */
+  .ls-approval-actions[data-layout="choices"] {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 2px;
+    padding: 5px;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .ls-approval-choice {
+    appearance: none;
+    inline-size: 100%;
+    min-block-size: 34px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: var(--ls-radius-md);
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 400;
+    text-align: start;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    user-select: none;
+    transition: background-color var(--ls-dur-hover) var(--ls-ease-out), color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-approval-choice[data-role="allow"] {
+    order: 1;
+    color: var(--ls-fg);
+    font-weight: 500;
+    background: var(--ls-hover);
+  }
+
+  .ls-approval-actions[data-layout="choices"]:has(.ls-approval-choice:not([data-primary="true"]):hover)
+    .ls-approval-choice[data-primary="true"] {
+    background: transparent;
+  }
+
+  .ls-approval-choice[data-role="always"] {
+    order: 2;
+  }
+
+  .ls-approval-choice[data-role="reject"] {
+    order: 3;
+  }
+
+  .ls-approval-choice[data-role="stop"] {
+    order: 4;
+  }
+
+  .ls-approval-choice::before {
+    content: attr(data-choice-num);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 19px;
+    block-size: 19px;
+    border-radius: var(--ls-radius-xs);
+    background: var(--ls-fill);
+    color: var(--ls-fg-3);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    transition: background-color var(--ls-dur-hover) var(--ls-ease-out), color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-approval-choice[data-primary="true"]::before {
+    background: var(--ls-selection);
+    color: var(--ls-fg);
+  }
+
+  .ls-approval-choice[data-shortcut]::after {
+    content: attr(data-shortcut);
+    margin-inline-start: auto;
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 400;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-approval-choice:hover:not(:disabled) {
+    background: var(--ls-selection);
+    color: var(--ls-fg);
+  }
+
+  .ls-approval-choice:hover:not(:disabled)::before {
+    background: var(--ls-fill-strong);
+    color: var(--ls-fg);
+  }
+
+  .ls-approval-choice:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: -2px;
+  }
+
+  .ls-approval-choice:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .ls-approval-actions .ls-btn__kbd {
+    min-inline-size: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    color: inherit;
+    opacity: 0.8;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-question-fieldset {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .ls-question-legend {
+    padding: 0;
+    margin-block-end: 6px;
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .ls-question-options {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ls-question-option {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-inline: -8px;
+    padding-inline: 8px;
+    padding-block: 7px;
+    border-radius: var(--ls-radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    cursor: pointer;
+    user-select: none;
+    transition:
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-question-option:hover {
+    background: var(--ls-hover);
+    border-color: transparent;
+  }
+
+  .ls-question-option[data-checked="true"] .ls-question-option-label {
+    font-weight: 600;
+  }
+
+  .ls-question-option:has(input:focus-visible) {
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-question-native-input {
+    pointer-events: none;
+  }
+
+  .ls-question-keycap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 19px;
+    block-size: 19px;
+    margin-block-start: 1px;
+    border-radius: var(--ls-radius-xs);
+    border: 0;
+    background: var(--ls-fill);
+    color: var(--ls-fg-3);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-xs);
+    font-weight: 500;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    transition:
+      background-color var(--ls-dur-hover) var(--ls-ease-out),
+      color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-question-keycap[data-kind="checkbox"] {
+    inline-size: 18px;
+    block-size: 18px;
+    margin-block-start: 2px;
+    border-radius: var(--ls-radius-xs);
+  }
+
+  .ls-question-keycap[data-checked="true"],
+  .ls-question-option:has(input:checked) .ls-question-keycap {
+    background: var(--ls-primary-bg);
+    color: var(--ls-primary-fg);
+    border-color: transparent;
+  }
+
+  .ls-question-option-body {
+    overflow-wrap: anywhere;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+    flex: 1 1 auto;
+  }
+
+  .ls-question-option-label {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    color: var(--ls-fg);
+  }
+
+  .ls-approval-raw > .ls-approval-pre {
+    margin-block-start: 6px;
+  }
+
+  .ls-question-legend__header {
+    margin-inline-end: 6px;
+  }
+
+  .ls-question-other-input {
+    margin-block-start: 6px;
+  }
+
+  .ls-question-recommended-pill {
+    white-space: nowrap;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 500;
+  }
+
+  .ls-question-option-desc {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+}

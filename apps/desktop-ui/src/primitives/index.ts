@@ -1,3 +1,4 @@
+export { AgentPageFrame } from "./AgentPageFrame";
 export { Badge, type BadgeTone } from "./Badge";
 export {
   Button,

@@ -1,0 +1,152 @@
+@layer components {
+  /* Directory Browser Modal */
+  .ls-dir-browser {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-block-size: 340px;
+    max-block-size: 56vh;
+  }
+
+  .ls-dir-path-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .ls-dir-path-bar > :is(.ls-input, .ls-input-wrap) {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
+  .ls-dir-path-bar .ls-input {
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-dir-places {
+    flex-shrink: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ls-dir-browser > :is(.ls-input, .ls-input-wrap) {
+    flex-shrink: 0;
+  }
+
+  .ls-dir-place {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding-inline: 9px;
+    padding-block: 4px;
+    border: 1px solid var(--ls-border);
+    border-radius: var(--ls-radius-sm);
+    background: var(--ls-plain);
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out), border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-dir-place:hover:not(:disabled) {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-dir-place[data-active="true"] {
+    border-color: color-mix(in oklab, var(--ls-accent) 40%, var(--ls-border));
+    background: var(--ls-accent-soft);
+    color: var(--ls-accent);
+  }
+
+  .ls-dir-place:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-dir-list {
+    flex: 1 1 0;
+    min-block-size: 160px;
+    overflow-y: auto;
+    border: 1px solid var(--ls-border);
+    border-radius: var(--ls-radius-md);
+    background: var(--ls-plain);
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ls-dir-entry {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    inline-size: 100%;
+    padding-inline: 10px;
+    padding-block: 7px;
+    border: 0;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .ls-dir-entry:hover,
+  .ls-dir-entry[aria-selected="true"] {
+    background: var(--ls-hover);
+  }
+
+  .ls-dir-entry:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-dir-empty {
+    padding: 20px;
+    text-align: center;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-dir-entry > svg {
+    flex-shrink: 0;
+  }
+
+  .ls-dir-entry-name {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-dir-entry-name[data-project="true"] {
+    font-weight: 500;
+  }
+
+  .ls-dir-entry-path {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    margin-inline-start: auto;
+    max-inline-size: 220px;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow: clip;
+  }
+}

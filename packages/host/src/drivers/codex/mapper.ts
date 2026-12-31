@@ -1705,6 +1705,8 @@ export function mapApprovalRequest(method: string, rawParams: unknown, requestId
       toolCallId,
       title: isCommand ? "Run command" : "Apply file changes",
       detail,
+      // Lets a surface that can't show a diff (a notification) tell a command from a file change.
+      ...(isCommand ? { tool: { kind: "execute" as const } } : {}),
       options,
     },
     respond: (optionId) => ({ decision: decisionMap.has(optionId) ? decisionMap.get(optionId) : optionId }),

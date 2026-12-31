@@ -2,13 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 import {
   extractNonLineHashFragment,
   HostImageCache,
+  isCarouselLanguage,
   isImagePath,
   isImageResource,
   normalizeMarkdownForDisplay,
   parentDirectory,
+  parseCarouselSlides,
   parseFileLink,
   slugifyMarkdownHeading,
   splitMarkdownImages,
+  unwrapMarkdownCarousels,
 } from "../src/file-links.js";
 
 describe("parseFileLink", () => {
@@ -364,5 +367,55 @@ describe("HostImageCache", () => {
     expect(cache.peek("a")).toBe("data:image/gif;base64,AAAAAAAA");
     expect(cache.peek("b")).toBeUndefined();
     expect(cache.peek("c")).toBe("data:image/gif;base64,CCCCCCCC");
+  });
+});
+
+describe("Antigravity carousel fenced blocks", () => {
+  it("recognizes carousel info strings and splits top-level slides without breaking nested code fences", () => {
+    expect(isCarouselLanguage("carousel")).toBe(true);
+    expect(isCarouselLanguage("CAROUSEL")).toBe(true);
+    expect(isCarouselLanguage("typescript")).toBe(false);
+
+    const body = [
+      "![First](/abs/one.png)",
+      "<!-- slide -->",
+      "```html",
+      "<!-- slide -->",
+      "<p>literal</p>",
+      "```",
+      "<!-- slide -->",
+      "![Second](/abs/two.png)",
+    ].join("\n");
+
+    expect(parseCarouselSlides(body)).toEqual([
+      "![First](/abs/one.png)",
+      "```html\n<!-- slide -->\n<p>literal</p>\n```",
+      "![Second](/abs/two.png)",
+    ]);
+  });
+
+  it("unwraps closed carousel fences for non-interactive renderers while leaving unclosed or nested fences alone", () => {
+    const md = [
+      "Intro",
+      "````carousel",
+      "![One](/a.png)",
+      "<!-- slide -->",
+      "```py",
+      "print(1)",
+      "```",
+      "````",
+      "```markdown",
+      "````carousel",
+      "![Literal](/b.png)",
+      "````",
+      "```",
+    ].join("\n");
+
+    const unwrapped = unwrapMarkdownCarousels(md);
+    expect(unwrapped).toContain("![One](/a.png)\n\n```py\nprint(1)\n```");
+    expect(unwrapped).toContain("```markdown\n````carousel\n![Literal](/b.png)\n````\n```");
+
+    const streaming = "````carousel\n![Partial](/c.png)";
+    expect(unwrapMarkdownCarousels(streaming)).toBe(streaming);
   });
 });

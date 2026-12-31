@@ -7,8 +7,9 @@ import {
 import { openInspectorTab } from "../inspector/inspector-tabs-store";
 import { useI18n, type Connection } from "@/core";
 import { DesktopIcon } from "@/icons";
-import { IconButton } from "@/primitives";
+import { AgentPageFrame, IconButton } from "@/primitives";
 import { getResolvedTheme } from "@/theme";
+import "./TranscriptWidgetView.css";
 
 /** Tabs hold identifiers only. If history is no longer loaded, never substitute
  * an app from the live catalog or run its entry tool. */
@@ -127,7 +128,7 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ connect
       {failed && widget.type === "visualization" && <small>{widget.file}</small>}
       {page && (
         <>
-          <iframe ref={frame} title={title} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={page}
+          <AgentPageFrame ref={frame} title={title} sandbox="allow-scripts" referrerPolicy="no-referrer" html={page}
             data-large={large} />
           {panel && <small><DesktopIcon name="lock" size="xs" />{copy.local}</small>}
         </>

@@ -1,0 +1,95 @@
+@layer components {
+  .ls-carousel {
+    margin-block: 10px;
+    border: var(--ls-hairline) solid var(--ls-border);
+    border-radius: var(--ls-radius-md);
+    background-color: var(--ls-card);
+    overflow: clip;
+  }
+
+  .ls-carousel:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: 2px;
+  }
+
+  .ls-carousel__bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-block-size: 32px;
+    padding: 4px 8px 4px 12px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-composer-toolbar);
+  }
+
+  .ls-carousel__dots {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-inline-size: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .ls-carousel__dots::-webkit-scrollbar {
+    display: none;
+  }
+
+  .ls-carousel__dot {
+    inline-size: 6px;
+    block-size: 6px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background-color: var(--ls-border-strong);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      inline-size var(--ls-dur-fast) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-carousel__dot:hover {
+    background-color: var(--ls-fg-3);
+  }
+
+  .ls-carousel__dot[aria-current="true"] {
+    inline-size: 16px;
+    background-color: var(--ls-accent);
+  }
+
+  .ls-carousel__controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .ls-carousel__counter {
+    margin-inline-end: 4px;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+  }
+
+  .ls-carousel__body {
+    padding: 12px;
+  }
+
+  .ls-carousel__body > .ls-markdown > :first-child {
+    margin-block-start: 0;
+  }
+
+  .ls-carousel__body > .ls-markdown > :last-child {
+    margin-block-end: 0;
+  }
+
+  .ls-carousel__body .ls-md-image-wrap,
+  .ls-carousel__body .ls-md-image {
+    margin-block: 0;
+    max-inline-size: 100%;
+  }
+}

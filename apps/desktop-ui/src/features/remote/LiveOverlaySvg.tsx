@@ -1,6 +1,7 @@
 import { useEffect, useRef, type JSX } from "react";
 import type { LiveMode, LiveOverlayColor, LiveOverlayItem } from "@linkshell/wire";
 import type { LiveOverlayFrame } from "../../core/live-store";
+import "./LiveOverlaySvg.css";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MAX_SVG_OVERLAY_BYTES = 65_536;

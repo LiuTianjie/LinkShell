@@ -1,0 +1,641 @@
+@layer components {
+  .ls-entity-row__inline-edit {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .ls-entity-row__error {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-danger);
+    min-inline-size: 0;
+  }
+
+  /* Expandable Computers Fleet Modular Hardware Cards & Recessed Telemetry Well */
+  .fleet-entity-list {
+    gap: 10px;
+    border-block-start: 0;
+  }
+
+  .fleet-entity-card {
+    border-radius: var(--ls-radius-xl);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
+    box-shadow: var(--ls-elev-card), var(--ls-top-rim);
+    overflow: clip;
+    transition:
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .fleet-entity-card:hover {
+    border-color: var(--ls-border-strong);
+  }
+
+  .fleet-entity-card[data-selected="true"] {
+    border-color: var(--ls-border-strong);
+    box-shadow: var(--ls-elev-control), var(--ls-top-rim);
+  }
+
+  .fleet-card__main {
+    gap: 14px;
+    align-items: center;
+  }
+
+  .fleet-card__art {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    inline-size: 58px;
+    block-size: 44px;
+  }
+
+  .fleet-card__art[data-offline="true"] .ls-computer-art__img {
+    opacity: 0.56;
+    filter: grayscale(0.32);
+  }
+
+  .fleet-card__status-badge {
+    position: absolute;
+    inset-block-end: 0;
+    inset-inline-end: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    background-color: var(--ls-card);
+    padding: 2px;
+  }
+
+  .fleet-card__status-badge[data-locked="true"] {
+    color: var(--ls-waiting);
+  }
+
+  .fleet-card__body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    text-align: start;
+  }
+
+  .fleet-card__head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .fleet-card__name {
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .fleet-card__meta-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-inline-size: 0;
+  }
+
+  .fleet-card__meta {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .fleet-telemetry-strip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .fleet-metric-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    block-size: 20px;
+    padding-inline: 6px;
+    border-radius: var(--ls-radius-xs);
+    background-color: var(--ls-bg);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .fleet-metric-chip > .ls-desktop-icon {
+    color: var(--ls-fg-3);
+  }
+
+  .fleet-metric-chip[data-warn="true"],
+  .fleet-metric-chip[data-warn="true"] > .ls-desktop-icon {
+    color: var(--ls-danger);
+    border-color: color-mix(in oklab, var(--ls-danger) 28%, transparent);
+    background-color: var(--ls-danger-soft);
+  }
+
+  .fleet-metric-chip__val {
+    color: var(--ls-fg);
+  }
+
+  .fleet-metric-chip[data-warn="true"] .fleet-metric-chip__val {
+    color: var(--ls-danger);
+  }
+
+  .fleet-meter {
+    display: inline-flex;
+    align-items: center;
+    inline-size: 20px;
+    block-size: 3px;
+    border-radius: 999px;
+    background-color: var(--ls-fill-strong);
+    overflow: clip;
+  }
+
+  .fleet-meter__fill {
+    block-size: 100%;
+    border-radius: 999px;
+    background-color: var(--ls-fg-3);
+  }
+
+  .fleet-meter__fill[data-warn="true"] {
+    background-color: var(--ls-danger);
+  }
+
+  .fleet-resource-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(260px, 1fr);
+    gap: 12px;
+    padding: 12px 16px 16px;
+    background-color: var(--ls-bg);
+    box-shadow: var(--ls-elev-well);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  @media (max-width: 720px) {
+    .fleet-resource-detail {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .fleet-resource-panel {
+    min-inline-size: 0;
+    padding: 12px 14px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-card);
+  }
+
+  .fleet-resource-detail__waiting {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .fleet-resource-chart {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .fleet-resource-chart__legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fleet-resource-chart__series {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 500;
+  }
+
+  .fleet-resource-chart__stat {
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .fleet-resource-chart__swatch {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .fleet-resource-chart__series--cpu .fleet-resource-chart__swatch {
+    background-color: var(--ls-accent);
+  }
+
+  .fleet-resource-chart__series--mem .fleet-resource-chart__swatch {
+    background-color: var(--ls-fg-3);
+  }
+
+  .fleet-resource-chart__caption {
+    margin-inline-start: auto;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+  }
+
+  .fleet-resource-chart__stage {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .fleet-resource-chart__svg {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    inline-size: 100%;
+    aspect-ratio: 480 / 56;
+    block-size: auto;
+    display: block;
+    overflow: visible;
+  }
+
+  .fleet-resource-chart__axis {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    flex-shrink: 0;
+    padding-block: 1px;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-4);
+    font-variant-numeric: tabular-nums;
+    text-align: end;
+    user-select: none;
+  }
+
+  .fleet-resource-breakdown {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 12px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fleet-resource-breakdown__row {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-inline-size: 0;
+  }
+
+  .fleet-resource-breakdown__row + .fleet-resource-breakdown__row {
+    padding-block-start: 10px;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .fleet-resource-breakdown__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .fleet-resource-breakdown__label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--ls-fg-2);
+    font-weight: 500;
+    min-inline-size: 0;
+  }
+
+  .fleet-resource-breakdown__label > .ls-desktop-icon {
+    color: var(--ls-fg-3);
+  }
+
+  .fleet-resource-breakdown__pct {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fleet-resource-breakdown__pct[data-tone="waiting"] {
+    color: var(--ls-waiting);
+  }
+
+  .fleet-resource-breakdown__pct[data-tone="danger"] {
+    color: var(--ls-danger);
+  }
+
+  .fleet-resource-bar {
+    inline-size: 100%;
+    block-size: 5px;
+    border-radius: 999px;
+    background-color: var(--ls-fill);
+    overflow: clip;
+  }
+
+  .fleet-resource-bar__fill {
+    display: block;
+    block-size: 100%;
+    border-radius: 999px;
+    background-color: var(--ls-fg-3);
+    transition: inline-size var(--ls-dur-base) var(--ls-ease-out);
+  }
+
+  .fleet-resource-bar__fill[data-tone="waiting"] {
+    background-color: var(--ls-waiting);
+  }
+
+  .fleet-resource-bar__fill[data-tone="danger"] {
+    background-color: var(--ls-danger);
+  }
+
+  .fleet-resource-breakdown__value {
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+  }
+
+  /* Inline remote-upgrade live progress tray inside FleetComputerRow */
+  .fleet-upgrade-tray {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 16px 14px;
+    background-color: var(--ls-bg);
+    box-shadow: var(--ls-elev-well);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .fleet-upgrade-tray[data-tone="ok"] {
+    background-color: color-mix(in oklab, var(--ls-ok) 6%, var(--ls-bg));
+  }
+
+  .fleet-upgrade-tray[data-tone="danger"] {
+    background-color: color-mix(in oklab, var(--ls-danger) 6%, var(--ls-bg));
+  }
+
+  .fleet-upgrade-tray[data-tone="waiting"] {
+    background-color: color-mix(in oklab, var(--ls-waiting) 6%, var(--ls-bg));
+  }
+
+  .fleet-upgrade-tray__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+
+  .fleet-upgrade-tray__title-wrap {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .fleet-upgrade-tray__icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ls-accent);
+    flex-shrink: 0;
+  }
+
+  .fleet-upgrade-tray[data-tone="ok"] .fleet-upgrade-tray__icon {
+    color: var(--ls-ok);
+  }
+
+  .fleet-upgrade-tray[data-tone="danger"] .fleet-upgrade-tray__icon {
+    color: var(--ls-danger);
+  }
+
+  .fleet-upgrade-tray[data-tone="waiting"] .fleet-upgrade-tray__icon {
+    color: var(--ls-waiting);
+  }
+
+  .fleet-upgrade-tray__title {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .fleet-upgrade-tray__version {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: var(--ls-radius-xs);
+    background-color: var(--ls-card);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    font-family: var(--ls-font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fleet-upgrade-tray__right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .fleet-upgrade-tray__stats {
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 600;
+    color: var(--ls-fg-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .fleet-upgrade-bar {
+    position: relative;
+    inline-size: 100%;
+    block-size: 6px;
+    border-radius: 999px;
+    background-color: var(--ls-fill);
+    overflow: clip;
+  }
+
+  .fleet-upgrade-bar__fill {
+    display: block;
+    block-size: 100%;
+    border-radius: 999px;
+    background-color: var(--ls-accent);
+    transition: inline-size 320ms var(--ls-ease-out);
+  }
+
+  .fleet-upgrade-bar__fill[data-tone="ok"] {
+    background-color: var(--ls-ok);
+  }
+
+  .fleet-upgrade-bar__fill[data-tone="danger"] {
+    background-color: var(--ls-danger);
+  }
+
+  .fleet-upgrade-bar__fill[data-tone="waiting"] {
+    background-color: var(--ls-waiting);
+  }
+
+  .fleet-upgrade-bar__fill[data-animated="true"] {
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklab, white 26%, transparent) 50%,
+      transparent 100%
+    );
+    background-size: 200% 100%;
+    animation: fleet-upgrade-shimmer 1.6s linear infinite;
+  }
+
+  @keyframes fleet-upgrade-shimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .fleet-upgrade-bar__fill[data-animated="true"] {
+      animation: none;
+    }
+  }
+
+  .fleet-upgrade-steps {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .fleet-upgrade-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-4);
+  }
+
+  .fleet-upgrade-step__dot {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    background-color: var(--ls-border-strong);
+    flex-shrink: 0;
+  }
+
+  .fleet-upgrade-step[data-state="done"] {
+    color: var(--ls-fg-2);
+  }
+
+  .fleet-upgrade-step[data-state="done"] .fleet-upgrade-step__dot {
+    background-color: var(--ls-ok);
+  }
+
+  .fleet-upgrade-step[data-state="active"] {
+    color: var(--ls-fg);
+    font-weight: 600;
+  }
+
+  .fleet-upgrade-step[data-state="active"] .fleet-upgrade-step__dot {
+    background-color: var(--ls-accent);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--ls-accent) 22%, transparent);
+  }
+
+  .fleet-upgrade-step[data-state="failed"] {
+    color: var(--ls-danger);
+    font-weight: 600;
+  }
+
+  .fleet-upgrade-step[data-state="failed"] .fleet-upgrade-step__dot {
+    background-color: var(--ls-danger);
+  }
+
+  .fleet-upgrade-tray__copy {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+  }
+
+  .fleet-upgrade-tray__prior-fail {
+    padding: 8px 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid color-mix(in oklab, var(--ls-danger) 28%, transparent);
+    background-color: var(--ls-danger-soft);
+    color: var(--ls-danger);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .fleet-upgrade-tray__detail-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+
+  .fleet-upgrade-tray__detail {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    font-family: var(--ls-font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+  }
+
+  .fleet-upgrade-log {
+    margin: 0;
+    padding: 10px 12px;
+    max-block-size: 156px;
+    overflow: auto;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-card);
+    font-family: var(--ls-font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .fleet-upgrade-tray__actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}

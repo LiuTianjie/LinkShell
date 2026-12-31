@@ -332,6 +332,30 @@ describe("native desktop bridge helpers, unsaved work, and shortcuts", () => {
     ]);
   });
 
+  it("puts Allow and Deny on a command's notification and answers only the request still waiting", async () => {
+    const respond = vi.fn(async () => {});
+    const permission = { requestId: "r1", title: "Run command", detail: "npm test", tool: { kind: "execute" as const }, options: [{ optionId: "accept", name: "Allow", kind: "allow_once" as const }, { optionId: "decline", name: "Decline", kind: "reject_once" as const }] };
+    const store = createStore(() => ({ status: "online" as string, sessions: byId(session("s1", { state: "running" })), respond }));
+    const connection = { computer: { key: "desktop:local" }, store } as unknown as Connection;
+    const stop = startSessionAttention({ subscribeConnection: (listener) => { listener(connection); return () => {}; } });
+    store.setState({ sessions: byId(session("s1", { state: "waiting", pendingPermissions: 1, permission })) });
+    expect(posted).toContainEqual(expect.objectContaining({ action: "notify", approval: expect.objectContaining({ requestId: "r1", text: "npm test" }) }));
+
+    const answer = { command: "respond-permission" as const, computerKey: "desktop:local", sessionId: "s1", optionId: "accept" };
+    dispatchDesktopCommand({ ...answer, requestId: "r1" });
+    expect(respond).toHaveBeenCalledWith("s1", "r1", "accept");
+
+    const opened = vi.fn();
+    const onCommand = (event: Event) => opened((event as CustomEvent).detail);
+    window.addEventListener("linkshell-desktop-command", onCommand);
+    respond.mockClear();
+    dispatchDesktopCommand({ ...answer, requestId: "old" });
+    expect(respond).not.toHaveBeenCalled();
+    expect(opened).toHaveBeenCalledWith({ command: "open-session", computerKey: "desktop:local", sessionId: "s1" });
+    window.removeEventListener("linkshell-desktop-command", onCommand);
+    stop();
+  });
+
   it("drives native taskbar progress and menubar attention from startSessionAttention", () => {
     const store = createStore(() => ({
       status: "online" as string,

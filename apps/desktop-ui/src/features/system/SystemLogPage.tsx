@@ -21,6 +21,7 @@ import {
 import { DesktopIcon } from "../../icons";
 import { Button, CopyButton, IconButton, Input, Select } from "../../primitives";
 import { useSystemI18n } from "./system-i18n";
+import "./SystemLogPage.css";
 
 const LOG_REFRESH_MS = 5_000;
 const LOG_END_SLACK = 24;

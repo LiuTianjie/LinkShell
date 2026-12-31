@@ -1,0 +1,107 @@
+@layer primitives {
+  /*
+   * Responsive & Sortable Data Table (`.ls-table-*`)
+   * Unboxed hairline-ruled table (zero outer card frame)
+   */
+  .ls-table-container {
+    inline-size: 100%;
+    overflow-x: auto;
+    border-radius: 0;
+    border: 0;
+    background-color: transparent;
+  }
+
+  .ls-table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+  }
+
+  .ls-table__th {
+    padding: 8px 12px 8px 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    background-color: transparent;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    text-align: start;
+    white-space: nowrap;
+    user-select: none;
+  }
+
+  .ls-table__th:last-child,
+  .ls-table__td:last-child {
+    padding-inline-end: 0;
+  }
+
+  .ls-table__th[data-align="right"],
+  .ls-table__td[data-align="right"] {
+    text-align: end;
+  }
+
+  .ls-table__th[data-align="center"],
+  .ls-table__td[data-align="center"] {
+    text-align: center;
+  }
+
+  .ls-table__sort-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 4px;
+    margin: -2px -4px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .ls-table__sort-btn:hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-table__sort-icon {
+    display: inline-flex;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-table__sort-icon[data-active="true"] {
+    color: var(--ls-accent);
+  }
+
+  .ls-table__td {
+    padding: 9px 12px 9px 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    color: var(--ls-fg);
+  }
+
+  .ls-table-container[data-compact="true"] .ls-table__td,
+  .ls-table-container[data-compact="true"] .ls-table__th {
+    padding: 6px 10px;
+  }
+
+  .ls-table__row:last-child .ls-table__td {
+    border-block-end: 0;
+  }
+
+  .ls-table__row[data-clickable="true"] {
+    cursor: pointer;
+  }
+
+  .ls-table__row[data-clickable="true"]:hover {
+    background-color: var(--ls-hover);
+  }
+
+  .ls-table__empty {
+    padding: 24px 16px;
+    text-align: center;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+}

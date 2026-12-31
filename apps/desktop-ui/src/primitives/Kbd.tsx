@@ -5,6 +5,7 @@ import {
   subscribeDesktopPlatform,
 } from "../bridge/desktop-bridge";
 import { cn } from "./utils";
+import "./Kbd.css";
 
 interface KbdProps extends HTMLAttributes<HTMLElement> {
   /**

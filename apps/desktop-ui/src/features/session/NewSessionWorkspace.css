@@ -1,0 +1,565 @@
+@layer components {
+  /* New Session Workspace (Centered 760px Hero Stage) */
+  .ls-new-session {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    background: var(--ls-plain);
+    color: var(--ls-fg);
+    padding-block: clamp(28px, 7vh, 72px) 40px;
+    padding-inline: 24px;
+  }
+
+  .ls-new-session.ls-new-session--placeholder {
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+
+  .new-session-option {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+    text-align: start;
+  }
+
+  /*
+   * New Session Launch Stage (`.ls-new-session.ls-start`)
+   * 3-layer editorial hierarchy:
+   *   1. Centered hero + calm segmented agent switcher above the composer
+   *   2. Pure, spacious composer card (zero top-header clutter or dividers)
+   *   3. Structured workspace target bar (folder, git branch, worktree) + recent shelf
+   */
+  .ls-new-session.ls-start {
+    padding-block: clamp(28px, 7vh, 72px) clamp(48px, 12vh, 108px);
+    padding-inline: 24px;
+    background-color: var(--ls-plain);
+    background-image: var(--ls-stage-aura);
+    background-repeat: no-repeat;
+  }
+
+  .ls-new-session.ls-start .ls-start-stage {
+    container-name: start-stage;
+    container-type: inline-size;
+    inline-size: 100%;
+    max-inline-size: 680px;
+    margin-inline: auto;
+    margin-block: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .ls-start-header {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .ls-new-session.ls-start .ls-start-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+  }
+
+  .ls-start-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ls-fg);
+  }
+
+  .ls-start-agent-emblem {
+    inline-size: 42px;
+    block-size: 42px;
+    border-radius: var(--ls-radius-xl);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background-color: var(--ls-card);
+    border: var(--ls-hairline) solid var(--ls-border);
+    box-shadow: var(--ls-elev-card), var(--ls-top-rim);
+  }
+
+  .ls-start-heading {
+    margin: 0;
+    font-size: var(--ls-text-2xl);
+    line-height: var(--ls-leading-2xl);
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    color: var(--ls-fg);
+    text-wrap: balance;
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-strip {
+    position: relative;
+    isolation: isolate;
+    anchor-scope: --ls-agent-active;
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background: var(--ls-inset);
+    box-shadow: var(--ls-elev-well);
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-strip__indicator {
+    display: none;
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-pill {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    block-size: var(--ls-ctrl-sm);
+    padding-inline: 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid transparent;
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-pill:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-pill[data-selected="true"] {
+    background: var(--ls-card);
+    border-color: var(--ls-border);
+    box-shadow: var(--ls-elev-control), var(--ls-top-rim);
+    color: var(--ls-fg);
+    font-weight: 500;
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-pill[data-selected="true"]:hover {
+    background: var(--ls-card);
+  }
+
+  @supports (anchor-name: --a) and (inset-block-start: anchor(top)) {
+    .ls-new-session.ls-start .ls-start-agent-pill[data-selected="true"] {
+      anchor-name: --ls-agent-active;
+      background: transparent;
+      border-color: transparent;
+    }
+
+    .ls-new-session.ls-start .ls-start-agent-pill[data-selected="true"]:hover {
+      background: transparent;
+    }
+
+    .ls-new-session.ls-start
+      .ls-start-agent-strip:has(.ls-start-agent-pill[data-selected="true"])
+      > .ls-start-agent-strip__indicator {
+      display: block;
+      position: absolute;
+      z-index: 0;
+      pointer-events: none;
+      position-anchor: --ls-agent-active;
+      inset-block-start: anchor(top);
+      inset-block-end: anchor(bottom);
+      inset-inline-start: anchor(left);
+      inset-inline-end: anchor(right);
+      border-radius: var(--ls-radius-sm);
+      background: var(--ls-card);
+      border: var(--ls-hairline) solid var(--ls-border);
+      box-shadow: var(--ls-elev-control), var(--ls-top-rim);
+      transition-property: inset-block-start, inset-block-end, inset-inline-start, inset-inline-end;
+      transition-duration: var(--ls-dur-base);
+      transition-timing-function: var(--ls-ease-move, var(--ls-ease-out));
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ls-new-session.ls-start .ls-start-agent-strip__indicator {
+      transition-duration: 0ms;
+    }
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    block-size: var(--ls-ctrl-md);
+    padding-inline: 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background: var(--ls-control-bg);
+    color: var(--ls-fg);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-trigger:hover:not(:disabled) {
+    background: var(--ls-control-hover);
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-new-session.ls-start .ls-start-more-agents {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    block-size: var(--ls-ctrl-sm);
+    padding-inline: 8px;
+    border: var(--ls-hairline) solid transparent;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-new-session.ls-start .ls-start-more-agents:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-start-agent-menu {
+    min-inline-size: 220px;
+    max-inline-size: 320px;
+    max-block-size: min(360px, 60vh);
+    overflow-y: auto;
+  }
+
+  .ls-start-agent-option {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-inline-size: 0;
+  }
+
+  /* The reason an agent can't start is the thing to read: two lines, not a cut one. */
+  .ls-start-agent-option__meta {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+    overflow: clip;
+    white-space: normal;
+  }
+
+  .ls-start-note {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  /* Generous, calm composer breathing room on the New Session stage */
+  .ls-new-session.ls-start .ls-composer-textarea {
+    min-block-size: 64px;
+    padding-inline: 15px;
+    padding-block: 13px 6px;
+  }
+
+  .ls-new-session.ls-start .ls-composer-input-row[data-has-command="true"] {
+    min-block-size: 64px;
+    padding-inline: 15px;
+    padding-block: 13px 6px;
+  }
+
+  .ls-new-session.ls-start .ls-composer-footer {
+    padding-inline: 10px 11px;
+    padding-block: 4px 9px;
+  }
+
+  /* Structured Workspace Target Bar + Connected Recent Projects Shelf */
+  .ls-start-workspace-footer {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-block-start: -4px;
+    padding-inline: 2px;
+    min-inline-size: 0;
+  }
+
+  .ls-new-session.ls-start .ls-start-context-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    min-inline-size: 0;
+    min-block-size: var(--ls-ctrl-md);
+  }
+
+  .ls-new-session.ls-start .ls-start-context-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    block-size: var(--ls-ctrl-sm);
+    padding-inline: 8px;
+    border: var(--ls-hairline) solid transparent;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 400;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-new-session.ls-start .ls-start-context-chip > svg {
+    flex-shrink: 0;
+  }
+
+  .ls-new-session.ls-start .ls-start-folder-chip {
+    flex: 0 1 auto;
+    max-inline-size: 100%;
+    margin-inline-start: -8px;
+  }
+
+  .ls-new-session.ls-start .ls-start-context-chip:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-start-context-path {
+    display: inline-flex;
+    align-items: baseline;
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-start-context-dir {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ls-fg-3);
+    font-weight: 400;
+  }
+
+  .ls-start-context-name {
+    flex: 0 0 auto;
+    max-inline-size: 240px;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ls-fg);
+    font-weight: 500;
+  }
+
+  .ls-start-chevron {
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-start-git-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    min-inline-size: 0;
+  }
+
+  .ls-start-branch {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-inline-size: 150px;
+    min-inline-size: 0;
+    padding-inline: 6px;
+    block-size: 24px;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-start-branch > svg {
+    flex-shrink: 0;
+  }
+
+  .ls-start-branch > span {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-new-session.ls-start .ls-start-worktree-chip {
+    block-size: var(--ls-ctrl-2xs);
+    gap: 5px;
+    padding-inline: 7px;
+    border-color: transparent;
+    font-weight: 400;
+    white-space: nowrap;
+  }
+
+  .ls-new-session.ls-start .ls-start-context-chip[data-active="true"],
+  .ls-new-session.ls-start .ls-start-context-chip[aria-pressed="true"] {
+    background: var(--ls-selection);
+    border-color: transparent;
+    color: var(--ls-fg);
+    font-weight: 500;
+  }
+
+  .ls-start-worktree-hint {
+    margin: -4px 0 0;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+    text-wrap: pretty;
+  }
+
+  .ls-start-worktree-hint[data-dirty="true"] {
+    color: var(--ls-waiting);
+  }
+
+  .ls-new-session.ls-start .ls-start-recent {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px 6px;
+    padding-block-start: 10px;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .ls-start-recent-label {
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 500;
+    color: var(--ls-fg-3);
+    flex-shrink: 0;
+    user-select: none;
+    margin-inline-end: 2px;
+  }
+
+  .ls-start-recent-list {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+  }
+
+  .ls-new-session.ls-start .ls-start-recent-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    block-size: 24px;
+    padding-inline: 8px;
+    border: var(--ls-hairline) solid transparent;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 400;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-new-session.ls-start .ls-start-recent-chip > svg {
+    flex-shrink: 0;
+    opacity: 0.72;
+  }
+
+  .ls-new-session.ls-start .ls-start-recent-chip:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-new-session.ls-start .ls-start-recent-chip:hover > svg,
+  .ls-new-session.ls-start .ls-start-recent-chip[data-active="true"] > svg {
+    opacity: 1;
+  }
+
+  .ls-new-session.ls-start .ls-start-recent-chip[data-active="true"] {
+    background: var(--ls-selection);
+    border-color: var(--ls-border-subtle);
+    color: var(--ls-fg);
+    font-weight: 500;
+  }
+
+  @container start-stage (max-width: 480px) {
+    .ls-new-session.ls-start .ls-start-context-bar {
+      flex-wrap: wrap;
+      justify-content: flex-start;
+      gap: 6px 10px;
+    }
+
+    .ls-start-context-dir {
+      display: none;
+    }
+
+    .ls-new-session.ls-start .ls-start-recent {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+    }
+
+    .ls-start-recent-list {
+      margin-inline-start: -8px;
+    }
+  }
+
+  .ls-new-session.ls-start .ls-start-agent-pill:focus-visible,
+  .ls-new-session.ls-start .ls-start-agent-trigger:focus-visible,
+  .ls-new-session.ls-start .ls-start-more-agents:focus-visible,
+  .ls-new-session.ls-start .ls-start-context-chip:focus-visible,
+  .ls-new-session.ls-start .ls-start-recent-chip:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: -2px;
+  }
+}

@@ -1,0 +1,108 @@
+@layer components {
+  .ls-log-shell {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+  }
+
+  .ls-log-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .ls-log-filter-input {
+    inline-size: 220px;
+  }
+
+  .ls-log-well {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    padding: 12px 14px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-code);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: 18px;
+    color: var(--ls-code-fg);
+  }
+
+  /* Near the 128 kB cap the well holds a couple of thousand lines and a flush comes up to four
+     times a second: rows out of view skip layout and paint. 21px is one unwrapped line (18px plus
+     the line's padding); `auto` keeps each row's real height once it has been seen. */
+  .ls-log-entry {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 21px;
+  }
+
+  .ls-log-day {
+    margin: 8px 0 4px;
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-log-entry:first-child .ls-log-day {
+    margin-block-start: 0;
+  }
+
+  .ls-log-line {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding-block: 2px;
+  }
+
+  .ls-log-time {
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .ls-log-tag {
+    color: var(--ls-ok);
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .ls-log-text {
+    white-space: pre-wrap;
+    /* Ids and paths have no break points: without this a long one runs past the row. */
+    overflow-wrap: anywhere;
+    min-inline-size: 0;
+  }
+
+  .ls-log-jump {
+    position: absolute;
+    inset-inline-end: 20px;
+    inset-block-end: 14px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    block-size: 28px;
+    padding-inline: 11px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-popover);
+    color: var(--ls-fg);
+    box-shadow: var(--ls-shadow-popover);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+  }
+}

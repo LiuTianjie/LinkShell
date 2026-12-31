@@ -30,6 +30,14 @@ Unified frontend package for **both** the LinkShell Desktop client on **macOS** 
 6. **Shortcuts come from one table**: `bridge/shortcuts.ts` (`DESKTOP_SHORTCUTS`) is what the shell binds and what the shortcuts sheet lists. A feature claims ⌘W through the cancelable `CLOSE_TAB_EVENT`; add a binding to the table, never as a stray `keydown` handler.
 7. **Every string goes through a dictionary** in all three languages (`core/i18n.tsx`, `features/*/…i18n…`, `primitives/labels.ts` for the primitives' fallbacks, `apps/desktop/src/main/locale.ts` for native menus and dialogs). No hard-coded Chinese or English in TSX.
 
+## Where styles live
+
+- A component's rules sit in the stylesheet next to it (`Sidebar.tsx` → `Sidebar.css`), which the component imports as its last import. New pages may use CSS Modules instead.
+- Rules a whole module shares sit in its folder (`features/session/session.css`, `primitives/primitives.css`) and are imported from `src/styles/index.css`.
+- `src/styles/` holds only the design tokens (`tokens.css`), rules for bare elements (`base.css`) and classes several modules share (`shared.css`). Do not grow it with component rules.
+- Every rule goes in a cascade layer: `components`, or `primitives` under `src/primitives/`. `main.tsx` imports `styles/index.css` first, which declares the layer order.
+- Component stylesheets cascade in import order (children before parents). Never rely on that order to override another file: name the element (`.desktop-main.desktop-auth-gate`) or scope with a parent class.
+
 ## How sessions are grouped into projects (`src/core/session-tree.ts`)
 
 The sidebar and the projects page show sessions under projects. A session's working directory is never changed; only which project it is shown under is worked out, in two steps, the same on every system:

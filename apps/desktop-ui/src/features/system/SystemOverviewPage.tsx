@@ -6,6 +6,7 @@ import {
   clearGatewayMessage,
   clearSignInError,
   healthy as isHealthy,
+  unreachableFromPhones,
   login,
   loginWithPassword,
   loginWithProvider,
@@ -29,6 +30,7 @@ import { Badge, Button, Field, IconButton, Input } from "../../primitives";
 import { connectionStatusPresentation } from "../shell/shell-helpers";
 import { ReferralSummaryCard, SignInForm } from "./SignInForm";
 import { useSystemI18n } from "./system-i18n";
+import "./SystemOverviewPage.css";
 
 export type SystemConfirmAction =
   | { kind: "stop" }
@@ -93,11 +95,13 @@ export function SystemOverviewPage({
 
   const openGatewayEditor = () => {
     const currentKind: GatewayChoice["kind"] =
-      gateway?.status === "off" || !gateway?.url
-        ? "off"
-        : isSameGateway(gateway.url, OFFICIAL_GATEWAY)
-          ? "official"
-          : "own";
+      snapshot?.lan
+        ? "lan"
+        : gateway?.status === "off" || !gateway?.url
+          ? "off"
+          : isSameGateway(gateway.url, OFFICIAL_GATEWAY)
+            ? "official"
+            : "own";
     setGatewayKind(currentKind);
     setGatewayUrl(currentKind === "own" ? gateway?.url ?? "" : "");
     setGatewayValidationErr(undefined);
@@ -165,10 +169,13 @@ export function SystemOverviewPage({
           : "offline";
   const gatewayPres = connectionStatusPresentation(gatewayStatusKey);
 
+  const lan = snapshot?.lan;
+  const noPhoneAccess = unreachableFromPhones(state);
+
   const gatewayStatusLabel = !healthy
     ? ts("status.unknown")
     : gateway?.status === "online"
-      ? ts("gateway.connected")
+      ? ts(lan ? "gateway.lan" : "gateway.connected")
       : gateway?.status === "connecting"
         ? ts("gateway.connecting")
         : gateway?.status === "offline"
@@ -179,13 +186,17 @@ export function SystemOverviewPage({
     gateway?.error?.message ??
     (!healthy
       ? ts("overview.gatewayAfterStart")
-      : gateway?.status === "online"
-        ? ts("overview.gatewayOnlineDetail")
-        : gateway?.status === "connecting"
-          ? ts("overview.gatewayConnectingDetail")
-          : signedIn
-            ? ts("overview.gatewayLocalSignedIn")
-            : ts("overview.gatewayLocalSignedOut"));
+      : lan
+        ? gateway?.status === "online"
+          ? ts("overview.gatewayLanDetail", { address: lan.url.replace(/^ws:\/\//, "") })
+          : ts("overview.gatewayLanStarting")
+        : gateway?.status === "online"
+          ? ts("overview.gatewayOnlineDetail")
+          : gateway?.status === "connecting"
+            ? ts("overview.gatewayConnectingDetail")
+            : signedIn
+              ? ts("overview.gatewayOffSignedIn")
+              : ts("overview.gatewayOffSignedOut"));
 
   const screenDetail = !permissions.known
     ? ts("overview.screenChecking")
@@ -452,7 +463,7 @@ export function SystemOverviewPage({
               </span>
               <span className="ls-system-row__detail">
                 {healthy
-                  ? ts("overview.hostReadyDetail")
+                  ? ts(noPhoneAccess ? "overview.hostReadyLocalDetail" : "overview.hostReadyDetail")
                   : unreachable
                     ? ts("overview.hostUnreachableDetail")
                     : serviceConnecting
@@ -552,6 +563,12 @@ export function SystemOverviewPage({
                         ? ts("overview.gatewayOfficialDesc")
                         : ts("overview.gatewayOfficialNeedLogin"),
                       disabled: !signedIn,
+                    },
+                    {
+                      value: "lan" as const,
+                      title: ts("overview.gatewayLan"),
+                      detail: ts("overview.gatewayLanDesc"),
+                      disabled: false,
                     },
                     {
                       value: "own" as const,

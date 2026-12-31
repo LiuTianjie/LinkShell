@@ -1,6 +1,7 @@
 import type { CSSProperties, SVGProps } from "react";
 import { DOMAIN_ICON_GLYPHS, type DomainIconName } from "./glyphs-domain";
 import { UI_ICON_GLYPHS, type UiIconName } from "./glyphs-ui";
+import "./DesktopIcon.css";
 
 const ALL_DESKTOP_ICON_GLYPHS = {
   ...DOMAIN_ICON_GLYPHS,

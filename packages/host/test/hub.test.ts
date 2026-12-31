@@ -1073,6 +1073,7 @@ describe("SessionHub discovery refresh", () => {
         worktreeTriState: true,
         screenStructuredErrors: true,
         externalLockObservation: true,
+        contentSearch: true,
         remoteUpgrade: false,
         remoteUpgradeProgress: false,
         live: process.platform === "darwin",

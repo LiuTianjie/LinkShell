@@ -1,0 +1,290 @@
+@layer primitives {
+  /*
+   * Buttons & IconButtons (`.ls-btn`)
+   * - Zero `scale()` bounce on `:active` (`#7` §5.1)
+   * - Width-locked loading spinner (`[data-hidden-keep-width="true"]`)
+   * - `999px` pill allowed strictly on `composer-action`
+   */
+  .ls-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    block-size: var(--ls-ctrl-md);
+    padding-inline: 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid transparent;
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+    -webkit-app-region: no-drag;
+    flex-shrink: 0;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      box-shadow var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-btn[data-size="xs"] {
+    block-size: var(--ls-ctrl-xs);
+    padding-inline: 7px;
+    border-radius: var(--ls-radius-xs);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+  }
+
+  .ls-btn[data-size="sm"] {
+    block-size: var(--ls-ctrl-sm);
+    padding-inline: 8px;
+    border-radius: var(--ls-radius-sm);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-btn[data-size="lg"] {
+    block-size: var(--ls-ctrl-lg);
+    padding-inline: 14px;
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-btn[data-size="icon-sm"] {
+    inline-size: var(--ls-ctrl-sm);
+    block-size: var(--ls-ctrl-sm);
+    padding-inline: 0;
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-btn[data-size="icon"] {
+    inline-size: var(--ls-ctrl-md);
+    block-size: var(--ls-ctrl-md);
+    padding-inline: 0;
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-btn[data-size="composer-action"] {
+    inline-size: var(--ls-ctrl-sm);
+    block-size: var(--ls-ctrl-sm);
+    padding-inline: 0;
+    border-radius: 999px;
+  }
+
+  .ls-btn[data-variant="primary"] {
+    background-color: var(--ls-primary-bg);
+    background-image: var(--ls-primary-gradient);
+    color: var(--ls-primary-fg);
+    border-color: color-mix(in oklab, var(--ls-primary-bg) 82%, var(--ls-fg));
+    box-shadow: var(--ls-elev-primary), var(--ls-elev-primary-rim);
+  }
+
+  .ls-btn[data-variant="primary"]:hover:not(:disabled) {
+    background-color: var(--ls-primary-hover);
+  }
+
+  .ls-btn[data-variant="primary"]:active:not(:disabled) {
+    background-color: color-mix(in oklab, var(--ls-primary-bg) 88%, var(--ls-fg-3));
+    box-shadow: var(--ls-elev-well);
+  }
+
+  .ls-btn[data-variant="accent"] {
+    background-color: var(--ls-accent-fill);
+    background-image: var(--ls-accent-gradient);
+    color: var(--ls-on-accent);
+    border-color: color-mix(in oklab, var(--ls-accent-fill) 78%, black);
+    box-shadow: var(--ls-elev-accent), var(--ls-elev-accent-rim);
+  }
+
+  .ls-btn[data-variant="accent"]:hover:not(:disabled) {
+    background-color: var(--ls-accent-hover);
+  }
+
+  .ls-btn[data-variant="accent"]:active:not(:disabled) {
+    background-color: color-mix(in oklab, var(--ls-accent-hover) 92%, black);
+    box-shadow: var(--ls-elev-well);
+  }
+
+  .ls-btn[data-variant="secondary"] {
+    background-color: var(--ls-control-bg);
+    background-image: var(--ls-control-gradient);
+    color: var(--ls-fg);
+    border-color: var(--ls-border);
+    box-shadow: var(--ls-elev-control), var(--ls-top-rim);
+  }
+
+  .ls-btn[data-variant="secondary"]:hover:not(:disabled) {
+    background-color: var(--ls-control-hover);
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-btn[data-variant="secondary"]:active:not(:disabled) {
+    background-color: var(--ls-active);
+    background-image: none;
+    box-shadow: var(--ls-elev-well);
+  }
+
+  .ls-btn[data-variant="ghost"] {
+    background-color: transparent;
+    color: var(--ls-fg-2);
+    border-color: transparent;
+  }
+
+  .ls-btn[data-variant="ghost"][aria-pressed="true"] {
+    background-color: var(--ls-selection);
+    color: var(--ls-fg);
+  }
+
+  .ls-btn[data-variant="ghost"]:hover:not(:disabled) {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-btn[data-variant="ghost"][aria-pressed="true"]:hover:not(:disabled) {
+    background-color: var(--ls-selection);
+    color: var(--ls-fg);
+  }
+
+  .ls-btn[data-variant="ghost"]:active:not(:disabled) {
+    background-color: var(--ls-active);
+    color: var(--ls-fg);
+  }
+
+  .ls-btn[data-variant="subtle"] {
+    background-color: var(--ls-inset);
+    color: var(--ls-fg);
+    border-color: var(--ls-border);
+  }
+
+  .ls-btn[data-variant="subtle"]:hover:not(:disabled) {
+    background-color: var(--ls-fill-strong);
+  }
+
+  .ls-btn[data-variant="subtle"]:active:not(:disabled) {
+    background-color: var(--ls-active);
+  }
+
+  .ls-btn[data-variant="danger"] {
+    background-color: var(--ls-danger-fill);
+    color: #ffffff;
+    border-color: transparent;
+  }
+
+  .ls-btn[data-variant="danger"]:hover:not(:disabled) {
+    background-color: color-mix(in oklab, var(--ls-danger-fill) 90%, black);
+  }
+
+  .ls-btn[data-variant="danger"]:active:not(:disabled) {
+    background-color: color-mix(in oklab, var(--ls-danger-fill) 82%, black);
+  }
+
+  /* Neutral at rest, danger tint on hover/focus (`#7` §5.1) */
+  .ls-btn[data-variant="danger-ghost"] {
+    background-color: transparent;
+    color: var(--ls-fg-2);
+    border-color: transparent;
+  }
+
+  .ls-btn[data-variant="danger-ghost"]:hover:not(:disabled),
+  :root[data-focus-modality="keyboard"] .ls-btn[data-variant="danger-ghost"]:focus-visible:not(:disabled) {
+    background-color: var(--ls-danger-soft);
+    color: var(--ls-danger);
+  }
+
+  .ls-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  /* A filled button that cannot act is a quiet fill, not a greyed-out ink block louder than
+     the enabled controls around it. Keep loading primary/accent buttons full contrast so clicks
+     feel responsive rather than broken. */
+  .ls-btn[data-variant="primary"]:disabled:not([data-loading="true"]),
+  .ls-btn[data-variant="accent"]:disabled:not([data-loading="true"]) {
+    opacity: 1;
+    background-color: var(--ls-fill-strong);
+    background-image: none;
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-btn[data-loading="true"] {
+    opacity: 0.88;
+    cursor: progress;
+  }
+
+  .ls-btn__body {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .ls-btn__body[data-hidden-keep-width="true"] {
+    visibility: hidden;
+  }
+
+  .ls-btn__icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .ls-btn__spinner-overlay {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+  }
+
+  .ls-btn__spinner {
+    inline-size: 14px;
+    block-size: 14px;
+    border-radius: 999px;
+    border: 2px solid currentColor;
+    border-inline-end-color: transparent;
+    animation: ls-spin var(--ls-dur-spin) linear infinite;
+  }
+
+  /* Buttons here may carry a file path ("Open {path} instead"): they may shrink and truncate. */
+  .ls-empty-state__actions .ls-btn {
+    flex-shrink: 1;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .ls-empty-state__actions .ls-btn__label {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+  }
+
+  .ls-input-wrap__trailing .ls-btn[data-size="icon-sm"] {
+    inline-size: 22px;
+    block-size: 22px;
+    border-radius: var(--ls-radius-xs);
+  }
+
+  .ls-input-wrap[data-size="lg"] .ls-input-wrap__trailing .ls-btn[data-size="icon-sm"] {
+    inline-size: 26px;
+    block-size: 26px;
+  }
+
+  @media (forced-colors: active) {
+    .ls-btn {
+      border: 1px solid CanvasText;
+    }
+  }
+
+  .ls-error-boundary--inline :is(button, .ls-btn) {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+}

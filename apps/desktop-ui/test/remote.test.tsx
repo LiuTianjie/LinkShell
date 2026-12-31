@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createStore } from "zustand/vanilla";
@@ -28,6 +26,7 @@ import {
 } from "../src/features/remote";
 import { RemoteModeSwitch } from "../src/features/remote/FusionControls";
 import { clearToasts, DialogProvider, toastStore } from "../src/primitives";
+import { readStyles } from "./stylesheets";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -233,10 +232,7 @@ describe("Slice 2B-4: Fusion Launchpad & Unified Remote Screen", () => {
   });
 
   it("enforces @layer components, zero !important, overflow: clip, :focus-within parity, and collapsed-sidebar traffic-light clearance in remote.css", () => {
-    const css = readFileSync(
-      resolve(__dirname, "../src/styles/remote.css"),
-      "utf8",
-    );
+    const css = readStyles("remote");
     expect(css.trimStart().startsWith("@layer components")).toBe(true);
     expect(css).not.toContain("!important");
     expect(css).not.toContain("overflow: hidden");

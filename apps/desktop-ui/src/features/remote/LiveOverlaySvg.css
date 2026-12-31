@@ -1,0 +1,15 @@
+@layer components {
+  /*
+   * LinkShell Live Vector Overlay & Minimal Floating Co-Pilot Dock
+   * Monochrome-keycap surfaces + canonical brand-colors.json status hues.
+   */
+  .ls-live-overlay-svg {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    pointer-events: none;
+    z-index: 3;
+    transition: opacity var(--ls-dur-base) var(--ls-ease-out);
+  }
+}

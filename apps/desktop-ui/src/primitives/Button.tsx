@@ -7,6 +7,7 @@ import { DesktopIcon, type DesktopIconName } from "../icons";
 import { Kbd } from "./Kbd";
 import { Tooltip, type TooltipPlacement } from "./Tooltip";
 import { cn } from "./utils";
+import "./Button.css";
 
 type ButtonVariant =
   | "primary"

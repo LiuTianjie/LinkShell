@@ -8,6 +8,7 @@ import {
 import { DesktopIcon } from "../icons";
 import { cn } from "./utils";
 import { usePrimitiveLabels } from "./labels";
+import "./CopyButton.css";
 
 interface CopyButtonProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "value" | "onCopy"> {

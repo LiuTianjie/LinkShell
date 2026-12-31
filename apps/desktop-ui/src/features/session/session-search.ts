@@ -1,5 +1,6 @@
 import { isHiddenItem, type TranscriptAdapter, type TimelineItem } from "@linkshell/client-core";
 import { timelineItemSearchText } from "./session-helpers";
+import "./session-search.css";
 
 export const FIND_ALL_HIGHLIGHT_NAME = "ls-find-all";
 export const FIND_CURRENT_HIGHLIGHT_NAME = "ls-find-current";

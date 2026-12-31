@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ClipboardItem, clipboard, dialog, ipcMain, nativeImage, nativeTheme, powerMonitor, powerSaveBlocker, protocol, screen, shell, type WebContents } from "electron";
+import { app, BrowserWindow, ClipboardItem, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, powerMonitor, powerSaveBlocker, protocol, screen, shell, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -30,11 +30,12 @@ import { native, type NativeModule } from "./native.js";
 import { PageVisibility } from "./page-visibility.js";
 import { isFatalWindowsNativeScreenError, WindowsNativeScreenManager } from "./windows-native-screen.js";
 import { badgeCount } from "./notify.js";
-import { isOpenPathApp, openPathPlan } from "./open-path.js";
+import { installedEditors, isOpenPathApp, openPathPlan } from "./open-path.js";
 import { desktopOriginMode, WORKSPACE_SCHEME, WorkspacePolicy } from "./policy.js";
 import { normalizePreviewSubPath, RemotePortProxyManager, validatePreviewPort } from "./remote-port-proxy.js";
 import { installCliSymlink, launchOptions, resolveScopedUserData, Runtime } from "./runtime.js";
 import { SettingsStore } from "./settings-store.js";
+import { Summon, summonAction, summonShortcut } from "./summon.js";
 import { TrayMenuController } from "./tray-menu.js";
 import { UpdaterController } from "./updater-controller.js";
 import { restoreWindowBounds } from "./window-bounds.js";
@@ -109,6 +110,15 @@ const fusion = new FusionController({
   pageURL: () => server.url,
   isTrusted: (url) => server.policy?.isTrusted(url) ?? false,
   send,
+});
+
+const summon = new Summon(globalShortcut, () => {
+  const state = window && !window.isDestroyed()
+    ? { visible: window.isVisible(), focused: window.isFocused(), minimized: window.isMinimized() }
+    : { visible: false, focused: false, minimized: false };
+  if (summonAction(state) === "show") { app.focus({ steal: true }); showWindow(); }
+  else if (MAC) app.hide();
+  else window?.minimize();
 });
 
 const trayMenu = new TrayMenuController({
@@ -1323,7 +1333,12 @@ const invokeHandlers: DesktopInvokeHandlers = {
   settings: () => settings.snapshot(),
   async setSetting(params) {
     const key = String(params.key ?? "");
-    if (!["opaqueWindow", "autoCheck", "updateChannel", "keepAwake", "notifications"].includes(key)) throw desktopError("unknownSetting", "未知设置");
+    if (!["opaqueWindow", "autoCheck", "updateChannel", "keepAwake", "notifications", "summonShortcut"].includes(key)) throw desktopError("unknownSetting", "未知设置");
+    if (key === "summonShortcut") {
+      const accelerator = summonShortcut(params.value, process.platform);
+      if (params.value !== accelerator) throw desktopError("unknownSetting", "未知设置");
+      if (!summon.apply(accelerator)) throw desktopError("shortcutTaken", "这个快捷键已被其他应用占用");
+    }
     if (key === "notifications" && typeof params.value !== "boolean") throw desktopError("invalidNotificationSetting", "无效的通知设置");
     if (key === "updateChannel" && !["stable", "beta"].includes(String(params.value))) throw desktopError("unknownUpdateChannel", "未知更新通道");
     if (key === "updateChannel") updater.assertChannelSwitchAllowed();
@@ -1344,6 +1359,7 @@ const invokeHandlers: DesktopInvokeHandlers = {
   installUpdate: () => updater.install(),
   contextMenu: (params) => trayMenu.contextMenu(params.items, params.at),
   openPath: (params) => openPath(params),
+  editors: () => ({ apps: installedEditors(process.platform, (url) => app.getApplicationNameForProtocol(url), existsSync, app.getPath("home")) }),
   reveal(params) {
     const path = typeof params.path === "string" ? params.path : "";
     if (!isAbsolute(path) || !existsSync(path)) throw desktopError("pathGone", "这个位置已经不在了");
@@ -1472,7 +1488,7 @@ async function shutdownForQuit(): Promise<void> {
 
 app.on("activate", () => { showWindow(); updater.maybeAutoCheck(); });
 app.on("window-all-closed", () => { /* LinkShell stays in the menu bar. */ });
-app.on("will-quit", () => keepAwake.set(false));
+app.on("will-quit", () => { keepAwake.set(false); summon.apply(""); });
 
 // ── Native helpers ───────────────────────────────────────────────────────────────────────
 
@@ -1879,6 +1895,8 @@ async function ready() {
     protocol.handle(WORKSPACE_SCHEME, (request) => server.handleProtocolRequest(request));
   }
   trayMenu.start();
+  // Taken since it was picked: the setting stays, and the settings page offers another.
+  summon.apply(summonShortcut(settings.get("summonShortcut"), process.platform));
   createWindow();
   screen.on("display-metrics-changed", () => {
     updateWindowSurface();

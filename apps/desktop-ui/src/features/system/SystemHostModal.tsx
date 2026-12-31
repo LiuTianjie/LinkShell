@@ -67,6 +67,7 @@ import { SystemSettingsPage } from "./SystemSettingsPage";
 import { SystemUpdatesPage } from "./SystemUpdatesPage";
 import { SystemUsagePage } from "./SystemUsagePage";
 import { useSystemI18n } from "./system-i18n";
+import "./SystemHostModal.css";
 
 const PAGE_ICONS: Record<ManagePage, DesktopIconName> = {
   overview: "host-daemon",

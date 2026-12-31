@@ -111,6 +111,7 @@ import {
   type TerminalAlertTone,
 } from "./terminal-runtime";
 import { useInspectorConnection } from "./use-inspector-connection";
+import "./InspectorWorkbench.css";
 
 const INSPECTOR_OPEN_FILE_EVENT = "linkshell-inspector-open-file";
 const INSPECTOR_TAB_DRAG_MIME = "text/x-linkshell-tab";

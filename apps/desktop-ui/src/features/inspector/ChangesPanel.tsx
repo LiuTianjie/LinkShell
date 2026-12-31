@@ -68,6 +68,7 @@ import {
 } from "./file-ext-badge";
 import { useInspectorI18n } from "./i18n-inspector";
 import type { InspectorSessionActions } from "./use-inspector-connection";
+import "./ChangesPanel.css";
 
 type ChangesSourceMode = "session" | "git";
 type DiffLayoutMode = "unified" | "split";
@@ -125,7 +126,8 @@ const itemDiffPartsCache = new WeakMap<object, DiffPartsSnapshot>();
 const viewDiffPartsCache = new WeakMap<object, DiffPartsSnapshot>();
 
 function itemDiffParts(item: SessionView["items"][number]): DiffPartsSnapshot {
-  if (item.kind !== "tool" || !item.content?.length) return NO_DIFF_PARTS;
+  // A call that was never approved proposed an edit but made none.
+  if (item.kind !== "tool" || !item.content?.length || item.approvalClosed) return NO_DIFF_PARTS;
   const cached = itemDiffPartsCache.get(item);
   if (cached) return cached;
   const parts: SessionDiffPart[] = [];
@@ -1112,16 +1114,7 @@ const DiffFileCard = memo(function DiffFileCard({
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-sign">⋮</span>
-                      <span
-                        className="inspector-diff-code"
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: "8px",
-                          paddingInlineEnd: "8px",
-                        }}
-                      >
+                      <span className="inspector-diff-code inspector-diff-hunk">
                         <span>
                           {row.count > 0
                             ? canRevertHunk && row.header
@@ -1133,6 +1126,7 @@ const DiffFileCard = memo(function DiffFileCard({
                           <Button
                             size="xs"
                             variant="ghost"
+                            className="inspector-diff-hunk__action"
                             leadingIcon="archive-restore"
                             data-revert-hunk={row.hunkIndex}
                             onClick={() =>
@@ -1203,16 +1197,7 @@ const DiffFileCard = memo(function DiffFileCard({
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-ln">…</span>
                       <span className="inspector-diff-sign">⋮</span>
-                      <span
-                        className="inspector-diff-code"
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: "8px",
-                          paddingInlineEnd: "8px",
-                        }}
-                      >
+                      <span className="inspector-diff-code inspector-diff-hunk">
                         <span>
                           {hunk.skipped > 0
                             ? canRevertHunk && hunk.header
@@ -1224,6 +1209,7 @@ const DiffFileCard = memo(function DiffFileCard({
                           <Button
                             size="xs"
                             variant="ghost"
+                            className="inspector-diff-hunk__action"
                             leadingIcon="archive-restore"
                             data-revert-hunk={hIdx}
                             onClick={() =>
@@ -2014,6 +2000,7 @@ export function ChangesPanel({
               leadingIcon="git-commit"
               aria-expanded={commitTrayOpen}
               data-commit-toggle="true"
+              tooltip={ti("commitShort")}
               disabled={Boolean(machine) && !supportsGitDiff && !actions}
               disabledReason={
                 machine && !supportsGitDiff && !actions
@@ -2033,6 +2020,7 @@ export function ChangesPanel({
               leadingIcon="upload"
               loading={pushing}
               data-push-action="true"
+              tooltip={shippingCopy.pushShort}
               disabled={!online || (Boolean(machine) && !supportsGitDiff) || !gitPushSupported}
               disabledReason={
                 !online

@@ -14,6 +14,7 @@ import {
   resolveLocalDesktopEnv,
   useRemoteComputer,
 } from "./use-remote-computer";
+import "./FusionControls.css";
 
 interface FusionStatusBadgeProps {
   computerKey: string;

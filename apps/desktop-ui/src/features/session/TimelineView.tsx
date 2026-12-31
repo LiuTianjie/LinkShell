@@ -140,6 +140,7 @@ import {
   useSessionUi,
   useTransientActionError,
 } from "./session-helpers";
+import "./TimelineView.css";
 
 /** Keeps one malformed entry from taking the whole conversation down with it. Sits inside the
  * `data-entry-key` element, so the fallback is measured like any other row. Reset on the item's

@@ -593,6 +593,10 @@ export class SessionHub {
   }
   onAgent(listener: (agent: AgentInfo) => void): () => void { this.agentListeners.add(listener); return () => { this.agentListeners.delete(listener); }; }
 
+  searchMessages(query: string, limit?: number) {
+    return this.store.searchMessages(query, limit);
+  }
+
   async acpInfo(agent: string, sessionId?: string) {
     const driver = this.requireDriver(agent);
     if (!driver.acpInfo) throw RpcError.app("not_supported", "这个 AI 不使用 ACP");

@@ -6,6 +6,7 @@ import {
 } from "react";
 import { Tooltip } from "./Tooltip";
 import { cn } from "./utils";
+import "./Switch.css";
 
 interface SwitchProps
   extends Omit<

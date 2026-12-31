@@ -325,10 +325,12 @@ export function exitCodeOf(item: ToolItem): number | undefined {
   return said ? Number(said[1]) : undefined;
 }
 
-/** How a call is going or ended: waiting for approval, running, done, declined, interrupted, or failed. */
-export type ToolOutcome = "pending" | "running" | "done" | "failed" | "declined" | "stopped";
+/** How a call is going or ended: waiting for approval, running, done, declined, cancelled before it ran, interrupted, or failed. */
+export type ToolOutcome = "pending" | "running" | "done" | "failed" | "declined" | "cancelled" | "stopped";
 
 export function toolOutcome(item: ToolItem): ToolOutcome {
+  // Before the status: a call that was never approved didn't run, whatever it was left as.
+  if (item.approvalClosed) return item.approvalClosed;
   if (item.status === "pending") return "pending";
   if (item.status === "in_progress") return "running";
   if (record(item.rawOutput).declined === true) return "declined";
@@ -644,10 +646,10 @@ export function compactionLabel(item: ToolItem, locale: Locale = "zh"): string {
   return t(locale, trigger === "auto" ? "tool.compactedAuto" : "tool.compacted");
 }
 
-const OUTCOME_WORDS: Record<Locale, { failed: string; toolFailed: string; declined: string; declinedSuffix: string; stopped: string; stoppedSuffix: string }> = {
-  zh: { failed: "（失败）", toolFailed: "（工具未成功）", declined: "已拒绝 ", declinedSuffix: "（已拒绝）", stopped: "已停止 ", stoppedSuffix: "（已停止）" },
-  en: { failed: " (failed)", toolFailed: " (tool failed)", declined: "Declined ", declinedSuffix: " (declined)", stopped: "Stopped ", stoppedSuffix: " (stopped)" },
-  ja: { failed: "（失敗）", toolFailed: "（ツール失敗）", declined: "拒否済み ", declinedSuffix: "（拒否）", stopped: "停止済み ", stoppedSuffix: "（停止）" },
+const OUTCOME_WORDS: Record<Locale, { failed: string; toolFailed: string; declined: string; declinedSuffix: string; cancelled: string; cancelledSuffix: string; stopped: string; stoppedSuffix: string }> = {
+  zh: { failed: "（失败）", toolFailed: "（工具未成功）", declined: "已拒绝 ", declinedSuffix: "（已拒绝）", cancelled: "已取消 ", cancelledSuffix: "（已取消）", stopped: "已停止 ", stoppedSuffix: "（已停止）" },
+  en: { failed: " (failed)", toolFailed: " (tool failed)", declined: "Declined ", declinedSuffix: " (declined)", cancelled: "Cancelled ", cancelledSuffix: " (cancelled)", stopped: "Stopped ", stoppedSuffix: " (stopped)" },
+  ja: { failed: "（失敗）", toolFailed: "（ツール失敗）", declined: "拒否済み ", declinedSuffix: "（拒否）", cancelled: "取り消し済み ", cancelledSuffix: "（取り消し）", stopped: "停止済み ", stoppedSuffix: "（停止）" },
 };
 
 /** The row in its three pieces: the verb (with the space or colon that follows it), the subject, and what is said after; in the label's language. */
@@ -658,6 +660,7 @@ export function toolLabelParts(label: ToolLabel): { verb: string; subject?: stri
   const verb = !subject ? label.verb.replace(/[：:]$/, "") : /：$/.test(label.verb) ? label.verb : `${label.verb} `;
   if (label.outcome === "failed") return { verb, subject, suffix: label.action === "agent" || label.action === "workflow" ? words.failed : words.toolFailed };
   if (label.outcome === "declined") return subject ? { verb: words.declined, subject } : { verb, suffix: words.declinedSuffix };
+  if (label.outcome === "cancelled") return subject ? { verb: words.cancelled, subject } : { verb, suffix: words.cancelledSuffix };
   if (label.outcome === "stopped") return subject ? { verb: words.stopped, subject } : { verb, suffix: words.stoppedSuffix };
   return { verb, subject };
 }
@@ -688,13 +691,14 @@ export interface ExitResult {
   kind: "ok" | "exit" | "stopped" | "declined";
   ok: boolean;
   code?: number;
-  /** "成功", "退出码 N", "已停止" or "已拒绝", in `locale`. */
+  /** "成功", "退出码 N", "已停止", "已取消" or "已拒绝", in `locale`. */
   text: string;
 }
 
 export function exitResult(item: ToolItem, locale: Locale = "zh"): ExitResult | undefined {
   const outcome = toolOutcome(item);
   if (outcome === "declined") return { kind: "declined", ok: false, text: t(locale, "tool.exitDeclined") };
+  if (outcome === "cancelled") return { kind: "stopped", ok: false, text: t(locale, "tool.exitCancelled") };
   if (outcome === "stopped") return { kind: "stopped", ok: false, text: t(locale, "tool.exitStopped") };
   const code = exitCodeOf(item);
   if (code === undefined) return undefined;

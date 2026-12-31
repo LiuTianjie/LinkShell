@@ -20,6 +20,7 @@ import {
   useSessionUi,
   type DroppedFileItem,
 } from "./session-helpers";
+import "./SessionWorkspace.css";
 
 function dataTransferHasFiles(transfer: DataTransfer | null | undefined): boolean {
   if (!transfer) return false;

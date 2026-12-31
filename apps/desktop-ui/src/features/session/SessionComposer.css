@@ -1,0 +1,225 @@
+@layer components {
+  .composer-chip-option {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+    text-align: start;
+  }
+
+  .ls-composer-shell {
+    position: relative;
+    inline-size: 100%;
+    padding-inline: 28px;
+    padding-block: 8px 18px;
+    flex-shrink: 0;
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, var(--ls-plain) 0%, transparent) 0%,
+      var(--ls-plain) 28%
+    );
+  }
+
+  .ls-composer-inner {
+    inline-size: 100%;
+    max-inline-size: 720px;
+    margin-inline: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Floating Context Status Pills Strip */
+  .ls-composer-status-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding-inline: 2px;
+  }
+
+  /* The strip wraps whole pills; a pill's own words ("Swarm 编队", "3 个子智能体运行中") never break. */
+  .ls-status-pill {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    white-space: nowrap;
+    gap: 6px;
+    min-block-size: 26px;
+    padding-inline: 10px;
+    border-radius: var(--ls-radius-sm);
+    border: 1px solid var(--ls-border);
+    background: var(--ls-control-bg);
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: 1;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-status-pill:hover:not(:disabled) {
+    background: var(--ls-control-hover);
+    border-color: var(--ls-border-strong);
+    color: var(--ls-fg);
+  }
+
+  .ls-status-pill:disabled {
+    cursor: default;
+  }
+
+  .ls-status-pill:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  @container composer-box (max-width: 440px) {
+    .ls-context-ring {
+      padding-inline: 4px;
+      gap: 3px;
+    }
+  }
+
+  /* Context Window Gauge Ring */
+  .ls-context-ring {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding-inline: 6px;
+    min-block-size: 24px;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--ls-fg-3);
+  }
+
+  /* Review Batch Bar & Queued Follow-ups Bar */
+  .ls-composer-review-bar__label {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-composer-review-bar__actions {
+    display: flex;
+    flex-shrink: 0;
+    gap: 6px;
+  }
+
+  .ls-composer-banner__text {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-composer-banner__actions {
+    flex-shrink: 0;
+  }
+
+  .ls-composer-banner__actions {
+    display: flex;
+    align-items: center;
+    gap: var(--ls-space-2);
+  }
+
+  .ls-composer-upload-bar {
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
+    padding: 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-composer-review-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg);
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out)),
+      translate var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out));
+  }
+
+  .ls-composer-queue-bar {
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
+    padding: 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out)),
+      translate var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out));
+  }
+
+  @starting-style {
+    .ls-composer-review-bar,
+    .ls-composer-queue-bar {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    @starting-style {
+      .ls-composer-review-bar,
+      .ls-composer-queue-bar {
+        opacity: 0;
+        translate: 0 4px;
+      }
+    }
+  }
+
+  .ls-composer-queue-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-composer-queue-hint {
+    font-weight: 400;
+    color: var(--ls-fg-4);
+  }
+
+  .ls-composer-queue-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .ls-composer-queue-text {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ls-fg-2);
+  }
+}

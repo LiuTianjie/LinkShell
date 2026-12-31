@@ -14,6 +14,7 @@ import {
   useDialogs,
 } from "@/primitives";
 import { describeActionError, parentOfPath, useSessionCopy } from "./session-helpers";
+import "./DirectoryPickerDialog.css";
 
 interface DirectoryPickerDialogProps {
   open: boolean;

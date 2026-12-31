@@ -554,6 +554,137 @@ export function normalizeMarkdownForDisplay(markdown: string): string {
   return outLines.join("\n");
 }
 
+const CAROUSEL_LANG_RE = /^carousel$/i;
+const CAROUSEL_FENCE_OPEN_RE = /^(`{3,}|~{3,})\s*carousel(?:[\s{].*)?$/i;
+const CAROUSEL_SLIDE_SEP_RE = /^\s*<!--\s*slide\s*-->\s*$/i;
+
+/** Whether a Markdown fenced code block info string targets an Antigravity `carousel` block. */
+export function isCarouselLanguage(language: string | undefined): boolean {
+  if (!language) return false;
+  const firstToken = language.trim().split(/[\s{]/, 1)[0] ?? "";
+  return CAROUSEL_LANG_RE.test(firstToken);
+}
+
+/**
+ * Splits a `carousel` block body on top-level `<!-- slide -->` markers while keeping markers
+ * inside nested code fences intact.
+ */
+export function parseCarouselSlides(raw: string): string[] {
+  const lines = raw.split("\n");
+  const slides: string[] = [];
+  let buf: string[] = [];
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  const flush = () => {
+    const text = buf.join("\n").trim();
+    buf = [];
+    if (text) slides.push(text);
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const trimmed = line.trimStart();
+    const indent = line.length - trimmed.length;
+    if (!fenceChar) {
+      if (indent <= 3) {
+        const openFence = /^(`{3,}|~{3,})/.exec(trimmed);
+        if (openFence) {
+          fenceChar = openFence[1]![0]!;
+          fenceLen = openFence[1]!.length;
+          buf.push(line);
+          continue;
+        }
+      }
+      if (CAROUSEL_SLIDE_SEP_RE.test(line)) {
+        flush();
+        continue;
+      }
+      buf.push(line);
+    } else {
+      buf.push(line);
+      if (
+        indent <= 3 &&
+        trimmed.startsWith(fenceChar.repeat(fenceLen)) &&
+        new RegExp(`^${fenceChar === "`" ? "`" : "~"}{${fenceLen},}\\s*$`).test(trimmed)
+      ) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    }
+  }
+  flush();
+  return slides;
+}
+
+/**
+ * Unwraps closed top-level `carousel` fences into standard Markdown sections so surfaces without
+ * an interactive slide widget (such as mobile native markdown) still display every image and code block.
+ */
+export function unwrapMarkdownCarousels(markdown: string): string {
+  if (!markdown.includes("```") && !markdown.includes("~~~")) return markdown;
+  if (!/[`~]{3,}[ \t]*carousel(?:[\s{\r\n]|$)/i.test(markdown)) return markdown;
+
+  const lines = markdown.split("\n");
+  const out: string[] = [];
+  let active:
+    | { char: string; length: number; isCarousel: boolean; rawOpenLine: string; bodyLines: string[] }
+    | null = null;
+
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const trimmed = line.trimStart();
+    const indent = line.length - trimmed.length;
+
+    if (!active) {
+      if (indent <= 3) {
+        const carouselOpen = CAROUSEL_FENCE_OPEN_RE.exec(trimmed);
+        if (carouselOpen) {
+          const fence = carouselOpen[1]!;
+          active = { char: fence[0]!, length: fence.length, isCarousel: true, rawOpenLine: line, bodyLines: [] };
+          continue;
+        }
+        const otherOpen = /^(`{3,}|~{3,})/.exec(trimmed);
+        if (otherOpen) {
+          const fence = otherOpen[1]!;
+          active = { char: fence[0]!, length: fence.length, isCarousel: false, rawOpenLine: line, bodyLines: [] };
+          out.push(line);
+          continue;
+        }
+      }
+      out.push(line);
+      continue;
+    }
+
+    const isClose =
+      indent <= 3 &&
+      trimmed.startsWith(active.char.repeat(active.length)) &&
+      new RegExp(`^${active.char === "`" ? "`" : "~"}{${active.length},}\\s*$`).test(trimmed);
+
+    if (active.isCarousel) {
+      if (isClose) {
+        const slides = parseCarouselSlides(active.bodyLines.join("\n"));
+        if (slides.length > 0) {
+          out.push(slides.join("\n\n"));
+        } else {
+          out.push(active.rawOpenLine, ...active.bodyLines, line);
+        }
+        active = null;
+      } else {
+        active.bodyLines.push(line);
+      }
+    } else {
+      out.push(line);
+      if (isClose) active = null;
+    }
+  }
+
+  if (active?.isCarousel) {
+    out.push(active.rawOpenLine, ...active.bodyLines);
+  }
+  return out.join("\n");
+}
+
 /**
  * Splits Markdown into alternating prose blocks and image embeds so native mobile
  * Markdown (which cannot fetch host files or animate GIFs) can render images with

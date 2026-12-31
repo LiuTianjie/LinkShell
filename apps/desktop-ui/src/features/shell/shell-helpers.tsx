@@ -34,6 +34,7 @@ import {
   type DialogsController,
   type StatusDotTone,
 } from "../../primitives";
+import "./shell-helpers.css";
 
 export function asSessionActionDialogs(dialogs: DialogsController): SessionActionDialogs {
   return {

@@ -1,0 +1,145 @@
+@layer primitives {
+  /* Form Controls (`field-sizing: content`, `:user-invalid`, single 6-digit pairing input) */
+  .ls-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-inline-size: 0;
+  }
+
+  .ls-field[data-full-width="true"] {
+    inline-size: 100%;
+  }
+
+  .ls-field__label {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    color: var(--ls-fg);
+  }
+
+  .ls-field__desc {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+    text-wrap: pretty;
+  }
+
+  .ls-field__error {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-danger);
+  }
+
+  /* True Flex Input Shell (#89 §1.1):
+     Leading icon, <input>, and trailing action sit side-by-side in normal flex flow
+     so icon-text overlap is mathematically impossible across all sizes & zoom levels. */
+  .ls-input-wrap {
+    box-sizing: border-box;
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    inline-size: 100%;
+    min-inline-size: 0;
+    block-size: var(--ls-ctrl-md);
+    min-block-size: var(--ls-ctrl-md);
+    padding-inline: 9px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-control-bg);
+    box-shadow: var(--ls-elev-well);
+    cursor: text;
+    -webkit-app-region: no-drag;
+    transition: border-color var(--ls-dur-hover) var(--ls-ease-out), box-shadow var(--ls-dur-hover) var(--ls-ease-out), background-color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-input-wrap[data-size="sm"] {
+    block-size: var(--ls-ctrl-sm);
+    min-block-size: var(--ls-ctrl-sm);
+    padding-inline: 8px;
+    gap: 5px;
+  }
+
+  .ls-input-wrap[data-size="lg"] {
+    block-size: var(--ls-ctrl-lg);
+    min-block-size: var(--ls-ctrl-lg);
+    padding-inline: 11px;
+    gap: 7px;
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-input-wrap:focus-within {
+    border-color: var(--ls-border-strong);
+    box-shadow: var(--ls-input-focus-ring);
+  }
+
+  .ls-input-wrap:has(> .ls-input:user-invalid) {
+    border-color: var(--ls-danger);
+  }
+
+  .ls-input-wrap[data-disabled="true"],
+  .ls-input-wrap:has(> .ls-input:disabled) {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .ls-input-wrap__leading {
+    position: static;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ls-fg-3);
+    pointer-events: none;
+  }
+
+  .ls-input-wrap__trailing {
+    position: static;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-inline-end: -4px;
+  }
+
+  /* MWG `form-fields-automatically-fit-contents`: explicit `width: 100%` + `field-sizing: content` */
+  .ls-autogrow-textarea {
+    field-sizing: content;
+    inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 38px;
+    max-block-size: 220px;
+    overflow-y: auto;
+    resize: none;
+    padding: 8px 10px;
+    border: 0;
+    background: transparent;
+    color: var(--ls-fg);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    outline: none;
+  }
+
+  .ls-autogrow-textarea::placeholder {
+    color: var(--ls-placeholder);
+  }
+
+  .ls-pairing-code-input {
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-lg);
+    line-height: var(--ls-leading-lg);
+    font-weight: 600;
+    letter-spacing: 0.28em;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-pairing-code-input::placeholder {
+    color: var(--ls-fg-4);
+    font-weight: 400;
+  }
+}

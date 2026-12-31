@@ -1,5 +1,6 @@
 import type { HTMLAttributes } from "react";
 import { cn } from "./utils";
+import "./StatusDot.css";
 
 export type StatusDotTone =
   | "online"

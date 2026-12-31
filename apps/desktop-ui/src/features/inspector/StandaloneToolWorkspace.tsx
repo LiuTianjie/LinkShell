@@ -25,6 +25,7 @@ import { useInspectorI18n } from "./i18n-inspector";
 import { PreviewPanel } from "./PreviewPanel";
 import { TerminalStageHost } from "./TerminalPanel";
 import { useInspectorConnection } from "./use-inspector-connection";
+import "./StandaloneToolWorkspace.css";
 
 function isCleanIdleWorktree(wt: WorktreeEntry): boolean {
   return !wt.dirty && wt.ahead === 0 && wt.sessions.length === 0;

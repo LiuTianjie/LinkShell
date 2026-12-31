@@ -8,6 +8,7 @@ import { DesktopIcon } from "../icons";
 import { Button } from "./Button";
 import { cn } from "./utils";
 import { getPrimitiveLabels } from "./labels";
+import "./ErrorBoundary.css";
 
 interface ErrorBoundaryProps {
   children: ReactNode;

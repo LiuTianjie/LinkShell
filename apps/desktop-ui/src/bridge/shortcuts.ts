@@ -352,7 +352,9 @@ export type DesktopCommand =
   | { command: "workspace" }
   | { command: "fusion"; computerKey: string; launchBundle?: string }
   | { command: "close-tab" }
-  | { command: "open-session"; computerKey: string; sessionId: string };
+  | { command: "open-session"; computerKey: string; sessionId: string }
+  /** Allow or Deny picked on a notification (answered by `core/attention`, not the shell). */
+  | { command: "respond-permission"; computerKey: string; sessionId: string; requestId: string; optionId: string };
 
 const INSPECTOR_PANELS = new Set<string>([
   "changes",

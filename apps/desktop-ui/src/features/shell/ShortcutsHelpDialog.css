@@ -1,0 +1,48 @@
+@layer components {
+  /* Shortcuts Reference Dialog (Balanced 2-Column Precision Layout) */
+  .shortcuts-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px;
+    align-items: start;
+  }
+
+  @media (max-width: 560px) {
+    .shortcuts-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .shortcuts-column {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    min-inline-size: 0;
+  }
+
+  .shortcuts-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .shortcuts-section__title {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg-3);
+    padding-block-end: 4px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
+  }
+
+  .shortcuts-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-block-size: 26px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-2);
+  }
+}

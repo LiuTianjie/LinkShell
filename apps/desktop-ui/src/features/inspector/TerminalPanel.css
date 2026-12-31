@@ -1,0 +1,233 @@
+@layer components {
+  .desktop-bottom-dock {
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-terminal-bg);
+    color: var(--ls-terminal-fg);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-strong);
+  }
+
+  @keyframes ls-dock-enter {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .desktop-bottom-dock-slot[data-open="true"] .desktop-bottom-dock {
+      animation: ls-dock-enter var(--ls-dur-base) var(--ls-ease-enter);
+    }
+
+    :root[data-resizing] .desktop-bottom-dock-slot .desktop-bottom-dock,
+    .desktop-workbench[data-resizing="true"] .desktop-bottom-dock-slot .desktop-bottom-dock {
+      animation: none;
+    }
+  }
+
+  .inspector-terminal-panel {
+    position: relative;
+  }
+
+  .inspector-terminal-shell {
+    position: relative;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-terminal-bg);
+    color: var(--ls-terminal-fg);
+  }
+
+  .inspector-terminal-bar {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 6px;
+    block-size: var(--inspector-subbar-h);
+    min-block-size: var(--inspector-subbar-h);
+    max-block-size: var(--inspector-subbar-h);
+    padding: 0 12px;
+    background-color: var(--ls-terminal-chrome);
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    flex-shrink: 0;
+  }
+
+  .inspector-terminal-tabs {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .inspector-terminal-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .inspector-terminal-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    block-size: 26px;
+    padding-inline: 8px 4px;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    border: var(--ls-hairline) solid transparent;
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    flex-shrink: 0;
+    max-inline-size: 200px;
+    min-inline-size: 0;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .inspector-terminal-tab:not([data-active="true"]):hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .inspector-terminal-tab[data-active="true"] {
+    background-color: var(--ls-card);
+    border-color: var(--ls-border);
+    box-shadow: none;
+    color: var(--ls-fg);
+    font-weight: 500;
+  }
+
+  .inspector-terminal-tab__select {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-inline-size: 0;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .ls-terminal-find-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-terminal-chrome);
+    color: var(--ls-fg);
+    flex-shrink: 0;
+  }
+
+  .inspector-terminal-slot {
+    position: relative;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-terminal-bg);
+  }
+
+  .inspector-terminal-empty {
+    position: absolute;
+    inset: 38px 0 0 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: auto;
+  }
+
+  /* Right-docked inspector uses the single top tab bar, so no 38px inner bar sits above the empty state. */
+  .inspector-terminal-shell[data-dock-position="right"] .inspector-terminal-empty {
+    inset: 0;
+  }
+
+  .inspector-terminal-restore {
+    position: absolute;
+    inset-block-end: 10px;
+    inset-inline: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border: var(--ls-hairline) solid var(--ls-border);
+    border-radius: var(--ls-radius-md);
+    background-color: var(--ls-card);
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    z-index: 1;
+  }
+
+  .inspector-terminal-restore[data-state="restoring"] {
+    animation: inspector-restore-appear 1ms 600ms both;
+  }
+
+  .inspector-terminal-restore[data-state="failed"] {
+    color: var(--ls-fg);
+    border-color: var(--ls-border-strong);
+  }
+
+  @keyframes inspector-restore-appear {
+    from {
+      visibility: hidden;
+    }
+    to {
+      visibility: visible;
+    }
+  }
+
+  .inspector-bottom-dock {
+    position: relative;
+    block-size: var(--bottom-dock-h, 260px);
+    flex-shrink: 0;
+    border-block-start: var(--ls-hairline) solid var(--ls-border);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .inspector-bottom-dock {
+      transform: translateY(6px);
+      transition: transform var(--ls-dur-base) var(--ls-ease-enter);
+    }
+
+    .inspector-bottom-dock[data-open="true"] {
+      transform: none;
+    }
+  }
+
+  :root[data-resizing] .inspector-bottom-dock {
+    transition: none;
+    animation: none;
+  }
+
+  .inspector-bottom-resizer,
+  .inspector-bottom-resizer.ls-split-resizer[data-orientation="horizontal"] {
+    position: absolute;
+    inset-inline: 0;
+    inset-block-start: 0;
+    block-size: 6px;
+    margin-block: 0;
+    z-index: 15;
+  }
+
+  .inspector-bottom-resizer.ls-split-resizer[data-orientation="horizontal"]::after {
+    inset-block-start: 0;
+  }
+}

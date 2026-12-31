@@ -1,0 +1,381 @@
+@layer components {
+  .no-drag {
+    -webkit-app-region: no-drag;
+  }
+
+  .chrome-bar :is(
+      button,
+      a,
+      input,
+      select,
+      textarea,
+      label,
+      summary,
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      [role="combobox"],
+      [role="switch"],
+      .no-drag
+    ) {
+    -webkit-app-region: no-drag;
+  }
+
+  .ls-inspector-header
+    :is(
+      button,
+      a,
+      input,
+      select,
+      textarea,
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      .no-drag
+    ) {
+    -webkit-app-region: no-drag;
+  }
+
+  /*
+   * Remote Workspace Frame, Contextual Subbar & Standalone Chrome Fallback
+   * Follows the Single-Header Rule (#30): never stacks a second .chrome-bar
+   * under WorkspaceTopBar, while guaranteeing --titlebar-left-inset (118px
+   * on macOS) if WorkspaceTopBar is omitted for full-bleed stage mode.
+   */
+  .ls-remote-workspace {
+    position: relative;
+    flex: 1 1 auto;
+    inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: clip;
+    background-color: var(--ls-plain);
+    color: var(--ls-fg);
+  }
+
+  .ls-remote-subbar {
+    position: relative;
+    block-size: 38px;
+    min-block-size: 38px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-inline: 14px;
+    overflow: clip;
+    background-color: var(--ls-plain);
+    border-block-end: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    box-shadow: none;
+    user-select: none;
+    flex-shrink: 0;
+  }
+
+  /* Standalone 42px Chrome Bar ONLY when RemoteScreenWorkspace / FusionWorkspace owns the top header (#73 B.3 / #110 §2.2) */
+  .ls-remote-subbar[data-standalone-chrome="true"] {
+    block-size: var(--chrome-h, 38px);
+    min-block-size: var(--chrome-h, 38px);
+    max-block-size: var(--chrome-h, 38px);
+    padding-inline: 12px;
+    background-color: var(--ls-plain);
+    border-block-end: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    box-shadow: none;
+    -webkit-app-region: drag;
+  }
+
+  /* Row-2 embedded `.ls-remote-subbar:not([data-standalone-chrome="true"])` sits beneath WorkspaceTopBar:
+     suppress `.chrome-bar`'s window drag and restore normal row-2 height/padding (#110 §2.2 / §3.2) */
+  .ls-remote-subbar.chrome-bar:not([data-standalone-chrome="true"]) {
+    block-size: 38px;
+    min-block-size: 38px;
+    max-block-size: 38px;
+    padding-inline: 14px;
+    background-color: var(--ls-plain);
+    -webkit-app-region: no-drag;
+  }
+
+  /* Hide duplicate computer badge / Fusion status when WorkspaceTopBar already renders above .desktop-main-body */
+  .desktop-main:has(> .desktop-main-header)
+    .ls-remote-subbar:not([data-standalone-chrome="true"])
+    :is(
+      .ls-remote-subbar__computer:not(.ls-remote-subbar__computer--always),
+      .ls-remote-subbar__meta--fusion
+    ) {
+    display: none;
+  }
+
+  .ls-remote-subbar.chrome-bar
+    :is(
+      button,
+      a,
+      input,
+      select,
+      textarea,
+      label,
+      summary,
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      [role="combobox"],
+      [role="switch"],
+      .no-drag
+    ),
+  .desktop-main:not(:has(> .desktop-main-header))
+    .ls-remote-subbar
+    :is(
+      button,
+      a,
+      input,
+      select,
+      textarea,
+      label,
+      summary,
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      [role="combobox"],
+      [role="switch"],
+      .no-drag
+    ),
+  .ls-remote-subbar[data-standalone-chrome="true"]
+    :is(
+      button,
+      a,
+      input,
+      select,
+      textarea,
+      label,
+      summary,
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      [role="combobox"],
+      [role="switch"],
+      .no-drag
+    ) {
+    -webkit-app-region: no-drag;
+  }
+
+  /* Collapsed-sidebar left clearance ONLY when standalone topbar (#75 §3, #110 §2.2) */
+  .desktop-root[data-sidebar-collapsed="true"]:not([data-fullscreen="true"])
+    .ls-remote-subbar[data-standalone-chrome="true"] {
+    padding-inline-start: var(--titlebar-left-inset, 84px);
+  }
+
+  /* Windows titleBarOverlay right caption clearance ONLY when standalone & inspector is closed (#75 §3, #110 §2.2) */
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"]):not([data-inspector-open="true"])
+    .ls-remote-subbar[data-standalone-chrome="true"] {
+    padding-inline-end: max(
+      calc(12px + var(--ls-win-caption-w, 138px)),
+      var(--caption-inset, calc(12px + var(--ls-win-caption-w, 138px)))
+    );
+  }
+
+  .ls-remote-subbar__lead {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-inline-size: 0;
+    overflow: clip;
+    flex: 1 1 auto;
+  }
+
+  @container main-canvas (max-width: 860px) {
+    .ls-remote-subbar {
+      gap: 6px;
+    }
+
+    .ls-remote-subbar__lead {
+      gap: 6px;
+    }
+
+    .ls-remote-subbar__meta {
+      display: none;
+    }
+
+    .ls-remote-subbar__computer-name {
+      max-inline-size: 96px;
+    }
+
+    .ls-remote-subbar__actions {
+      gap: 4px;
+    }
+  }
+
+  .ls-remote-subbar__computer {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .ls-remote-subbar__computer-name {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-inline-size: 180px;
+  }
+
+  /* The action strip may be wider than a narrow canvas (en/ja labels, a second display, the
+     inspector open): it scrolls sideways instead of pushing its last buttons out of reach, and
+     long labels end in an ellipsis. */
+  .ls-remote-subbar__actions {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 1;
+    min-inline-size: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    /* A scroller clips both axes: the 3px focus ring (2px outline + 1px offset) needs room
+       inside it. The negative margin keeps the buttons where they were. */
+    padding: 3px;
+    margin: -3px;
+    /* Tab scrolls a button into view; keep it clear of the faded edge below. */
+    scroll-padding-inline: 20px;
+  }
+
+  /* The scrollbar is hidden, so the edge with more buttons beyond it fades out. The fade follows
+     the scroll position and is absent when nothing overflows (no scroll range means no active
+     timeline, so the properties keep their 0px initial value). Without scroll timelines a
+     zero-length animation would hold its last frame and fade the start edge for good. */
+  @supports (animation-timeline: scroll()) {
+    .ls-remote-subbar__actions {
+      mask-image: linear-gradient(
+        to right,
+        transparent 0,
+        #000 var(--ls-subbar-fade-start),
+        #000 calc(100% - var(--ls-subbar-fade-end)),
+        transparent 100%
+      );
+      animation: ls-subbar-overflow-cue linear both;
+      animation-timeline: scroll(self inline);
+    }
+  }
+
+  @keyframes ls-subbar-overflow-cue {
+    0% {
+      --ls-subbar-fade-start: 0px;
+      --ls-subbar-fade-end: 20px;
+    }
+    10% {
+      --ls-subbar-fade-start: 20px;
+    }
+    90% {
+      --ls-subbar-fade-end: 20px;
+    }
+    100% {
+      --ls-subbar-fade-start: 20px;
+      --ls-subbar-fade-end: 0px;
+    }
+  }
+
+  .ls-remote-subbar__actions .ls-btn {
+    max-inline-size: 200px;
+  }
+
+  .ls-remote-subbar__actions .ls-btn__label {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+  }
+
+  /* Calm Inline Subbar Telemetry / Connection Quality Pill */
+  .ls-remote-subbar__meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding-inline: 4px;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  /* Absolute-fill viewport so .ls-screen-overlay-card centers at exact (50%, 50%) (#73 C.5) */
+  .ls-screen-stage-viewport {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: clip;
+  }
+
+  /* Settings & Telemetry Popover Panels: NEVER set `display` on a closed `[popover]` host! */
+  .ls-remote-popover-panel {
+    inline-size: 300px;
+    padding: 13px;
+  }
+
+  .ls-remote-popover-panel:is(:popover-open, [data-state="open"]) {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .ls-remote-popover-panel__title {
+    margin: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+    color: var(--ls-fg);
+    letter-spacing: -0.01em;
+  }
+
+  .ls-live-voice-btn:focus-visible,
+  .ls-live-voice-mode-toggle:focus-visible,
+  .ls-live-dock__cost:focus-visible,
+  .ls-live-dock__stop:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: 1px;
+  }
+
+  .ls-live-steer-form__input,
+  .ls-live-key-form__input {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    block-size: 28px;
+    padding-inline: 9px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline, 1px) solid var(--ls-border-strong);
+    background-color: var(--ls-inset);
+    color: var(--ls-fg);
+    font: inherit;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-live-steer-form__input:focus-visible,
+  .ls-live-key-form__input:focus-visible,
+  .ls-live-memory-input:focus-visible {
+    outline: none;
+    border-color: var(--ls-border-strong);
+    box-shadow: var(--ls-input-focus-ring);
+  }
+}
+
+/* Registered so the overflow fade on `.ls-remote-subbar__actions` can interpolate. */
+@property --ls-subbar-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --ls-subbar-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}

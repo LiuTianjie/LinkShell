@@ -1,0 +1,68 @@
+@layer primitives {
+  .ls-tooltip-disabled-anchor {
+    display: inline-flex;
+    align-items: center;
+    cursor: not-allowed;
+    -webkit-app-region: no-drag;
+  }
+
+  .ls-tooltip {
+    margin: 6px;
+    padding: 5px 9px;
+    max-inline-size: 280px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-popover);
+    color: var(--ls-fg);
+    box-shadow: var(--ls-shadow-popover);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    pointer-events: none;
+    container-type: anchored;
+    position-area: block-end;
+    position-try-fallbacks: flip-block;
+  }
+
+  .ls-tooltip:popover-open,
+  .ls-tooltip[data-open="true"] {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ls-tooltip[data-placement="top"] {
+    position-area: block-start;
+    position-try-fallbacks: flip-block;
+  }
+
+  .ls-tooltip[data-placement="bottom"] {
+    position-area: block-end;
+    position-try-fallbacks: flip-block;
+  }
+
+  .ls-tooltip[data-placement="right"] {
+    position-area: inline-end;
+    position-try-fallbacks: flip-inline;
+  }
+
+  .ls-tooltip[data-placement="left"] {
+    position-area: inline-start;
+    position-try-fallbacks: flip-inline;
+  }
+
+  @starting-style {
+    .ls-tooltip:popover-open {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    /* Tooltips fade cleanly without fixed directional offset so flipped placements never slide away from their anchor */
+    .ls-tooltip {
+      transition-property: opacity, overlay, display;
+      transition-duration: var(--ls-dur-fast);
+      transition-timing-function: var(--ls-ease-out);
+      transition-behavior: allow-discrete;
+    }
+  }
+}

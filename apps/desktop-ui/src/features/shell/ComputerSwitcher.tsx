@@ -39,6 +39,7 @@ import {
   switchToComputer,
   useConnectionStore,
 } from "./shell-helpers";
+import "./ComputerSwitcher.css";
 
 interface ComputerSwitcherProps {
   onSelectDone?: () => void;

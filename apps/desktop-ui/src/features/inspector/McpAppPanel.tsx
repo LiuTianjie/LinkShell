@@ -21,7 +21,7 @@ import {
   mcpContentBlocks,
   type AppHostContext,
 } from "../../core/mcp-bridge";
-import { Button, EmptyState } from "../../primitives";
+import { AgentPageFrame, Button, EmptyState } from "../../primitives";
 import { getResolvedTheme } from "../../theme";
 import { useInspectorI18n } from "./i18n-inspector";
 import type { InspectorSessionActions } from "./use-inspector-connection";
@@ -331,13 +331,13 @@ export function McpAppPanel({
             }
           />
         ) : online && loadedPage && loadedPage.key === selectedKey ? (
-          <iframe
+          <AgentPageFrame
             ref={iframeRef}
             key={loadedPage.key}
             title={selectedApp?.title ?? "MCP App"}
             sandbox="allow-scripts allow-forms"
             referrerPolicy="no-referrer"
-            srcDoc={loadedPage.srcDoc}
+            html={loadedPage.srcDoc}
             className="inspector-mcp-iframe"
           />
         ) : null}

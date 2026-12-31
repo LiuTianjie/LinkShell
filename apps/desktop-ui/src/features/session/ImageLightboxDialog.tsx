@@ -22,6 +22,7 @@ import {
   cn,
   usePrimitiveLabels,
 } from "@/primitives";
+import "./ImageLightboxDialog.css";
 
 type CopyImageStatus = "idle" | "copied" | "failed";
 

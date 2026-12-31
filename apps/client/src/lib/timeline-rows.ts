@@ -258,7 +258,7 @@ export interface SessionDerivedCache {
 function countDiffChanges(items: readonly TimelineItem[]): number {
   const paths = new Set<string>();
   for (const item of items) {
-    if (item.kind !== "tool" || item.status === "failed") continue;
+    if (item.kind !== "tool" || item.status === "failed" || item.approvalClosed) continue;
     for (const entry of item.content) {
       if (entry.type === "diff") paths.add(entry.path);
       else if (entry.type === "patch") paths.add(entry.movePath ?? entry.path);

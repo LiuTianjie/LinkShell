@@ -84,6 +84,7 @@ import {
   useRemoteWindowVisible,
 } from "./use-remote-computer";
 import { WebRtcScreenStage } from "./WebRtcScreenStage";
+import "./RemoteScreenWorkspace.css";
 
 interface RemoteScreenWorkspaceProps {
   computerKey: string;

@@ -26,6 +26,7 @@ import { Kbd } from "./Kbd";
 import type { PopoverPlacement } from "./Popover";
 import { Tooltip } from "./Tooltip";
 import { cn, mergeRefs, toCssAnchorName, useAnchorPositionFallback } from "./utils";
+import "./Menu.css";
 
 interface MenuContextValue {
   closeMenu: () => void;

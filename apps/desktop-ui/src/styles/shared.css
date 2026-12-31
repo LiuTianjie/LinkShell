@@ -1,0 +1,56 @@
+@layer components {
+  /*
+   * Cross-Platform Window Chrome & Drag / Safe-Zone Geometry (38px)
+   * - macOS traffic lights sit in pure empty drag space (x: 0..80px, zero buttons)
+   * - Sidebar toggle [◧] sits right-aligned in .desktop-sidebar-header when expanded,
+   *   and right-aligned in .workspace-topbar__right when collapsed.
+   */
+  .chrome-bar {
+    box-sizing: border-box;
+    position: relative;
+    inline-size: 100%;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    block-size: var(--chrome-h);
+    min-block-size: var(--chrome-h);
+    max-block-size: var(--chrome-h);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-inline: 12px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    -webkit-app-region: drag;
+    user-select: none;
+    flex-shrink: 0;
+  }
+
+  .app-drag {
+    -webkit-app-region: drag;
+  }
+
+  /* Shared Layout, Truncation & Dual-Theme Mark Utilities */
+  .ls-truncate {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  @keyframes ls-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .ls-search-mark {
+    background: var(--ls-waiting-soft);
+    color: var(--ls-fg);
+    border-radius: var(--ls-radius-xs);
+    padding-inline: 2px;
+  }
+
+  .inspector-source-code .ls-search-mark[data-active-match="true"] {
+    outline: 2px solid var(--ls-accent);
+    border-radius: var(--ls-radius-xs);
+  }
+}

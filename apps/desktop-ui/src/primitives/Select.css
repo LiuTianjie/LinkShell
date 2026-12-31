@@ -1,0 +1,194 @@
+@layer primitives {
+  /*
+   * Customizable `<select>` (`appearance: base-select`) & Combobox
+   * - Opt-in BOTH `select` and `::picker(select)` (`rich-media-picker`)
+   * - Explicit width constraints prevent layout shift (`branded-select-styling`)
+   * - NEVER `overflow: hidden` on `::picker(select)` (`animated-select-picker`)
+   */
+  .ls-select-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    min-inline-size: 120px;
+    -webkit-app-region: no-drag;
+  }
+
+  .ls-select-wrap[data-size="chip"] {
+    min-inline-size: 88px;
+  }
+
+  .ls-select-wrap[data-full-width="true"] {
+    inline-size: 100%;
+  }
+
+  .ls-select-wrap__leading {
+    position: absolute;
+    inset-inline-start: 9px;
+    display: inline-flex;
+    align-items: center;
+    color: var(--ls-fg-2);
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  .ls-select-wrap__caret {
+    position: absolute;
+    inset-inline-end: 8px;
+    display: inline-flex;
+    align-items: center;
+    color: var(--ls-fg-3);
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  select.ls-select,
+  select.ls-select::picker(select) {
+    appearance: base-select;
+  }
+
+  @supports not (appearance: base-select) {
+    select.ls-select {
+      appearance: none;
+      -webkit-appearance: none;
+    }
+  }
+
+  select.ls-select {
+    display: inline-flex;
+    align-items: center;
+    inline-size: 100%;
+    min-inline-size: 0;
+    block-size: var(--ls-ctrl-md);
+    padding-inline: 9px 24px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-control-bg);
+    color: var(--ls-fg);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+    -webkit-app-region: no-drag;
+  }
+
+  select.ls-select[data-has-leading="true"] {
+    padding-inline-start: 28px;
+  }
+
+  select.ls-select[data-full-width="true"] {
+    inline-size: 100%;
+  }
+
+  select.ls-select[data-size="sm"] {
+    block-size: var(--ls-ctrl-sm);
+    padding-inline: 8px 24px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  select.ls-select[data-size="sm"][data-has-leading="true"] {
+    padding-inline-start: 26px;
+  }
+
+  select.ls-select[data-size="chip"] {
+    min-inline-size: 84px;
+    block-size: 24px;
+    padding-inline: 7px 22px;
+    border-color: var(--ls-border);
+    background-color: var(--ls-inset);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  select.ls-select[data-size="chip"][data-has-leading="true"] {
+    padding-inline-start: 26px;
+  }
+
+  select.ls-select:hover:not(:disabled) {
+    background-color: var(--ls-hover);
+  }
+
+  select.ls-select:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  :root[data-focus-modality="keyboard"] select.ls-select:focus-visible {
+    border-color: var(--ls-border-strong);
+  }
+
+  select.ls-select:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  select.ls-select::picker-icon {
+    display: none;
+  }
+
+  select.ls-select::picker(select) {
+    margin-block: 6px;
+    padding: 4px;
+    min-inline-size: anchor-size(inline);
+    max-block-size: min(320px, calc(100vh - 32px));
+    overflow-y: auto;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-popover);
+    color: var(--ls-fg);
+    box-shadow: var(--ls-shadow-popover);
+  }
+
+  .ls-select__option {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-block-size: var(--ls-ctrl-sm);
+    padding: 4px 8px;
+    border-radius: var(--ls-radius-xs);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    cursor: pointer;
+  }
+
+  .ls-select__option:hover,
+  :root[data-focus-modality="keyboard"] .ls-select__option:focus-visible {
+    background-color: var(--ls-hover);
+    outline: none;
+  }
+
+  .ls-select__option::checkmark {
+    color: var(--ls-accent);
+    font-weight: 600;
+  }
+
+  @starting-style {
+    select.ls-select:open::picker(select) {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    select.ls-select::picker(select) {
+      transform: translate3d(var(--ls-pop-offset-x, 0px), var(--ls-pop-offset-y, -3px), 0) scale(0.97);
+      transition-property: opacity, transform, overlay, display;
+      transition-duration: var(--ls-dur-fast);
+      transition-timing-function: var(--ls-ease-exit);
+      transition-behavior: allow-discrete;
+    }
+
+    select.ls-select:open::picker(select) {
+      transform: none;
+      transition-duration: var(--ls-dur-base);
+      transition-timing-function: var(--ls-ease-enter);
+    }
+
+    @starting-style {
+      select.ls-select:open::picker(select) {
+        transform: translate3d(var(--ls-pop-offset-x, 0px), var(--ls-pop-offset-y, -3px), 0) scale(0.97);
+      }
+    }
+  }
+}

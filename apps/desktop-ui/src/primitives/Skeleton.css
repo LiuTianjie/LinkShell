@@ -1,0 +1,90 @@
+@layer primitives {
+  @media (forced-colors: active) {
+    .ls-skeleton {
+      border: 1px solid GrayText;
+    }
+  }
+
+  /*
+   * Warm Stone Loading Skeleton (`.ls-skeleton`, `.ls-skeleton-group`)
+   * - Permitted ambient shimmer sweep (`visual-system.md:95`)
+   * - Static warm fill under `prefers-reduced-motion: reduce`
+   */
+  @keyframes ls-skeleton-shimmer {
+    from {
+      transform: translateX(-100%);
+    }
+
+    to {
+      transform: translateX(100%);
+    }
+  }
+
+  .ls-skeleton-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .ls-skeleton {
+    position: relative;
+    display: block;
+    overflow: clip;
+    inline-size: 100%;
+    block-size: 14px;
+    border-radius: var(--ls-radius-sm);
+    background-color: var(--ls-fill);
+    flex-shrink: 0;
+  }
+
+  .ls-skeleton--line {
+    block-size: 12px;
+  }
+
+  .ls-skeleton--line:last-child {
+    inline-size: 68%;
+  }
+
+  .ls-skeleton[data-radius="xs"] {
+    border-radius: var(--ls-radius-xs);
+  }
+
+  .ls-skeleton[data-radius="sm"] {
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-skeleton[data-radius="md"] {
+    border-radius: var(--ls-radius-md);
+  }
+
+  .ls-skeleton[data-radius="lg"] {
+    border-radius: var(--ls-radius-xl);
+  }
+
+  .ls-skeleton[data-radius="pill"] {
+    border-radius: 999px;
+  }
+
+  .ls-skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      light-dark(rgba(255, 255, 255, 0.56), rgba(242, 240, 234, 0.08)) 50%,
+      transparent 100%
+    );
+    transform: translateX(-100%);
+    animation: ls-skeleton-shimmer 1.5s var(--ls-ease-move, ease-in-out) infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ls-skeleton::after {
+      display: none;
+      animation: none;
+    }
+  }
+}

@@ -1,0 +1,181 @@
+@layer primitives {
+  /*
+   * Disclosure (`<details>` + `::details-content`) & Searchable `CollapsibleLog`
+   * - MWG `accordion`: animates `::details-content` with `interpolate-size: allow-keywords`
+   * - MWG `search-hidden-content`: NO `display: none` or `visibility: hidden` on `[hidden="until-found"]`!
+   */
+  .ls-disclosure {
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
+    overflow: clip;
+  }
+
+  .ls-disclosure__summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-block-size: 32px;
+    padding: 6px 10px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    color: var(--ls-fg);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .ls-disclosure__summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .ls-disclosure__summary:hover {
+    background-color: var(--ls-hover);
+  }
+
+  .ls-disclosure__chevron {
+    display: inline-flex;
+    color: var(--ls-fg-3);
+    transition: transform var(--ls-dur-base) var(--ls-ease-out);
+    flex-shrink: 0;
+  }
+
+  .ls-disclosure[open] > .ls-disclosure__summary .ls-disclosure__chevron {
+    transform: rotate(90deg);
+  }
+
+  .ls-disclosure__title {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-disclosure__meta {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+    font-variant-numeric: tabular-nums;
+    margin-inline-start: auto;
+  }
+
+  .ls-disclosure::details-content {
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    transition-property: block-size, opacity, content-visibility;
+    transition-duration: var(--ls-dur-base);
+    transition-timing-function: var(--ls-ease-enter);
+    transition-behavior: allow-discrete;
+  }
+
+  .ls-disclosure[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
+
+  .ls-disclosure__content {
+    padding: 8px 12px 10px;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  /* CollapsibleLog (`hidden="until-found"`) */
+  .ls-collapsible-log {
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-inset);
+    overflow: clip;
+  }
+
+  .ls-collapsible-log__header {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-inline-end: 6px;
+  }
+
+  .ls-collapsible-log__trigger {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 30px;
+    padding: 4px 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .ls-collapsible-log__trigger:hover {
+    color: var(--ls-fg);
+  }
+
+  .ls-collapsible-log__chevron {
+    display: inline-flex;
+    color: var(--ls-fg-3);
+    transition: transform var(--ls-dur-base) var(--ls-ease-out);
+    flex-shrink: 0;
+  }
+
+  .ls-collapsible-log[data-open="true"] .ls-collapsible-log__chevron {
+    transform: rotate(90deg);
+  }
+
+  .ls-collapsible-log__title {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-collapsible-log__meta {
+    flex-shrink: 0;
+    max-inline-size: 50%;
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+    margin-inline-start: auto;
+    white-space: nowrap;
+  }
+
+  .ls-collapsible-log__copy {
+    flex-shrink: 0;
+  }
+
+  .ls-collapsible-log__panel {
+    min-inline-size: 0;
+  }
+
+  .ls-collapsible-log__inner {
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    padding: 8px 10px;
+  }
+
+  .ls-collapsible-log__pre {
+    margin: 0;
+    max-block-size: 320px;
+    overflow: auto;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-code-fg);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ls-disclosure::details-content {
+      transition-property: opacity, content-visibility;
+      transition-duration: var(--ls-dur-hover);
+    }
+  }
+}

@@ -1,0 +1,116 @@
+@layer primitives {
+  /*
+   * Split Resizer Sash (`.ls-split-resizer`)
+   * - 4px hit target + 2px accent line after 120ms hover (`#7` §5.1)
+   */
+  .ls-split-resizer {
+    position: relative;
+    z-index: 15;
+    flex-shrink: 0;
+    user-select: none;
+    touch-action: none;
+    -webkit-app-region: no-drag;
+  }
+
+  .ls-split-resizer[data-orientation="vertical"] {
+    inline-size: 4px;
+    block-size: 100%;
+    margin-inline: -2px;
+    cursor: col-resize;
+  }
+
+  .ls-split-resizer[data-orientation="horizontal"] {
+    inline-size: 100%;
+    block-size: 4px;
+    margin-block: -2px;
+    cursor: row-resize;
+  }
+
+  .ls-split-resizer::after {
+    content: "";
+    position: absolute;
+    background-color: var(--ls-border-strong);
+    opacity: 0;
+    transition:
+      opacity var(--ls-dur-fast) var(--ls-ease-out) 0ms,
+      background-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-split-resizer[data-orientation="vertical"]::after {
+    inset-block: 0;
+    inset-inline-start: 1px;
+    inline-size: 2px;
+  }
+
+  .ls-split-resizer[data-orientation="horizontal"]::after {
+    inset-inline: 0;
+    inset-block-start: 1px;
+    block-size: 2px;
+  }
+
+  .ls-split-resizer:hover::after {
+    opacity: 1;
+    transition-delay: 120ms;
+  }
+
+  .ls-split-resizer[data-dragging="true"]::after,
+  :root[data-focus-modality="keyboard"] .ls-split-resizer:focus-visible::after {
+    background-color: color-mix(in oklab, var(--ls-accent) 72%, var(--ls-border-strong));
+    opacity: 1;
+    transition-delay: 0ms;
+  }
+
+  .ls-split-resizer[data-collapse-armed="true"]::after {
+    background-color: var(--ls-waiting);
+    opacity: 1;
+    transition-delay: 0ms;
+  }
+
+  .ls-split-resizer[data-orientation="vertical"][data-collapse-armed="true"]::after {
+    inline-size: 3px;
+    inset-inline-start: 0.5px;
+  }
+
+  .ls-split-resizer[data-orientation="horizontal"][data-collapse-armed="true"]::after {
+    block-size: 3px;
+    inset-block-start: 0.5px;
+  }
+}
+
+@layer utilities {
+  /* Real-time 60-120fps SplitResizer drag lock (#86 §1.1):
+     Suppresses pane transitions and iframe pointer capture across the entire viewport during active sash drag. */
+  html[data-resizing]
+    :is(
+      .desktop-workbench,
+      .desktop-sidebar,
+      .desktop-main,
+      .desktop-inspector,
+      .inspector-workbench,
+      .desktop-bottom-dock-slot,
+      .desktop-bottom-dock,
+      .inspector-bottom-dock
+    ) {
+    transition: none !important;
+  }
+
+  html[data-resizing] :not(.ls-split-resizer)[data-collapse-armed="true"] {
+    transition: opacity var(--ls-dur-fast) var(--ls-ease-out) !important;
+  }
+
+  html[data-resizing] :is(iframe, webview) {
+    pointer-events: none !important;
+  }
+
+  html[data-resizing="vertical"],
+  html[data-resizing="vertical"] * {
+    cursor: col-resize !important;
+    user-select: none !important;
+  }
+
+  html[data-resizing="horizontal"],
+  html[data-resizing="horizontal"] * {
+    cursor: row-resize !important;
+    user-select: none !important;
+  }
+}

@@ -1,0 +1,28 @@
+@layer components {
+  /* Theme-paired inline SVG marks (AgentMark & SubagentGlyph) */
+  .ls-theme-light {
+    display: inline-flex;
+  }
+
+  .ls-theme-dark {
+    display: none;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .ls-theme-light {
+      display: none;
+    }
+
+    :root:not([data-theme="light"]) .ls-theme-dark {
+      display: inline-flex;
+    }
+  }
+
+  :root[data-theme="dark"] .ls-theme-light {
+    display: none;
+  }
+
+  :root[data-theme="dark"] .ls-theme-dark {
+    display: inline-flex;
+  }
+}

@@ -7,6 +7,7 @@ import {
 import { DesktopIcon } from "../icons";
 import { cn } from "./utils";
 import { usePrimitiveLabels } from "./labels";
+import "./DataTable.css";
 
 type SortDirection = "asc" | "desc";
 

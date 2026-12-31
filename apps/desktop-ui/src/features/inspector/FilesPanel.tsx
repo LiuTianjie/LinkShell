@@ -67,6 +67,8 @@ import {
   useConnectionTargetPlatform,
   useInspectorI18n,
 } from "./i18n-inspector";
+import { useInstalledEditors } from "../../core/installed-editors";
+import "./FilesPanel.css";
 
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
@@ -165,6 +167,7 @@ export function FilesPanel({
   const dragDepthRef = useRef(0);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const openLocally = canOpenOnThisComputer(connection);
+  const editors = useInstalledEditors();
 
   useEffect(() => {
     const focusSearch = () => {
@@ -745,22 +748,26 @@ export function FilesPanel({
                 {openLocally ? (
                   <>
                     <MenuSeparator />
-                    <MenuItem
-                      icon="code"
-                      onSelect={() => {
-                        void handleOpenExternal(activeDirPath, "vscode");
-                      }}
-                    >
-                      {ti("openInVscode")}
-                    </MenuItem>
-                    <MenuItem
-                      icon="code"
-                      onSelect={() => {
-                        void handleOpenExternal(activeDirPath, "cursor");
-                      }}
-                    >
-                      {ti("openInCursor")}
-                    </MenuItem>
+                    {editors.includes("vscode") ? (
+                      <MenuItem
+                        icon="code"
+                        onSelect={() => {
+                          void handleOpenExternal(activeDirPath, "vscode");
+                        }}
+                      >
+                        {ti("openInVscode")}
+                      </MenuItem>
+                    ) : null}
+                    {editors.includes("cursor") ? (
+                      <MenuItem
+                        icon="code"
+                        onSelect={() => {
+                          void handleOpenExternal(activeDirPath, "cursor");
+                        }}
+                      >
+                        {ti("openInCursor")}
+                      </MenuItem>
+                    ) : null}
                     <MenuItem
                       icon="folder-open"
                       onSelect={() => {
@@ -889,8 +896,8 @@ export function FilesPanel({
               { id: "sep-1", label: "", type: "separator" },
               ...(openLocally
                 ? [
-                    { id: "vscode", label: ti("openInVscode") },
-                    { id: "cursor", label: ti("openInCursor") },
+                    ...(editors.includes("vscode") ? [{ id: "vscode", label: ti("openInVscode") }] : []),
+                    ...(editors.includes("cursor") ? [{ id: "cursor", label: ti("openInCursor") }] : []),
                     { id: "reveal", label: revealLabel },
                   ]
                 : []),
@@ -938,14 +945,16 @@ export function FilesPanel({
                     <MenuSeparator />
                     {openLocally ? (
                       <>
-                        <MenuItem
-                          icon="code"
-                          onSelect={() => {
-                            void handleOpenExternal(entryPath, "vscode");
-                          }}
-                        >
-                          {ti("openInVscode")}
-                        </MenuItem>
+                        {editors.includes("vscode") ? (
+                          <MenuItem
+                            icon="code"
+                            onSelect={() => {
+                              void handleOpenExternal(entryPath, "vscode");
+                            }}
+                          >
+                            {ti("openInVscode")}
+                          </MenuItem>
+                        ) : null}
                         <MenuItem
                           icon="folder-open"
                           onSelect={() => {

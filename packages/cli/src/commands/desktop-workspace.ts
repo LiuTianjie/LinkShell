@@ -12,6 +12,7 @@ import { gatewayStatusSchema, isMethodName, machineInfoSchema, type GatewayStatu
 import { ACCOUNT_ANON_KEY, ACCOUNT_URL, drainAccountRefreshOnExit, getValidToken, loadAuth } from "../auth.js";
 import { cachedMembership, cacheMembership } from "../pro-membership.js";
 import { standaloneBundle } from "../utils/standalone.js";
+import { lanEntry } from "../utils/lan-gateway.js";
 import { fetchProMembership, fetchReferralSummary, MembershipError } from "../../../client-core/src/pro-membership.js";
 import type { Locale } from "../../../client-core/src/i18n.js";
 import { runLogin, type LoginResult } from "./login.js";
@@ -513,6 +514,7 @@ async function workspaceSnapshot(
       password = false;
     }
   }
+  const lan = lanEntry(home);
   const base = {
     schema: 1 as const,
     revision,
@@ -527,6 +529,7 @@ async function workspaceSnapshot(
     serviceRunning: modeStatus.serviceRunning,
     account,
     access: { password },
+    ...(lan ? { lan } : {}),
   };
   if (live) {
     return { ...base, status: "running" as const, machine: live.machine, gateway: live.gateway };
@@ -931,7 +934,9 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
     response.writeHead(200, {
       "content-type": MIME[extname(assetPath)] ?? "application/octet-stream", "content-length": content.byteLength,
       "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
-      ...(host === workspaceHost ? { "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'" } : {}),
+      // The page agents' HTML runs in is framed by the workspace, in a sandbox of its own.
+      ...(assetPath === "/widget-frame.html" ? { "content-security-policy": "sandbox allow-scripts allow-forms" }
+        : host === workspaceHost ? { "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'" } : {}),
     });
     response.end(request.method === "HEAD" ? undefined : content);
   };

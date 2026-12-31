@@ -22,6 +22,7 @@ import { registerOverlayOpen } from "../bridge/top-layer-registry";
 import { Button, IconButton } from "./Button";
 import { cn, isImeComposing, mergeRefs } from "./utils";
 import { getPrimitiveLabels, usePrimitiveLabels } from "./labels";
+import "./Dialog.css";
 
 type DialogSize = "sm" | "md" | "palette" | "lg" | "system" | "lightbox";
 

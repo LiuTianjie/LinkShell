@@ -40,6 +40,7 @@ import {
   useMinuteTick,
   useRetainedMetadataConnections,
 } from "./shell-helpers";
+import "./ArchiveView.css";
 
 interface ArchivedComputerBucket {
   key: string;

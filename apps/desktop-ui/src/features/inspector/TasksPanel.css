@@ -1,0 +1,96 @@
+@layer components {
+  .ls-tasks-bar,
+  .ls-tasks-bar.inspector-subbar {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 6px;
+    block-size: var(--inspector-subbar-h);
+    min-block-size: var(--inspector-subbar-h);
+    max-block-size: var(--inspector-subbar-h);
+    padding: 0 12px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-plain);
+    flex-shrink: 0;
+    overflow-x: auto;
+    overflow-y: clip;
+    scrollbar-width: none;
+  }
+
+  .ls-tasks-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .ls-tasks-bar__title {
+    min-inline-size: 0;
+  }
+
+  .ls-tasks-bar__label {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-task-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .ls-task-item__log {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
+  .ls-task-item__earlier {
+    margin-block-end: 6px;
+  }
+
+  .ls-task-goal {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .ls-task-goal__objective {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .inspector-section-card {
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: clip;
+    flex-shrink: 0;
+  }
+
+  .inspector-section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .inspector-section-title {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg-2);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+}

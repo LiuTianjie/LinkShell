@@ -7,6 +7,7 @@ import {
 import { DesktopIcon, type DesktopIconName } from "../icons";
 import { Tooltip } from "./Tooltip";
 import { cn } from "./utils";
+import "./Select.css";
 
 interface SelectOptionItem {
   value: string;

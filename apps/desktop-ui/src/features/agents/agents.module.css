@@ -1,0 +1,287 @@
+/*
+ * Not in `@layer components`: this file can land ahead of the main stylesheet in the bundle, and a
+ * layer declared there first would sink every shared component style below the base layer. Module
+ * class names are local, so unlayered rules reach only what uses them.
+ */
+.columns {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  gap: var(--ls-space-6);
+  align-items: start;
+  container-type: inline-size;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  position: sticky;
+  inset-block-start: 0;
+  min-inline-size: 0;
+}
+
+.groupLabel {
+  padding: var(--ls-space-3) var(--ls-space-2) var(--ls-space-1);
+  color: var(--ls-fg-3);
+  font-size: var(--ls-text-sm);
+  line-height: var(--ls-leading-sm);
+  font-weight: 500;
+}
+
+.groupLabel:first-child {
+  padding-block-start: 0;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: var(--ls-space-2);
+  min-block-size: var(--ls-ctrl-lg);
+  padding: var(--ls-space-1) var(--ls-space-2);
+  border: 0;
+  border-radius: var(--ls-radius-sm);
+  background: transparent;
+  color: var(--ls-fg);
+  text-align: start;
+  font-size: var(--ls-text-base);
+  line-height: var(--ls-leading-base);
+  cursor: default;
+}
+
+.item:hover {
+  background-color: var(--ls-hover);
+}
+
+.item[aria-current="true"] {
+  background-color: var(--ls-selection);
+}
+
+.itemName {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.itemStatus {
+  flex-shrink: 0;
+  color: var(--ls-fg-3);
+  font-size: var(--ls-text-xs);
+  line-height: var(--ls-leading-xs);
+}
+
+.itemStatus[data-tone="warning"] {
+  color: var(--ls-waiting);
+}
+
+.detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ls-space-6);
+  min-inline-size: 0;
+}
+
+.identity {
+  display: flex;
+  align-items: center;
+  gap: var(--ls-space-3);
+  min-inline-size: 0;
+}
+
+.identityText {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.identityName {
+  margin: 0;
+  font-size: var(--ls-text-lg);
+  line-height: var(--ls-leading-lg);
+  font-weight: 600;
+}
+
+.identityMeta {
+  color: var(--ls-fg-3);
+  font-size: var(--ls-text-sm);
+  line-height: var(--ls-leading-sm);
+}
+
+.notice {
+  margin: 0;
+  padding: var(--ls-space-3) var(--ls-space-4);
+  border: var(--ls-hairline) solid var(--ls-border);
+  border-radius: var(--ls-radius-md);
+  background-color: var(--ls-card);
+  color: var(--ls-fg-2);
+  font-size: var(--ls-text-base);
+  line-height: var(--ls-leading-base);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.notice[data-tone="danger"] {
+  color: var(--ls-danger);
+}
+
+.noticeActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ls-space-2);
+  margin-block-start: var(--ls-space-3);
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+.sectionHead {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--ls-space-3);
+  padding-block-end: var(--ls-space-2);
+  border-block-end: var(--ls-divider);
+}
+
+.sectionTitle {
+  margin: 0;
+  font-size: var(--ls-text-base);
+  line-height: var(--ls-leading-base);
+  font-weight: 600;
+}
+
+.sectionHint {
+  margin: 2px 0 0;
+  color: var(--ls-fg-3);
+  font-size: var(--ls-text-sm);
+  line-height: var(--ls-leading-sm);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--ls-space-3);
+  min-block-size: 44px;
+  padding-block: var(--ls-space-2);
+  border-block-end: var(--ls-divider);
+}
+
+.rowText {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.rowTitle {
+  font-size: var(--ls-text-base);
+  line-height: var(--ls-leading-base);
+}
+
+.rowDetail {
+  color: var(--ls-fg-3);
+  font-size: var(--ls-text-sm);
+  line-height: var(--ls-leading-sm);
+  overflow-wrap: anywhere;
+}
+
+.rowActions {
+  display: flex;
+  flex-shrink: 0;
+  gap: var(--ls-space-1);
+}
+
+.empty {
+  margin: 0;
+  padding-block: var(--ls-space-3);
+  color: var(--ls-fg-3);
+  font-size: var(--ls-text-sm);
+  line-height: var(--ls-leading-sm);
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ls-space-3);
+  padding-block: var(--ls-space-4);
+}
+
+.formRow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--ls-space-3);
+}
+
+.formActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--ls-space-2);
+}
+
+.code {
+  font-family: var(--font-mono);
+}
+
+/* The auto-growing textarea is borderless for the composer; in a form it is a field like the inputs. */
+.form .textarea,
+.section .textarea {
+  box-sizing: border-box;
+  min-block-size: 64px;
+  padding: 6px 9px;
+  border: var(--ls-hairline) solid var(--ls-border);
+  border-radius: var(--ls-radius-sm);
+  background-color: var(--ls-control-bg);
+  box-shadow: var(--ls-elev-well);
+  font-family: var(--font-mono);
+}
+
+.form .textarea:focus-visible,
+.section .textarea:focus-visible {
+  border-color: var(--ls-accent);
+  outline: none;
+}
+
+.saveBar {
+  position: sticky;
+  inset-block-end: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--ls-space-3);
+  padding: var(--ls-space-3) var(--ls-space-4);
+  border: var(--ls-hairline) solid var(--ls-border);
+  border-radius: var(--ls-radius-md);
+  background-color: var(--ls-card);
+  box-shadow: var(--ls-shadow-card);
+}
+
+.saveBarText[data-tone="danger"] {
+  color: var(--ls-danger);
+}
+
+.saveBarText {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  color: var(--ls-fg-2);
+  font-size: var(--ls-text-sm);
+  line-height: var(--ls-leading-sm);
+}
+
+@container (max-width: 600px) {
+  .list,
+  .detail {
+    grid-column: 1 / -1;
+  }
+
+  .list {
+    position: static;
+    padding-block-end: var(--ls-space-4);
+    border-block-end: var(--ls-divider);
+  }
+
+  .formRow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

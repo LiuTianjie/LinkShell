@@ -1,6 +1,3 @@
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -77,8 +74,8 @@ vi.mock("../src/bridge/desktop-bridge", async (importOriginal) => {
   };
 });
 import { clearToasts, DialogProvider, toastStore } from "../src/primitives";
+import { ALL_MODULES, readStyles, styleFiles } from "./stylesheets";
 
-const testDir = dirname(fileURLToPath(import.meta.url));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -265,8 +262,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
   });
 
   it("wraps shell.css inside @layer components with zero !important rules", () => {
-    const cssPath = resolve(testDir, "..", "src", "styles", "shell.css");
-    const css = readFileSync(cssPath, "utf8");
+    const css = readStyles("shell");
     expect(css.trimStart().startsWith("@layer components")).toBe(true);
     expect(css).not.toContain("!important");
   });
@@ -806,13 +802,11 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(host.querySelector(".sidebar-search-row")).not.toBeNull();
 
     // 3. CSS invariants: .workspace-title-primary hugs short titles while secondary breadcrumb chips shrink first, & collapsed macOS --titlebar-left-inset: 84px
-    const cssPath = resolve(testDir, "..", "src", "styles", "shell.css");
-    const css = readFileSync(cssPath, "utf8");
+    const css = readStyles("shell");
     expect(css).toMatch(/\.workspace-title-primary\s*\{[^}]*flex:\s*0 1 auto/);
     expect(css).toMatch(/\.workspace-project-slug\s*\{[^}]*flex:\s*0 5 auto/);
 
-    const chromeCssPath = resolve(testDir, "..", "src", "styles", "chrome.css");
-    const chromeCss = readFileSync(chromeCssPath, "utf8");
+    const chromeCss = readStyles("shell", "global");
     expect(chromeCss).not.toContain(".desktop-sidebar-toggle-pin");
     expect(chromeCss).toContain("--titlebar-left-inset: 84px;");
     expect(chromeCss).not.toContain("grid-template-columns 180ms");
@@ -881,8 +875,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     );
 
     // 1. Popover hit-target CSS invariant: .computer-switcher-popover never sets display: flex on [popover]
-    const cssPath = resolve(testDir, "..", "src", "styles", "shell.css");
-    const css = readFileSync(cssPath, "utf8");
+    const css = readStyles("shell");
     const popoverBlock = css.match(/\.computer-switcher-popover\s*\{[^}]*\}/)?.[0] ?? "";
     expect(popoverBlock).not.toContain("display:");
     expect(css).toContain('.computer-switcher-popover:not([data-state="open"])');
@@ -1764,48 +1757,24 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
   });
 
   it("enforces permanent zero-3px-stripe ban across all stylesheets, stable Right Side Panel tab geometry, centered remote stage, and Windows caption parity (#73 C.5 & #75)", () => {
-    const styleFiles = [
-      "tokens.css",
-      "chrome.css",
-      "primitives.css",
-      "shell.css",
-      "session.css",
-      "inspector.css",
-      "remote.css",
-      "system.css",
-    ];
-
-    for (const file of styleFiles) {
-      const content = readFileSync(
-        resolve(testDir, "..", "src", "styles", file),
-        "utf8",
-      );
+    for (const { file, css: content } of styleFiles(...ALL_MODULES)) {
       expect(content, `${file} must contain zero 3px solid stripes`).not.toContain(
         "3px solid",
       );
     }
 
-    const chromeCss = readFileSync(
-      resolve(testDir, "..", "src", "styles", "chrome.css"),
-      "utf8",
-    );
+    const chromeCss = readStyles("shell");
     expect(chromeCss).not.toContain("!important");
     expect(chromeCss).toContain("--ls-win-caption-w: 138px");
     expect(chromeCss).toContain('[data-screen-fullscreen="true"]');
 
-    const remoteCss = readFileSync(
-      resolve(testDir, "..", "src", "styles", "remote.css"),
-      "utf8",
-    );
+    const remoteCss = readStyles("remote");
     expect(remoteCss).toMatch(
       /\.ls-screen-stage-viewport\s*\{[^}]*position:\s*absolute;\s*inset:\s*0;/s,
     );
     expect(remoteCss).toContain(".ls-screen-fullscreen-handle");
 
-    const inspectorCss = readFileSync(
-      resolve(testDir, "..", "src", "styles", "inspector.css"),
-      "utf8",
-    );
+    const inspectorCss = readStyles("inspector");
     expect(inspectorCss).toContain(".ls-inspector-header");
     expect(inspectorCss).toContain("interpolate-size: allow-keywords");
     expect(inspectorCss).toContain(":not(.ls-inspector-tabstrip)");
@@ -2534,23 +2503,19 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     expect(cmdItems[2]!.dataset.active).toBe("true");
 
     // shell.css stays clean of legacy rim-lights and control/card box-shadows
-    const shellCss = readFileSync(
-      resolve(testDir, "..", "src", "styles", "shell.css"),
-      "utf8",
-    );
+    const shellCss = readStyles("shell");
     expect(shellCss).not.toContain("--ls-rim-light");
     expect(shellCss).not.toContain("--ls-shadow-control");
     expect(shellCss).not.toContain("--ls-shadow-card");
   });
 
-  it("enforces shell/chrome CSS polish (zero weight jump, anchor pill, shell-notice offset, scroll-state, hover:none) and wires new desktop commands & shortcuts", () => {
-    const shellCss = readFileSync(resolve(testDir, "..", "src", "styles", "shell.css"), "utf8");
-    const chromeCss = readFileSync(resolve(testDir, "..", "src", "styles", "chrome.css"), "utf8");
+  it("enforces shell/chrome CSS polish (zero weight jump, anchor pill, scroll-state, hover:none) and wires new desktop commands & shortcuts", () => {
+    const shellCss = readStyles("shell");
+    const chromeCss = readStyles("shell", "global");
 
     expect(shellCss).toMatch(/\.sidebar-scope-switch__btn\[aria-pressed="true"\][^}]*font-weight:\s*500;/s);
     expect(shellCss).toMatch(/\.desktop-surface-tab\[data-active="true"\][^}]*font-weight:\s*500;/s);
     expect(shellCss).toContain("anchor-scope: --ls-scope-active");
-    expect(shellCss).toContain("inset-block-start: calc(var(--chrome-h) + 10px);");
     expect(shellCss).toContain("scroll-state(scrollable: block-start)");
     expect(shellCss).toContain("@media (hover: none)");
     expect(chromeCss).toContain("@starting-style");
@@ -3028,10 +2993,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     );
 
     // 3. SplitResizer collapse-armed dimming lives in @layer utilities so it beats @layer components
-    const primitivesCss = readFileSync(
-      resolve(__dirname, "../src/styles/primitives.css"),
-      "utf8",
-    ).replace(/\r\n/g, "\n");
+    const primitivesCss = readStyles("primitives", "global").replace(/\r\n/g, "\n");
     const utilitiesIdx = primitivesCss.indexOf("@layer utilities");
     const collapseDimIdx = primitivesCss.indexOf(
       ':not(.ls-split-resizer)[data-collapse-armed="true"] {\n    opacity: 0.52;',
@@ -3291,7 +3253,7 @@ describe("Slice 2B-1 DesktopAppShell, Chrome Geometry, Sidebar E2E Hooks & Comma
     ).toBe(true);
 
     // 8. CSS swap contract: hovering hides timestamp/pin badge and reserves space for inline actions
-    const shellCss = readFileSync(resolve(testDir, "..", "src", "styles", "shell.css"), "utf8");
+    const shellCss = readStyles("shell");
     expect(shellCss).toContain('.tree-session-row[data-has-actions="true"]:hover .tree-session__meta');
     expect(shellCss).toContain('.tree-session-row[data-has-actions="true"]:hover > .tree-session__actions');
     expect(shellCss).toContain('.tree-session-row[data-has-actions="true"]:hover .tree-session__top');

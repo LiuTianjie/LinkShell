@@ -1,0 +1,8 @@
+@layer components {
+  .ls-btn.ls-system-btn-danger:hover:not(:disabled),
+  :root[data-focus-modality="keyboard"] .ls-btn.ls-system-btn-danger:focus-visible:not(:disabled) {
+    background-color: var(--ls-danger-soft);
+    border-color: color-mix(in oklab, var(--ls-danger) 28%, transparent);
+    color: var(--ls-danger);
+  }
+}

@@ -1,0 +1,71 @@
+@layer primitives {
+  .ls-empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 36px 24px;
+    max-inline-size: 440px;
+    margin-inline: auto;
+    gap: 8px;
+  }
+
+  .ls-empty-state[data-compact="true"] {
+    padding: 20px 16px;
+  }
+
+  .ls-empty-state__icon {
+    color: var(--ls-fg-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-block-end: 4px;
+  }
+
+  .ls-empty-state__title {
+    margin: 0;
+    font-size: var(--ls-text-lg);
+    line-height: var(--ls-leading-lg);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ls-fg);
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+
+  .ls-empty-state__description {
+    margin: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-2);
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+    text-wrap: pretty;
+  }
+
+  .ls-empty-state__button-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    max-inline-size: 100%;
+  }
+
+  .ls-empty-state__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-block-start: 8px;
+  }
+
+  .ls-empty-state__hint {
+    margin-block-start: 4px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+}

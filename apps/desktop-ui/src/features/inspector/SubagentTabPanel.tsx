@@ -17,6 +17,7 @@ import { ImageLightboxDialog, type LightboxImage } from "../session/ImageLightbo
 import { useInspectorI18n } from "./i18n-inspector";
 import { openSubagentInInspector } from "./inspector-tabs-store";
 import type { InspectorSessionActions } from "./use-inspector-connection";
+import "./SubagentTabPanel.css";
 
 const SUBAGENT_PHASE_COPY = {
   running: "subagentRunningStatus",

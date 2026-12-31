@@ -7,6 +7,7 @@ import {
 import { DesktopIcon, type DesktopIconName } from "../icons";
 import { usePrimitiveLabels } from "./labels";
 import { dismissToast, toastStore, type ToastItem, type ToastTone } from "./toast-store";
+import "./Toast.css";
 
 interface RenderedToast extends ToastItem {
   leaving?: boolean;

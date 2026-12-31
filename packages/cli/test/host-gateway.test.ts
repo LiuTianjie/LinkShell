@@ -8,6 +8,7 @@ const auth = await import("../src/auth.js");
 const {
   OFFICIAL_GATEWAY,
   configureLanGateway,
+  ensureLanGateway,
   describeGateway,
   describePowerAndKeepAwake,
   findLanIpv4,
@@ -148,5 +149,26 @@ describe("host gateway choice", () => {
     });
     expect(untouched).toEqual({ startedLocalGateway: false, stoppedLocalGateway: false });
     expect(stopGatewayDaemon).not.toHaveBeenCalled();
+  });
+
+  it("starts the LAN gateway again after a restart and follows the computer's new address", () => {
+    writeHostConfig(home, { gateway: "ws://192.168.1.5:8787", lanPort: 8787 });
+    const spawnGatewayDaemon = vi.fn(() => 4321);
+    expect(ensureLanGateway(home, { readGatewayPid: () => null, spawnGatewayDaemon, findLanIp: () => "192.168.1.9" })).toEqual({ url: "ws://192.168.1.9:8787", started: true });
+    expect(spawnGatewayDaemon).toHaveBeenCalledWith(8787);
+    expect(readHostConfig(home).gateway).toBe("ws://192.168.1.9:8787");
+    spawnGatewayDaemon.mockClear();
+    expect(ensureLanGateway(home, { readGatewayPid: () => 4321, spawnGatewayDaemon, findLanIp: () => "192.168.1.9" })?.started).toBe(false);
+    expect(spawnGatewayDaemon).not.toHaveBeenCalled();
+  });
+
+  it("leaves other gateway choices alone", () => {
+    const spawnGatewayDaemon = vi.fn(() => 1);
+    for (const config of [{}, { gateway: "off" }, { gateway: "wss://gateway.example.com", lanPort: 8787 }, { gateway: "ws://10.0.0.2:8787" }]) {
+      writeHostConfig(home, config);
+      expect(ensureLanGateway(home, { readGatewayPid: () => null, spawnGatewayDaemon })).toBeUndefined();
+      expect(readHostConfig(home).gateway).toBe((config as { gateway?: string }).gateway);
+    }
+    expect(spawnGatewayDaemon).not.toHaveBeenCalled();
   });
 });

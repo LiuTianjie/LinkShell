@@ -1,0 +1,297 @@
+@layer components {
+  .ls-remote-subbar__title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+    letter-spacing: -0.008em;
+    color: var(--ls-fg);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .ls-remote-quality-pill {
+    block-size: 22px;
+    padding-inline: 7px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background-color: var(--ls-inset);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-remote-quality-pill[data-quality="degraded"] {
+    border-color: color-mix(in oklab, var(--ls-waiting) 34%, var(--ls-border));
+    background-color: var(--ls-waiting-soft);
+    color: var(--ls-waiting);
+  }
+
+  .ls-remote-subbar__meta-sep {
+    color: var(--ls-fg-4);
+  }
+
+  .ls-screen-stage-shell {
+    position: relative;
+    flex: 1 1 auto;
+    inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: clip;
+    background: #060709;
+    color: #eceef2;
+    color-scheme: dark;
+    user-select: none;
+  }
+
+  /* Sculpted Obsidian Stage Status / Permission / Reconnect Card (dead-center at 50%, 50%) */
+  .ls-screen-overlay-card {
+    position: relative;
+    z-index: 4;
+    min-inline-size: min(320px, calc(100% - 32px));
+    max-inline-size: min(420px, calc(100% - 32px));
+    margin: 0;
+    padding: 24px 28px;
+    border-radius: var(--ls-radius-xl);
+    background: rgb(18 20 25 / 0.95);
+    border: 1px solid rgb(255 255 255 / 0.095);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.06),
+      0 24px 56px -8px rgb(0 0 0 / 0.65);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+  }
+
+  .ls-screen-overlay-card__icon {
+    inline-size: 44px;
+    block-size: 44px;
+    border-radius: var(--ls-radius-md);
+    background: rgb(255 255 255 / 0.06);
+    border: 1px solid rgb(255 255 255 / 0.09);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.08);
+    color: #ededf0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ls-screen-overlay-card__title {
+    margin: 2px 0 0;
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: #f4f5f7;
+    text-wrap: balance;
+  }
+
+  .ls-screen-overlay-card__desc {
+    margin: 0;
+    font-size: var(--ls-text-base);
+    line-height: 1.52;
+    color: #9ba1ae;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-screen-overlay-card__actions {
+    margin-block-start: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+
+  /* Non-blocking Toast / Notice Capsule inside Stage */
+  .ls-screen-stage-notice {
+    position: absolute;
+    inset-block-end: 16px;
+    /* Centred by its margins, so a sentence gets the stage's width, not half of it. */
+    inset-inline: 16px;
+    inline-size: fit-content;
+    max-inline-size: calc(100% - 32px);
+    margin-inline: auto;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 13px;
+    border-radius: var(--ls-radius-md);
+    text-align: center;
+    background-color: rgb(17 19 24 / 0.92);
+    border: 1px solid rgb(255 255 255 / 0.11);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.06),
+      0 10px 28px rgb(0 0 0 / 0.48);
+    color: #eceef2;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+  }
+
+  .ls-screen-stage-notice > span {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  /* Drag-and-Drop File Upload Overlay over Remote Screen Stage (zero blur, warm neutral) */
+  .ls-screen-drop-overlay {
+    position: absolute;
+    inset: 20px;
+    z-index: 14;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 24px;
+    border-radius: var(--ls-radius-xl);
+    border: 2px dashed var(--ls-accent);
+    background-color: light-dark(rgba(252, 251, 248, 0.94), rgba(22, 22, 21, 0.92));
+    color: var(--ls-fg);
+    text-align: center;
+    pointer-events: none;
+  }
+
+  .ls-screen-drop-overlay strong {
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    font-weight: 600;
+  }
+
+  .ls-screen-drop-overlay span {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+  }
+
+  /* Persistent Translucent Floating Fullscreen Pill -> Hover-Expanded Obsidian Menu */
+  .ls-screen-fullscreen-dock {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline: 0;
+    z-index: 12;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding-block-start: 10px;
+    padding-inline: 16px;
+    pointer-events: none;
+  }
+
+  .ls-screen-fullscreen-handle {
+    appearance: none;
+    position: absolute;
+    inset-block-start: 10px;
+    inset-inline-start: 50%;
+    transform: translateX(-50%);
+    z-index: 13;
+    block-size: 28px;
+    padding-inline: 11px 9px;
+    border-radius: var(--ls-radius-sm);
+    border: 1px solid rgb(255 255 255 / 0.18);
+    background-color: rgb(16 18 24 / 0.78);
+    backdrop-filter: blur(14px) saturate(140%);
+    box-shadow: 0 6px 20px rgb(0 0 0 / 0.36);
+    color: rgb(255 255 255 / 0.92);
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    cursor: pointer;
+    pointer-events: auto;
+    opacity: 0.36;
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-out),
+      background-color var(--ls-dur-base) var(--ls-ease-out),
+      transform var(--ls-dur-base) var(--ls-ease-out);
+  }
+
+  .ls-screen-fullscreen-handle:hover,
+  .ls-screen-fullscreen-handle:focus-visible {
+    opacity: 0.92;
+    background-color: rgb(20 22 28 / 0.9);
+    outline: none;
+  }
+
+  .ls-screen-fullscreen-dock[data-revealed="true"] .ls-screen-fullscreen-handle,
+  .ls-screen-fullscreen-dock:has(.ls-screen-fullscreen-bar:focus-within) .ls-screen-fullscreen-handle {
+    opacity: 0;
+    pointer-events: none;
+    transform: translate(-50%, -4px) scale(0.96);
+  }
+
+  .ls-screen-fullscreen-bar {
+    pointer-events: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 11px;
+    border-radius: var(--ls-radius-xl);
+    background-color: rgb(16 18 23 / 0.9);
+    backdrop-filter: blur(18px) saturate(150%);
+    border: 1px solid rgb(255 255 255 / 0.14);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.08),
+      0 16px 40px rgb(0 0 0 / 0.54);
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-out),
+      transform var(--ls-dur-base) var(--ls-ease-out);
+  }
+
+  .ls-screen-fullscreen-dock[data-revealed="true"] .ls-screen-fullscreen-bar,
+  .ls-screen-fullscreen-bar:focus-within {
+    pointer-events: auto;
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+
+  .ls-remote-telemetry-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .ls-remote-telemetry-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 0;
+    border-radius: 0;
+    background-color: transparent;
+    border: 0;
+    border-block-end: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    box-shadow: none;
+  }
+
+  .ls-remote-telemetry-cell__label {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-remote-telemetry-cell__value {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+    color: var(--ls-fg);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-screen-stage-shell:has(.ls-live-hud-anchor) .ls-screen-stage-notice {
+    inset-block-end: 66px;
+  }
+}

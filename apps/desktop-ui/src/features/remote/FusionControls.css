@@ -1,0 +1,139 @@
+@layer components {
+  /* At 1024px min window width (`main-canvas <= 860px`), yield telemetry badge & tighten gaps
+     so standalone `.ls-remote-subbar` actions never crowd Windows's 138px titleBarOverlay */
+  @container main-canvas (max-width: 860px) {
+    .ls-remote-mode-switch__btn {
+      padding-inline: 7px;
+    }
+  }
+
+  .ls-remote-mode-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--ls-radius-sm);
+    background-color: var(--ls-inset);
+    border: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    box-shadow: none;
+    flex-shrink: 0;
+  }
+
+  .ls-remote-mode-switch__btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    block-size: 24px;
+    padding-inline: 9px;
+    border: var(--ls-hairline, 1px) solid transparent;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-remote-mode-switch__btn:hover:not(:disabled) {
+    color: var(--ls-fg);
+  }
+
+  .ls-remote-mode-switch__btn[aria-pressed="true"] {
+    background: var(--ls-control-bg);
+    border-color: var(--ls-border);
+    color: var(--ls-fg);
+    font-weight: 600;
+    box-shadow: none;
+  }
+
+  .ls-remote-mode-switch__btn:disabled {
+    opacity: 0.46;
+    cursor: not-allowed;
+  }
+
+  .ls-remote-mode-switch__btn:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: 1px;
+  }
+
+  .ls-remote-mode-switch__live-dot {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    background-color: var(--ls-ok);
+    flex-shrink: 0;
+  }
+
+  /* Live Fusion Status Pill (Sidebar / Computer Switcher / Fleet Header) */
+  .ls-fusion-status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    block-size: 23px;
+    padding-inline: 8px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline, 1px) solid var(--ls-border);
+    background: var(--ls-control-bg);
+    color: var(--ls-fg);
+    box-shadow: none;
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-fusion-status-badge:hover {
+    background: var(--ls-control-hover);
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-fusion-status-badge:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: 1px;
+  }
+
+  .ls-fusion-status-badge[data-phase="starting"] {
+    color: var(--ls-fg-2);
+  }
+
+  .ls-fusion-status-badge__dot {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    background-color: var(--ls-ok);
+    flex-shrink: 0;
+  }
+
+  .ls-fusion-status-badge__sep {
+    color: var(--ls-fg-4);
+  }
+
+  .ls-fusion-status-badge__count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 16px;
+    block-size: 15px;
+    padding-inline: 4px;
+    border-radius: 999px;
+    background-color: var(--ls-primary-bg, light-dark(#141518, #ededf0));
+    color: var(--ls-primary-fg, light-dark(#ffffff, #0b0c0e));
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+}

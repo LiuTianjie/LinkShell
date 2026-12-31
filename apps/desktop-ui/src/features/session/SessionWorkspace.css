@@ -1,0 +1,195 @@
+@layer components {
+  .ls-session-find-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-inline: 16px;
+    padding-block: 7px;
+    background: var(--ls-bg);
+    border-block-end: 1px solid var(--ls-border);
+    flex-shrink: 0;
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out)),
+      translate var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out));
+  }
+
+  @starting-style {
+    .ls-session-find-bar {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    @starting-style {
+      .ls-session-find-bar {
+        opacity: 0;
+        translate: 0 -4px;
+      }
+    }
+  }
+
+  .ls-session-find-bar > :is(.ls-input, .ls-input-wrap) {
+    max-inline-size: 280px;
+    min-block-size: 28px;
+  }
+
+  .ls-session-find-bar .ls-input {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-session-find-count {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-variant-numeric: tabular-nums;
+    color: var(--ls-fg-3);
+    min-inline-size: 48px;
+  }
+
+  .ls-session-workspace {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    background: var(--ls-plain);
+    color: var(--ls-fg);
+  }
+
+  /* Full-canvas file drag-and-drop overlay */
+  .ls-session-drop-overlay {
+    position: absolute;
+    inset: 10px;
+    z-index: 30;
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+    border-radius: var(--ls-radius-xl);
+    border: 1.5px dashed color-mix(in oklab, var(--ls-accent) 52%, var(--ls-border-strong));
+    background: color-mix(in oklab, var(--ls-plain) 84%, transparent);
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out)),
+      scale var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out));
+  }
+
+  @starting-style {
+    .ls-session-drop-overlay {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    @starting-style {
+      .ls-session-drop-overlay {
+        opacity: 0;
+        scale: 0.985;
+      }
+    }
+  }
+
+  .ls-session-drop-overlay__card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 18px 24px;
+    border-radius: var(--ls-radius-xl);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background: var(--ls-card);
+    box-shadow: var(--ls-shadow-popover);
+    color: var(--ls-fg);
+    text-align: center;
+  }
+
+  .ls-session-drop-overlay__card > svg {
+    color: var(--ls-accent);
+  }
+
+  .ls-session-drop-overlay__title {
+    font-size: var(--ls-text-md);
+    font-weight: 500;
+    line-height: var(--ls-leading-md);
+    color: var(--ls-fg);
+  }
+
+  .ls-session-drop-overlay__sub {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  /* Calm, actionable session connection recovery bar: floating overlay prevents 33px layout jumps on transient blips */
+  .ls-session-connection-bar {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline: 0;
+    z-index: 12;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 16px;
+    border-block-end: var(--ls-hairline, 1px) solid var(--ls-border);
+    background: var(--ls-bg);
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    box-shadow: var(--ls-shadow-island);
+    flex-shrink: 0;
+  }
+
+  .ls-session-connection-bar[data-tone="waiting"] {
+    background: color-mix(in oklab, var(--ls-waiting-soft) 55%, var(--ls-bg));
+    border-block-end-color: color-mix(in oklab, var(--ls-waiting) 24%, var(--ls-border));
+  }
+
+  .ls-session-connection-bar[data-tone="danger"] {
+    background: color-mix(in oklab, var(--ls-danger-soft) 50%, var(--ls-bg));
+    border-block-end-color: color-mix(in oklab, var(--ls-danger) 24%, var(--ls-border));
+  }
+
+  .ls-session-connection-bar__main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-inline-size: 0;
+    flex: 1 1 auto;
+  }
+
+  .ls-session-connection-bar__title {
+    font-weight: 600;
+    color: var(--ls-fg);
+    flex-shrink: 0;
+  }
+
+  .ls-session-connection-bar__detail {
+    color: var(--ls-fg-2);
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-notice-card__text {
+    flex: 1 1 auto;
+  }
+
+  .ls-session-workspace.ls-session-workspace--placeholder {
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ls-session-workspace--placeholder[data-padded="true"] {
+    padding: 24px;
+  }
+
+  .ls-session-workspace__status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-3);
+  }
+}

@@ -510,6 +510,7 @@ export class HostRpcServer {
         return {};
       },
       "agents.editor": (params: P<"agents.editor">) => hub.editor(params),
+      "sessions.search": (params: P<"sessions.search">) => hub.searchMessages(params.query, params.limit),
       "agents.acp": (params: P<"agents.acp">) => hub.acpInfo(params.agent, params.sessionId),
       "agents.pending": () => ({ interactions: hub.pendingInteractions() }),
       "agents.configure": async (params: P<"agents.configure">) => { await hub.configureAcp(params.agent, params.settings, params.sessionId); return {}; },

@@ -4,7 +4,9 @@ import { refreshMembership } from "../pro-membership.js";
 import { isHostStarting, linkshellDir, readPid } from "../utils/daemon.js";
 import { executeCleanTakeover, type CleanTakeoverDeps } from "../utils/takeover.js";
 import { prepareDesktopUpdate, recoverDesktopUpdate, stopDesktopUpdateHost } from "./desktop-update.js";
+import { probeGatewayHealthz } from "./gateway.js";
 import {
+  configureLanGateway,
   followAccountGateway,
   joinGatewayAfterLogin,
   normalizeHostMode,
@@ -53,6 +55,26 @@ export function gatewayChoice(raw: unknown): string {
   }
   if (url.username || url.password) throw new Error("网关地址里不能带用户名或密码");
   return url.toString().replace(/\/+$/, "");
+}
+
+/** Stops the LAN gateway when another choice replaces it. */
+function leaveLanMode(home: string): void {
+  if (readHostConfig(home).lanPort !== undefined) configureLanGateway(home, "off");
+}
+
+/** Starts this computer's own gateway on the local network, and says so when its port is taken. */
+async function enterLanMode(home: string): Promise<void> {
+  const port = readHostConfig(home).lanPort ?? 8787;
+  configureLanGateway(home, port);
+  const deadline = Date.now() + 5_000;
+  while (!(await probeGatewayHealthz(port, undefined, 500))?.ok) {
+    if (Date.now() > deadline) {
+      leaveLanMode(home);
+      writeHostConfig(home, { ...readHostConfig(home), gateway: "off" });
+      throw new Error(`局域网网关没有启动：端口 ${port} 可能已被占用。`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
 }
 
 async function stopHostAndSweepOrphans(
@@ -220,6 +242,7 @@ export async function runDesktopSidecarAction(
     case "connect-gateway": {
       if (!loadAuth()?.userId) throw new Error("请先登录账号。");
       if (process.env.LINKSHELL_GATEWAY) throw new Error("网关由启动环境指定，请移除 LINKSHELL_GATEWAY 后重新打开 App。");
+      leaveLanMode(home);
       const config = readHostConfig(home);
       delete config.gateway;
       writeHostConfig(home, config);
@@ -229,8 +252,13 @@ export async function runDesktopSidecarAction(
     }
     case "set-gateway": {
       if (process.env.LINKSHELL_GATEWAY) throw new Error("网关由启动环境指定，请移除 LINKSHELL_GATEWAY 后重新打开 App。");
-      const gateway = gatewayChoice(input.gateway);
-      writeHostConfig(home, { ...readHostConfig(home), gateway });
+      if (input.gateway === "lan") {
+        await enterLanMode(home);
+      } else {
+        const gateway = gatewayChoice(input.gateway);
+        leaveLanMode(home);
+        writeHostConfig(home, { ...readHostConfig(home), gateway });
+      }
       await startHost();
       await refreshGateway(15_000);
       return { kind: "snapshot" };
@@ -251,7 +279,7 @@ export async function runDesktopSidecarAction(
       const result = await withRunningHost(async (client) => {
         const gateway = await client.call("gateway.status", {});
         if (gateway.status !== "online") {
-          throw new Error("请先连接网关。官方网关需要登录 iTool 会员账号；自建网关可以免登录配对。");
+          throw new Error("请先开启一种连接方式。局域网直连和自建网关无需登录；官方网关需要 iTool 会员账号。");
         }
         return client.call("pairing.start", {}, 20_000);
       });

@@ -23,6 +23,7 @@ import {
 import type { ChangesStatsSummary } from "./ChangesPanel";
 import { useInspectorI18n, type InspectorCopyKey } from "./i18n-inspector";
 import type { InspectorSessionActions } from "./use-inspector-connection";
+import "./TasksPanel.css";
 
 const TASK_STATE_COPY: Record<BackgroundTask["state"], InspectorCopyKey> = {
   running: "taskStateRunning",

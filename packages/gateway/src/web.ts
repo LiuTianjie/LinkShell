@@ -170,13 +170,16 @@ export function webHandler(options: WebOptions = {}): WebRequestHandler {
       "cache-control": path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-store",
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
-      // Main workspace routes forbid framing; `/preview/*` must load inside the workspace's cross-origin preview iframe.
-      ...(!isPreviewPath
-        ? {
-            "x-frame-options": "DENY",
-            "content-security-policy": "frame-ancestors 'none'",
-          }
-        : {}),
+      // Main workspace routes forbid framing; `/preview/*` must load inside the workspace's cross-origin preview iframe,
+      // and the page agents' HTML runs in is framed by the workspace, in a sandbox of its own.
+      ...(path === "/widget-frame.html"
+        ? { "content-security-policy": "sandbox allow-scripts allow-forms" }
+        : !isPreviewPath
+          ? {
+              "x-frame-options": "DENY",
+              "content-security-policy": "frame-ancestors 'none'",
+            }
+          : {}),
     });
     response.end(request.method === "HEAD" ? undefined : body);
     return true;

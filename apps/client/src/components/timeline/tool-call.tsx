@@ -214,7 +214,7 @@ function StatusGlyph({ outcome, waiting }: { outcome: ToolOutcome; waiting: bool
   const { pick } = useLocale();
   if (waiting) return <Text style={[type.footnote, { color: colors.waiting, fontWeight: "600" }]}>{pick({ zh: "等你确认", en: "Approve?", ja: "承認待ち" })}</Text>;
   if (outcome === "running") return <ActivityIndicator size="small" color={colors.secondaryLabel} />;
-  if (outcome === "declined" || outcome === "stopped") return <Icon sf="minus.circle" md="do_not_disturb_on" size={15} color={colors.secondaryLabel} />;
+  if (outcome === "declined" || outcome === "cancelled" || outcome === "stopped") return <Icon sf="minus.circle" md="do_not_disturb_on" size={15} color={colors.secondaryLabel} />;
   if (outcome === "failed") return <Icon sf="exclamationmark.circle" md="error_outline" size={15} color={colors.secondaryLabel} />;
   return null;
 }

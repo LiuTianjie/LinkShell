@@ -35,6 +35,7 @@ import {
 } from "../../core/screen-client";
 import { LiveOverlaySvg } from "./LiveOverlaySvg";
 import type { SharedStageProps } from "./stage-types";
+import "./WebRtcScreenStage.css";
 
 /**
  * Unified WebRTC Video + 4 DataChannels + WebCodecs/Canvas Byte-Stream Fallback Stage.

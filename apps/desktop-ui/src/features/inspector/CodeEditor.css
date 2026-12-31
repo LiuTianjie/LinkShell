@@ -1,0 +1,6 @@
+@layer components {
+  .inspector-code-editor > .cm-editor {
+    flex: 1 1 auto;
+    min-block-size: 0;
+  }
+}

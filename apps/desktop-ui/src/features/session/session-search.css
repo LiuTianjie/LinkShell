@@ -1,0 +1,12 @@
+@layer components {
+  /* Lossless in-session search highlights via CSS Custom Highlight API (zero DOM mutation) */
+  ::highlight(ls-find-all) {
+    background-color: color-mix(in oklab, var(--ls-waiting) 24%, transparent);
+    color: inherit;
+  }
+
+  ::highlight(ls-find-current) {
+    background-color: var(--ls-accent-fill);
+    color: var(--ls-on-accent);
+  }
+}

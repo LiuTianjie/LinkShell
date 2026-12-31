@@ -417,6 +417,12 @@
     }
   }
 
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) body {
+      -webkit-font-smoothing: antialiased;
+    }
+  }
+
   /* Brand terracotta text selection aligned with xterm light/dark selectionBackground */
   ::selection {
     background: light-dark(rgba(172, 74, 45, 0.18), rgba(227, 132, 102, 0.24));

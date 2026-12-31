@@ -1,0 +1,257 @@
+@layer components {
+  /* Side Chat Tab Panel (.ls-sidechat-panel) */
+  .ls-sidechat-panel {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-plain);
+    color: var(--ls-fg);
+  }
+
+  .ls-sidechat-panel__body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    overflow-x: clip;
+    padding: 14px 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .ls-sidechat-thread {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .ls-sidechat-msg--user {
+    align-self: stretch;
+  }
+
+  .ls-sidechat-msg__user {
+    padding: 9px 12px;
+    border-radius: var(--ls-radius-xl);
+    background-color: var(--ls-user-bubble);
+    border: var(--ls-hairline) solid transparent;
+    color: var(--ls-fg);
+    font-family: var(--font-prose);
+    font-size: var(--ls-text-base);
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .ls-sidechat-msg__quote {
+    margin: 0 0 6px;
+    padding: 0 0 0 8px;
+    border-inline-start: 2px solid var(--ls-border-strong);
+    color: var(--ls-fg-3);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 4;
+    overflow: clip;
+  }
+
+  .ls-sidechat-msg__quote:only-child {
+    margin-block-end: 0;
+  }
+
+  .ls-sidechat-msg--assistant {
+    align-self: stretch;
+  }
+
+  .ls-sidechat-empty {
+    margin: auto 0;
+    padding: 24px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    text-align: center;
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-sidechat-empty__badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 32px;
+    block-size: 32px;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-sidechat-empty__title {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .ls-sidechat-empty p {
+    margin: 0;
+    max-inline-size: 280px;
+    line-height: 1.55;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-sidechat-starters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    max-inline-size: 320px;
+    margin-block-start: 4px;
+  }
+
+  .ls-sidechat-starter-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-block-size: 28px;
+    padding: 4px 11px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-sidechat-starter-chip:hover:not(:disabled) {
+    background-color: var(--ls-hover);
+    border-color: var(--ls-border-strong);
+    color: var(--ls-fg);
+  }
+
+  .ls-sidechat-starter-chip:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  :root[data-focus-modality="keyboard"] .ls-sidechat-starter-chip:focus-visible {
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-sidechat-starter-chip:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .ls-sidechat-composer-card {
+    box-sizing: border-box;
+    margin: 0 12px 12px;
+    padding: 10px 12px 8px;
+    border-radius: var(--ls-radius-composer);
+    background-color: var(--ls-composer-surface);
+    border: var(--ls-hairline) solid var(--ls-border);
+    box-shadow: var(--ls-shadow-composer);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+    transition:
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      box-shadow var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-sidechat-composer-card:focus-within {
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-sidechat-textarea {
+    box-sizing: border-box;
+    inline-size: 100%;
+    min-inline-size: 0;
+    field-sizing: content;
+    min-block-size: 44px;
+    max-block-size: 160px;
+    overflow-y: auto;
+    padding: 0;
+    border: 0;
+    outline: none;
+    resize: none;
+    background: transparent;
+    color: var(--ls-fg);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-base);
+    line-height: 1.5;
+  }
+
+  .ls-sidechat-textarea::placeholder {
+    color: var(--ls-placeholder);
+  }
+
+  .ls-sidechat-textarea:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .ls-sidechat-composer-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-block-start: 4px;
+  }
+
+  .ls-sidechat-composer-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-sidechat-send-btn {
+    inline-size: var(--ls-ctrl-sm);
+    min-inline-size: var(--ls-ctrl-sm);
+    block-size: var(--ls-ctrl-sm);
+    padding: 0;
+    border-radius: 999px;
+    border: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background-color: var(--ls-primary-bg);
+    color: var(--ls-primary-fg);
+    flex-shrink: 0;
+    cursor: pointer;
+    transition:
+      opacity var(--ls-dur-hover) var(--ls-ease-out),
+      background-color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-sidechat-send-btn:hover:not(:disabled) {
+    background-color: var(--ls-primary-hover);
+  }
+
+  .ls-sidechat-send-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-sidechat-send-btn:disabled {
+    opacity: 0.36;
+    cursor: not-allowed;
+  }
+}

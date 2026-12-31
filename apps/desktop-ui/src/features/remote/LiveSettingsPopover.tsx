@@ -15,6 +15,7 @@ import {
   StatusDot,
 } from "../../primitives";
 import { getLiveCopy } from "./live-copy";
+import "./LiveSettingsPopover.css";
 
 interface LiveSettingsPopoverProps {
   controller: LiveController;

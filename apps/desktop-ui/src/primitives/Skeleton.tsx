@@ -1,5 +1,6 @@
 import type { CSSProperties, JSX } from "react";
 import { cn } from "./utils";
+import "./Skeleton.css";
 
 export type SkeletonRadius = "xs" | "sm" | "md" | "lg" | "pill";
 

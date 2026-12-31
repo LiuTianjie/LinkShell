@@ -2,12 +2,14 @@ import {
   attentionEvents,
   attentionPhase,
   attentionPhases,
+  commandApproval,
   type AttentionEvent,
   type AttentionPhase,
   type Locale,
 } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
 import {
+  DESKTOP_COMMAND_EVENT,
   DESKTOP_FOCUS_EVENT,
   isElectronDesktop,
   postDesktopMessage,
@@ -17,6 +19,7 @@ import {
   type DesktopMessage,
   type DesktopTaskbarProgressState,
 } from "../bridge/desktop-bridge";
+import { dispatchDesktopCommand } from "../bridge/shortcuts";
 import { computerName, computerNames, type Computer, type Connection } from "./connections";
 import { playGentleAttentionChime } from "./desktop-sound";
 import { engine } from "./engine";
@@ -531,6 +534,27 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
     );
   };
 
+  // Allow or Deny picked on the notification: answer that exact request while it is still the one
+  // waiting; otherwise open the session, so the person answers what is there now.
+  const onNotificationAnswer = (event: Event) => {
+    const detail = (event as CustomEvent<Record<string, unknown>>).detail ?? {};
+    const { command, computerKey, sessionId, requestId, optionId } = detail;
+    if (command !== "respond-permission") return;
+    if (typeof computerKey !== "string" || typeof sessionId !== "string") return;
+    if (typeof requestId !== "string" || typeof optionId !== "string") return;
+    const connection = [...tracked.keys()].find((c) => c.computer.key === computerKey);
+    const state = connection?.store.getState();
+    const open = () => {
+      dispatchDesktopCommand({ command: "open-session", computerKey, sessionId });
+      post({ action: "focusWindow" });
+    };
+    if (!state || state.status !== "online" || state.sessions[sessionId]?.permission?.requestId !== requestId) {
+      open();
+      return;
+    }
+    void state.respond(sessionId, requestId, optionId).catch(open);
+  };
+
   const attachConnection = (connection: Connection): TrackedConnection => {
     const computerKey = connection.computer.key;
     const entry: TrackedConnection = {
@@ -569,6 +593,9 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
           const body = machineLabel ? `${message.body} · ${machineLabel}` : message.body;
           const id = `${computerKey}:${event.sessionId}`;
           activeNotifiedIds.add(id);
+          const approval = event.kind === "waiting" && session.permission
+            ? commandApproval(session.permission, getDesktopLocale())
+            : undefined;
           post({
             action: "notify",
             id,
@@ -576,6 +603,7 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
             sessionId: event.sessionId,
             title: message.title,
             body,
+            ...(approval ? { approval } : {}),
           });
           // Skip audible chime when the user is actively looking at this exact session in the foreground.
           if (!isActivelyViewingSession(computerKey, event.sessionId)) {
@@ -664,6 +692,7 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
     window.addEventListener("focus", onWindowFocus);
     window.addEventListener("blur", onWindowBlur);
     window.addEventListener(DESKTOP_FOCUS_EVENT, onDesktopFocus);
+    window.addEventListener(DESKTOP_COMMAND_EVENT, onNotificationAnswer);
   }
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -676,6 +705,7 @@ export function startSessionAttention(deps: AttentionDeps = {}): () => void {
       window.removeEventListener("focus", onWindowFocus);
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener(DESKTOP_FOCUS_EVENT, onDesktopFocus);
+      window.removeEventListener(DESKTOP_COMMAND_EVENT, onNotificationAnswer);
     }
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibilityChange);

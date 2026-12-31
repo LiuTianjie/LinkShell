@@ -1,0 +1,495 @@
+@layer components {
+  /* Antigravity-aligned inline sidecar toggle pill (e.g. `[Open the Swarm UI](sidecar://swarm/swarm_board/...)`) */
+  .ls-sidecar-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    block-size: var(--ls-ctrl-sm);
+    padding-inline: 9px 7px;
+    border-radius: 999px;
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-control-bg);
+    color: var(--ls-fg);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    vertical-align: middle;
+    cursor: pointer;
+    box-shadow: var(--ls-shadow-control);
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-sidecar-pill:hover {
+    background-color: var(--ls-control-hover);
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-sidecar-pill[data-open="true"] {
+    background-color: var(--ls-selection);
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-sidecar-pill:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-sidecar-pill__chevron {
+    color: var(--ls-fg-3);
+  }
+
+  .ls-sidecar-pill--unavailable {
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  @media (hover: none) {
+    .ls-md-table-actions {
+      opacity: 1;
+    }
+  }
+
+  .ls-markdown {
+    color: var(--ls-fg);
+    font-family: var(--font-prose);
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-prose-leading);
+    letter-spacing: 0;
+    font-kerning: normal;
+    text-spacing-trim: trim-start;
+    text-autospace: normal;
+    min-inline-size: 0;
+    overflow-wrap: break-word;
+  }
+
+  .ls-markdown hr {
+    border: 0;
+    border-block-start: var(--ls-hairline) solid var(--ls-border);
+    margin-block: 24px;
+  }
+
+  .ls-markdown p {
+    margin-block: 0 12px;
+    text-wrap: pretty;
+  }
+
+  .ls-markdown p:last-child {
+    margin-block-end: 0;
+  }
+
+  .ls-markdown strong {
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .ls-markdown .katex {
+    font-size: 1.04em;
+    color: var(--ls-fg);
+  }
+
+  .ls-markdown .katex-display {
+    margin-block: 12px;
+    padding-block: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    max-inline-size: 100%;
+    scrollbar-width: thin;
+  }
+
+  .ls-markdown .katex-display > .katex {
+    white-space: nowrap;
+  }
+
+  .ls-markdown h1,
+  .ls-markdown h2,
+  .ls-markdown h3,
+  .ls-markdown h4 {
+    font-weight: 600;
+    color: var(--ls-fg);
+    letter-spacing: var(--ls-tracking-body);
+    text-wrap: balance;
+  }
+
+  .ls-markdown h1 {
+    font-size: var(--ls-text-xl);
+    line-height: var(--ls-leading-xl);
+    margin-block: 24px 8px;
+  }
+
+  .ls-markdown h2 {
+    font-size: var(--ls-text-lg);
+    line-height: var(--ls-leading-lg);
+    margin-block: 24px 8px;
+  }
+
+  .ls-markdown h3 {
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    margin-block: 16px 4px;
+  }
+
+  .ls-markdown h4 {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    margin-block: 16px 4px;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-markdown h1:first-child,
+  .ls-markdown h2:first-child,
+  .ls-markdown h3:first-child,
+  .ls-markdown h4:first-child {
+    margin-block-start: 0;
+  }
+
+  .ls-markdown ul,
+  .ls-markdown ol {
+    margin-block: 0 12px;
+    padding-inline-start: 20px;
+  }
+
+  .ls-markdown ul {
+    list-style-type: disc;
+  }
+
+  .ls-markdown ul ul {
+    list-style-type: circle;
+  }
+
+  .ls-markdown ol {
+    list-style-type: decimal;
+  }
+
+  .ls-markdown li {
+    padding-inline-start: 2px;
+  }
+
+  .ls-markdown li > ul,
+  .ls-markdown li > ol {
+    margin-block: 6px 2px;
+  }
+
+  .ls-markdown li + li {
+    margin-block-start: 6px;
+  }
+
+  .ls-markdown li::marker {
+    color: var(--ls-fg-2);
+  }
+
+  /* A task list is its own marker: the box replaces the bullet, drawn like every other
+     checkbox here (4px, accent when done) instead of the system's disabled grey square. */
+  .ls-markdown ul.contains-task-list,
+  .ls-markdown ul:has(> li > input[type="checkbox"]) {
+    list-style: none;
+    padding-inline-start: 2px;
+  }
+
+  .ls-markdown li > input[type="checkbox"] {
+    appearance: none;
+    inline-size: 14px;
+    block-size: 14px;
+    margin: 0 8px 0 0;
+    vertical-align: -2px;
+    border: 1px solid var(--ls-border-strong);
+    border-radius: var(--ls-radius-xs);
+    background: transparent center / 10px 10px no-repeat;
+  }
+
+  .ls-markdown li > input[type="checkbox"]:checked {
+    border-color: var(--ls-accent-fill);
+    background-color: var(--ls-accent-fill);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='white' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 5.2 4.2 7.4 8 3'/%3E%3C/svg%3E");
+  }
+
+  .ls-markdown blockquote {
+    margin-inline: 0;
+    margin-block: 10px 12px;
+    padding-inline-start: 14px;
+    border-inline-start: 2px solid var(--ls-border-strong);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-markdown a {
+    color: var(--ls-accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  /* AI markdown images always start cleanly on their own block line, flush-aligned with their
+     paragraph/list column rather than squeezing inline beside trailing sentence text. */
+  .ls-markdown .ls-md-image-wrap {
+    position: relative;
+    display: block;
+    inline-size: fit-content;
+    max-inline-size: min(100%, 560px);
+    margin-block: 8px;
+  }
+
+  .ls-markdown :is(td, th) .ls-md-image-wrap {
+    display: inline-block;
+    margin-block: 2px;
+    vertical-align: middle;
+  }
+
+  .ls-markdown .ls-md-image {
+    display: block;
+    max-inline-size: min(100%, 560px);
+    max-block-size: 420px;
+    object-fit: contain;
+    margin-block: 8px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background: var(--ls-inset);
+  }
+
+  .ls-markdown .ls-md-image-wrap > .ls-md-image {
+    max-inline-size: 100%;
+    margin-block: 0;
+  }
+
+  /* Markdown table hover copy actions (Excel TSV + GFM Markdown) */
+  .ls-md-table-shell {
+    position: relative;
+    margin-block: 4px 14px;
+  }
+
+  .ls-md-table-shell > .ls-md-table-wrap {
+    margin-block: 0;
+  }
+
+  /* A row of its own above the table: floating over the header covered its right-hand cells.
+     It keeps its height while hidden so revealing it on hover moves nothing. */
+  .ls-md-table-actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-block-size: 24px;
+    margin-block-end: 4px;
+    opacity: 0;
+    transition: opacity var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-md-table-shell:hover > .ls-md-table-actions,
+  .ls-md-table-shell:focus-within > .ls-md-table-actions,
+  .ls-md-table-actions:has([data-copied="true"]) {
+    opacity: 1;
+  }
+
+  .ls-md-table-btn {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    block-size: 24px;
+    padding-inline: 8px;
+    border: 1px solid var(--ls-border);
+    border-radius: var(--ls-radius-sm);
+    background-color: var(--ls-card);
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out), border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-md-table-btn:hover,
+  :root[data-focus-modality="keyboard"] .ls-md-table-btn:focus-visible {
+    background-color: var(--ls-card);
+    border-color: var(--ls-border-strong);
+    color: var(--ls-fg);
+  }
+
+  .ls-md-table-btn[data-copied="true"] {
+    color: var(--ls-ok);
+    border-color: color-mix(in srgb, var(--ls-ok) 45%, var(--ls-border));
+  }
+
+  .ls-markdown .ls-md-image[data-zoomable="true"] {
+    cursor: zoom-in;
+  }
+
+  .ls-markdown .ls-md-image-state {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    inline-size: fit-content;
+    max-inline-size: 100%;
+    gap: 6px;
+    margin-block: 6px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-markdown .ls-md-image-status {
+    color: var(--ls-fg-3);
+  }
+
+  /* An external image not yet loaded: a single quiet row saying where it would come from. */
+  .ls-markdown .ls-md-image-remote,
+  .ls-md-image-remote {
+    display: flex;
+    align-items: center;
+    gap: var(--ls-space-2);
+    inline-size: fit-content;
+    max-inline-size: 100%;
+    min-block-size: var(--ls-ctrl-md);
+    margin-block: 6px;
+    padding-inline: 10px;
+    border: var(--ls-hairline) dashed var(--ls-border-strong);
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    cursor: pointer;
+  }
+
+  .ls-md-image-remote:hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-md-image-remote__host {
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+  }
+
+  .ls-markdown .ls-md-image-retry {
+    border: 0;
+    background: none;
+    padding: 0 4px;
+    color: var(--ls-accent);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .ls-markdown :not(pre) > code {
+    font-family: var(--font-mono-inline);
+    font-size: 0.857em;
+    line-height: 1;
+    padding: var(--ls-inline-code-pad);
+    margin-inline: 1px;
+    border-radius: var(--ls-radius-xs);
+    border: 0;
+    background: var(--ls-inline-code-bg);
+    color: var(--ls-code-fg);
+  }
+
+  .ls-markdown :not(pre) > code[role="button"] {
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-markdown :not(pre) > code[role="button"]:hover {
+    background: var(--ls-hover);
+    color: var(--ls-accent);
+  }
+
+  .ls-markdown :not(pre) > code[role="button"]:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  /* Markdown GFM Table: restrained hairline container, tinted header, top-aligned cells,
+     and balanced column wrapping so 2–4 column tables fit cleanly inside the reading column
+     while 5+ column tables remain legible and horizontally scrollable. */
+  .ls-md-table-wrap {
+    margin-block: 6px 14px;
+    max-inline-size: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+    border: var(--ls-hairline) solid var(--ls-border);
+    border-radius: var(--ls-radius-md);
+    background: var(--ls-plain);
+  }
+
+  .ls-md-table-wrap:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: 2px;
+  }
+
+  .ls-md-table-wrap table {
+    inline-size: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+  }
+
+  .ls-md-table-wrap th,
+  .ls-md-table-wrap td {
+    padding: 9px 12px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    vertical-align: top;
+    text-align: start;
+    overflow-wrap: break-word;
+  }
+
+  .ls-md-table-wrap thead th {
+    background: color-mix(in srgb, var(--ls-inset) 65%, var(--ls-plain));
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
+    font-weight: 600;
+    color: var(--ls-fg-2);
+    word-break: keep-all;
+  }
+
+  .ls-md-table-wrap :is(td, th) code,
+  .ls-md-table-wrap :is(td, th) a {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .ls-md-table-wrap :is(td, th) code {
+    padding: 1px 5px;
+    line-height: 1.45;
+  }
+
+  /* Keep non-numeric columns from collapsing to narrow CJK character slivers when a
+     sibling column holds multi-sentence prose or long inline code. */
+  .ls-md-table-wrap table:not(:has(tr > :nth-child(5))) td:not([data-numeric="true"]) {
+    min-inline-size: 96px;
+  }
+
+  .ls-md-table-wrap table:not(:has(tr > :nth-child(5))) td:first-child:not([data-numeric="true"]) {
+    min-inline-size: 112px;
+  }
+
+  /* Wide 5+ column tables keep readable column floors and scroll horizontally inside the wrapper. */
+  .ls-md-table-wrap table:has(tr > :nth-child(5)) :is(th, td) {
+    min-inline-size: 112px;
+  }
+
+  .ls-md-table-wrap td[data-numeric="true"] {
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .ls-md-table-wrap tbody tr:hover td {
+    background: color-mix(in srgb, var(--ls-hover) 70%, transparent);
+  }
+
+  .ls-md-table-wrap tbody tr:last-child td {
+    border-block-end: 0;
+  }
+}

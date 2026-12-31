@@ -1,0 +1,51 @@
+@layer primitives {
+  .ls-status-dot {
+    display: inline-block;
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    background-color: var(--ls-fg-4);
+    flex-shrink: 0;
+  }
+
+  .ls-status-dot[data-size="md"] {
+    inline-size: 8px;
+    block-size: 8px;
+  }
+
+  .ls-status-dot[data-tone="ok"] {
+    background-color: var(--ls-ok);
+  }
+
+  .ls-status-dot[data-tone="running"] {
+    background-color: var(--ls-running);
+  }
+
+  .ls-status-dot[data-tone="waiting"] {
+    background-color: var(--ls-waiting);
+  }
+
+  .ls-status-dot[data-tone="danger"] {
+    background-color: var(--ls-danger);
+  }
+
+  /* Precision orbital arc activity indicator for live/running sessions (replaces verbose "运行中" text pills) */
+  .ls-running-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ls-running);
+    flex-shrink: 0;
+  }
+
+  .ls-running-icon__arc {
+    transform-origin: 8px 8px;
+    animation: ls-spin var(--ls-dur-spin) linear infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ls-running-icon__arc {
+      animation: none;
+    }
+  }
+}

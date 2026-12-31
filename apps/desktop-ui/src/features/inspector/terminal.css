@@ -1,4 +1,4 @@
-@layer features {
+@layer components {
   /*
    * Precision xterm 6.0.0 surface overrides (WebGL2 + SmoothScrollableElement):
    * 1. Stretch `.xterm` and `.xterm-scrollable-element` to 100% of `.inspector-xterm-mount`
@@ -119,5 +119,44 @@
       opacity: 1;
       transform: none;
     }
+  }
+
+  .inspector-terminal-stage {
+    position: relative;
+    flex: 1 1 auto;
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    background-color: var(--ls-terminal-bg);
+  }
+
+  .inspector-terminal-stage:focus-visible,
+  .inspector-terminal-stage :is(.xterm, .xterm-screen, .xterm-helper-textarea, .xterm-headless-screen):focus-visible {
+    outline: none;
+  }
+
+  .inspector-xterm-host {
+    position: absolute;
+    inset: 0;
+    padding: 6px 8px;
+    overflow: clip;
+  }
+
+  .inspector-xterm-host[data-active="false"] {
+    content-visibility: hidden;
+    pointer-events: none;
+    visibility: hidden;
+  }
+
+  /* The xterm mount carries no padding so FitAddon measures the box the rows really get. */
+  .inspector-xterm-mount {
+    position: relative;
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
   }
 }

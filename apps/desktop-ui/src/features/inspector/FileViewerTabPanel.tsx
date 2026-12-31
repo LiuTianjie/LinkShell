@@ -1,5 +1,7 @@
 import {
   isValidElement,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -27,9 +29,11 @@ import {
   formatActionError,
   hasHostFeature,
   isFeatureUnsupportedError,
+  isCarouselLanguage,
   isHtmlPath,
   isMermaidLanguage,
   isMermaidPath,
+  parseCarouselSlides,
   normalizeMarkdownForDisplay,
   normalizeMathDelimiters,
   readFileAtLine,
@@ -57,6 +61,7 @@ import { registerOverlayOpen } from "../../bridge/top-layer-registry";
 import { draftKeyFor } from "../../core/composer-draft";
 import type { Connection } from "../../core/connections";
 import { useCodeFontPreferences } from "../../core/code-font";
+import { useInstalledEditors } from "../../core/installed-editors";
 import { engine } from "../../core/engine";
 import { STORAGE_KEYS, readLocal } from "../../core/storage";
 import {
@@ -65,6 +70,9 @@ import {
   useHighlight,
 } from "../../core/markdown-shiki";
 import { useMathPlugins } from "../../core/markdown-math";
+
+/** CodeMirror loads with the first file viewed, not with the app. */
+const CodeEditor = lazy(() => import("./CodeEditor").then((module) => ({ default: module.CodeEditor })));
 
 const FILE_PREVIEW_REMARK_PLUGINS = [remarkGfm, remarkSafeBreaks];
 import {
@@ -82,6 +90,7 @@ import {
 } from "../../primitives";
 import { composerQuotes } from "../session/composer-quotes";
 import { toRepoRelativePath } from "./ChangesPanel";
+import type { CodeEditorHandle } from "./CodeEditor";
 import { splitDiffDisplayPath } from "../../core/line-diff";
 import { FileExtBadge } from "./file-ext-badge";
 import {
@@ -111,7 +120,8 @@ import {
   resolveEffectiveFilePath,
 } from "./session-file-resolver";
 import { DesktopIcon } from "@/icons";
-import { MarkdownImage, MarkdownTable } from "../session/MarkdownView";
+import { CarouselBlock } from "../session/CarouselBlock";
+import { MarkdownImage, MarkdownTable, MarkdownView } from "../session/MarkdownView";
 import { MermaidBlock } from "../session/MermaidBlock";
 import {
   CopyImageButton,
@@ -119,6 +129,7 @@ import {
   downloadImageFile,
   type LightboxImage,
 } from "../session/ImageLightboxDialog";
+import "./FileViewerTabPanel.css";
 
 const MAX_QUOTE_CHARS = 6_000;
 const QUOTE_FLOAT_GAP_PX = 8;
@@ -276,66 +287,6 @@ export function formatCodeQuoteSource(
     return `@${cleanPath}:L${startLine}-L${endLine}`;
   }
   return `@${cleanPath}:L${startLine}`;
-}
-
-/** Applies 2-space Tab indent or Shift+Tab outdent to a textarea selection cleanly. */
-export function applyEditorIndent(
-  value: string,
-  start: number,
-  end: number,
-  outdent: boolean,
-): { value: string; selectionStart: number; selectionEnd: number } {
-  const indentUnit = "  ";
-  if (!outdent && (start === end || !value.slice(start, end).includes("\n"))) {
-    const nextValue = `${value.slice(0, start)}${indentUnit}${value.slice(end)}`;
-    return {
-      value: nextValue,
-      selectionStart: start + indentUnit.length,
-      selectionEnd: start + indentUnit.length,
-    };
-  }
-
-  const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
-  const effectiveEnd =
-    end > start && value.charCodeAt(end - 1) === 10 ? end - 1 : end;
-  const nextNewline = value.indexOf("\n", effectiveEnd);
-  const blockEnd = nextNewline === -1 ? value.length : nextNewline;
-  const block = value.slice(lineStart, blockEnd);
-  const lines = block.split("\n");
-
-  if (!outdent) {
-    const indented = lines.map((line) => `${indentUnit}${line}`).join("\n");
-    const nextValue = `${value.slice(0, lineStart)}${indented}${value.slice(blockEnd)}`;
-    return {
-      value: nextValue,
-      selectionStart: start + indentUnit.length,
-      selectionEnd: end + indentUnit.length * lines.length,
-    };
-  }
-
-  let firstLineRemoved = 0;
-  let totalRemoved = 0;
-  const outdentedLines = lines.map((line, idx) => {
-    let remove = 0;
-    if (line.startsWith(indentUnit)) remove = indentUnit.length;
-    else if (line.startsWith("\t") || line.startsWith(" ")) remove = 1;
-    if (idx === 0) firstLineRemoved = remove;
-    totalRemoved += remove;
-    return remove > 0 ? line.slice(remove) : line;
-  });
-
-  if (totalRemoved === 0) {
-    return { value, selectionStart: start, selectionEnd: end };
-  }
-
-  const nextValue = `${value.slice(0, lineStart)}${outdentedLines.join("\n")}${value.slice(blockEnd)}`;
-  const nextStart = Math.max(lineStart, start - firstLineRemoved);
-  const nextEnd = Math.max(nextStart, end - totalRemoved);
-  return {
-    value: nextValue,
-    selectionStart: nextStart,
-    selectionEnd: nextEnd,
-  };
 }
 
 function focusSessionComposer(): void {
@@ -592,18 +543,6 @@ function scoreSuffixPathMatch(
   return matched * 100 - candParts.length;
 }
 
-function charOffsetForLine(text: string, lineNumber: number): number {
-  if (lineNumber <= 1 || !text) return 0;
-  let currentLine = 1;
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) === 10) {
-      currentLine += 1;
-      if (currentLine >= lineNumber) return i + 1;
-    }
-  }
-  return text.length;
-}
-
 function extractNodePlainText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
   if (Array.isArray(node)) return node.map(extractNodePlainText).join("");
@@ -858,6 +797,7 @@ export function FileViewerTabPanel({
   const draftOwner = computerKey ?? "default";
   const draftTabId = tabId ?? `file:${filePath}`;
   const openLocally = canOpenOnThisComputer(connection);
+  const editors = useInstalledEditors();
 
   const parsedAnchor = useMemo(
     () => parseFileSpec(lineSpec ?? filePath),
@@ -967,7 +907,9 @@ export function FileViewerTabPanel({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const sourcePreRef = useRef<HTMLPreElement | null>(null);
   const markdownBodyRef = useRef<HTMLDivElement | null>(null);
-  const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const codeEditorRef = useRef<CodeEditorHandle | null>(null);
+  // Ready before "edit" is pressed.
+  useEffect(() => { void import("./CodeEditor"); }, []);
   const pendingEditorTargetRef = useRef<{
     line: number;
     scrollTop: number;
@@ -1412,17 +1354,17 @@ export function FileViewerTabPanel({
     [agents, connection, cwd],
   );
 
+  /** Leaving the editor, the source view shows the place the editor was scrolled to. */
+  const adoptEditorScroll = useCallback((nextTop: number | undefined) => {
+    if (nextTop === undefined || nextTop === initialEditorScrollTopRef.current) return;
+    liveScrollTopRef.current = nextTop;
+    lastCommittedScrollTopRef.current = nextTop;
+    setSourceScrollTop(nextTop);
+  }, []);
+
   const finishSave = useCallback(
     (text: string, result?: { modifiedAt: number; size: number }) => {
-      if (
-        editorTextareaRef.current &&
-        editorTextareaRef.current.scrollTop !== initialEditorScrollTopRef.current
-      ) {
-        const nextTop = editorTextareaRef.current.scrollTop;
-        liveScrollTopRef.current = nextTop;
-        lastCommittedScrollTopRef.current = nextTop;
-        setSourceScrollTop(nextTop);
-      }
+      adoptEditorScroll(codeEditorRef.current?.scrollTop());
       setLoadedFile((prev) => {
         if (!prev) return null;
         const encodedBytes = new TextEncoder().encode(text);
@@ -1442,7 +1384,7 @@ export function FileViewerTabPanel({
       window.dispatchEvent(new CustomEvent(INSPECTOR_FILE_SAVED_EVENT));
       setTimeout(() => setSavedNotice(false), 1400);
     },
-    [draftOwner, draftTabId, sessionId],
+    [adoptEditorScroll, draftOwner, draftTabId, sessionId],
   );
 
   const handleSaveFile = useCallback(
@@ -1513,64 +1455,13 @@ export function FileViewerTabPanel({
   const handleSaveFileRef = useRef(handleSaveFile);
   handleSaveFileRef.current = handleSaveFile;
 
-  const handleEditorKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-      if (isImeComposing(event)) return;
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
-        event.preventDefault();
-        void handleSaveFile();
-        return;
-      }
-      if (
-        event.key === "Tab" &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey
-      ) {
-        event.preventDefault();
-        const textarea = event.currentTarget;
-        const start = textarea.selectionStart ?? 0;
-        const end = textarea.selectionEnd ?? start;
-        const next = applyEditorIndent(draftText, start, end, event.shiftKey);
-        if (next.value !== draftText) {
-          setDraftText(next.value);
-        }
-        queueMicrotask(() => {
-          const el = editorTextareaRef.current;
-          if (!el) return;
-          try {
-            el.setSelectionRange(next.selectionStart, next.selectionEnd);
-          } catch {
-            // Ignore selection errors in detached elements.
-          }
-        });
-        return;
-      }
-      if (
-        event.key === "Escape" &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !event.shiftKey &&
-        !isDirty
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (
-          editorTextareaRef.current &&
-          editorTextareaRef.current.scrollTop !==
-            initialEditorScrollTopRef.current
-        ) {
-          const nextTop = editorTextareaRef.current.scrollTop;
-          liveScrollTopRef.current = nextTop;
-          lastCommittedScrollTopRef.current = nextTop;
-          setSourceScrollTop(nextTop);
-        }
-        setEditing(false);
-      }
-    },
-    [draftText, handleSaveFile, isDirty],
-  );
+  /** Escape leaves editing only when nothing would be lost. */
+  const handleEditorEscape = (scrollTop: number) => {
+    if (isDirty) return false;
+    adoptEditorScroll(scrollTop);
+    setEditing(false);
+    return true;
+  };
 
   const handleOpenExternal = useCallback(
     async (targetPath: string, app: ExternalOpenTarget) => {
@@ -1634,16 +1525,8 @@ export function FileViewerTabPanel({
     const end = match[2] ? Number(match[2]) : start;
     const lo = Math.min(start, end);
     const hi = Math.max(start, end);
-    if (editing && editorTextareaRef.current) {
-      const textarea = editorTextareaRef.current;
-      const offset = charOffsetForLine(textarea.value, lo);
-      textarea.focus();
-      try {
-        textarea.setSelectionRange(offset, offset);
-      } catch {
-        // Ignore selection errors in detached test elements.
-      }
-      textarea.scrollTop = Math.max(0, (lo - 1) * sourceLineHeightPx);
+    if (editing && codeEditorRef.current) {
+      codeEditorRef.current.goToLine(lo);
       return;
     }
     if (isPreviewTogglePath(effectivePath)) {
@@ -1655,7 +1538,7 @@ export function FileViewerTabPanel({
     });
     setAnchorJumpSeq((n) => n + 1);
     triggerJumpFlash();
-  }, [dialogs, editing, effectivePath, highlightRange, sourceLineHeightPx, ti, triggerJumpFlash]);
+  }, [dialogs, editing, effectivePath, highlightRange, ti, triggerJumpFlash]);
 
   const showBlockingLoading =
     fileLoading && (!loadedFile || loadedFile.requestedPath !== effectivePath);
@@ -1951,25 +1834,6 @@ export function FileViewerTabPanel({
     },
     [isVirtualized, sourceLineHeightPx, sourceLines.length],
   );
-
-  // Position `<textarea>` cursor and scrollTop at the active `#L` or viewed line on entering Edit.
-  useLayoutEffect(() => {
-    if (!editing) return;
-    const textarea = editorTextareaRef.current;
-    const target = pendingEditorTargetRef.current;
-    if (!textarea) return;
-    pendingEditorTargetRef.current = null;
-    textarea.focus();
-    if (!target) return;
-    const offset = charOffsetForLine(textarea.value, target.line);
-    try {
-      textarea.setSelectionRange(offset, offset);
-    } catch {
-      // Ignore selection errors in detached test elements.
-    }
-    textarea.scrollTop = target.scrollTop;
-    initialEditorScrollTopRef.current = textarea.scrollTop;
-  }, [editing]);
 
   // Measure the source viewport for windowed line rendering when showing large files.
   useEffect(() => {
@@ -2716,16 +2580,7 @@ export function FileViewerTabPanel({
                   onClick={() => {
                     void (async () => {
                       if (await confirmDiscardIfDirty()) {
-                        if (
-                          editorTextareaRef.current &&
-                          editorTextareaRef.current.scrollTop !==
-                            initialEditorScrollTopRef.current
-                        ) {
-                          const nextTop = editorTextareaRef.current.scrollTop;
-                          liveScrollTopRef.current = nextTop;
-                          lastCommittedScrollTopRef.current = nextTop;
-                          setSourceScrollTop(nextTop);
-                        }
+                        adoptEditorScroll(codeEditorRef.current?.scrollTop());
                         setDraftText(loadedFile.text);
                         setEditing(false);
                       }
@@ -2863,31 +2718,37 @@ export function FileViewerTabPanel({
             {openLocally ? (
               <>
                 <MenuSeparator />
-                <MenuItem
-                  icon="code"
-                  onSelect={() => {
-                    void handleOpenExternal(activePath, "vscode");
-                  }}
-                >
-                  {ti("openInVscode")}
-                </MenuItem>
-                <MenuItem
-                  icon="code"
-                  onSelect={() => {
-                    void handleOpenExternal(activePath, "cursor");
-                  }}
-                >
-                  {ti("openInCursor")}
-                </MenuItem>
-                <MenuItem
-                  icon="code"
-                  onSelect={() => {
-                    void handleOpenExternal(activePath, "zed");
-                  }}
-                >
-                  {ti("openInZed")}
-                </MenuItem>
-                {resolvedPlatform === "macos" && isElectronRuntime() ? (
+                {editors.includes("vscode") ? (
+                  <MenuItem
+                    icon="code"
+                    onSelect={() => {
+                      void handleOpenExternal(activePath, "vscode");
+                    }}
+                  >
+                    {ti("openInVscode")}
+                  </MenuItem>
+                ) : null}
+                {editors.includes("cursor") ? (
+                  <MenuItem
+                    icon="code"
+                    onSelect={() => {
+                      void handleOpenExternal(activePath, "cursor");
+                    }}
+                  >
+                    {ti("openInCursor")}
+                  </MenuItem>
+                ) : null}
+                {editors.includes("zed") ? (
+                  <MenuItem
+                    icon="code"
+                    onSelect={() => {
+                      void handleOpenExternal(activePath, "zed");
+                    }}
+                  >
+                    {ti("openInZed")}
+                  </MenuItem>
+                ) : null}
+                {resolvedPlatform === "macos" && isElectronRuntime() && editors.includes("xcode") ? (
                   <MenuItem
                     icon="code"
                     onSelect={() => {
@@ -3132,17 +2993,23 @@ export function FileViewerTabPanel({
             }
           />
         ) : editing ? (
-          <textarea
-            ref={editorTextareaRef}
-            // Edit means "let me type": the caret is positioned at the active line as soon as the editor shows.
-            autoFocus
-            aria-label={loadedFile.path}
-            className="inspector-editor-textarea"
-            spellCheck={false}
-            value={draftText}
-            onChange={(e) => setDraftText(e.target.value)}
-            onKeyDown={handleEditorKeyDown}
-          />
+          <Suspense fallback={<pre className="inspector-code-editor inspector-code-editor--loading">{draftText}</pre>}>
+            <CodeEditor
+              ref={codeEditorRef}
+              value={draftText}
+              path={loadedFile.path}
+              locale={locale}
+              ariaLabel={loadedFile.path}
+              target={pendingEditorTargetRef.current}
+              onReady={(scrollTop) => {
+                pendingEditorTargetRef.current = null;
+                initialEditorScrollTopRef.current = scrollTop;
+              }}
+              onChange={setDraftText}
+              onSave={() => void handleSaveFile()}
+              onEscape={handleEditorEscape}
+            />
+          </Suspense>
         ) : html !== undefined ? (
           <><iframe sandbox="" title={t("desktop.inspector.preview")} referrerPolicy="no-referrer" srcDoc={html} className="ls-file-html-preview" />{loadMoreBanner}</>
         ) : isMermaidPath(loadedFile.path) && markdownMode === "preview" ? (
@@ -3297,6 +3164,27 @@ export function FileViewerTabPanel({
                           onOpenImage={(src, alt) => openLightbox(src, alt, true)}
                         />
                       );
+                    }
+                    if (isCarouselLanguage(langMatch?.[1])) {
+                      const slides = parseCarouselSlides(rawCode);
+                      if (slides.length > 0) {
+                        return (
+                          <CarouselBlock
+                            slides={slides}
+                            renderSlide={(slide) => (
+                              <MarkdownView
+                                text={slide}
+                                allowCarousel={false}
+                                computerKey={computerKey}
+                                connection={connection}
+                                sessionId={sessionId}
+                                cwd={parentOfPath(loadedFile.path) || cwd}
+                                onOpenImage={(src, alt) => openLightbox(src, alt, true)}
+                              />
+                            )}
+                          />
+                        );
+                      }
                     }
                     return (
                       <HighlightedCodeBlock

@@ -1,0 +1,50 @@
+@layer components {
+  .ls-worktree-path {
+    max-inline-size: 360px;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-worktree-sessions-empty {
+    color: var(--ls-fg-3);
+  }
+
+  .inspector-subbar-group.ls-worktree-sessions {
+    justify-content: flex-end;
+  }
+
+  .inspector-subbar-group.ls-worktree-search {
+    flex: 1 1 240px;
+  }
+
+  .inspector-standalone-recovery {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 1 1 auto;
+    padding: 24px;
+  }
+
+  /* Standalone tool workspace */
+  .inspector-standalone {
+    flex: 1 1 auto;
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-plain);
+  }
+
+  .inspector-standalone-body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+  }
+}

@@ -1,0 +1,429 @@
+@layer components {
+  .desktop-root[data-platform="windows"]:not([data-fullscreen="true"])[data-inspector-open="true"]
+    :is(.desktop-inspector-header, .ls-inspector-header) {
+    padding-inline-end: max(
+      calc(12px + var(--ls-win-caption-w, 138px)),
+      var(--caption-inset, calc(12px + var(--ls-win-caption-w, 138px)))
+    );
+  }
+
+  /* Right Inspector Shell, Resizer & Aligned 42px Tab Header */
+  .inspector-workbench {
+    position: relative;
+    flex: 1 1 auto;
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-plain);
+    color: var(--ls-fg);
+  }
+
+  /* When mounted directly as the 3rd child of .desktop-workbench without an outer .desktop-inspector */
+  .desktop-workbench > .inspector-workbench {
+    border-inline-start: var(--ls-hairline) solid var(--ls-border);
+    contain: layout style;
+    container-name: inspector-pane;
+    container-type: inline-size;
+  }
+
+  .inspector-edge-resizer,
+  .inspector-edge-resizer.ls-split-resizer[data-orientation="vertical"] {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+    inline-size: 6px;
+    margin-inline: 0;
+    z-index: 15;
+  }
+
+  .inspector-edge-resizer.ls-split-resizer[data-orientation="vertical"]::after {
+    inset-inline-start: 0;
+  }
+
+  .inspector-tabs-root {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: clip;
+  }
+
+  /* Aligned 42px inspector header matching .desktop-main-header hairline horizon */
+  .desktop-inspector-header,
+  .ls-inspector-header,
+  .ls-inspector-header.desktop-inspector-header {
+    box-sizing: border-box;
+    position: relative;
+    inline-size: 100%;
+    min-inline-size: 0;
+    block-size: var(--chrome-h, 38px);
+    min-block-size: var(--chrome-h, 38px);
+    max-block-size: var(--chrome-h, 38px);
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+    padding-inline: 8px 10px;
+    overflow: clip;
+    background-color: var(--ls-plain);
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    -webkit-app-region: drag;
+    user-select: none;
+    flex-shrink: 0;
+  }
+
+  /* Windows titleBarOverlay safe zone when Right Side Panel sits at top-right */
+  :is(.desktop-root, :root)[data-platform="windows"]:not([data-fullscreen="true"])[data-inspector-open="true"]
+    :is(.ls-inspector-header, .desktop-inspector-header) {
+    padding-inline-end: max(
+      calc(12px + var(--ls-win-caption-w, 138px)),
+      var(--caption-inset, calc(12px + var(--ls-win-caption-w, 138px)))
+    );
+  }
+
+  .ls-inspector-tabstrip,
+  .ls-inspector-tabstrip.inspector-header-tablist {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    overflow-x: auto;
+    overflow-y: clip;
+    scrollbar-width: none;
+    interpolate-size: allow-keywords;
+  }
+
+  .ls-inspector-tabstrip::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Horizontal scroll-edge fade matching remote.css:270-296 */
+  @supports (animation-timeline: scroll()) {
+    .ls-inspector-tabstrip {
+      scroll-padding-inline: 20px;
+      mask-image: linear-gradient(
+        to right,
+        transparent 0,
+        #000 var(--ls-tabstrip-fade-start),
+        #000 calc(100% - var(--ls-tabstrip-fade-end)),
+        transparent 100%
+      );
+      animation: ls-tabstrip-overflow-cue linear both;
+      animation-timeline: scroll(self inline);
+    }
+  }
+
+  @keyframes ls-tabstrip-overflow-cue {
+    0% {
+      --ls-tabstrip-fade-start: 0px;
+      --ls-tabstrip-fade-end: 20px;
+    }
+    10% {
+      --ls-tabstrip-fade-start: 20px;
+    }
+    90% {
+      --ls-tabstrip-fade-end: 20px;
+    }
+    100% {
+      --ls-tabstrip-fade-start: 20px;
+      --ls-tabstrip-fade-end: 0px;
+    }
+  }
+
+  /* Calm, flat inspector tabs: fixed weight & padding across states so selection never shifts widths */
+  .ls-inspector-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    block-size: var(--ls-ctrl-sm);
+    min-block-size: var(--ls-ctrl-sm);
+    max-inline-size: 188px;
+    padding-inline: 8px 5px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid transparent;
+    background-color: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    line-height: var(--ls-leading-sm);
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    user-select: none;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .ls-inspector-tab {
+      transition:
+        opacity var(--ls-dur-fast) var(--ls-ease-enter),
+        background-color var(--ls-dur-fast) var(--ls-ease-out),
+        color var(--ls-dur-fast) var(--ls-ease-out),
+        border-color var(--ls-dur-fast) var(--ls-ease-out);
+    }
+
+    @starting-style {
+      .ls-inspector-tab {
+        opacity: 0;
+      }
+    }
+  }
+
+  .ls-inspector-tab:not([aria-selected="true"]):not([data-active="true"]):hover {
+    color: var(--ls-fg);
+    background-color: var(--ls-hover);
+  }
+
+  .ls-inspector-tab:focus-visible,
+  .ls-inspector-tab:has(.ls-inspector-tab__main:focus-visible) {
+    outline: var(--ls-focus-outline);
+    outline-offset: 1px;
+  }
+
+  .ls-inspector-tab[aria-selected="true"],
+  .ls-inspector-tab[data-active="true"] {
+    color: var(--ls-fg);
+    background-color: var(--ls-selection);
+    border-color: transparent;
+    box-shadow: none;
+    padding-inline: 8px 5px;
+    font-weight: 500;
+  }
+
+  /* Never draw a floating underline bar beneath pill/surface inspector tabs */
+  .ls-inspector-tab::after,
+  .ls-inspector-tab[aria-selected="true"]::after,
+  .ls-inspector-tab[data-active="true"]::after,
+  .ls-inspector-tabstrip .ls-inspector-tab.ls-tab[aria-selected="true"]::after {
+    content: none;
+    display: none;
+  }
+
+  .ls-inspector-tab__main {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    flex: 1 1 auto;
+    block-size: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .ls-inspector-tab__main:focus-visible {
+    outline: none;
+  }
+
+  .ls-inspector-tab__label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-inline-size: 0;
+    max-inline-size: 124px;
+    overflow: clip;
+  }
+
+  .ls-inspector-tab__label .inspector-tab-title {
+    display: block;
+    min-inline-size: 0;
+    max-inline-size: 108px;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-inspector-tab__dirty {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    background-color: var(--ls-accent);
+    flex-shrink: 0;
+  }
+
+  /* Background terminal bell / non-zero exit indicator: solid dot, zero pulse/glow */
+  .ls-inspector-tab__status {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .ls-inspector-tab__status[data-tone="danger"] {
+    background-color: var(--ls-danger);
+  }
+
+  .ls-inspector-tab__status[data-tone="waiting"] {
+    background-color: var(--ls-waiting);
+  }
+
+  /* Drag-to-reorder visual states (uses ::before so ::after stays content: none) */
+  .ls-inspector-tab[data-dragging="true"] {
+    opacity: 0.45;
+  }
+
+  .ls-inspector-tab[data-drop-indicator="before"]::before,
+  .ls-inspector-tab[data-drop-indicator="after"]::before {
+    content: "";
+    position: absolute;
+    inset-block: 4px;
+    inline-size: 2px;
+    border-radius: 999px;
+    background-color: var(--ls-accent);
+    pointer-events: none;
+  }
+
+  .ls-inspector-tab[data-drop-indicator="before"]::before {
+    inset-inline-start: -2px;
+  }
+
+  .ls-inspector-tab[data-drop-indicator="after"]::before {
+    inset-inline-end: -2px;
+  }
+
+  .ls-inspector-tab__close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 16px;
+    block-size: 16px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    flex-shrink: 0;
+    cursor: pointer;
+    opacity: 0;
+    transition:
+      opacity var(--ls-dur-fast) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-inspector-tab[aria-selected="true"] .ls-inspector-tab__close,
+  .ls-inspector-tab[data-active="true"] .ls-inspector-tab__close {
+    opacity: 0.65;
+  }
+
+  .ls-inspector-tab:hover .ls-inspector-tab__close,
+  .ls-inspector-tab[data-dirty="true"] .ls-inspector-tab__close,
+  .ls-inspector-tab__close:focus-visible {
+    opacity: 1;
+  }
+
+  .ls-inspector-tab__close:hover {
+    opacity: 1;
+    color: var(--ls-fg);
+    background-color: var(--ls-fill-strong);
+  }
+
+  .ls-inspector-newtab-btn {
+    flex-shrink: 0;
+  }
+
+  .inspector-header-actions,
+  .ls-inspector-header__actions {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  /* Compact width guard for legacy segmented tablists; .ls-inspector-tabstrip keeps labels visible */
+  @container inspector-pane (max-width: 480px) {
+    .inspector-tabs .ls-tab:not([aria-selected="true"]) .inspector-tab-title,
+    .inspector-header-tablist:not(.ls-inspector-tabstrip)
+      .ls-tab:not([aria-selected="true"])
+      .inspector-tab-title {
+      display: none;
+    }
+  }
+
+  @container inspector-pane (max-width: 340px) {
+    .ls-inspector-tab {
+      max-inline-size: 144px;
+      padding-inline: 7px 4px;
+    }
+
+    .ls-inspector-tab__label .inspector-tab-title {
+      max-inline-size: 74px;
+    }
+  }
+
+  /* Shared Panel Layout, Subbars, Segmented Controls & Banners */
+  .inspector-body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .inspector-body > .ls-tab-panel {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* keepMounted inactive panels stay cached via content-visibility: hidden */
+  .inspector-body > .ls-tab-panel[data-inactive="true"] {
+    content-visibility: hidden;
+    contain-intrinsic-size: auto 360px;
+    pointer-events: none;
+    flex: 0 0 0px;
+    block-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+  }
+
+  @keyframes ls-inspector-panel-enter {
+    from {
+      opacity: 0.01;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  .inspector-body > .ls-tab-panel:not([data-inactive="true"]) {
+    animation: ls-inspector-panel-enter var(--ls-dur-fast) var(--ls-ease-out);
+  }
+}
+
+/* Registered so the horizontal overflow fade on `.ls-inspector-tabstrip` can interpolate. */
+@property --ls-tabstrip-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --ls-tabstrip-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}

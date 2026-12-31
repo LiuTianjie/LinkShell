@@ -18,7 +18,7 @@ import {
   type MenuBarEntry,
   type MenuBarEvent,
 } from "./menubar.js";
-import { parseNotification, shouldNotify } from "./notify.js";
+import { approvalCommand, notificationContent, parseNotification, shouldNotify } from "./notify.js";
 import type { Runtime } from "./runtime.js";
 import type { SettingsStore } from "./settings-store.js";
 
@@ -280,13 +280,22 @@ export class TrayMenuController {
       return;
     }
     this.notifications.get(request.id)?.close();
-    const shown = new Notification({ title: request.title, body: request.body, silent: false });
+    const shown = new Notification({ ...notificationContent(request, process.platform), silent: false });
     this.notifications.set(request.id, shown);
     const forget = () => { if (this.notifications.get(request.id) === shown) this.notifications.delete(request.id); };
     shown.on("click", () => {
       forget();
       this.deps.showWindow();
       this.deps.command({ command: "open-session", computerKey: request.computerKey, sessionId: request.sessionId });
+    });
+    shown.on("action", (details, actionIndex) => {
+      const answer = approvalCommand(request, details?.actionIndex ?? actionIndex);
+      if (!answer) return;
+      forget();
+      // Allowed or denied where they are; only a closed window has to come back to carry it out.
+      const open = this.deps.getWindow();
+      if (!open || open.isDestroyed()) this.deps.showWindow();
+      this.deps.command(answer);
     });
     shown.on("close", forget);
     shown.show();

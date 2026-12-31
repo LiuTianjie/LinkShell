@@ -24,6 +24,7 @@ import {
   downloadImageFile,
   type LightboxImage,
 } from "./ImageLightboxDialog";
+import "./MermaidBlock.css";
 
 const themeListeners = new Set<() => void>();
 let themeObserverInstalled = false;

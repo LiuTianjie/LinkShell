@@ -1,0 +1,96 @@
+@layer components {
+  /* 34px Workspace Surface Navigation Strip (quiet flat nav — avoids stacked tab-card feel on standalone tools) */
+  .desktop-surface-tabs {
+    block-size: var(--surface-tabs-h, 32px);
+    min-block-size: var(--surface-tabs-h, 32px);
+    max-block-size: var(--surface-tabs-h, 32px);
+    display: flex;
+    align-items: center;
+    padding-inline: 10px;
+    background-color: var(--ls-plain);
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    user-select: none;
+    flex-shrink: 0;
+    overflow: clip;
+  }
+
+  .desktop-surface-tabs__track {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-inline-size: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .desktop-surface-tab {
+    flex-shrink: 0;
+    max-inline-size: 210px;
+    min-inline-size: 0;
+    block-size: 24px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding-inline: 8px;
+    border-radius: var(--ls-radius-sm);
+    border: 0;
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .desktop-surface-tab:hover:not(:disabled) {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg-2);
+  }
+
+  .desktop-surface-tab[data-active="true"] {
+    background-color: var(--ls-selection);
+    color: var(--ls-fg);
+    font-weight: 500;
+  }
+
+  .desktop-surface-tab:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .desktop-surface-tab:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: -2px;
+  }
+
+  .desktop-surface-tabs__new {
+    inline-size: 24px;
+    block-size: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg-3);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .desktop-surface-tabs__new:hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .desktop-surface-tabs__new:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: -2px;
+  }
+}

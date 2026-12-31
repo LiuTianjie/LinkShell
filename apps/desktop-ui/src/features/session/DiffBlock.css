@@ -1,0 +1,356 @@
+@layer components {
+  .ls-diff-stat {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .ls-diff-stat-add {
+    color: var(--ls-diff-add-fg);
+  }
+
+  .ls-diff-stat-del {
+    color: var(--ls-diff-del-fg);
+  }
+
+  /* Diff Block (Unified & Split + Line Review Comments — single calm surface, no stacked header bar) */
+  .ls-diff-block {
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-code);
+    contain: layout style;
+    overflow: clip;
+  }
+
+  .ls-diff-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-inline: 12px;
+    padding-block: 6px;
+    background: transparent;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .ls-diff-path {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--ls-fg);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .ls-diff-path > svg {
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+  }
+
+  /* `overflow: clip` is not a scroll container, so the span also needs `min-inline-size: 0`
+     before it will shrink and show its ellipsis. */
+  .ls-diff-path > span {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-diff-path__text {
+    display: inline-flex;
+    align-items: baseline;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow: clip;
+  }
+
+  .ls-diff-path__dir {
+    flex: 0 100 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ls-fg-3);
+    font-weight: 400;
+  }
+
+  .ls-diff-path__base {
+    flex: 0 1 auto;
+    min-inline-size: 3ch;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ls-fg);
+    font-weight: 600;
+  }
+
+  .ls-diff-path:hover {
+    color: var(--ls-accent);
+    text-decoration: underline;
+  }
+
+  .ls-diff-path:hover .ls-diff-path__dir,
+  .ls-diff-path:hover .ls-diff-path__base {
+    color: var(--ls-accent);
+  }
+
+  .ls-diff-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .ls-diff-mode-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+  }
+
+  .ls-diff-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 24px;
+    block-size: 22px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    cursor: pointer;
+  }
+
+  .ls-diff-mode-btn:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-diff-mode-btn[data-active="true"] {
+    background: var(--ls-selection);
+    color: var(--ls-fg);
+    box-shadow: none;
+  }
+
+  .ls-diff-scroll {
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-variant-ligatures: none;
+    font-size: var(--ls-code-font-size, 13px);
+    line-height: var(--ls-code-line-height, 20px);
+  }
+
+  .ls-diff-table {
+    inline-size: 100%;
+    border-collapse: collapse;
+  }
+
+  .ls-diff-hunk-sep {
+    padding-inline: 12px;
+    padding-block: 2px;
+    background: var(--ls-inset);
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    border-block: 1px solid var(--ls-border-subtle);
+  }
+
+  .ls-diff-expand-btn {
+    display: block;
+    inline-size: 100%;
+    padding-block: 7px;
+    padding-inline: 12px;
+    border: 0;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-inset);
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    text-align: center;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-diff-expand-btn:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-diff-row[data-kind="add"] {
+    background: var(--ls-diff-add);
+  }
+
+  .ls-diff-row[data-kind="del"] {
+    background: var(--ls-diff-del);
+  }
+
+  .ls-diff-ln {
+    inline-size: 42px;
+    padding-inline: 6px;
+    text-align: end;
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+  }
+
+  .ls-diff-sign {
+    inline-size: 18px;
+    text-align: center;
+    color: var(--ls-fg-3);
+    user-select: none;
+  }
+
+  .ls-diff-code {
+    position: relative;
+    padding-inline: 8px 12px;
+    white-space: pre;
+    color: var(--ls-code-fg);
+  }
+
+  .ls-diff-comment-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 17px;
+    block-size: 17px;
+    margin-inline-end: 6px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: var(--ls-accent-fill);
+    color: var(--ls-on-accent);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: 1;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .ls-diff-row:hover .ls-diff-comment-btn,
+  .ls-diff-comment-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .ls-diff-split-hunks {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ls-diff-split-table {
+    table-layout: fixed;
+    min-inline-size: 560px;
+  }
+
+  .ls-diff-col-ln {
+    inline-size: 42px;
+  }
+
+  .ls-diff-col-code {
+    inline-size: calc(50% - 42px);
+  }
+
+  .ls-diff-split-cell[data-kind="add"] {
+    background: var(--ls-diff-add);
+  }
+
+  .ls-diff-split-cell[data-kind="del"] {
+    background: var(--ls-diff-del);
+  }
+
+  .ls-diff-split-cell[data-kind="empty"] {
+    background: var(--ls-inset);
+  }
+
+  .ls-diff-split-divider {
+    border-inline-end: 1px solid var(--ls-border-subtle);
+  }
+
+  .ls-diff-split-table .ls-diff-code {
+    overflow-x: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* A review comment is user text: an unbroken URL must not push the delete button out. */
+  .ls-diff-saved-comment > div {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-diff-saved-comment__line {
+    margin-inline-end: 6px;
+  }
+
+  .ls-diff-saved-comment {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--ls-card);
+    border-block-start: 1px solid var(--ls-border-subtle);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg);
+  }
+
+  .ls-diff-comment-box {
+    padding: 8px 12px;
+    background: var(--ls-card);
+    border-block: 1px solid var(--ls-border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-family: var(--font-sans);
+  }
+
+  .ls-diff-comment-input {
+    inline-size: 100%;
+    padding: 8px 10px;
+    border-radius: var(--ls-radius-md);
+    border: 1px solid var(--ls-border);
+    background: var(--ls-bg);
+    color: var(--ls-fg);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    resize: vertical;
+  }
+
+  .ls-diff-comment-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  /* Intra-line diff marks, also used by the inspector's ChangesPanel. */
+  .ls-diff-inline-add,
+  .ls-diff-inline-del {
+    color: inherit;
+    border-radius: 2px;
+  }
+
+  .ls-diff-inline-add {
+    background: var(--ls-diff-add-inline);
+  }
+
+  .ls-diff-inline-del {
+    background: var(--ls-diff-del-inline);
+  }
+}

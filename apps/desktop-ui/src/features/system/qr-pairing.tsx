@@ -3,6 +3,8 @@ import {
   clearPairedDevice,
   createLocalPairingOffer,
   pollManagement,
+  setGateway,
+  unreachableFromPhones,
   useManagement,
   type DesktopDevice,
   type PairingOffer,
@@ -18,8 +20,10 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  EmptyState,
 } from "../../primitives";
 import { useSystemI18n } from "./system-i18n";
+import "./qr-pairing.css";
 
 /** Long enough to read the phone's name before the dialog gets out of the way. */
 const PAIRED_DIALOG_CLOSE_MS = 2_500;
@@ -157,6 +161,25 @@ function PairingOfferCard({
  * The store notices the phone that used it (`pairedDevice`) and retires the offer, so closing
  * and reopening the page neither loses the success nor shows a spent code again.
  */
+/** One step from unreachable to a code on screen. */
+function EnableLanButton({ disabled = false }: { disabled?: boolean }) {
+  const { ts } = useSystemI18n();
+  const busy = useManagement((s) => s.busy);
+  return (
+    <Button
+      size="sm"
+      variant="primary"
+      loading={busy}
+      disabled={disabled || busy}
+      onClick={() => {
+        void setGateway({ kind: "lan" }).then((ready) => (ready ? createLocalPairingOffer() : undefined));
+      }}
+    >
+      {ts("devices.enableLan")}
+    </Button>
+  );
+}
+
 export function LocalPairingSection({
   disabled = false,
 }: {
@@ -164,6 +187,8 @@ export function LocalPairingSection({
   disabled?: boolean;
 }) {
   const { ts } = useSystemI18n();
+  const unreachable = useManagement(unreachableFromPhones);
+  const gatewayMessage = useManagement((s) => s.gatewayMessage);
   const offer = useManagement((s) => s.pairingOffer);
   const loading = useManagement((s) => s.pairingLoading);
   const error = useManagement((s) => s.pairingError);
@@ -176,6 +201,32 @@ export function LocalPairingSection({
   const handleGenerate = async () => {
     await createLocalPairingOffer();
   };
+
+  if (unreachable) {
+    return (
+      <>
+        <div className="ls-system-card" role="group" aria-label={ts("devices.addGroup")}>
+          <div className="ls-system-row">
+            <div className="ls-system-row__copy">
+              <span className="ls-system-row__title">
+                <DesktopIcon name="pair-qr" size="sm" />
+                {ts("devices.unreachableTitle")}
+              </span>
+              <span className="ls-system-row__detail">{ts("devices.unreachableDetail")}</span>
+            </div>
+            <div className="ls-system-row__controls">
+              <EnableLanButton disabled={disabled} />
+            </div>
+          </div>
+        </div>
+        {gatewayMessage ? (
+          <p className="ls-system-note" data-tone="danger" role="alert">
+            {gatewayMessage}
+          </p>
+        ) : null}
+      </>
+    );
+  }
 
   return (
     <>
@@ -241,6 +292,8 @@ export function LocalPairingQrDialog(props: {
   const loading = useManagement((s) => s.pairingLoading);
   const error = useManagement((s) => s.pairingError);
   const paired = useManagement((s) => s.pairedDevice);
+  const unreachable = useManagement(unreachableFromPhones);
+  const gatewayMessage = useManagement((s) => s.gatewayMessage);
 
   const now = useSecondTicker(open && Boolean(offer));
   const remaining = offer ? Math.max(0, Math.floor((offer.expiresAt - now) / 1000)) : 0;
@@ -249,7 +302,7 @@ export function LocalPairingQrDialog(props: {
     if (!open) return;
     // A success shown last time is old news; a spent offer is already gone from the store.
     clearPairedDevice();
-    if (!offer || offer.expiresAt <= Date.now() + 15_000) {
+    if (!unreachable && (!offer || offer.expiresAt <= Date.now() + 15_000)) {
       void createLocalPairingOffer();
     }
     // Intentionally run when dialog transitions to open.
@@ -301,21 +354,36 @@ export function LocalPairingQrDialog(props: {
             <DesktopIcon name="spinner" size="lg" />
             <p>{ts("devices.pairRowGenerating")}</p>
           </div>
+        ) : unreachable ? (
+          <EmptyState
+            compact
+            icon="pair-qr"
+            title={ts("devices.unreachableTitle")}
+            description={ts("devices.unreachableDetail")}
+            actions={<EnableLanButton />}
+          />
         ) : null}
-        {error ? (
+        {unreachable && gatewayMessage ? (
+          <p className="ls-system-note" data-tone="danger" role="alert">
+            {gatewayMessage}
+          </p>
+        ) : null}
+        {error && !unreachable ? (
           <p className="ls-system-note" data-tone="danger" role="alert">
             {error}
           </p>
         ) : null}
       </DialogBody>
       <DialogFooter>
-        <Button
-          variant="secondary"
-          loading={loading}
-          onClick={() => void createLocalPairingOffer()}
-        >
-          {ts("devices.regenerateBtn")}
-        </Button>
+        {unreachable ? null : (
+          <Button
+            variant="secondary"
+            loading={loading}
+            onClick={() => void createLocalPairingOffer()}
+          >
+            {ts("devices.regenerateBtn")}
+          </Button>
+        )}
         <Button variant="primary" onClick={() => onOpenChange(false)}>
           {ts("modal.close")}
         </Button>

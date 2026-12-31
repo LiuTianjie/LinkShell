@@ -30,6 +30,7 @@ import {
 } from "../../primitives";
 import { getLiveCopy, type LiveCopy } from "./live-copy";
 import { LiveSettingsPopover } from "./LiveSettingsPopover";
+import "./LiveHud.css";
 
 interface LiveToolbarButtonProps {
   active: boolean;

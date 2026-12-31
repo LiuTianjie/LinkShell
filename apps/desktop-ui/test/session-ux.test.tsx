@@ -1,6 +1,3 @@
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createStore } from "zustand/vanilla";
@@ -48,18 +45,11 @@ import {
   FIND_CURRENT_HIGHLIGHT_NAME,
 } from "../src/features/session/session-search";
 import { formatExactTimestamp } from "../src/features/session/session-helpers";
+import { readStyles } from "./stylesheets";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
-
-const SESSION_CSS_PATH = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  "..",
-  "src",
-  "styles",
-  "session.css",
-);
 
 function makeMockConnection(overrides?: {
   state?: Partial<ClientState>;
@@ -363,7 +353,7 @@ describe("session conversation & composer UX redesign", () => {
   });
 
   it("keeps user messages right-aligned and removes orange focus-within border in session.css", () => {
-    const css = readFileSync(SESSION_CSS_PATH, "utf8");
+    const css = readStyles("session");
 
     const userTurnBlock = css.match(/\.ls-turn-user\s*\{[^}]*\}/)?.[0] ?? "";
     expect(userTurnBlock).toContain("align-items: flex-end");
@@ -380,7 +370,7 @@ describe("session conversation & composer UX redesign", () => {
   });
 
   it("enforces Stage 2 geometry, anchor-scoped agent pill, sticky code headers, Custom Highlight styles, container queries, drop overlay, and touch visibility in session.css", () => {
-    const css = readFileSync(SESSION_CSS_PATH, "utf8");
+    const css = readStyles("session");
 
     // 1. Composer chip uses 6px radius (not 999px pill) and stays unified flat transparent text buttons at rest
     const composerChipBlock = css.match(/\.ls-composer-chip,\s*\n\s*\.composer-chip\s*\{[^}]*\}/)?.[0] ?? "";
@@ -1688,7 +1678,7 @@ describe("session conversation & composer UX redesign", () => {
     expect(document.querySelector('.composer-chip-menu[data-state="open"]')).toBeNull();
 
     // CSS guard: MorphingLabel animates inline-size smoothly with reduced-motion fallback
-    const css = readFileSync(SESSION_CSS_PATH, "utf8");
+    const css = readStyles("session");
     expect(css).toContain(".ls-morph-label[data-ready=\"true\"]");
     expect(css).toContain("transition: inline-size var(--ls-dur-base) var(--ls-ease-snappy)");
   });

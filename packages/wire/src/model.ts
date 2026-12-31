@@ -455,6 +455,8 @@ export const hostFeatureCapabilitiesSchema = z.object({
   screenStructuredErrors: z.boolean().optional(),
   /** Host tracks external desktop writer locks accurately (auto-unlocks idle locks & never marks shared threads locked). */
   externalLockObservation: z.boolean().optional(),
+  /** Host searches message text (`sessions.search`). */
+  contentSearch: z.boolean().optional(),
   /** Host supports LinkShell Live realtime multimodal coaching & copilot sessions (`live.*`). */
   live: z.boolean().optional(),
   /** Host supports remote-controlled version checks and upgrades (`machine.upgrade`). */

@@ -1,0 +1,92 @@
+@layer primitives {
+  /* CopyButton (`copy-button` + `natural-interactions`: opacity-only hide, external live status) */
+  .ls-copy-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    gap: 4px;
+    -webkit-app-region: no-drag;
+  }
+
+  .ls-copy-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    block-size: 26px;
+    white-space: nowrap;
+    padding-inline: 7px;
+    border-radius: var(--ls-radius-xs);
+    border: var(--ls-hairline) solid transparent;
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition: opacity var(--ls-dur-hover) var(--ls-ease-out), background-color var(--ls-dur-hover) var(--ls-ease-out), color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-copy-btn[data-icon-only="true"] {
+    inline-size: 26px;
+    padding-inline: 0;
+  }
+
+  .ls-copy-btn__icon {
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  /* "复制" and "已复制" differ in width; the label never wraps under the icon. */
+  .ls-copy-btn__label {
+    white-space: nowrap;
+  }
+
+  .ls-copy-btn:hover:not(:disabled),
+  :root[data-focus-modality="keyboard"] .ls-copy-btn:focus-visible:not(:disabled) {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-copy-btn[data-copied="true"] {
+    color: var(--ls-ok);
+  }
+
+  .ls-copy-btn[data-failed="true"] {
+    color: var(--ls-danger);
+  }
+
+  .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn {
+    opacity: 0;
+  }
+
+  :hover > .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn,
+  :focus-within > .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn,
+  .ls-collapsible-log:hover .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn,
+  .ls-collapsible-log:focus-within .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn,
+  .ls-copy-wrap[data-reveal="hover"]:hover .ls-copy-btn,
+  .ls-copy-wrap[data-reveal="hover"]:focus-within .ls-copy-btn,
+  .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn[data-copied="true"] {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .ls-copy-wrap[data-reveal="hover"] .ls-copy-btn {
+      opacity: 1;
+    }
+  }
+
+  .ls-copy-status {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-ok);
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  .ls-copy-status:empty {
+    display: none;
+  }
+}

@@ -313,6 +313,31 @@ export interface PageBudget {
 export const PAGE: PageBudget = { minEvents: 120, minBytes: 384 * 1024, maxEvents: 600, maxBytes: 2 * 1024 * 1024, eventBytes: 40 * 1024, eventOverhead: 160 };
 
 /** Updates streamed in pieces: consecutive ones of a kind are one message or thought to a client. */
+/** A message that matched a search: where it is, and the text around the match. */
+export interface MessageHit {
+  sessionId: string;
+  seq: number;
+  ts: number;
+  role: "user" | "agent";
+  snippet: string;
+}
+
+/** What a user or agent said in one logged update; thoughts and everything else are not messages. */
+function messageText(update: SessionUpdate): { role: "user" | "agent"; text: string } | undefined {
+  if (update.sessionUpdate === "user_message_chunk" || update.sessionUpdate === "agent_message_chunk") {
+    return update.content.type === "text" ? { role: update.sessionUpdate === "user_message_chunk" ? "user" : "agent", text: update.content.text } : undefined;
+  }
+  if (update.sessionUpdate !== "ls_message" || update.role === "thought") return undefined;
+  const text = (update.content ?? []).map((block) => (block.type === "text" ? block.text : "")).join("");
+  return { role: update.role === "user" ? "user" : "agent", text };
+}
+
+function snippetAround(text: string, at: number, length: number): string {
+  const start = Math.max(0, at - 30);
+  const end = Math.min(text.length, at + length + 70);
+  return `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
+}
+
 const STREAMED = new Set(["agent_message_chunk", "agent_thought_chunk"]);
 const STREAMED_SQL = [...STREAMED].map((kind) => `'${kind}'`).join(", ");
 
@@ -1435,6 +1460,40 @@ export class HostStore {
       WHERE s.agent NOT IN ('codex', 'claude') ORDER BY e.session_id, e.seq`).iterate();
     for (const row of rows) yield { sessionId: String(row.session_id), seq: Number(row.seq), ts: Number(row.ts),
       agent: String(row.agent), update: JSON.parse(String(row.body)) as SessionUpdate };
+  }
+
+  /**
+   * The newest message of each unarchived session whose text contains `query` (ASCII case-insensitive),
+   * newest session first. One session at a time through the index, stopping at `limit` or after
+   * `budgetMs`, so it stays quick on a long history. Sub-agents' and thoughts are not searched.
+   */
+  searchMessages(query: string, limit = 20, budgetMs = 400): { results: MessageHit[]; truncated: boolean } {
+    const results: MessageHit[] = [];
+    if (this.closed || !query) return { results, truncated: false };
+    const needle = query.toLowerCase();
+    // The body is JSON: look for the text as written there, with LIKE's wildcards taken literally.
+    const like = `%${JSON.stringify(query).slice(1, -1).replace(/[\\%_]/g, "\\$&")}%`;
+    const sessions = this.db.prepare("SELECT id FROM sessions WHERE archived = 0 ORDER BY updated_at DESC").all() as { id: string }[];
+    const find = this.db.prepare(
+      `SELECT m.seq AS seq, e.ts AS ts, e.body AS body FROM event_meta m
+       JOIN events e ON e.session_id = m.session_id AND e.seq = m.seq
+       WHERE m.session_id = ? AND m.kind IN ('user_message_chunk', 'agent_message_chunk', 'ls_message')
+         AND m.parent IS NULL AND e.body LIKE ? ESCAPE '\\'
+       ORDER BY m.seq DESC`,
+    );
+    const deadline = Date.now() + budgetMs;
+    for (const [index, { id }] of sessions.entries()) {
+      if (results.length >= limit || Date.now() > deadline) return { results, truncated: index < sessions.length };
+      for (const row of find.iterate(id, like) as Iterable<{ seq: number; ts: number; body: string }>) {
+        if (Date.now() > deadline) return { results, truncated: true };
+        const message = messageText(JSON.parse(row.body) as SessionUpdate);
+        const at = message ? message.text.toLowerCase().indexOf(needle) : -1;
+        if (!message || at < 0) continue;
+        results.push({ sessionId: id, seq: row.seq, ts: row.ts, role: message.role, snippet: snippetAround(message.text, at, needle.length) });
+        break;
+      }
+    }
+    return { results, truncated: false };
   }
 
   /**

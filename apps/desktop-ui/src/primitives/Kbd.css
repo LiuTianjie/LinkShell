@@ -1,0 +1,23 @@
+@layer primitives {
+  .ls-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 19px;
+    block-size: 19px;
+    padding-inline: 5px;
+    border-radius: var(--ls-radius-xs);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-keycap-bg);
+    box-shadow: var(--ls-elev-keycap), var(--ls-elev-keycap-rim);
+    color: var(--ls-fg-2);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    text-box: trim-both cap alphabetic;
+    user-select: none;
+    flex-shrink: 0;
+  }
+}

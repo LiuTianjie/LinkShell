@@ -54,7 +54,6 @@ import {
   isLocalHostUnavailable,
   readLocal,
   routerStore,
-  sessionTitle,
   setNavigationConfirmer,
   useI18n,
   useManagement,
@@ -63,37 +62,32 @@ import {
   type Computer,
 } from "../../core";
 import { ScreenSessionSlot } from "../../core/screen-client";
-import { AgentMark, DesktopIcon } from "../../icons";
+import { DesktopIcon } from "../../icons";
 import {
   Button,
   dismissToast,
   EmptyState,
   ErrorBoundary,
-  SessionRunningIcon,
   showToast,
   SplitResizer,
-  StatusDot,
   toastStore,
   useDialogs,
 } from "../../primitives";
 import { AccessUnlockView } from "./AccessUnlockView";
 import { ArchiveView } from "./ArchiveView";
+import { AgentsWorkspace } from "../agents/AgentsWorkspace";
+import { HomeInbox } from "./HomeInbox";
 import { CommandCenter } from "./CommandCenter";
 import { ComputersFleetView } from "./ComputersFleetView";
 import { LocalHostRecovery } from "./LocalHostRecovery";
 import { ProjectsOverview } from "./ProjectsOverview";
 import {
   displayComputerName,
-  folderBasename,
-  formatRelativeTimestamp,
   isLocalComputer,
   isRouteStillValid,
   openSessionOnComputer,
-  sessionActivity,
   sessionListState,
-  sessionRecency,
   useConnectionStore,
-  useMinuteTick,
   visibleSidebarSessions,
   type ShellRenderSlots,
 } from "./shell-helpers";
@@ -102,6 +96,7 @@ import { Sidebar } from "./Sidebar";
 import { WorkspaceSurfaceTabs } from "./WorkspaceSurfaceTabs";
 import { WorkspaceTopBar } from "./WorkspaceTopBar";
 import { BrowserAuthGate } from "../system";
+import "./DesktopAppShell.css";
 
 function RenderSlot({ render }: { render: () => ReactNode }) {
   return <>{render()}</>;
@@ -223,7 +218,6 @@ function WorkspaceHomeHub({
 }: WorkspaceHomeHubProps) {
   const { locale, t } = useI18n();
   const mgmt = useLocalHostState();
-  const openSession = useRouter((s) => s.openSession);
   const openFusion = useRouter((s) => s.openFusion);
   const openScreen = useRouter((s) => s.openScreen);
 
@@ -237,7 +231,6 @@ function WorkspaceHomeHub({
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
   const sessionsLoaded = useConnectionStore(activeConnection, (s) => s.sessionsLoaded);
   const [refreshingComputers, setRefreshingComputers] = useState(false);
-  useMinuteTick();
 
   const activeComputerKey = activeComputer?.key ?? DESKTOP_LOCAL;
   const compTitle = displayComputerName(activeComputer, names, locale);
@@ -346,10 +339,7 @@ function WorkspaceHomeHub({
     );
   }
 
-  const recentSessions = Object.values(sessionsMap)
-    .filter((s) => !s.archived)
-    .sort((a, b) => sessionRecency(b) - sessionRecency(a))
-    .slice(0, 8);
+  const hasActiveSessions = Object.values(sessionsMap).some((s) => !s.archived);
 
   const electronShell = isElectronRuntime();
   const fusionCandidates = computers.filter(
@@ -394,7 +384,7 @@ function WorkspaceHomeHub({
           </div>
         </div>
 
-        {listState !== "ready" && recentSessions.length === 0 ? (
+        {listState !== "ready" && !hasActiveSessions ? (
           <div className="home-state" data-state={listState}>
             {listState === "loading" ? <DesktopIcon name="spinner" size="sm" /> : null}
             <span>
@@ -442,49 +432,7 @@ function WorkspaceHomeHub({
           </div>
         ) : null}
 
-        {recentSessions.length > 0 ? (
-          <div className="home-recent-section">
-            <h2 className="home-recent-section__heading">
-              {t("desktop.shell.recentSessions")}
-            </h2>
-            <div className="home-recent-list">
-              {recentSessions.map((session) => {
-                const activity = sessionActivity(session, locale, activeOnline);
-                return (
-                <button
-                  key={session.id}
-                  type="button"
-                  className="home-recent-row"
-                  onClick={() => openSession(activeComputerKey, session.id)}
-                >
-                  <span className="home-recent-row__lead" aria-hidden="true">
-                    <AgentMark agent={session.agent} size={15} />
-                    {activity && activity.kind !== "running" ? (
-                      <StatusDot tone={activity.kind} size="sm" className="tree-session__dot" />
-                    ) : null}
-                  </span>
-                  <span className="home-recent-row__title ls-truncate">
-                    {sessionTitle(session)}
-                  </span>
-                  {activity?.kind === "running" ? (
-                    <SessionRunningIcon size="xs" label={activity.label} />
-                  ) : activity && activity.kind !== "neutral" ? (
-                    <span className={`tree-session__pill tree-session__pill--${activity.kind}`}>
-                      {activity.label}
-                    </span>
-                  ) : null}
-                  <span className="home-recent-row__cwd ls-truncate">
-                    {folderBasename(session.cwd)}
-                  </span>
-                  <span className="home-recent-row__time">
-                    {formatRelativeTimestamp(sessionRecency(session), locale)}
-                  </span>
-                </button>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
+        <HomeInbox activeOnline={activeOnline} />
       </div>
     </div>
   );
@@ -566,9 +514,18 @@ export function DesktopAppShell({
     activeConnection?.computer ?? localComputer ?? computers[0];
   const activeComputerKey = activeComputer?.key ?? DESKTOP_LOCAL;
 
+  // Every "new session" that names no folder (the sidebar, ⌘N, the palette) starts where the open
+  // session works, like a new tab in the same folder. A worktree session stands for its project.
   const handleRequestNewSession = useCallback(
     (computerKey?: string, cwd?: string) => {
-      openNewSession(computerKey ?? activeComputerKey, cwd);
+      const key = computerKey ?? activeComputerKey;
+      const route = routerStore.getState().activeRoute;
+      let folder = cwd;
+      if (folder === undefined && route.kind === "session" && route.computerKey === key) {
+        const session = engine.state.getState().connection?.store.getState().sessions[route.sessionId];
+        folder = (session?.worktree?.source ?? session?.cwd) || undefined;
+      }
+      openNewSession(key, folder);
     },
     [activeComputerKey, openNewSession],
   );
@@ -892,15 +849,8 @@ export function DesktopAppShell({
         r.setCommandCenterOpen(!r.commandCenterOpen);
       },
       newSession: () => {
-        const r = routerStore.getState();
-        // ⌘N from a session starts in that session's project, like a new tab in the same folder.
-        const route = r.activeRoute;
-        if (route.kind === "session") {
-          const session = engine.state.getState().connection?.store.getState().sessions[route.sessionId];
-          handleRequestNewSession(route.computerKey, session?.cwd || undefined);
-          return;
-        }
-        handleRequestNewSession();
+        const route = routerStore.getState().activeRoute;
+        handleRequestNewSession(route.kind === "session" ? route.computerKey : undefined);
       },
       settings: () => {
         const r = routerStore.getState();
@@ -1194,6 +1144,10 @@ export function DesktopAppShell({
       return <ArchiveView />;
     }
 
+    if (activeRoute.kind === "agents") {
+      return <AgentsWorkspace key={activeRoute.computerKey} computerKey={activeRoute.computerKey} agentId={activeRoute.agentId} />;
+    }
+
     if (activeRoute.kind === "session") {
       if (renderSessionWorkspace) {
         return renderSessionWorkspace({
@@ -1274,7 +1228,7 @@ export function DesktopAppShell({
       ? "session"
       : activeRoute.kind === "new-session"
         ? `new-session:${activeRoute.computerKey ?? activeComputerKey}`
-        : activeRoute.kind === "computers" || activeRoute.kind === "projects"
+        : activeRoute.kind === "computers" || activeRoute.kind === "projects" || activeRoute.kind === "agents"
           ? activeRoute.kind
           : activeRoute.kind === "screen" ||
               activeRoute.kind === "fusion" ||

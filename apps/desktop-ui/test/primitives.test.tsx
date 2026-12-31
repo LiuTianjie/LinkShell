@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -48,6 +46,7 @@ import {
   moveNodeAtomic,
   useDialogs,
 } from "../src/primitives";
+import { readStyles } from "./stylesheets";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -646,10 +645,7 @@ describe("Modern Web Guidance Native Primitives Kit (Chromium 152)", () => {
     expect(onResize).toHaveBeenCalledWith(272);
 
     // Static CSS compliance audit on `primitives.css`
-    const cssText = readFileSync(
-      resolve(__dirname, "../src/styles/primitives.css"),
-      "utf8",
-    );
+    const cssText = readStyles("primitives", "global");
     expect(cssText).toContain("dialog.ls-dialog[open]");
     // Ensure `dialog.ls-dialog` itself never sets `transform` (which traps `position: fixed` `.modal-window-drag-strip` away from y=0)
     expect(cssText).toContain("dialog.ls-dialog > .ls-dialog__surface");
@@ -976,10 +972,7 @@ describe("Modern Web Guidance Native Primitives Kit (Chromium 152)", () => {
     });
     expect(onClear).toHaveBeenCalledTimes(1);
 
-    const cssText = readFileSync(
-      resolve(__dirname, "../src/styles/primitives.css"),
-      "utf8",
-    );
+    const cssText = readStyles("primitives", "global");
     expect(cssText).toContain(".ls-input-wrap > .ls-input");
     expect(cssText).toContain("::-webkit-search-cancel-button");
     expect(cssText).toContain("html[data-resizing]");

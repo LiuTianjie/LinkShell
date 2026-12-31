@@ -4,6 +4,7 @@ import { useI18n, type Connection } from "@/core";
 import { DesktopIcon } from "@/icons";
 import { IconButton } from "@/primitives";
 import { openFileInInspector } from "./session-helpers";
+import "./RecordingView.css";
 
 interface RecordingProps {
   connection: Connection;

@@ -10,6 +10,7 @@ import miniArt from "../../assets/computers/mini.webp";
 import notebookArt from "../../assets/computers/notebook.webp";
 import studioArt from "../../assets/computers/studio.webp";
 import towerArt from "../../assets/computers/tower.webp";
+import "./ComputerArt.css";
 
 type ComputerIllustrationKind =
   | "air"

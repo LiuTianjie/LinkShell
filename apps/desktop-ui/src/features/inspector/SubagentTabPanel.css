@@ -1,0 +1,277 @@
+@layer components {
+  .ls-subagent-panel {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--ls-plain);
+    color: var(--ls-fg);
+  }
+
+  .ls-subagent-panel__head {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 8px;
+    block-size: var(--inspector-subbar-h);
+    min-block-size: var(--inspector-subbar-h);
+    max-block-size: var(--inspector-subbar-h);
+    padding: 0 12px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-plain);
+    flex-shrink: 0;
+  }
+
+  .ls-subagent-panel__title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-inline-size: 0;
+    flex: 1 1 auto;
+    overflow: clip;
+    overflow-clip-margin: 3px;
+  }
+
+  .ls-subagent-panel__title {
+    margin: 0;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .ls-subagent-panel__meta {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-subagent-panel__meta--role {
+    flex: 0 1000 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+  }
+
+  .ls-subagent-panel__back {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 30%;
+  }
+
+  .ls-subagent-panel__back .ls-btn__body,
+  .ls-subagent-panel__back .ls-btn__label {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+  }
+
+  .ls-subagent-panel__body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    overflow-x: clip;
+    padding: 12px 14px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ls-subagent-panel__task {
+    padding: 0 0 10px;
+    border: 0;
+    border-block-end: var(--ls-divider);
+    border-radius: 0;
+    background-color: transparent;
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: 1.55;
+    flex-shrink: 0;
+  }
+
+  .ls-subagent-panel__stream {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Code blocks stay rendered so find-in-page can reach them, as in the main timeline. */
+  .ls-subagent-panel__stream > :nth-last-child(n + 9):not([data-has-code="true"]) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 72px;
+  }
+
+  .ls-subagent-output-expand {
+    display: block;
+    inline-size: 100%;
+    padding: 5px 10px;
+    border: 0;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-inset);
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    text-align: center;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-subagent-output-expand:hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-subagent-panel__empty {
+    padding: 28px 12px;
+    text-align: center;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-subagent-turn__text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-subagent-error > span {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-subagent-turn--user {
+    align-self: stretch;
+    padding: 9px 12px;
+    border-radius: var(--ls-radius-xl);
+    background-color: var(--ls-user-bubble);
+    border: var(--ls-hairline) solid transparent;
+    color: var(--ls-fg);
+    font-family: var(--font-prose);
+    font-size: var(--ls-text-base);
+    line-height: 1.6;
+  }
+
+  .ls-subagent-turn--agent {
+    color: var(--ls-fg);
+    font-family: var(--font-prose);
+    font-size: var(--ls-text-base);
+    line-height: 1.65;
+  }
+
+  .ls-subagent-thought {
+    font-size: var(--ls-text-sm);
+    line-height: 1.5;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-subagent-tool {
+    border-radius: 0;
+    border: 0;
+    border-block-end: var(--ls-divider);
+    background-color: transparent;
+    overflow: visible;
+  }
+
+  .ls-subagent-log-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .ls-subagent-tool--nested {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    inline-size: 100%;
+    padding: 8px 10px;
+    border-color: var(--ls-border-subtle);
+    background-color: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-subagent-tool--nested:hover:not(:disabled) {
+    background-color: var(--ls-hover);
+  }
+
+  .ls-subagent-tool--nested:disabled {
+    cursor: default;
+  }
+
+  .ls-subagent-tool--nested > svg {
+    flex-shrink: 0;
+  }
+
+  .ls-subagent-tool__text {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ls-subagent-tool--nested .ls-subagent-tool__title {
+    font-weight: 500;
+  }
+
+  .ls-subagent-tool__task {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-subagent-tool__steps {
+    flex-shrink: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-subagent-tool__head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-block-size: 30px;
+    padding-inline: 9px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-subagent-tool__title {
+    flex: 1 1 auto;
+    font-family: var(--font-mono);
+    color: var(--ls-fg);
+  }
+
+  .ls-subagent-error {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    padding: 8px 10px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-bg);
+    color: var(--ls-fg);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+}

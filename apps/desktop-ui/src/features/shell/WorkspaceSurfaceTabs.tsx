@@ -22,6 +22,7 @@ import {
   sessionRecency,
   useConnectionStore,
 } from "./shell-helpers";
+import "./WorkspaceSurfaceTabs.css";
 
 interface WorkspaceSurfaceTabsProps {
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;

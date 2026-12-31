@@ -23,7 +23,7 @@ export function sessionGroup(session: SessionSummary): "waiting" | "running" | "
   return sessionDisplayState(session) === "running" ? "running" : "recent";
 }
 
-function stripMarkdownNoise(text: string): string {
+export function stripMarkdownNoise(text: string): string {
   return text
     .replace(/```[\w+-]*/g, " ")
     .replace(/!?\[([^\]]*)\]\([^)\s]*\)?/g, "$1")
@@ -52,7 +52,9 @@ function previewText(raw: string): string {
 }
 
 export function sessionTitle(session: Pick<SessionSummary, "title" | "preview" | "activity">): string {
-  const explicit = session.title?.trim();
+  // Agents often title a session with its first message as written; show it as text, not markup.
+  const written = session.title?.trim();
+  const explicit = written ? stripMarkdownNoise(written) || written : undefined;
   if (explicit) return explicit;
   const preview = previewText(session.preview ?? "");
   return preview ? preview.slice(0, 80) : coreT(getDesktopLocale(), "session.untitled");

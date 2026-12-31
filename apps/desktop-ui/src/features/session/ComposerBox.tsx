@@ -44,6 +44,7 @@ import {
   type DroppedFileItem,
   type SlashCommandItem,
 } from "./session-helpers";
+import "./ComposerBox.css";
 
 const MODE_SLASH_COMMANDS = new Set([
   "swarm",

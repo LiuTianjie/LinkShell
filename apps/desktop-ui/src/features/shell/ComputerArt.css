@@ -1,0 +1,19 @@
+@layer components {
+  /* Studio Hardware Artwork (`ComputerArt`) shared by ComputersFleetView & ComputerSwitcher */
+  .ls-computer-art {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    user-select: none;
+    pointer-events: none;
+  }
+
+  .ls-computer-art__img {
+    display: block;
+    inline-size: auto;
+    block-size: auto;
+    object-fit: contain;
+    filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.14));
+  }
+}

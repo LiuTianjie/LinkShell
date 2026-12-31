@@ -69,6 +69,7 @@ import {
   shortenHomePath,
   switchToComputer,
 } from "./shell-helpers";
+import "./ComputersFleetView.css";
 
 function diskPercent(disk: MachineMetrics["disk"]): number | null {
   if (!disk || !Number.isFinite(disk.totalBytes) || disk.totalBytes <= 0) return null;

@@ -1,0 +1,72 @@
+@layer primitives {
+  .ls-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    block-size: 20px;
+    padding-inline: 6px;
+    border-radius: var(--ls-radius-xs);
+    border: var(--ls-hairline) solid transparent;
+    background-color: var(--ls-hover);
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: 16px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  /* Lets a capped badge (branch, computer name) end in an ellipsis instead of a hard cut. */
+  .ls-badge__label {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+  }
+
+  .ls-badge[data-variant="count"] {
+    block-size: 18px;
+    min-inline-size: 18px;
+    justify-content: center;
+    padding-inline: 5px;
+    border-radius: 999px;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    text-box: trim-both cap alphabetic;
+  }
+
+  .ls-badge[data-variant="count"] .ls-badge__label {
+    text-box: trim-both cap alphabetic;
+  }
+
+  .ls-badge[data-tone="accent"],
+  .ls-badge[data-tone="running"] {
+    background-color: var(--ls-accent-soft);
+    color: var(--ls-accent);
+    border-color: transparent;
+  }
+
+  .ls-badge[data-tone="waiting"] {
+    background-color: var(--ls-waiting-soft);
+    color: var(--ls-waiting);
+    border-color: transparent;
+  }
+
+  .ls-badge[data-tone="ok"] {
+    background-color: var(--ls-ok-soft);
+    color: var(--ls-ok);
+    border-color: transparent;
+  }
+
+  .ls-badge[data-tone="danger"] {
+    background-color: var(--ls-danger-soft);
+    color: var(--ls-danger);
+    border-color: transparent;
+  }
+
+  @media (forced-colors: active) {
+    .ls-badge {
+      border: 1px solid CanvasText;
+    }
+  }
+}

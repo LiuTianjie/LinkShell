@@ -1,0 +1,55 @@
+@layer components {
+  .ls-screen-fitted-frame {
+    position: relative;
+    overflow: clip;
+    background-color: #030406;
+    box-shadow:
+      0 0 0 1px rgb(255 255 255 / 0.075),
+      0 20px 56px -8px rgb(0 0 0 / 0.68);
+  }
+
+  .ls-screen-fitted-frame[data-controlling="true"] {
+    outline: none;
+  }
+
+  .ls-screen-media {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    display: block;
+    object-fit: fill;
+    pointer-events: none;
+  }
+
+  .ls-screen-media[data-hidden="true"] {
+    opacity: 0;
+    visibility: hidden;
+  }
+
+  .ls-screen-cursor-echo {
+    position: absolute;
+    inline-size: 14px;
+    block-size: 14px;
+    margin-inline-start: -7px;
+    margin-block-start: -7px;
+    border-radius: 999px;
+    border: 2px solid rgb(255 255 255 / 0.92);
+    background-color: rgb(237 237 240 / 0.35);
+    pointer-events: none;
+    transform: translate3d(0, 0, 0);
+    transition: opacity var(--ls-dur-base) var(--ls-ease-out);
+  }
+
+  .ls-screen-ime-input {
+    position: fixed;
+    inset-block-start: 50%;
+    inset-inline-start: 50%;
+    inline-size: 1px;
+    block-size: 1px;
+    padding: 0;
+    border: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+}

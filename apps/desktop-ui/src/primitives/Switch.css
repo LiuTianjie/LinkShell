@@ -1,0 +1,99 @@
+@layer primitives {
+  .ls-switch {
+    appearance: none;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    inline-size: 34px;
+    block-size: 20px;
+    margin: 0;
+    padding: 2px;
+    border-radius: 999px;
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-fill-strong);
+    cursor: pointer;
+    flex-shrink: 0;
+    -webkit-app-region: no-drag;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-switch[data-size="sm"] {
+    inline-size: 28px;
+    block-size: 16px;
+  }
+
+  .ls-switch::before {
+    content: "";
+    display: block;
+    inline-size: 14px;
+    block-size: 14px;
+    border-radius: 999px;
+    background-color: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    transition: transform var(--ls-dur-base) var(--ls-ease-enter);
+  }
+
+  .ls-switch[data-size="sm"]::before {
+    inline-size: 10px;
+    block-size: 10px;
+  }
+
+  .ls-switch:checked {
+    background-color: var(--ls-accent-fill);
+    border-color: transparent;
+  }
+
+  .ls-switch:checked::before {
+    transform: translateX(14px);
+  }
+
+  .ls-switch[data-size="sm"]:checked::before {
+    transform: translateX(12px);
+  }
+
+  .ls-switch:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .ls-switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .ls-switch-row__text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+  }
+
+  .ls-switch-row__label {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    color: var(--ls-fg);
+    cursor: pointer;
+  }
+
+  .ls-switch-row__desc {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+    text-wrap: pretty;
+  }
+
+  @media (forced-colors: active) {
+    .ls-switch {
+      border: 1px solid CanvasText;
+    }
+
+    .ls-switch:checked {
+      background-color: Highlight;
+      border-color: Highlight;
+    }
+  }
+}

@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { restoreWindowBounds } from "../dist/main/window-bounds.js";
 import { CommandQueue } from "../dist/main/command-queue.js";
-import { badgeCount, parseNotification, shouldNotify } from "../dist/main/notify.js";
+import { approvalCommand, badgeCount, notificationContent, parseNotification, shouldNotify } from "../dist/main/notify.js";
 import { localizeUpdaterMessage, normalizeMainLocale, translateMain } from "../dist/main/locale.js";
 import { isOpenPathApp, openPathPlan } from "../dist/main/open-path.js";
 import { SettingsStore } from "../dist/main/settings-store.js";
+import { Summon, summonAction, summonChoices, summonShortcut } from "../dist/main/summon.js";
 import { applyTaskbarProgress, applyWindowMeta, resolveTaskbarProgress } from "../dist/main/window-meta.js";
 import { SidecarUnavailableError } from "../dist/main/workspace.js";
 
@@ -76,6 +77,32 @@ test("a notification message is bounded and needs its session to be clickable", 
   assert.equal(badgeCount("3"), undefined);
 });
 
+test("Allow and Deny sit only beside a command shown whole, and answer that exact request", () => {
+  const approval = { requestId: "r1", text: "npm test\n目录：/repo", allow: { optionId: "accept", label: "允许" }, reject: { optionId: "decline", label: "拒绝" } };
+  const message = { id: "s1", title: "t", body: "等你确认 · repo", computerKey: "desktop:local", sessionId: "s1", approval };
+  const request = parseNotification(message);
+  assert.deepEqual(notificationContent(request, "darwin"), { title: "t", subtitle: "等你确认 · repo", body: "npm test\n目录：/repo", actions: [{ type: "button", text: "允许" }, { type: "button", text: "拒绝" }] });
+  assert.equal(notificationContent(request, "linux").actions, undefined);
+  assert.deepEqual(approvalCommand(request, 1), { command: "respond-permission", computerKey: "desktop:local", sessionId: "s1", requestId: "r1", optionId: "decline" });
+  assert.equal(approvalCommand(request, 2), undefined);
+  assert.equal(parseNotification({ ...message, approval: { ...approval, text: "x".repeat(400) } }).approval, undefined);
+});
+
+test("the global shortcut takes only the offered keys, keeps the old one when they are taken, and toggles", () => {
+  assert.equal(summonShortcut("Alt+Space", "darwin"), "Alt+Space");
+  assert.equal(summonShortcut("Command+Q", "darwin"), "");
+  const held = new Set(["Alt+Command+L"]);
+  const summon = new Summon({ register: (keys) => !held.has(keys) && !!held.add(keys), unregister: (keys) => held.delete(keys) }, () => {});
+  assert.equal(summon.apply("Alt+Space"), true);
+  assert.equal(summon.apply("Alt+Command+L"), false);
+  assert.deepEqual([...held].sort(), ["Alt+Command+L", "Alt+Space"]);
+  assert.equal(summon.apply(""), true);
+  assert.deepEqual([...held], ["Alt+Command+L"]);
+  assert.equal(summonAction({ visible: true, focused: true, minimized: false }), "hide");
+  assert.equal(summonAction({ visible: true, focused: false, minimized: false }), "show");
+  assert.equal(summonAction({ visible: false, focused: false, minimized: true }), "show");
+});
+
 test("the native shell's words follow the page's language, including Sparkle's progress", () => {
   assert.equal(normalizeMainLocale("en"), "en");
   assert.equal(normalizeMainLocale("fr"), undefined);
@@ -107,7 +134,7 @@ test("SettingsStore serializes atomic writes and restores defaults cleanly", asy
   try {
     const store = new SettingsStore(() => dir);
     await store.load();
-    assert.equal(store.appearance(), "dark");
+    assert.equal(store.appearance(), "system");
     assert.equal(store.opaqueWindow(), false);
     assert.equal(store.autoCheck(), true);
     assert.equal(store.updateChannel(), "stable");
@@ -134,6 +161,8 @@ test("SettingsStore serializes atomic writes and restores defaults cleanly", asy
       updateChannel: "beta",
       keepAwake: "smart",
       notifications: false,
+      summonShortcut: "",
+      summonChoices: [...summonChoices(process.platform)],
     });
   } finally {
     await rm(dir, { recursive: true, force: true });

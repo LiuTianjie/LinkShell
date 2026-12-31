@@ -1,0 +1,76 @@
+@layer components {
+  .ls-session-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-inline-size: 0;
+    -webkit-app-region: no-drag;
+  }
+
+  .ls-outline-popover {
+    inline-size: 340px;
+    max-inline-size: calc(100vw - 32px);
+    padding: 8px;
+  }
+
+  .ls-outline-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-block-end: 8px;
+  }
+
+  .ls-outline-list {
+    max-block-size: 280px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ls-outline-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    inline-size: 100%;
+    padding-inline: 8px;
+    padding-block: 6px;
+    border: 0;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .ls-outline-item > .ls-badge {
+    flex-shrink: 0;
+  }
+
+  .ls-outline-item__label {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-outline-empty {
+    padding: 14px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    text-align: center;
+  }
+
+  .ls-outline-item:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-outline-item:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+}

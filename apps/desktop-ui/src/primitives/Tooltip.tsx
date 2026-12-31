@@ -12,6 +12,7 @@ import {
 } from "react";
 import { Kbd } from "./Kbd";
 import { cn, mergeRefs, toCssAnchorName, useAnchorPositionFallback } from "./utils";
+import "./Tooltip.css";
 
 export type TooltipPlacement = "top" | "bottom" | "left" | "right";
 

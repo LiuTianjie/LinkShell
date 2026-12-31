@@ -1,0 +1,337 @@
+@layer components {
+  /* Referral Row / Card (integrated row inside `.ls-system-card`, standalone card in SignInPairModal) */
+  .ls-referral-card {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 20px;
+    padding: 12px 16px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
+  }
+
+  .ls-system-card > .ls-referral-card {
+    border: 0;
+    border-radius: 0;
+    background-color: transparent;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .ls-referral-card__copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: min(220px, 45%);
+    flex: 1 1 240px;
+  }
+
+  .ls-referral-card__title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    color: var(--ls-fg);
+  }
+
+  .ls-referral-card__title > .ls-desktop-icon {
+    color: var(--ls-fg-3);
+    flex-shrink: 0;
+  }
+
+  .ls-referral-card__desc {
+    margin: 0;
+    padding-inline-start: 22px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-referral-card__stats {
+    padding-inline-start: 22px;
+    margin-block-start: 2px;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-referral-card__controls {
+    display: flex;
+    align-items: center;
+    margin-inline-start: auto;
+    flex-shrink: 0;
+  }
+
+  .ls-referral-code-group {
+    display: inline-flex;
+    align-items: center;
+    block-size: var(--ls-ctrl-sm);
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-control-bg);
+    overflow: clip;
+  }
+
+  .ls-referral-code-group__code {
+    display: inline-flex;
+    align-items: center;
+    block-size: 100%;
+    padding-inline: 8px;
+    background-color: var(--ls-inset);
+    border-inline-end: var(--ls-hairline) solid var(--ls-border);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ls-fg-2);
+    white-space: nowrap;
+  }
+
+  .ls-referral-code-group__copy {
+    display: inline-flex;
+    align-items: center;
+    block-size: 100%;
+  }
+
+  .ls-referral-code-group__copy .ls-copy-btn {
+    block-size: 100%;
+    border: 0;
+    border-radius: 0;
+    padding-inline: 9px;
+    color: var(--ls-fg);
+  }
+
+  .ls-referral-code-group__copy .ls-copy-btn:hover:not(:disabled) {
+    background-color: var(--ls-control-hover);
+  }
+
+  .ls-signin-form {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .ls-system-inline-panel .ls-signin-form {
+    max-inline-size: 380px;
+  }
+
+  .ls-signin-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .ls-signin-fields .ls-field__label {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-signin-fields .ls-input-wrap,
+  .ls-signin-fields .ls-field > .ls-input {
+    box-sizing: border-box;
+    inline-size: 100%;
+    block-size: 42px;
+    min-block-size: 42px;
+    border-radius: 10px;
+    padding-inline: 12px;
+    background-color: var(--ls-auth-field-bg);
+    border: var(--ls-hairline) solid var(--ls-border);
+    box-shadow: none;
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+  }
+
+  .ls-signin-fields .ls-input-wrap:hover:not([data-disabled="true"]),
+  .ls-signin-fields .ls-field > .ls-input:hover:not(:disabled) {
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-signin-fields .ls-input-wrap:focus-within,
+  .ls-signin-fields .ls-field > .ls-input:focus-visible,
+  .ls-signin-fields .ls-field > .ls-input:focus {
+    outline: none;
+    background-color: var(--ls-card);
+    border-color: var(--ls-border-strong);
+    box-shadow: var(--ls-input-focus-ring);
+  }
+
+  .ls-signin-fields .ls-input-wrap > .ls-input {
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+  }
+
+  .ls-signin-providers {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ls-signin-provider-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    inline-size: 100%;
+    block-size: 42px;
+    padding-inline: 14px;
+    border-radius: 10px;
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-auth-field-bg);
+    box-shadow: var(--ls-top-rim);
+    color: var(--ls-fg);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      box-shadow var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-signin-provider-btn:hover:not(:disabled) {
+    background-color: var(--ls-auth-field-hover);
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-signin-provider-btn:active:not(:disabled) {
+    background-color: var(--ls-active);
+    box-shadow: var(--ls-elev-well);
+  }
+
+  .ls-signin-provider-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-signin-provider-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .ls-signin-provider-btn svg {
+    inline-size: 18px;
+    block-size: 18px;
+    flex-shrink: 0;
+  }
+
+  .ls-signin-submit-btn.ls-btn {
+    block-size: 42px;
+    margin-block-start: 4px;
+    border-radius: 10px;
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    font-weight: 500;
+  }
+
+  .ls-signin-divider {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-block: 2px;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-signin-divider::before,
+  .ls-signin-divider::after {
+    content: "";
+    flex: 1 1 auto;
+    block-size: var(--ls-hairline);
+    background-color: var(--ls-border-subtle);
+  }
+
+  .ls-signin-label-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    inline-size: 100%;
+  }
+
+  .ls-signin-label-row .ls-signin-link {
+    font-weight: 400;
+    color: var(--ls-fg-3);
+    text-decoration: none;
+  }
+
+  .ls-signin-label-row .ls-signin-link:hover:not(:disabled) {
+    color: var(--ls-fg);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .ls-signin-link {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--ls-fg);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-color: color-mix(in oklab, var(--ls-fg) 42%, transparent);
+    cursor: pointer;
+    transition:
+      color var(--ls-dur-fast) var(--ls-ease-out),
+      text-decoration-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-signin-link:hover:not(:disabled) {
+    color: var(--ls-accent);
+    text-decoration-color: currentColor;
+  }
+
+  .ls-signin-link--subtle {
+    font-weight: 500;
+    color: var(--ls-fg-2);
+    text-decoration: none;
+  }
+
+  .ls-signin-link--subtle:hover:not(:disabled) {
+    color: var(--ls-fg);
+    text-decoration: underline;
+  }
+
+  .ls-signin-footer-links {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-signin-local-note {
+    margin: 4px 0 0;
+    padding-block-start: 12px;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    text-align: center;
+  }
+
+  .ls-signin-waiting__actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-block-start: 6px;
+  }
+}

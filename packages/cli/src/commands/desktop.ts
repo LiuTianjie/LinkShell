@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { loadAuth } from "../auth.js";
 import { cachedMembership } from "../pro-membership.js";
 import { isHostStarting, linkshellDir, readHostOwner, readPid } from "../utils/daemon.js";
+import { lanEntry } from "../utils/lan-gateway.js";
 import { standaloneBundle } from "../utils/standalone.js";
 import { gatewayChoice, runDesktopSidecarAction } from "./desktop-actions.js";
 import { resolveHostMode, silenceSqliteWarning, withRunningHost } from "./host.js";
@@ -55,6 +56,7 @@ export async function desktopSnapshot(version: string, options: { includeSession
       ? liveAccess.password
       : await accessPasswordEnabled({ live: false }).catch(() => false),
   };
+  const lan = lanEntry(home);
   // A just-launched Host may publish its ownership while the first RPC connects.
   const pid = readPid("host");
   const base = {
@@ -70,6 +72,7 @@ export async function desktopSnapshot(version: string, options: { includeSession
     hostMode: modeStatus.hostMode,
     serviceInstalled: modeStatus.serviceInstalled,
     serviceRunning: modeStatus.serviceRunning,
+    ...(lan ? { lan } : {}),
   };
   if (result) return { ...base, status: "running", ...result };
   if (pid) {

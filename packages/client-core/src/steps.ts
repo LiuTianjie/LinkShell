@@ -72,6 +72,8 @@ interface StepTally {
   failedAgents: number;
   /** Interrupted or declined. */
   stopped: number;
+  /** Cancelled before they were approved, so they never ran. */
+  cancelled: number;
   added: number;
   removed: number;
   /** The one file every file step touched, when there was exactly one. */
@@ -104,7 +106,7 @@ function keyOf(step: Extract<Step, { kind: "tool" }>, kind: PartKind): string[] 
 
 export function tallySteps(steps: Step[]): StepTally {
   const parts = new Map<PartKind, Part>();
-  const t: StepTally = { parts: [], thoughts: 0, steps: steps.length, failed: 0, failedAgents: 0, stopped: 0, added: 0, removed: 0 };
+  const t: StepTally = { parts: [], thoughts: 0, steps: steps.length, failed: 0, failedAgents: 0, stopped: 0, cancelled: 0, added: 0, removed: 0 };
   steps.forEach((step, index) => {
     if (step.kind === "thought") {
       t.thoughts += 1;
@@ -118,7 +120,10 @@ export function tallySteps(steps: Step[]): StepTally {
     if (failed) {
       t.failed += 1;
       if (subagent) t.failedAgents += 1;
-    } else if (outcome === "declined" || outcome === "stopped" || (subagent && (subagent.workflow?.state ?? subagent.state) === "stopped")) t.stopped += 1;
+    } else if (outcome === "cancelled") t.cancelled += 1;
+    else if (outcome === "declined" || outcome === "stopped" || (subagent && (subagent.workflow?.state ?? subagent.state) === "stopped")) t.stopped += 1;
+    // What was never approved didn't happen: it is not counted as work, nor its proposed lines as changed.
+    if (outcome === "cancelled" || outcome === "declined") return;
     const kind = PART_OF[toolAction(step)] ?? "tool";
     const part = parts.get(kind) ?? { kind, keys: new Set<string>(), steps: 0, first: index };
     for (const key of keyOf(step, kind)) part.keys.add(key);
@@ -254,9 +259,9 @@ function capitalize(text: string): string {
 export function describeFailures(t: StepTally, locale: Locale = "zh"): string | undefined {
   const tools = t.failed - t.failedAgents;
   const words = {
-    zh: [tools ? `${tools} 次工具未成功` : "", t.failedAgents ? `${t.failedAgents} 个智能体失败` : "", t.stopped ? `${t.stopped} 项已停止` : ""],
-    en: [tools ? `${tools} tool call${tools === 1 ? "" : "s"} didn't succeed` : "", t.failedAgents ? `${t.failedAgents} agent${t.failedAgents === 1 ? "" : "s"} failed` : "", t.stopped ? `${t.stopped} stopped` : ""],
-    ja: [tools ? `ツール ${tools} 件が未成功` : "", t.failedAgents ? `エージェント ${t.failedAgents} 件が失敗` : "", t.stopped ? `${t.stopped} 件を停止` : ""],
+    zh: [tools ? `${tools} 次工具未成功` : "", t.failedAgents ? `${t.failedAgents} 个智能体失败` : "", t.stopped ? `${t.stopped} 项已停止` : "", t.cancelled ? `${t.cancelled} 项已取消` : ""],
+    en: [tools ? `${tools} tool call${tools === 1 ? "" : "s"} didn't succeed` : "", t.failedAgents ? `${t.failedAgents} agent${t.failedAgents === 1 ? "" : "s"} failed` : "", t.stopped ? `${t.stopped} stopped` : "", t.cancelled ? `${t.cancelled} cancelled` : ""],
+    ja: [tools ? `ツール ${tools} 件が未成功` : "", t.failedAgents ? `エージェント ${t.failedAgents} 件が失敗` : "", t.stopped ? `${t.stopped} 件を停止` : "", t.cancelled ? `${t.cancelled} 件を取り消し` : ""],
   }[locale].filter(Boolean);
   if (!words.length) return undefined;
   return locale === "en" ? ` (${words.join(", ")})` : locale === "ja" ? `（${words.join("、")}）` : `（${words.join("，")}）`;

@@ -93,6 +93,12 @@ export type TimelineItem =
        * `completed` so nothing shows it as live; a later report of its end replaces this.
        */
       endUnreported?: true;
+      /**
+       * Its approval closed without a yes (refused, or cancelled before anyone answered), so it
+       * never ran and must not be shown as work done. A report that it is running or finished,
+       * or a new request to approve it, clears this.
+       */
+      approvalClosed?: "declined" | "cancelled";
       /** An exit_plan_mode result with its own full implementation document. */
       hasPlanCard?: true;
       /** Made up for a sub-agent whose own events came before (or without) the call that started it. */
@@ -969,6 +975,28 @@ function reportedRunning(status: ToolCallStatus | undefined): boolean {
   return status === "in_progress" || status === "pending";
 }
 
+/** The agent's own word that a call ran, which outweighs how its approval looked to close. */
+function reportedRan(status: ToolCallStatus | undefined): boolean {
+  return status === "in_progress" || status === "completed";
+}
+
+/** Marks (or unmarks) one call as never run, wherever it is: in this timeline or a sub-agent's. */
+function markApproval(view: SessionView, id: string, closed: ToolItem["approvalClosed"], batch?: BatchState): SessionView {
+  const own = get(view, id, "tool");
+  if (own) {
+    if (own.approvalClosed === closed) return view;
+    const { approvalClosed: _previous, ...rest } = own;
+    return upsert(view, closed ? { ...rest, approvalClosed: closed } : rest, batch);
+  }
+  for (const i of getActiveMeta(view, batch).subs) {
+    const item = view.items[i];
+    if (!item || item.kind !== "tool" || !item.sub || !findTool(item.sub, id)) continue;
+    const prevTools = getActiveMeta(item.sub, batch).allToolIds;
+    return upsert(view, { ...item, sub: markApproval(item.sub, id, closed, batch) }, batch, undefined, prevTools);
+  }
+  return view;
+}
+
 /**
  * A sub-agent's call that may rightly still run after the turn that made it ended: its agent
  * reports itself at work, or its own timeline is in a turn. A background agent outlives its turn;
@@ -1465,6 +1493,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
           ts: existing?.ts ?? ts,
           endedTs: reported.keep ? existing?.endedTs : done ? ts : existing?.endedTs,
           ...(reported.keep && existing?.endUnreported ? { endUnreported: true as const } : {}),
+          ...(existing?.approvalClosed && !reportedRan(update.status) ? { approvalClosed: existing.approvalClosed } : {}),
         },
         batch,
       );
@@ -1500,12 +1529,13 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       const isAppendedOnly = update.content
         ? Boolean(update.appendContent && (!existing || hasMetaFlag(view.pageMeta, "appendedContent", update.toolCallId)))
         : Boolean(existing && hasMetaFlag(view.pageMeta, "appendedContent", update.toolCallId));
-      const { endUnreported: _assumed, ...reportedBase } = base;
+      const { endUnreported: _assumed, approvalClosed: closed, ...reportedBase } = base;
       let next = upsert(
         view,
         {
           ...reportedBase,
           ...(settled ? { endUnreported: true as const } : {}),
+          ...(closed && !reportedRan(update.status) ? { approvalClosed: closed } : {}),
           title: update.title ?? base.title,
           name: update.name ?? base.name,
           toolKind: update.kind ?? base.toolKind,
@@ -1683,7 +1713,8 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
     case "ls_permission": {
       if (view.permissions.some((p) => p.requestId === update.requestId)) return view;
       return patchView(
-        settleStreaming(view, ts, batch),
+        // Asked again: what an earlier request for this call ended with no longer holds.
+        update.toolCallId && !update.questions && !update.url ? markApproval(settleStreaming(view, ts, batch), update.toolCallId, undefined, batch) : settleStreaming(view, ts, batch),
         {
           state: "waiting",
           permissions: [
@@ -1712,7 +1743,7 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
       const allowed = option ? option.kind.startsWith("allow") : undefined;
       const outcome: PermissionOutcome = option ? (allowed ? "allowed" : "denied") : "closed_unknown";
       const permissions = view.permissions.filter((p) => p.requestId !== update.requestId);
-      const next = patchView(
+      let next = patchView(
         view,
         {
           permissions,
@@ -1720,6 +1751,15 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
         },
         batch,
       );
+      // A question's call ran to ask it, and a sign-in link comes from a call already running; only an
+      // approval decides whether a call ran. One answered somewhere else (or closed for a reason we
+      // aren't told) says nothing either way.
+      if (request.toolCallId && !request.questions && !request.url) {
+        const unanswered = update.reason === "cancelled" || update.reason === "expired" || update.reason === "host_restarted";
+        if (outcome === "allowed") next = markApproval(next, request.toolCallId, undefined, batch);
+        else if (outcome === "denied") next = markApproval(next, request.toolCallId, "declined", batch);
+        else if (unanswered) next = markApproval(next, request.toolCallId, "cancelled", batch);
+      }
       return upsert(
         next,
         {

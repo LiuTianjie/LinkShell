@@ -1,0 +1,19 @@
+@layer components {
+  .inspector-ext-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 20px;
+    block-size: 16px;
+    padding-inline: 0;
+    border-radius: 0;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-xs);
+    font-weight: 600;
+    line-height: 1;
+    flex-shrink: 0;
+    user-select: none;
+    background-color: transparent;
+    color: var(--ls-fg-3);
+  }
+}

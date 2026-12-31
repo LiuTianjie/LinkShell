@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import brand from "../../client/src/theme/brand-colors.json";
+import { readStyles } from "./stylesheets";
 
 // brand-colors.json is the one source of LinkShell's hues (docs/design/visual-system.md). Swift
 // and the site's CSS can't import it, so they carry copies; this keeps the copies honest.
@@ -138,9 +139,9 @@ describe("apps/client with-live-activity.js ActivityPalette", () => {
 
 describe("apps/desktop-ui CSS tokens and system/remote parity", () => {
   const tokensCss = read("apps/desktop-ui/src/styles/tokens.css");
-  const systemCss = read("apps/desktop-ui/src/styles/system.css");
-  const remoteCss = read("apps/desktop-ui/src/styles/remote.css");
-  const shellCss = read("apps/desktop-ui/src/styles/shell.css");
+  const systemCss = readStyles("system");
+  const remoteCss = readStyles("remote");
+  const shellCss = readStyles("shell");
 
   const tokenVars: [string, Token][] = [
     ["--ls-accent", "accent"],

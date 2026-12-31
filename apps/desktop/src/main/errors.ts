@@ -41,6 +41,7 @@ export const DESKTOP_ERROR_CODES = [
   "commandExists",
   "unknownSetting",
   "invalidNotificationSetting",
+  "shortcutTaken",
   "unknownUpdateChannel",
   "invalidKeepAwake",
   "updateInProgress",

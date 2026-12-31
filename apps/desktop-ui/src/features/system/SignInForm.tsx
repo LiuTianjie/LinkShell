@@ -12,6 +12,7 @@ import { DesktopIcon } from "../../icons";
 import { Button, CopyButton, Field, IconButton, Input } from "../../primitives";
 import { isImeComposing } from "../../primitives/utils";
 import { useSystemI18n } from "./system-i18n";
+import "./SignInForm.css";
 
 type OAuthProvider = "github" | "google";
 

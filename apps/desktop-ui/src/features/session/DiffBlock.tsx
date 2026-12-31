@@ -25,6 +25,7 @@ import {
 import { DesktopIcon } from "@/icons";
 import { Button, IconButton, Tooltip } from "@/primitives";
 import { openFileInInspector, useSessionCopy } from "./session-helpers";
+import "./DiffBlock.css";
 
 type DiffOrPatchContent = Extract<ToolCallContent, { type: "diff" | "patch" }>;
 

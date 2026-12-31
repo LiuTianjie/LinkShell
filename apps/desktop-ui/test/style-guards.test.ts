@@ -1,19 +1,10 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { ALL_MODULES, readStyles, styleFiles as stylesheets } from "./stylesheets";
 
-const STYLES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src", "styles");
+const SOURCES = new Map(stylesheets(...ALL_MODULES).map(({ file, css }) => [file, css]));
 
 /** The files of the `components` layer: between them only source order breaks a tie. */
-const COMPONENT_FILES = [
-  "chrome.css",
-  "shell.css",
-  "session.css",
-  "inspector.css",
-  "remote.css",
-  "system.css",
-] as const;
+const COMPONENT_FILES = stylesheets("global", "shell", "session", "inspector", "remote", "system").map(({ file }) => file);
 
 interface Rule {
   file: string;
@@ -47,7 +38,7 @@ function splitTopLevel(text: string, separator: string): string[] {
   return parts.map((part) => part.trim()).filter(Boolean);
 }
 
-function parseRules(file: string, source = readFileSync(resolve(STYLES_DIR, file), "utf8")): Rule[] {
+function parseRules(file: string, source = SOURCES.get(file)!): Rule[] {
   const css = stripComments(source);
   const rules: Rule[] = [];
   const stack: Array<{ prelude: string; line: number }> = [];
@@ -95,7 +86,7 @@ function parseRules(file: string, source = readFileSync(resolve(STYLES_DIR, file
   return rules;
 }
 
-const styleFiles = readdirSync(STYLES_DIR).filter((name) => name.endsWith(".css"));
+const styleFiles = [...SOURCES.keys()];
 
 function geometryConflicts(files: ReadonlyArray<{ file: string; rules: Rule[] }>): string[] {
   const watched = new Set(["inline-size", "width", "block-size", "height", "display", "position"]);
@@ -143,7 +134,7 @@ describe("stylesheet guards", () => {
       '.stop-btn { inline-size }: a.css:2 says "auto", b.css:2 says "26px"',
     ]);
     // The real primitives must parse too, or the guards below would pass on nothing.
-    const btn = parseRules("primitives.css").find((rule) => rule.selectors.includes(".ls-btn"));
+    const btn = parseRules("primitives/Button.css").find((rule) => rule.selectors.includes(".ls-btn"));
     expect(btn?.declarations).toContainEqual(["block-size", "var(--ls-ctrl-md)"]);
   });
 
@@ -189,7 +180,7 @@ describe("stylesheet guards", () => {
             if (!tokenScale.has(value) && !(value in allowedExceptions)) {
               offScale.push(`${file}:${rule.line} ${rule.selectors.join(", ")} { font-size: ${value} }`);
             }
-            if (file !== "tokens.css" && value.startsWith("var(--ls-text-") && !hasLineHeight) {
+            if (file !== "styles/tokens.css" && value.startsWith("var(--ls-text-") && !hasLineHeight) {
               missingLineHeight.push(`${file}:${rule.line} ${rule.selectors.join(", ")} { font-size: ${value} }`);
             }
           }
@@ -208,8 +199,8 @@ describe("stylesheet guards", () => {
     const rawDurations: string[] = [];
     const staleFallbacks: string[] = [];
     for (const file of styleFiles) {
-      if (file === "tokens.css") continue;
-      const source = readFileSync(resolve(STYLES_DIR, file), "utf8");
+      if (file === "styles/tokens.css") continue;
+      const source = SOURCES.get(file)!;
       if (/var\(--chrome-h,\s*(40|42)px\)|var\(--surface-tabs-h,\s*34px\)/.test(source)) {
         staleFallbacks.push(file);
       }
@@ -229,19 +220,19 @@ describe("stylesheet guards", () => {
   });
 
   it("forbids legacy --sys-* custom properties in system.css and primitives.css", () => {
-    const systemCss = readFileSync(resolve(STYLES_DIR, "system.css"), "utf8");
-    const primitivesCss = readFileSync(resolve(STYLES_DIR, "primitives.css"), "utf8");
+    const systemCss = readStyles("system");
+    const primitivesCss = readStyles("primitives");
     expect(systemCss).not.toMatch(/--sys-/);
     expect(primitivesCss).not.toMatch(/--sys-/);
   });
 
   it("gates focus rings on keyboard modality and renders markdown images as block figures", () => {
-    const tokensCss = readFileSync(resolve(STYLES_DIR, "tokens.css"), "utf8");
+    const tokensCss = readStyles("tokens");
     expect(tokensCss).toMatch(
       /:root:not\(\[data-focus-modality="keyboard"\]\)\s*\{[^}]*--ls-focus-outline:\s*none;[^}]*--ls-focus-ring:\s*none;/,
     );
 
-    const mdImgWrap = parseRules("session.css").find((rule) =>
+    const mdImgWrap = parseRules("features/session/MarkdownView.css").find((rule) =>
       rule.selectors.includes(".ls-markdown .ls-md-image-wrap"),
     );
     expect(mdImgWrap?.declarations).toContainEqual(["display", "block"]);

@@ -17,6 +17,7 @@ import {
   saveLocal,
   sessionGroup,
   sessionTitle,
+  stripMarkdownNoise,
   stopComputerFusion,
   STORAGE_KEYS,
   useActiveDesktopPlatform,
@@ -32,6 +33,8 @@ import {
   requestComposerFocus,
 } from "../../bridge/shortcuts";
 import { openFileTabInInspector } from "../inspector/inspector-tabs-store";
+import { sessionKeyOf, sessionUiStore } from "../session/session-helpers";
+import { useContentSearch } from "./use-content-search";
 import { AgentMark, DesktopIcon, type DesktopIconName } from "../../icons";
 import { Dialog, isImeComposing, Kbd, StatusDot } from "../../primitives";
 import { applyDesktopAppearance, type ThemeMode } from "../../theme";
@@ -48,6 +51,7 @@ import {
 } from "./shell-helpers";
 import type { DesktopPlatform } from "../../bridge/desktop-bridge";
 import type { SessionSummary } from "@linkshell/wire";
+import "./CommandCenter.css";
 
 const FRECENCY_STORAGE_KEY = "linkshell.desktop.commandFrecency.v1";
 const MAX_FRECENCY_ENTRIES = 80;
@@ -145,6 +149,56 @@ export function computeFrecencyBonus(
   return Math.min(60, Math.round(Math.log2(entry.count + 1) * 14 * decay));
 }
 
+/** A word starts at the beginning, after a separator, or at a camelCase hump. */
+function startsWord(raw: string, i: number): boolean {
+  if (i === 0) return true;
+  if (/[\s/\\._:()[\]{}-]/.test(raw[i - 1]!)) return true;
+  return /[a-z0-9]/.test(raw[i - 1]!) && /[A-Z]/.test(raw[i]!);
+}
+
+/**
+ * The best positions matching `token` in order where every run starts a word ("cc" finds
+ * CommandCenter), with its score; null when there are none. Letters scattered through unrelated
+ * words don't match, and Chinese matches only as written (it has no word starts).
+ */
+function humpMatch(token: string, raw: string): (number[] & { score?: number }) | null {
+  const text = raw.toLowerCase();
+  type Path = { score: number; at: number[] };
+  let ends = new Map<number, Path>();
+  for (let j = 0; j < token.length; j += 1) {
+    const next = new Map<number, Path>();
+    // The best path ending at least two before `i`, its score ranked with the gap penalty (2 per skipped letter).
+    let jumpFrom: Path | undefined;
+    let jumpRank = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < text.length; i += 1) {
+      const earlier = j > 0 ? ends.get(i - 2) : undefined;
+      if (earlier && earlier.score + 2 * (i - 2) > jumpRank) {
+        jumpFrom = earlier;
+        jumpRank = earlier.score + 2 * (i - 2);
+      }
+      if (text[i] !== token[j]) continue;
+      const word = startsWord(raw, i);
+      let best: Path | undefined;
+      if (j === 0) {
+        if (word) best = { score: 22 - Math.min(i, 20), at: [i] };
+      } else {
+        const run = ends.get(i - 1);
+        if (run) best = { score: run.score + 16, at: [...run.at, i] };
+        if (word && jumpFrom) {
+          const jumped = { score: jumpRank - 2 * (i - 1) + 22, at: [...jumpFrom.at, i] };
+          if (!best || jumped.score > best.score) best = jumped;
+        }
+      }
+      if (best) next.set(i, best);
+    }
+    if (next.size === 0) return null;
+    ends = next;
+  }
+  let winner: Path | undefined;
+  for (const path of ends.values()) if (!winner || path.score > winner.score) winner = path;
+  return winner ? Object.assign(winner.at, { score: winner.score }) : null;
+}
+
 function collectMatchIndices(text: string, query: string): boolean[] | null {
   const trimmed = query.trim().toLowerCase();
   if (!trimmed || !text) return null;
@@ -163,15 +217,8 @@ function collectMatchIndices(text: string, query: string): boolean[] | null {
       matchedAny = true;
       continue;
     }
-    let ti = 0;
-    const positions: number[] = [];
-    for (let i = 0; i < lower.length && ti < token.length; i += 1) {
-      if (lower[i] === token[ti]) {
-        positions.push(i);
-        ti += 1;
-      }
-    }
-    if (ti === token.length) {
+    const positions = humpMatch(token, text);
+    if (positions) {
       for (const pos of positions) flags[pos] = true;
       matchedAny = true;
     }
@@ -218,27 +265,8 @@ function scoreTokenMatch(token: string, text: string, rawText = text): number {
     else if (/[\s/\\._:-]/.test(text[idx - 1]!) || camelBoundary) score += 25;
     return score;
   }
-  // Fuzzy subsequence fallback: matches characters in order, rewarding tight runs and word starts.
-  let ti = 0;
-  let score = 0;
-  let consecutive = 0;
-  let firstMatch = -1;
-  let lastMatch = -1;
-  for (let i = 0; i < text.length && ti < token.length; i++) {
-    if (text[i] === token[ti]) {
-      if (firstMatch < 0) firstMatch = i;
-      consecutive = lastMatch === i - 1 ? consecutive + 1 : 1;
-      const camelBoundary =
-        i > 0 && /[a-z]/.test(rawText[i - 1]!) && /[A-Z]/.test(rawText[i]!);
-      const boundary = i === 0 || /[\s/\\._:-]/.test(text[i - 1]!) || camelBoundary;
-      score += 10 + consecutive * 6 + (boundary ? 12 : 0);
-      lastMatch = i;
-      ti += 1;
-    }
-  }
-  if (ti < token.length) return -1;
-  const span = lastMatch - firstMatch + 1;
-  return Math.max(1, score - Math.max(0, span - token.length) * 2);
+  const humps = humpMatch(token, rawText);
+  return humps ? Math.max(1, humps.score ?? 1) : -1;
 }
 
 /** Returns `-1` when no match, or a positive relevance score favoring exact prefixes & tight fuzzy runs. */
@@ -285,6 +313,10 @@ interface CommandActionItem {
   id: string;
   kind: "command" | "session" | "file";
   group: string;
+  /** Which session the item opens, so content matches don't repeat one already listed. */
+  sessionKey?: string;
+  /** The subtitle is the point (a matched message): it gets a line of its own. */
+  multiline?: boolean;
   title: string;
   subtitle?: string;
   keywords: string;
@@ -550,6 +582,7 @@ export function CommandCenter({
       const subParts = [waitText, folder, multiComputer ? entry.computerLabel : ""].filter(Boolean);
       items.push({
         id: `triage-${entry.computerKey}-${entry.session.id}`,
+        sessionKey: sessionKeyOf(entry.computerKey, entry.session.id),
         kind: "session",
         group: groupTriage,
         title,
@@ -748,6 +781,15 @@ export function CommandCenter({
         keywords: "computers machines fleet 电脑 设备 连接",
         icon: "computer-pc",
         run: () => navigate({ kind: "computers" }),
+      },
+      {
+        id: "nav-agents",
+        kind: "command",
+        group: groupQuick,
+        title: t("desktop.nav.agents"),
+        keywords: "agents acp login sign in providers mcp 智能体 登录 供应商 工具服务",
+        icon: "puzzle",
+        run: () => navigate({ kind: "agents", computerKey: activeComputerKey }),
       },
       {
         id: "nav-archive",
@@ -985,6 +1027,15 @@ export function CommandCenter({
     [open, frecencyRevision],
   );
 
+  // What was said, not only what sessions are named: hosts search their logs.
+  const searchableConnections = useMemo(() => {
+    const byKey = new Map(activeConnection ? [[activeConnection.computer.key, activeConnection]] : []);
+    for (const [key, connection] of Object.entries(retainedConnections)) if (!byKey.has(key)) byKey.set(key, connection);
+    return [...byKey.values()];
+  }, [activeConnection, retainedConnections]);
+  const contentQuery = open && (parsedQuery.mode === "all" || parsedQuery.mode === "sessions") && parsedQuery.search.length >= 2 ? parsedQuery.search : "";
+  const contentHits = useContentSearch(searchableConnections, contentQuery);
+
   const filteredItems = useMemo(() => {
     const { mode, search } = parsedQuery;
     const now = Date.now();
@@ -1034,8 +1085,33 @@ export function CommandCenter({
       }
     }
     scored.sort((a, b) => b.score - a.score || a.order - b.order);
-    return scored.map((entry) => entry.item);
-  }, [allItems, fileItems, frecencyMap, parsedQuery]);
+    const items = scored.map((entry) => entry.item);
+    // A session already listed by name isn't listed again for what it says.
+    const listed = new Set(items.map((item) => item.sessionKey).filter(Boolean));
+    const groupContent = t("desktop.shell.paletteContent");
+    for (const { connection, hit } of contentHits) {
+      const key = sessionKeyOf(connection.computer.key, hit.sessionId);
+      const session = connection.store.getState().sessions[hit.sessionId];
+      if (!session || listed.has(key)) continue;
+      items.push({
+        id: `content-${connection.computer.key}-${hit.sessionId}`,
+        kind: "session",
+        group: groupContent,
+        sessionKey: key,
+        title: sessionTitle(session),
+        subtitle: stripMarkdownNoise(hit.snippet),
+        multiline: true,
+        keywords: "",
+        icon: <AgentMark agent={session.agent} size={14} />,
+        run: () => {
+          openSession(connection.computer.key, hit.sessionId);
+          // Land with the words highlighted where they were said.
+          sessionUiStore.getState().setSearchQuery(key, search);
+        },
+      });
+    }
+    return items;
+  }, [allItems, contentHits, fileItems, frecencyMap, openSession, parsedQuery, t]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -1167,6 +1243,7 @@ export function CommandCenter({
                       aria-selected={isActive}
                       data-active={isActive ? "true" : undefined}
                       className="command-center__item"
+                      data-multiline={item.multiline || undefined}
                       onMouseMove={() => {
                         keyboardNavRef.current = false;
                         if (safeActiveIndex !== flatIndex) setActiveIndex(flatIndex);

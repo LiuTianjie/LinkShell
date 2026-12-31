@@ -323,8 +323,10 @@ export function createWorkspaceProtocolHandler(options: {
         "cache-control": "no-store",
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
-        "x-frame-options": "DENY",
-        "content-security-policy": "frame-ancestors 'none'",
+        // The page agents' HTML runs in is framed by the workspace, in a sandbox of its own.
+        ...(pathname === "/widget-frame.html"
+          ? { "content-security-policy": "sandbox allow-scripts allow-forms" }
+          : { "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'" }),
       },
     });
   };

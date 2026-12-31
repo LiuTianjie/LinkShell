@@ -5,6 +5,7 @@ import { Badge, Button, EmptyState } from "../../primitives";
 import { LocalPairingSection } from "./qr-pairing";
 import type { SystemConfirmAction } from "./SystemOverviewPage";
 import { useSystemI18n } from "./system-i18n";
+import "./SystemDevicesPage.css";
 
 export function SystemDevicesPage({
   onRequestConfirm,

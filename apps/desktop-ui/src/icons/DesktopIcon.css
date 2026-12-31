@@ -1,0 +1,5 @@
+@layer components {
+  .ls-icon-spin {
+    animation: ls-spin var(--ls-dur-spin) linear infinite;
+  }
+}

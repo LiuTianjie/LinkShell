@@ -42,6 +42,7 @@ import {
   isLocalComputer,
   useConnectionStore,
 } from "./shell-helpers";
+import "./WorkspaceTopBar.css";
 
 interface WorkspaceTopBarProps {
   onToggleSidebar?: () => void;
@@ -378,7 +379,7 @@ export function WorkspaceTopBar({
                     <MenuItem
                       icon="plus"
                       onSelect={() =>
-                        onRequestNewSession(activeRoute.computerKey, currentSession.cwd)
+                        onRequestNewSession(activeRoute.computerKey, currentSession.worktree?.source ?? currentSession.cwd)
                       }
                     >
                       {t("desktop.menu.newInProject")}
@@ -460,6 +461,8 @@ export function WorkspaceTopBar({
                   <DesktopIcon name="computer-pc" size="sm" />
                 ) : activeRoute.kind === "archive" ? (
                   <DesktopIcon name="archive" size="sm" />
+                ) : activeRoute.kind === "agents" ? (
+                  <DesktopIcon name="puzzle" size="sm" />
                 ) : activeRoute.kind === "terminals" ? (
                   <DesktopIcon name="terminal" size="sm" />
                 ) : activeRoute.kind === "files" ? (
@@ -482,6 +485,8 @@ export function WorkspaceTopBar({
                           ? t("desktop.nav.computers")
                           : activeRoute.kind === "archive"
                             ? t("desktop.nav.archive")
+                            : activeRoute.kind === "agents"
+                              ? t("desktop.nav.agents")
                             : activeRoute.kind === "terminals"
                               ? t("desktop.nav.terminals")
                               : activeRoute.kind === "files"

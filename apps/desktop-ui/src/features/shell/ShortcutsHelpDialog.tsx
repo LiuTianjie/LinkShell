@@ -14,6 +14,7 @@ import {
   DialogTitle,
   Kbd,
 } from "../../primitives";
+import "./ShortcutsHelpDialog.css";
 
 const SECTION_ORDER: readonly { id: ShortcutSectionId; title: DesktopI18nKey }[] = [
   { id: "navigation", title: "desktop.shell.sectionNavigation" },

@@ -1,0 +1,86 @@
+@layer components {
+  /* Mermaid Diagram Card: shares `.ls-code-fence` geometry with crisp Diagram/Source switcher */
+  .ls-mermaid-header__left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .ls-mermaid-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--ls-radius-xs);
+    background: var(--ls-fill);
+  }
+
+  .ls-mermaid-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    block-size: 20px;
+    padding-inline: 7px;
+    border: 0;
+    border-radius: calc(var(--ls-radius-xs) - 1px);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-xs);
+    font-weight: 500;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-mermaid-tab:hover {
+    color: var(--ls-fg);
+  }
+
+  .ls-mermaid-tab[data-active="true"] {
+    background: var(--ls-card);
+    color: var(--ls-fg);
+  }
+
+  .ls-mermaid-tab:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-mermaid-canvas {
+    display: block;
+    padding: 16px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+    background: var(--ls-mermaid-canvas);
+    cursor: zoom-in;
+  }
+
+  .ls-mermaid-canvas > svg {
+    display: block;
+    margin-inline: auto;
+    inline-size: 100%;
+    max-inline-size: var(--ls-mermaid-max-w, 100%);
+    block-size: auto;
+    aspect-ratio: var(--ls-mermaid-ratio, auto);
+    user-select: text;
+  }
+
+  .ls-mermaid-canvas[data-wide="true"] > svg {
+    min-inline-size: 920px;
+  }
+
+  .ls-mermaid-error-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-waiting-soft);
+    color: var(--ls-waiting);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+  }
+}

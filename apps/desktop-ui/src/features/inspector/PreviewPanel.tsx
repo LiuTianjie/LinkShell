@@ -49,6 +49,7 @@ import {
 } from "./i18n-inspector";
 import { parsePortOrUrlInput } from "./InspectorNewTabView";
 import type { InspectorSessionActions } from "./use-inspector-connection";
+import "./PreviewPanel.css";
 
 const REMOTE_PORT_REQ_EVENT = "linkshell-desktop-remote-port-req";
 const REMOTE_PORT_CANCEL_EVENT = "linkshell-desktop-remote-port-cancel";

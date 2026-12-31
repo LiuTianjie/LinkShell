@@ -362,6 +362,7 @@ const zh = {
   "tool.exitOk": "成功",
   "tool.exitCode": "退出码 {code}",
   "tool.exitStopped": "已停止",
+  "tool.exitCancelled": "已取消",
   "tool.exitDeclined": "已拒绝",
 } as const;
 
@@ -629,6 +630,7 @@ const en: Record<I18nKey, string> = {
   "tool.exitOk": "Succeeded",
   "tool.exitCode": "Exit code {code}",
   "tool.exitStopped": "Stopped",
+  "tool.exitCancelled": "Cancelled",
   "tool.exitDeclined": "Declined",
 };
 
@@ -893,6 +895,7 @@ const ja: Record<I18nKey, string> = {
   "tool.exitOk": "成功",
   "tool.exitCode": "終了コード {code}",
   "tool.exitStopped": "停止しました",
+  "tool.exitCancelled": "取り消しました",
   "tool.exitDeclined": "拒否しました",
 };
 

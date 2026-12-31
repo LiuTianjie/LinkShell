@@ -15,6 +15,7 @@ import {
   connectionStatusPresentation,
   useConnectionStore,
 } from "./shell-helpers";
+import "./LocalHostCapsule.css";
 
 interface LocalHostCapsuleProps {
   onActionDone?: () => void;

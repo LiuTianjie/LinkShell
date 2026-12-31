@@ -11,6 +11,7 @@ import {
 import { SignInForm } from "./SignInForm";
 import { useSystemI18n } from "./system-i18n";
 import { useWorkspaceLogin } from "./useWorkspaceLogin";
+import "./BrowserAuthGate.css";
 
 const AUTH_LOCALE_SHORT_LABELS: Record<"zh" | "en" | "ja", string> = {
   zh: "中文",

@@ -11,6 +11,7 @@ import { Popover, PopoverContent, PopoverTrigger, type PopoverPlacement } from "
 import { Tooltip } from "./Tooltip";
 import { cn, isImeComposing } from "./utils";
 import { usePrimitiveLabels } from "./labels";
+import "./Combobox.css";
 
 interface ComboboxOption {
   value: string;

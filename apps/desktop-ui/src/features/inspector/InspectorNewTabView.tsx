@@ -53,6 +53,7 @@ import {
   requestOpenPortInInspector,
 } from "./inspector-tabs-store";
 import { countActiveSwarmMembers } from "./SwarmPanel";
+import "./InspectorNewTabView.css";
 
 const NO_VIEWS_STORE: StoreApi<Pick<ClientState, "views">> = createStore(() => ({
   views: {},

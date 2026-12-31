@@ -1,0 +1,63 @@
+@layer components {
+  /* Access Unlock Gate */
+  .unlock-gate {
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+
+  .unlock-card {
+    inline-size: min(380px, 100%);
+    padding: 24px;
+    border-radius: var(--ls-radius-xl);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
+    box-shadow: var(--ls-shadow-island);
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .unlock-card__icon {
+    inline-size: 36px;
+    block-size: 36px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-inset);
+    color: var(--ls-fg-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .unlock-card__heading {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .unlock-card__title {
+    margin: 0;
+    font-size: var(--ls-text-lg);
+    line-height: var(--ls-leading-lg);
+    font-weight: 600;
+  }
+
+  .unlock-card__subtitle {
+    margin: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-2);
+    overflow-wrap: anywhere;
+  }
+
+  .unlock-card__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+}

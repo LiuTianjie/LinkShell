@@ -49,6 +49,7 @@ import {
   useMinuteTick,
   useRetainedMetadataConnections,
 } from "./shell-helpers";
+import "./ProjectsOverview.css";
 
 const INITIAL_PREVIEW_SESSIONS = 5;
 

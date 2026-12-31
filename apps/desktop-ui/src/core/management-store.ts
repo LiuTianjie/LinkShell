@@ -116,6 +116,8 @@ export interface DesktopSnapshot {
     devices: DesktopDevice[];
     error?: { message: string };
   };
+  /** LAN mode: this computer's own gateway, reachable by devices on the same network. */
+  lan?: { port: number; url: string };
   sessions?: { id: string; state: string; pendingPermissions?: number }[];
   error?: string;
 }
@@ -130,6 +132,9 @@ export interface DesktopSettings {
   keepAwake?: boolean | KeepAwakeMode;
   /** Whether a session that waits or finishes posts a system notification. */
   notifications: boolean;
+  /** The global shortcut that shows or hides the window; "" is off. */
+  summonShortcut: string;
+  summonChoices: string[];
 }
 
 export interface PairingOffer {
@@ -500,7 +505,7 @@ const INITIAL_MANAGEMENT_STATE: ManagementState = {
   busyNotice: "",
   starting: false,
   started: false,
-  settings: { opaqueWindow: false, autoCheck: true, updateChannel: "stable", notifications: true },
+  settings: { opaqueWindow: false, autoCheck: true, updateChannel: "stable", notifications: true, summonShortcut: "", summonChoices: [] },
   keepAwakeError: "",
   hostModeError: "",
   permissions: { known: false, recording: false, control: false },
@@ -677,6 +682,9 @@ export function applyPushedPairingDone(device: { id: string; name: string }): vo
 
 export const healthy = (state: ManagementState) =>
   state.snapshot?.status === "running" && !state.problem;
+/** No gateway at all: phones and other computers have no way in, and a pairing code would lead nowhere. */
+export const unreachableFromPhones = (state: ManagementState) =>
+  healthy(state) && state.snapshot?.gateway?.status === "off" && !state.snapshot.gateway.url;
 export const standalone = (state: ManagementState) => state.about?.standalone === true;
 const installedCliVersion = (state: ManagementState) =>
   state.snapshot?.cliVersion ??
@@ -936,6 +944,8 @@ async function loadSettings() {
         ...get().settings,
         ...rest,
         notifications: rest.notifications !== false,
+        summonShortcut: typeof rest.summonShortcut === "string" ? rest.summonShortcut : "",
+        summonChoices: Array.isArray(rest.summonChoices) ? rest.summonChoices : [],
         keepAwake: get().keepAwake?.mode,
       },
     });
@@ -1307,6 +1317,7 @@ export async function setAccessPassword(password: string | null): Promise<boolea
 
 export type GatewayChoice =
   | { kind: "official" }
+  | { kind: "lan" }
   | { kind: "own"; url: string }
   | { kind: "off" };
 
@@ -1322,17 +1333,15 @@ export async function setGateway(choice: GatewayChoice): Promise<boolean> {
               })
             : await desktopInvoke<DesktopSnapshot>("action", {
                 name: "set-gateway",
-                input: { gateway: choice.kind === "off" ? "off" : choice.url },
+                input: { gateway: choice.kind === "own" ? choice.url : choice.kind },
               });
         if (next.error) throw new Error(next.error);
         applySnapshot(next);
         saved = true;
         managementEvent(
-          choice.kind === "official"
-            ? { key: "activity.gatewayOfficial" }
-            : choice.kind === "off"
-              ? { key: "activity.gatewayOff" }
-              : { key: "activity.gatewayOwn", params: { url: choice.url } },
+          choice.kind === "own"
+            ? { key: "activity.gatewayOwn", params: { url: choice.url } }
+            : { key: choice.kind === "official" ? "activity.gatewayOfficial" : choice.kind === "lan" ? "activity.gatewayLan" : "activity.gatewayOff" },
         );
         sidecarStateCoordinator.notifyHostMutated();
       } catch (error) {
@@ -1670,7 +1679,7 @@ export async function setLaunchAtLogin(enabled: boolean): Promise<void> {
 }
 
 export async function setDesktopSetting<
-  K extends Exclude<keyof DesktopSettings, "keepAwake">,
+  K extends Exclude<keyof DesktopSettings, "keepAwake" | "summonChoices">,
 >(key: K, value: DesktopSettings[K]): Promise<void> {
   const previous = get().settings;
   set({ settings: { ...previous, [key]: value } });

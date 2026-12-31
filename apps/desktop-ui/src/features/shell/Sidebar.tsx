@@ -105,6 +105,7 @@ import {
   useMinuteTick,
   useRetainedMetadataConnections,
 } from "./shell-helpers";
+import "./Sidebar.css";
 
 const ROW_SELECTOR =
   ".tree-session, .tree-project__toggle, .tree-computer__toggle, .tree-show-more";
@@ -1675,6 +1676,21 @@ export function Sidebar({
                 {onlineComputersCount}/{computers.length}
               </span>
             ) : null}
+          </button>
+
+          <button
+            type="button"
+            aria-current={activeRoute.kind === "agents" ? "page" : undefined}
+            className="desktop-place sidebar-nav-item"
+            onClick={() => {
+              navigate({ kind: "agents", computerKey: activeComputerKey });
+              onNavigateDone?.();
+            }}
+          >
+            <span className="desktop-place__icon" aria-hidden="true">
+              <DesktopIcon name="puzzle" size="sm" />
+            </span>
+            <span className="desktop-place__label">{t("desktop.nav.agents")}</span>
           </button>
 
           <button

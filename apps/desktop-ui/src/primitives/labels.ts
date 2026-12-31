@@ -30,8 +30,12 @@ interface PrimitiveLabels {
   imageLoadFailed: string;
   imageUnreadable: string;
   imageBadSource: string;
+  imageRemote: string;
   prevImage: string;
   nextImage: string;
+  carousel: string;
+  prevSlide: string;
+  nextSlide: string;
   previewImage: string;
   copyTable: string;
   copyTableMarkdown: string;
@@ -86,8 +90,12 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     imageLoadFailed: "图片加载失败",
     imageUnreadable: "图片内容无法显示",
     imageBadSource: "无法识别的图片地址",
+    imageRemote: "加载外部图片",
     prevImage: "上一张 (←)",
     nextImage: "下一张 (→)",
+    carousel: "轮播卡片",
+    prevSlide: "上一页",
+    nextSlide: "下一页",
     previewImage: "放大查看",
     copyTable: "复制表格",
     copyTableMarkdown: "Markdown",
@@ -138,8 +146,12 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     imageLoadFailed: "Image failed to load",
     imageUnreadable: "This image can't be displayed",
     imageBadSource: "Unrecognized image address",
+    imageRemote: "Load external image",
     prevImage: "Previous image (←)",
     nextImage: "Next image (→)",
+    carousel: "Carousel",
+    prevSlide: "Previous slide",
+    nextSlide: "Next slide",
     previewImage: "Zoom preview",
     copyTable: "Copy table",
     copyTableMarkdown: "Markdown",
@@ -190,8 +202,12 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     imageLoadFailed: "画像を読み込めませんでした",
     imageUnreadable: "この画像は表示できません",
     imageBadSource: "画像の場所を認識できません",
+    imageRemote: "外部の画像を読み込む",
     prevImage: "前の画像 (←)",
     nextImage: "次の画像 (→)",
+    carousel: "カルーセル",
+    prevSlide: "前のスライド",
+    nextSlide: "次のスライド",
     previewImage: "拡大表示",
     copyTable: "表をコピー",
     copyTableMarkdown: "Markdown",

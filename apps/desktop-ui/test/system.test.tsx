@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -80,6 +78,7 @@ import {
   SignInPairModal,
   SystemHostModal,
 } from "../src/features/system";
+import { readStyles } from "./stylesheets";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -1027,10 +1026,7 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
   });
 
   it("enforces system.css unified invariants (@layer components, zero !important, zero overflow:hidden & canonical semantic tokens)", () => {
-    const css = readFileSync(
-      resolve(__dirname, "../src/styles/system.css"),
-      "utf8",
-    );
+    const css = readStyles("system");
     expect(css.trim().startsWith("@layer components {")).toBe(true);
     expect(css).not.toContain("!important");
     expect(css).not.toContain("overflow: hidden");
@@ -1853,7 +1849,7 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
       );
 
       // 5. system.css includes scroll-state(scrollable: block-start) top depth cue
-      const sysCss = readFileSync(resolve(__dirname, "../src/styles/system.css"), "utf8");
+      const sysCss = readStyles("system");
       expect(sysCss).toContain("scroll-state(scrollable: block-start)");
     } finally {
       (window as unknown as { AudioContext?: unknown }).AudioContext = prevAudioCtx;

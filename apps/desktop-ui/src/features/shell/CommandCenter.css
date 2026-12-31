@@ -1,0 +1,228 @@
+@layer components {
+  .command-center {
+    display: flex;
+    flex-direction: column;
+    inline-size: 100%;
+    overflow: clip;
+  }
+
+  .command-center__search-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    block-size: 48px;
+    padding-inline: 14px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border);
+  }
+
+  .command-center__search-icon {
+    color: var(--ls-fg-3);
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .command-center__input {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    block-size: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--ls-fg);
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    outline: none;
+  }
+
+  .command-center__input::placeholder {
+    color: var(--ls-fg-3);
+  }
+
+  .command-center__list {
+    max-block-size: 368px;
+    min-block-size: 220px;
+    overflow-y: auto;
+    padding: 6px 6px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 14px), transparent 100%);
+  }
+
+  .command-center__group {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .command-center__group-label {
+    padding: 4px 10px 3px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg-3);
+    letter-spacing: 0.02em;
+  }
+
+  .command-center__item {
+    inline-size: 100%;
+    min-block-size: 36px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg);
+    text-align: start;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .command-center__item:hover {
+    background-color: var(--ls-hover);
+  }
+
+  .command-center__item[data-active="true"],
+  .command-center__item[data-active="true"]:hover {
+    background-color: var(--ls-selection);
+  }
+
+  .command-center__item:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: -2px;
+  }
+
+  .command-center__item-icon {
+    inline-size: 20px;
+    block-size: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ls-fg-2);
+    flex-shrink: 0;
+  }
+
+  .command-center__item[data-active="true"] .command-center__item-icon {
+    color: var(--ls-fg);
+  }
+
+  .command-center__item-body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  /* `overflow: clip` alone keeps a flex item's automatic minimum width; `min-inline-size: 0`
+     lets the title and the sub line shrink to their ellipsis. */
+  .command-center__item-title {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .command-center__item-sub {
+    flex: 1 1 0;
+    min-inline-size: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* A matched message reads on its own line under the session's name. */
+  .command-center__item[data-multiline] .command-center__item-body {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+
+  .command-center__item[data-multiline] .command-center__item-sub {
+    flex: 0 0 auto;
+  }
+
+  .command-center__footer {
+    block-size: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-inline: 12px;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .command-center__hints {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-inline-size: 0;
+  }
+
+  .command-center__hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .command-center__prefix-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .command-center__prefix-hint:hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .command-center__prefix-hint[data-active="true"] {
+    background-color: var(--ls-accent-soft);
+    color: var(--ls-accent);
+  }
+
+  .command-center__prefix-hint:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: -1px;
+  }
+
+  .ls-cmd-match {
+    background-color: var(--ls-accent-soft);
+    color: var(--ls-accent);
+    border-radius: 2px;
+    padding-inline: 1px;
+    font-weight: 600;
+  }
+
+  .command-center__empty {
+    padding: 32px 16px;
+    text-align: center;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-3);
+  }
+}

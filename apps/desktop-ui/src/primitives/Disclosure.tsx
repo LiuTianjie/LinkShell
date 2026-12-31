@@ -11,6 +11,7 @@ import {
 import { DesktopIcon, type DesktopIconName } from "../icons";
 import { CopyButton } from "./CopyButton";
 import { cn } from "./utils";
+import "./Disclosure.css";
 
 interface DisclosureProps
   extends Omit<

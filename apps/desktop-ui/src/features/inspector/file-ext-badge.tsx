@@ -1,3 +1,4 @@
+import "./file-ext-badge.css";
 type FileExtTone =
   | "ts"
   | "tsx"

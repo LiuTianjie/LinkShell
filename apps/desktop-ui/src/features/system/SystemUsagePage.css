@@ -1,0 +1,185 @@
+@layer components {
+  .ls-usage-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  /* One tab per agent: with six or more they scroll instead of overflowing the toolbar. */
+  .ls-usage-toolbar .ls-tab-list {
+    max-inline-size: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .ls-usage-kpis {
+    display: grid;
+    /* The window is never narrower than 940px, so a width query never fires: let the metrics
+       reflow by their own width instead, so en/ja labels are not cut. */
+    grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+    gap: 16px 24px;
+    padding-block: 14px;
+    border-block: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  @media (max-width: 860px) {
+    .ls-usage-kpis {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .ls-usage-kpi {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 4px;
+    padding: 0;
+    border-radius: 0;
+    border: 0;
+    background-color: transparent;
+    min-inline-size: 0;
+  }
+
+  .ls-usage-kpi__label {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-usage-kpi__value {
+    font-size: var(--ls-text-xl);
+    line-height: var(--ls-leading-xl);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ls-fg);
+    font-variant-numeric: tabular-nums;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-usage-kpi__unit {
+    margin-inline-start: 3px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 400;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-usage-roi {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 0;
+    border-radius: 0;
+    border: 0;
+    background-color: transparent;
+  }
+
+  .ls-usage-roi__title {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    color: var(--ls-fg);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-usage-roi__note {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-usage-chart-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px 0 4px;
+    border-radius: 0;
+    border: 0;
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: transparent;
+  }
+
+  .ls-usage-chart-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .ls-usage-chart-readout {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-usage-chart-readout strong {
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .ls-usage-svg-wrap {
+    inline-size: 100%;
+    block-size: 156px;
+  }
+
+  .ls-usage-svg {
+    inline-size: 100%;
+    block-size: 100%;
+    display: block;
+    overflow: visible;
+    border-radius: var(--ls-radius-sm);
+  }
+
+  .ls-usage-svg:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: 2px;
+  }
+
+  .ls-usage-bar {
+    fill: var(--ls-fg-4);
+    transition: fill var(--ls-dur-fast) var(--ls-ease-out);
+    cursor: pointer;
+  }
+
+  .ls-usage-bar[data-active="true"],
+  .ls-usage-bar:hover {
+    fill: var(--ls-accent);
+  }
+
+  .ls-usage-axis-label {
+    fill: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* A model name split over two lines reads as two models; the table scrolls sideways instead. */
+  .ls-usage-model-cell {
+    white-space: nowrap;
+  }
+
+  .ls-usage-agent-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+}

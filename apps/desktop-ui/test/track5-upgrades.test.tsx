@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-import { readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createStore } from "zustand/vanilla";
@@ -50,6 +48,8 @@ import {
 } from "../src/features/inspector/terminal-runtime";
 import { createFusionController } from "../src/core/fusion-store";
 import { SystemHostModal } from "../src/features/system/SystemHostModal";
+import { EditorView } from "@codemirror/view";
+import { ALL_MODULES, styleFiles } from "./stylesheets";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -138,6 +138,16 @@ function makeConnection(
     direct: false,
     close: vi.fn(),
   } as unknown as Connection;
+}
+
+/** The CodeMirror view of the file editor, once its lazy chunk has mounted it. */
+async function codeEditor(root: ParentNode): Promise<EditorView> {
+  for (let i = 0; i < 50; i += 1) {
+    const dom = root.querySelector<HTMLElement>(".inspector-code-editor .cm-editor");
+    if (dom) return EditorView.findFromDOM(dom)!;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+  }
+  throw new Error("the file editor did not mount");
 }
 
 describe("Track 5 Desktop UI upgrades & regression guards", () => {
@@ -413,7 +423,7 @@ describe("Track 5 Desktop UI upgrades & regression guards", () => {
     await act(async () => {
       editBtn!.click();
     });
-    expect(host.querySelector("textarea.inspector-editor-textarea")).not.toBeNull();
+    expect((await codeEditor(host)).state.doc.lines).toBeGreaterThan(600);
 
     const cancelBtn = Array.from(host.querySelectorAll("button")).find((b) =>
       /取消|Cancel/i.test(b.textContent ?? ""),
@@ -525,9 +535,8 @@ describe("Track 5 Desktop UI upgrades & regression guards", () => {
     await act(async () => {
       editBtn.click();
     });
-    const textarea = host.querySelector<HTMLTextAreaElement>("textarea.inspector-editor-textarea")!;
-    expect(textarea).not.toBeNull();
-    expect(textarea.selectionStart).toBe(svgXml.indexOf("\n") + 1);
+    const editor = await codeEditor(host);
+    expect(editor.state.selection.main.head).toBe(svgXml.indexOf("\n") + 1);
   });
 
   it("parses large markdown documents linearly in markdownBlocks without O(N^2) stalls", () => {
@@ -665,10 +674,7 @@ describe("Track 5 Desktop UI upgrades & regression guards", () => {
   });
 
   it("uses valid WCAG focus outlines across desktop-ui CSS and localized search-clear ARIA label in FilesPanel", async () => {
-    const stylesDir = resolve(process.cwd(), "src/styles");
-    const cssFiles = readdirSync(stylesDir).filter((f) => f.endsWith(".css"));
-    for (const file of cssFiles) {
-      const css = readFileSync(resolve(stylesDir, file), "utf8");
+    for (const { file, css } of styleFiles(...ALL_MODULES)) {
       expect(css, `${file} must not use invalid box-shadow token in outline:`).not.toMatch(
         /outline:\s*var\(--ls-focus-ring\)/,
       );

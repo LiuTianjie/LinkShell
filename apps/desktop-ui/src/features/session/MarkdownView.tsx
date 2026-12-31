@@ -18,8 +18,10 @@ import renderMarkdown, { type Components, type Options as MarkdownOptions } from
 import remarkGfm from "remark-gfm";
 import {
   HostImageCache,
-  recordingMime,
+  isCarouselLanguage,
   isMermaidLanguage,
+  parseCarouselSlides,
+  recordingMime,
 } from "@linkshell/client-core";
 import { openExternalUrl } from "@/bridge/desktop-bridge";
 import { remarkSafeBreaks } from "@/core/remark-safe-breaks";
@@ -45,6 +47,7 @@ import {
 import { useSwarmDiscovery } from "../inspector/swarm-discovery";
 import { RecordingView } from "./RecordingView";
 import { CopyImageButton, downloadImageFile } from "./ImageLightboxDialog";
+import { CarouselBlock } from "./CarouselBlock";
 import { MermaidBlock } from "./MermaidBlock";
 import { supportsCustomHighlights } from "./session-search";
 import {
@@ -53,6 +56,7 @@ import {
   openFileInInspector,
   resolveFileHrefTarget,
 } from "./session-helpers";
+import "./MarkdownView.css";
 
 export const desktopHostImageCache = new HostImageCache();
 
@@ -480,6 +484,38 @@ function rememberImageDimensions(key: string, width: number, height: number): vo
   }
 }
 
+/** External images the reader chose to load; a row scrolled away and back doesn't ask again. */
+const loadedRemoteImages = new Set<string>();
+
+/**
+ * An image from another server loads only when asked: an address in agent-written text could carry
+ * data out just by being fetched.
+ */
+function RemoteImage(props: Parameters<typeof ImageEmbed>[0]) {
+  const labels = usePrimitiveLabels();
+  const [allowed, setAllowed] = useState(() => loadedRemoteImages.has(props.cleanSrc));
+  if (allowed) return <ImageEmbed {...props} />;
+  let host = props.cleanSrc;
+  try { host = new URL(props.cleanSrc).host; } catch { /* Shown as written. */ }
+  return (
+    <button
+      type="button"
+      className="ls-md-image-remote"
+      title={props.cleanSrc}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        loadedRemoteImages.add(props.cleanSrc);
+        setAllowed(true);
+      }}
+    >
+      <DesktopIcon name="download" size="xs" />
+      <span className="ls-truncate">{props.alt?.trim() || labels.imageRemote}</span>
+      <span className="ls-md-image-remote__host">{host}</span>
+    </button>
+  );
+}
+
 export function MarkdownImage({
   src,
   alt,
@@ -502,7 +538,8 @@ export function MarkdownImage({
     return <RecordingView key={JSON.stringify([resolvedConnection.computer.key, sessionId, hostTarget.path])}
       connection={resolvedConnection} sessionId={sessionId} path={hostTarget.path} label={alt?.trim()} mime={mime} />;
   }
-  return <ImageEmbed cleanSrc={cleanSrc} isDirect={isDirect} hostTarget={hostTarget} resolvedConnection={resolvedConnection}
+  const Embed = /^https?:\/\//i.test(cleanSrc) ? RemoteImage : ImageEmbed;
+  return <Embed cleanSrc={cleanSrc} isDirect={isDirect} hostTarget={hostTarget} resolvedConnection={resolvedConnection}
     alt={alt} computerKey={computerKey} sessionId={sessionId} onOpenImage={onOpenImage} />;
 }
 
@@ -688,6 +725,7 @@ function ImageEmbed({ cleanSrc, isDirect, hostTarget, resolvedConnection, alt, c
 interface MarkdownBlockProps {
   block: string;
   streaming: boolean;
+  allowCarousel: boolean;
   mathPlugins: MathPluginBundle | null;
   computerKey?: string;
   connection?: Connection;
@@ -766,6 +804,7 @@ function MarkdownInlineCode({
 const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
   block,
   streaming,
+  allowCarousel,
   mathPlugins,
   computerKey,
   connection,
@@ -798,6 +837,28 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
                 onOpenImage={onOpenImage}
               />
             );
+          }
+          if (allowCarousel && isCarouselLanguage(langMatch?.[1])) {
+            const slides = parseCarouselSlides(rawText);
+            if (slides.length > 0) {
+              return (
+                <CarouselBlock
+                  slides={slides}
+                  renderSlide={(slide) => (
+                    <MarkdownView
+                      text={slide}
+                      allowCarousel={false}
+                      computerKey={computerKey}
+                      connection={connection}
+                      sessionId={sessionId}
+                      cwd={cwd}
+                      searchQuery={searchQuery}
+                      onOpenImage={onOpenImage}
+                    />
+                  )}
+                />
+              );
+            }
           }
           return (
             <CodeFence
@@ -932,7 +993,7 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
         );
       },
     }),
-    [computerKey, connection, cwd, domMarkQuery, onOpenImage, sessionId, streaming],
+    [allowCarousel, computerKey, connection, cwd, domMarkQuery, onOpenImage, searchQuery, sessionId, streaming],
   );
 
   const useMath = Boolean(mathPlugins && block.includes("$$"));
@@ -951,15 +1012,16 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
         // changes on every delta and is never looked up again.
         streaming
           ? null
-          : [computerKey, connection, cwd, onOpenImage, domMarkQuery, sessionId, useMath ? mathPlugins : null],
+          : [allowCarousel, computerKey, connection, cwd, onOpenImage, domMarkQuery, searchQuery, sessionId, useMath ? mathPlugins : null],
       ),
-    [block, components, computerKey, connection, cwd, domMarkQuery, mathPlugins, onOpenImage, sessionId, streaming, useMath],
+    [allowCarousel, block, components, computerKey, connection, cwd, domMarkQuery, mathPlugins, onOpenImage, searchQuery, sessionId, streaming, useMath],
   );
 });
 
 interface MarkdownViewProps {
   text: string;
   streaming?: boolean;
+  allowCarousel?: boolean;
   computerKey?: string;
   connection?: Connection;
   sessionId?: string;
@@ -971,6 +1033,7 @@ interface MarkdownViewProps {
 export const MarkdownView = memo(function MarkdownView({
   text,
   streaming = false,
+  allowCarousel = true,
   computerKey,
   connection,
   sessionId,
@@ -992,6 +1055,7 @@ export const MarkdownView = memo(function MarkdownView({
             key={index}
             block={block}
             streaming={streaming && isTail}
+            allowCarousel={allowCarousel}
             mathPlugins={hasMath && block.includes("$$") ? mathPlugins : null}
             computerKey={computerKey}
             connection={connection}

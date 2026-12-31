@@ -1,0 +1,584 @@
+@layer components {
+  .ls-attachment-preview-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: zoom-in;
+  }
+
+  .ls-composer-box {
+    position: relative;
+    container-name: composer-box;
+    container-type: inline-size;
+    border-radius: var(--ls-radius-composer);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background: var(--ls-composer-surface);
+    box-shadow:
+      var(--ls-shadow-composer),
+      var(--ls-shadow-composer-ambient),
+      var(--ls-top-rim);
+    display: flex;
+    flex-direction: column;
+    transition:
+      border-color var(--ls-dur-base) var(--ls-ease-out),
+      box-shadow var(--ls-dur-base) var(--ls-ease-out),
+      background-color var(--ls-dur-base) var(--ls-ease-out);
+  }
+
+  .ls-composer-box:focus-within {
+    border-color: var(--ls-border-strong);
+    box-shadow:
+      var(--ls-shadow-composer),
+      var(--ls-shadow-composer-ambient),
+      var(--ls-top-rim),
+      0 0 0 3px var(--ls-fill);
+  }
+
+  .ls-composer-box[data-dragging="true"] {
+    border-color: color-mix(in oklab, var(--ls-accent) 65%, var(--ls-border-strong));
+    background: color-mix(in oklab, var(--ls-composer-surface) 92%, var(--ls-accent) 8%);
+  }
+
+  /* Optional docked top context strip (used by NewSessionWorkspace) */
+  .ls-composer-header {
+    padding: 8px 10px 7px;
+    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  /* Autocomplete Popup (@file & /command) anchored above composer */
+  .ls-composer-popup {
+    position: absolute;
+    inset-inline: 12px;
+    inset-block-end: calc(100% + 8px);
+    max-block-size: 260px;
+    overflow-y: auto;
+    border-radius: var(--ls-radius-xl);
+    border: 1px solid var(--ls-border-strong);
+    background: var(--ls-popover);
+    box-shadow: var(--ls-shadow-popover);
+    padding: 4px;
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    transform-origin: bottom center;
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out)),
+      translate var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out)),
+      scale var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out));
+  }
+
+  @starting-style {
+    .ls-composer-popup {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    @starting-style {
+      .ls-composer-popup {
+        opacity: 0;
+        translate: 0 4px;
+        scale: 0.985;
+      }
+    }
+  }
+
+  .ls-composer-popup-item {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    inline-size: 100%;
+    min-inline-size: 0;
+    padding-inline: 10px;
+    padding-block: 6px;
+    border: 0;
+    border-radius: var(--ls-radius-md);
+    background: transparent;
+    color: var(--ls-fg);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .ls-composer-popup-item:hover,
+  .ls-composer-popup-item[data-selected="true"] {
+    background: var(--ls-hover);
+  }
+
+  .ls-composer-popup-item > svg,
+  .ls-composer-popup-item > .ls-icon {
+    flex-shrink: 0;
+  }
+
+  .ls-composer-popup-cmd {
+    flex: 0 0 auto;
+    max-inline-size: 60%;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    color: var(--ls-fg);
+  }
+
+  .ls-composer-popup-hint {
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-weight: 400;
+    margin-inline-start: 6px;
+  }
+
+  .ls-composer-popup-meta {
+    flex: 1 1 0%;
+    min-inline-size: 0;
+    margin-inline-start: 12px;
+    text-align: end;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-composer-popup-path {
+    flex: 1 1 0%;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg);
+  }
+
+  /* Structured Quote / Reference Cards (concentric 8px radius inside 14px composer with 6px padding) */
+  .ls-composer-quotes {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 6px 0;
+  }
+
+  .ls-composer-quote-card {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 8px 8px 10px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: var(--ls-inset);
+    color: var(--ls-fg-2);
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-enter),
+      translate var(--ls-dur-base) var(--ls-ease-enter),
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  @starting-style {
+    .ls-composer-quote-card {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    @starting-style {
+      .ls-composer-quote-card {
+        opacity: 0;
+        translate: 0 4px;
+      }
+    }
+  }
+
+  .ls-composer-quote-card:hover {
+    border-color: var(--ls-border);
+  }
+
+  .ls-composer-quote-card__icon {
+    display: inline-flex;
+    align-items: center;
+    margin-block-start: 2px;
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-composer-quote-card__body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ls-composer-quote-card__text {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: clip;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .ls-composer-quote-card__meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--ls-fg-3);
+    white-space: nowrap;
+  }
+
+  .ls-composer-quote-card__meta > span:first-child {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+  }
+
+  .ls-composer-quote-card__meta > span:not(:first-child) {
+    flex-shrink: 0;
+  }
+
+  .ls-composer-quote-card__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+    margin-block-start: -1px;
+  }
+
+  .ls-composer-quote-card__btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 22px;
+    block-size: 22px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-composer-quote-card__btn:hover:not(:disabled) {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-composer-quote-card__btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-composer-quote-card__btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Attachments & Pasted Blocks (concentric 8px radius inside 16px composer) */
+  .ls-composer-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-inline: 8px;
+    padding-block: 8px 0;
+  }
+
+  .ls-attachment-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-inline-size: 280px;
+    min-block-size: 26px;
+    padding-inline: 8px 4px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background: var(--ls-inset);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out)),
+      translate var(--ls-dur-base) var(--ls-ease-enter, var(--ls-ease-out)),
+      border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  @starting-style {
+    .ls-attachment-pill {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    @starting-style {
+      .ls-attachment-pill {
+        opacity: 0;
+        translate: 0 3px;
+      }
+    }
+  }
+
+  .ls-attachment-pill > :is(svg, img, .ls-attachment-remove) {
+    flex-shrink: 0;
+  }
+
+  /* The pill is capped at 280px, so the file name / line-count label is the part that gives way. */
+  .ls-attachment-pill__name {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 160px;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-attachment-preview-trigger {
+    min-inline-size: 0;
+  }
+
+  .ls-attachment-expand {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    block-size: 20px;
+    padding-inline: 6px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-2);
+    font: inherit;
+    font-size: var(--ls-text-sm);
+    font-weight: 500;
+    line-height: 20px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .ls-attachment-expand:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-attachment-expand:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-attachment-thumb {
+    flex-shrink: 0;
+    inline-size: 20px;
+    block-size: 20px;
+    border-radius: var(--ls-radius-xs);
+    object-fit: cover;
+  }
+
+  .ls-attachment-remove {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 20px;
+    block-size: 20px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    cursor: pointer;
+  }
+
+  .ls-attachment-remove:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  /* Input Row + Borderless Inline Command Token (Google Antigravity editorial style) */
+  .ls-composer-input-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 6px;
+    inline-size: 100%;
+    cursor: text;
+  }
+
+  .ls-composer-input-row[data-has-command="true"] {
+    padding-inline: 14px;
+    padding-block: 11px 5px;
+    min-block-size: 40px;
+  }
+
+  .ls-composer-cmd-token {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-inline-start: -3px;
+    padding-inline: 3px;
+    padding-block: 0;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-prose);
+    font-size: var(--ls-text-md);
+    font-weight: 500;
+    line-height: 1.55;
+    white-space: nowrap;
+    flex-shrink: 0;
+    user-select: none;
+    cursor: pointer;
+    transition:
+      opacity var(--ls-dur-fast) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  @starting-style {
+    .ls-composer-cmd-token {
+      opacity: 0;
+    }
+  }
+
+  .ls-composer-cmd-token[data-mode="true"] {
+    color: var(--ls-accent);
+  }
+
+  .ls-composer-cmd-token:hover:not(:disabled) {
+    background-color: var(--ls-hover);
+  }
+
+  .ls-composer-cmd-token:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-composer-cmd-token__icon {
+    flex-shrink: 0;
+  }
+
+  .ls-composer-cmd-token__name {
+    letter-spacing: -0.01em;
+  }
+
+  /* Auto-resizing Native Textarea */
+  .ls-composer-textarea {
+    field-sizing: content;
+    inline-size: 100%;
+    min-block-size: 40px;
+    max-block-size: 240px;
+    padding-inline: 14px;
+    padding-block: 11px 5px;
+    border: 0;
+    background: transparent;
+    color: var(--ls-fg);
+    font-family: var(--font-prose);
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-bubble);
+    letter-spacing: 0;
+    resize: none;
+    overflow-y: auto;
+  }
+
+  .ls-composer-input-row[data-has-command="true"] .ls-composer-textarea {
+    flex: 1 1 160px;
+    inline-size: auto;
+    min-inline-size: 120px;
+    min-block-size: 20px;
+    padding-inline: 0;
+    padding-block: 0;
+  }
+
+  .ls-composer-textarea::placeholder {
+    color: var(--ls-placeholder);
+  }
+
+  .ls-composer-textarea:focus,
+  .ls-composer-textarea:focus-visible {
+    outline: none;
+    box-shadow: none;
+  }
+
+  /* Unified Seamless Composer Bottom Control Row (No harsh divider band) */
+  .ls-composer-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-inline: 8px 9px;
+    padding-block: 3px 7px;
+    background: transparent;
+  }
+
+  .ls-composer-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    min-inline-size: 0;
+  }
+
+  .ls-composer-attach-btn.ls-btn[data-size="icon-sm"] {
+    inline-size: 24px;
+    block-size: 24px;
+  }
+
+  .ls-composer-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  /* Container-query responsive toolbar compaction for narrow inspector-open panes */
+  @container composer-box (max-width: 440px) {
+    .ls-composer-footer {
+      padding-inline: 8px;
+      gap: 4px;
+    }
+
+    .ls-composer-chips {
+      flex: 1 1 auto;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      gap: 2px;
+    }
+
+    .ls-composer-actions {
+      gap: 4px;
+    }
+  }
+
+  /* The composer box standing in for the input while someone else drives the session. */
+  .ls-composer-box.ls-composer-box--banner {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+  }
+
+  .ls-composer-box--banner > .ls-btn {
+    flex-shrink: 0;
+  }
+}

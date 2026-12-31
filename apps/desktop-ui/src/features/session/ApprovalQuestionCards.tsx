@@ -31,6 +31,7 @@ import {
   useSessionCopy,
   useTransientActionError,
 } from "./session-helpers";
+import "./ApprovalQuestionCards.css";
 
 type QuestionOption = NonNullable<Question["options"]>[number];
 

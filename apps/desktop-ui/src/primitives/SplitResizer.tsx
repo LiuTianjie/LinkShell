@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { cn } from "./utils";
 import { usePrimitiveLabels } from "./labels";
+import "./SplitResizer.css";
 
 interface SplitResizerProps {
   label: string;

@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     environment: "node",
     environmentMatchGlobs: [["test/**/*.test.tsx", "jsdom"]],
+    setupFiles: ["test/setup-dom.ts"],
   },
   resolve: {
     alias: {

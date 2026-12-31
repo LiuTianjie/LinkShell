@@ -1,0 +1,114 @@
+@layer primitives {
+  .ls-error-boundary {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 160px;
+    padding: 24px;
+    color: var(--ls-fg);
+  }
+
+  .ls-error-boundary__card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+    inline-size: min(440px, 100%);
+    padding: 22px 24px;
+    border-radius: var(--ls-radius-xl);
+    border: var(--ls-hairline) solid var(--ls-border-strong);
+    background-color: var(--ls-card);
+  }
+
+  .ls-error-boundary__icon {
+    inline-size: 36px;
+    block-size: 36px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid color-mix(in oklab, var(--ls-danger) 30%, var(--ls-border));
+    background-color: var(--ls-danger-soft);
+    color: var(--ls-danger);
+    display: grid;
+    place-items: center;
+  }
+
+  .ls-error-boundary__title {
+    margin: 0;
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-md);
+    font-weight: 600;
+    color: var(--ls-fg);
+    text-wrap: balance;
+  }
+
+  .ls-error-boundary__desc {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+    text-wrap: pretty;
+  }
+
+  .ls-error-boundary__detail {
+    margin: 0;
+    inline-size: 100%;
+    max-block-size: 140px;
+    overflow: auto;
+    padding: 8px 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-code);
+    color: var(--ls-fg-2);
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: 16px;
+    text-align: start;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .ls-error-boundary__actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-block-start: 4px;
+  }
+
+  /* Inline variant: one quiet line inside a row or a small panel, no card chrome. */
+  .ls-error-boundary--inline {
+    display: flex;
+    flex: 0 1 auto;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    min-inline-size: 0;
+    min-block-size: 0;
+    padding: 4px 0;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-error-boundary--inline .ls-error-boundary__icon {
+    display: inline-flex;
+    flex-shrink: 0;
+    inline-size: auto;
+    block-size: auto;
+    border: 0;
+    background: none;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-error-boundary--inline .ls-error-boundary__inline-text {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

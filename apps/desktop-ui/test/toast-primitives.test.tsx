@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { act, type CSSProperties } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,6 +20,7 @@ import {
   showToast,
   toastStore,
 } from "../src/primitives";
+import { readStyles } from "./stylesheets";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -464,14 +463,8 @@ describe("Stage 1 Foundation Primitives & Design Tokens", () => {
   });
 
   it("enforces tokens.css and primitives.css contracts for brand ::selection, optical typography, anchor-scoped segmented tabs, collapse-armed feedback, toast top-layer, skeleton shimmer, and touch fallback", () => {
-    const tokensCss = readFileSync(
-      resolve(__dirname, "../src/styles/tokens.css"),
-      "utf8",
-    );
-    const primitivesCss = readFileSync(
-      resolve(__dirname, "../src/styles/primitives.css"),
-      "utf8",
-    );
+    const tokensCss = readStyles("tokens");
+    const primitivesCss = readStyles("primitives", "global");
 
     // 1. Brand ::selection aligned with theme.ts xterm selectionBackground
     expect(tokensCss).toContain("::selection");

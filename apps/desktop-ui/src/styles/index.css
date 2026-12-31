@@ -1,11 +1,20 @@
 @layer reset, base, theme, primitives, components, utilities;
 
+/*
+ * Global styles only: the design tokens, rules for bare elements, and classes several modules share.
+ * Module-wide styles follow, in the folder of their module; each component imports its own
+ * stylesheet. main.tsx imports this file first, so the layer order above is declared before any of
+ * them, and they cascade in the order the components are imported (children before parents).
+ */
 @import "tailwindcss";
 @import "./tokens.css";
-@import "./chrome.css";
-@import "./primitives.css";
-@import "./shell.css";
-@import "./session.css";
-@import "./inspector.css";
-@import "./remote.css";
-@import "./system.css";
+@import "./base.css";
+@import "./shared.css";
+
+@import "../primitives/primitives.css";
+@import "../icons/icons.css";
+@import "../features/shell/shell.css";
+@import "../features/session/session.css";
+@import "../features/inspector/inspector.css";
+@import "../features/remote/remote.css";
+@import "../features/system/system.css";

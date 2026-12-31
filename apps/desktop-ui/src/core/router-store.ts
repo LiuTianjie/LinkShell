@@ -34,6 +34,7 @@ export type WorkspaceRoute =
   | { kind: "session"; computerKey: string; sessionId: string }
   | { kind: "projects"; group?: string }
   | { kind: "computers" }
+  | { kind: "agents"; computerKey: string; agentId?: string }
   | { kind: "archive" }
   | { kind: "screen"; computerKey: string }
   | { kind: "fusion"; computerKey: string }
@@ -105,6 +106,10 @@ function routesEqual(a: WorkspaceRoute, b: WorkspaceRoute): boolean {
       const other = b as Extract<WorkspaceRoute, { kind: "terminals" }>;
       return a.computerKey === other.computerKey && a.terminalId === other.terminalId;
     }
+    case "agents": {
+      const other = b as Extract<WorkspaceRoute, { kind: "agents" }>;
+      return a.computerKey === other.computerKey && a.agentId === other.agentId;
+    }
     case "files": {
       const other = b as Extract<WorkspaceRoute, { kind: "files" }>;
       return a.computerKey === other.computerKey && a.path === other.path;
@@ -158,6 +163,10 @@ export function formatWorkspaceView(route: WorkspaceRoute): string {
         : `ports:${encodeURIComponent(route.computerKey)}`;
     case "worktrees":
       return `worktrees:${encodeURIComponent(route.computerKey)}`;
+    case "agents":
+      return route.agentId
+        ? `agents:${encodeURIComponent(route.computerKey)}:${encodeURIComponent(route.agentId)}`
+        : `agents:${encodeURIComponent(route.computerKey)}`;
   }
 }
 
@@ -257,6 +266,11 @@ export function parseWorkspaceView(raw: string | null | undefined): WorkspaceRou
   if (view.startsWith("fusion:")) {
     const computerKey = decodePart(view.slice("fusion:".length));
     return computerKey ? { kind: "fusion", computerKey } : undefined;
+  }
+  if (view === "agents") return { kind: "agents", computerKey: DESKTOP_LOCAL };
+  if (view.startsWith("agents:")) {
+    const [computerKey, agentId] = splitComputerKeyAndTail(view.slice("agents:".length));
+    return computerKey ? { kind: "agents", computerKey, ...(agentId ? { agentId } : {}) } : undefined;
   }
   if (view === "terminals") return { kind: "terminals", computerKey: DESKTOP_LOCAL };
   if (view.startsWith("terminals:")) {

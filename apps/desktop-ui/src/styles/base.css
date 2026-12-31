@@ -1,0 +1,96 @@
+@layer components {
+  :root[data-platform="windows"],
+  .desktop-root[data-platform="windows"] {
+    --font-sans: "Inter Variable", "Inter", "Segoe UI Variable Text", "Segoe UI",
+      "Microsoft YaHei UI", system-ui, sans-serif;
+    --font-prose: var(--font-sans);
+    --ls-default-font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono",
+      Consolas, ui-monospace, "Liberation Mono", "Microsoft YaHei UI", "PingFang SC", monospace;
+    --font-mono: var(--ls-custom-font-mono, var(--ls-default-font-mono));
+    --font-mono-inline: var(--font-mono);
+    /* Crisp 1px hairlines across 100%, 125%, 150%, 175% Windows fractional DPI */
+    --ls-hairline: 1px;
+  }
+
+  @media (min-resolution: 2dppx) {
+    :root[data-platform="windows"],
+    .desktop-root[data-platform="windows"] {
+      --ls-hairline: 0.5px;
+    }
+  }
+
+  /* Native desktop cursor convention (macOS / Windows): controls use default arrow, links keep pointer.
+     Matches both `:root` and `.desktop-root` so top-layer sibling dialogs/toasts stay consistent. */
+  :is(:root, .desktop-root)[data-shell="electron"]
+    :is(
+      button,
+      select,
+      [role="button"],
+      [role="tab"],
+      [role="menuitem"],
+      [role="menuitemcheckbox"],
+      [role="menuitemradio"],
+      [role="option"],
+      [role="switch"],
+      summary
+    ) {
+    cursor: default;
+  }
+}
+
+@layer primitives {
+  /*
+   * Hint Tooltips (`popover="hint"` + `interestfor` + `container-type: anchored`)
+   * - Logical `position-area` keywords ONLY (`viewport-aware-dropdowns`)
+   * - Separate `transition-behavior: allow-discrete` (`animate-to-from-top-layer`)
+   */
+  button[interestfor],
+  a[interestfor] {
+    interest-delay: 0.32s 0.08s;
+  }
+
+  :root[data-tooltip-warm="true"] button[interestfor],
+  :root[data-tooltip-warm="true"] a[interestfor] {
+    interest-delay: 0s 0.08s;
+  }
+
+  /* Strip Chromium UA searchfield cancel/decoration chrome so custom trailing clear buttons never duplicate */
+  input[type="search"],
+  .ls-input[type="search"],
+  .ls-combobox__input[type="search"] {
+    appearance: none;
+    -webkit-appearance: none;
+  }
+
+  input[type="search"]::-webkit-search-decoration,
+  input[type="search"]::-webkit-search-cancel-button,
+  input[type="search"]::-webkit-search-results-button,
+  input[type="search"]::-webkit-search-results-decoration {
+    -webkit-appearance: none;
+    display: none;
+  }
+}
+
+@layer utilities {
+  /*
+   * Top-Layer Hit-Test Guard (Phase 5 Critical Invariant)
+   * Guarantees closed `[popover]` and `<dialog>` elements NEVER override UA
+   * `display: none` or intercept pointer hit-testing over underlying chrome.
+   */
+  [popover]:not(:popover-open) {
+    display: none !important;
+    pointer-events: none !important;
+  }
+
+  dialog:not([open]) {
+    display: none !important;
+    pointer-events: none !important;
+  }
+
+  /* Dim the targeted pane while a drag is armed past its collapse threshold.
+     Lives in @layer utilities so it overrides @layer components (.desktop-sidebar / .desktop-inspector opacity: 1). */
+  :not(.ls-split-resizer)[data-collapse-armed="true"] {
+    opacity: 0.52;
+    transition: opacity var(--ls-dur-fast) var(--ls-ease-out);
+  }
+}

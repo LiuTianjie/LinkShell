@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,7 +42,6 @@ import {
   resetInspectorTabsForTests,
 } from "../src/features/inspector";
 import {
-  applyEditorIndent,
   buildFileBreadcrumbSegments,
   computeFileBreadcrumbLayout,
   formatCodeQuoteSource,
@@ -65,6 +62,8 @@ import {
   clearToasts,
   toastStore,
 } from "../src/primitives";
+import { EditorView } from "@codemirror/view";
+import { readStyles } from "./stylesheets";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -313,6 +312,19 @@ async function flushAsync(turns = 4): Promise<void> {
     });
   }
 }
+
+/** The CodeMirror view of the file editor, once its lazy chunk has mounted it. */
+async function codeEditor(root: ParentNode): Promise<EditorView> {
+  for (let i = 0; i < 50; i += 1) {
+    const dom = root.querySelector<HTMLElement>(".inspector-code-editor .cm-editor");
+    if (dom) return EditorView.findFromDOM(dom)!;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+  }
+  throw new Error("the file editor did not mount");
+}
+const hasEditor = (root: ParentNode) => root.querySelector(".inspector-code-editor .cm-editor") !== null;
+const press = (view: EditorView, init: KeyboardEventInit) =>
+  view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
 
 describe("Stage 2 Inspector IDE Polish & Quote Loop", () => {
   let container: HTMLDivElement;
@@ -855,22 +867,6 @@ describe("Stage 2 Inspector IDE Polish & Quote Loop", () => {
       { label: "src", fullPath: "/Users/dev/project/src" },
       { label: "deep", fullPath: "/Users/dev/project/src/deep" },
     ]);
-    expect(applyEditorIndent("const a = 1;", 0, 0, false)).toEqual({
-      value: "  const a = 1;",
-      selectionStart: 2,
-      selectionEnd: 2,
-    });
-    expect(applyEditorIndent("a\nb\nc", 0, 3, false)).toEqual({
-      value: "  a\n  b\nc",
-      selectionStart: 2,
-      selectionEnd: 7,
-    });
-    expect(applyEditorIndent("  a\n  b\nc", 2, 7, true)).toEqual({
-      value: "a\nb\nc",
-      selectionStart: 0,
-      selectionEnd: 3,
-    });
-
     openFileTabInInspector("comp-local", "sess-1", "/Users/dev/project/src/deep/demo.ts");
 
     await act(async () => {
@@ -923,17 +919,14 @@ describe("Stage 2 Inspector IDE Polish & Quote Loop", () => {
     });
     await flushAsync();
 
-    let editor = container.querySelector<HTMLTextAreaElement>("textarea.inspector-editor-textarea")!;
-    expect(editor).not.toBeNull();
+    let editor = await codeEditor(container);
 
     // Clean Escape exits edit mode immediately
     await act(async () => {
-      editor.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-      );
+      press(editor, { key: "Escape" });
     });
     await flushAsync();
-    expect(container.querySelector("textarea.inspector-editor-textarea")).toBeNull();
+    expect(hasEditor(container)).toBe(false);
 
     // Re-enter edit mode and press Tab -> indents by 2 spaces, and Escape does NOT exit while dirty
     const editBtnAgain = Array.from(
@@ -942,43 +935,34 @@ describe("Stage 2 Inspector IDE Polish & Quote Loop", () => {
     await act(async () => {
       editBtnAgain.click();
     });
-    await flushAsync();
-    editor = container.querySelector<HTMLTextAreaElement>("textarea.inspector-editor-textarea")!;
-    editor.setSelectionRange(0, 0);
+    editor = await codeEditor(container);
     await act(async () => {
-      editor.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }),
-      );
+      editor.dispatch({ selection: { anchor: 0 } });
+      press(editor, { key: "Tab" });
     });
     await flushAsync();
-    expect(editor.value.startsWith("  line 1")).toBe(true);
+    expect(editor.state.doc.toString().startsWith("  line 1")).toBe(true);
 
     // Dirty Escape keeps editor open
     await act(async () => {
-      editor.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-      );
+      press(editor, { key: "Escape" });
     });
     await flushAsync();
-    expect(container.querySelector("textarea.inspector-editor-textarea")).not.toBeNull();
+    expect(hasEditor(container)).toBe(true);
 
     // Shift+Tab outdents back to clean, then Escape exits cleanly
-    editor.setSelectionRange(2, 2);
     await act(async () => {
-      editor.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }),
-      );
+      editor.dispatch({ selection: { anchor: 2 } });
+      press(editor, { key: "Tab", shiftKey: true });
     });
     await flushAsync();
-    expect(editor.value.startsWith("line 1")).toBe(true);
+    expect(editor.state.doc.toString().startsWith("line 1")).toBe(true);
 
     await act(async () => {
-      editor.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-      );
+      press(editor, { key: "Escape" });
     });
     await flushAsync();
-    expect(container.querySelector("textarea.inspector-editor-textarea")).toBeNull();
+    expect(hasEditor(container)).toBe(false);
 
     // 3. Clickable breadcrumb "src" navigates FilesPanel to /Users/dev/project/src
     const srcBreadcrumb = Array.from(
@@ -1107,10 +1091,7 @@ describe("Stage 2 Inspector IDE Polish & Quote Loop", () => {
     await flushAsync();
     expect(container.querySelector("summary.inspector-diff-card__summary")).not.toBeNull();
 
-    const cssText = readFileSync(
-      resolve(__dirname, "../src/styles/inspector.css"),
-      "utf8",
-    );
+    const cssText = readStyles("inspector");
     expect(cssText).toContain(".inspector-diff-card:not([open])");
     expect(cssText).toContain(".inspector-diff-card[open]");
     expect(cssText).toContain("content-visibility: visible;");
@@ -1283,10 +1264,7 @@ describe("Stage 2 Inspector IDE Polish & Quote Loop", () => {
     });
 
     // 3. CSS invariants: folder items clip overflow and both segments & basename ellipsize cleanly
-    const inspectorCss = readFileSync(
-      resolve(__dirname, "..", "src", "styles", "inspector.css"),
-      "utf8",
-    );
+    const inspectorCss = readStyles("inspector");
     expect(inspectorCss).toMatch(
       /\.ls-file-breadcrumb-item\s*\{[^}]*min-inline-size:\s*0;[^}]*overflow:\s*clip;/,
     );

@@ -68,6 +68,7 @@ import {
   useTransientActionError,
   type UploadCall,
 } from "./session-helpers";
+import "./NewSessionWorkspace.css";
 
 const EMPTY_PROJECTS: ProjectSummary[] = [];
 const EMPTY_INTERACTIONS: ClientState["interactions"][string] = [];
@@ -595,6 +596,12 @@ export function NewSessionWorkspace({
     [copy.agentUnavailable],
   );
 
+  // An agent that can't start here yet: its page says why and how to fix it.
+  const setUpAgent = useCallback(
+    (id: string) => routerStore.getState().navigate({ kind: "agents", computerKey, agentId: id }),
+    [computerKey],
+  );
+
   const displayPath = shortenHomePath(cwd, machine?.home);
   const pathParts = useMemo(
     () => (displayPath ? splitDisplayPath(displayPath) : { parent: "", name: copy.selectDirectory }),
@@ -736,8 +743,8 @@ export function NewSessionWorkspace({
                         ? unavailableAgents.map((entry) => (
                             <MenuItem
                               key={entry.id}
-                              disabled
                               icon={<AgentMark agent={entry.id} size={14} />}
+                              onSelect={() => setUpAgent(entry.id)}
                             >
                               <span className="ls-start-agent-option">
                                 <span>{entry.label}</span>
@@ -780,8 +787,8 @@ export function NewSessionWorkspace({
                   {unavailableAgents.map((entry) => (
                     <MenuItem
                       key={entry.id}
-                      disabled
                       icon={<AgentMark agent={entry.id} size={14} />}
+                      onSelect={() => setUpAgent(entry.id)}
                     >
                       <span className="ls-start-agent-option">
                         <span>{entry.label}</span>

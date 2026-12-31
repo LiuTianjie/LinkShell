@@ -1,0 +1,1702 @@
+@layer components {
+  .ls-timeline-stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+  }
+
+  .ls-timeline-scroller {
+    container-name: timeline-scroll;
+    container-type: scroll-state;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    overflow-x: clip;
+    overflow-anchor: none;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    padding-inline: 28px;
+    /* Keep block padding at 0 so sticky code headers and sticky bottom controls anchor flush
+       against the scroller edges without scrolled code leaking above; breathing room lives on
+       `.ls-timeline-track`. */
+    padding-block: 0;
+  }
+
+  /* Flush to `.ls-timeline-stage` bottom (outside the scrollport so no text ever peeks below it)
+     and hidden while resting at the bottom. */
+  .ls-timeline-bottom-fade {
+    position: absolute;
+    inset-inline: 0 10px;
+    inset-block-end: 0;
+    block-size: 40px;
+    background: linear-gradient(
+      to bottom,
+      transparent 0%,
+      color-mix(in srgb, var(--ls-plain) 82%, transparent) 58%,
+      var(--ls-plain) 100%
+    );
+    opacity: 0;
+    transition: opacity var(--ls-dur-base) var(--ls-ease-out);
+    pointer-events: none;
+    z-index: 4;
+  }
+
+  .ls-timeline-bottom-fade[data-visible="true"] {
+    opacity: 1;
+  }
+
+  .ls-timeline-track {
+    inline-size: 100%;
+    max-inline-size: 720px;
+    margin-inline: auto;
+    padding-block: 20px 52px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Safe paint bleed so focus outlines and optical left-aligned controls stay inside
+     the border box even when `content-visibility: auto` applies `contain: paint`. */
+  .ls-timeline-item {
+    padding-inline: 8px;
+    padding-block: 2px;
+    margin-inline: -8px;
+    margin-block: -2px;
+  }
+
+  /* Semantic conversational vertical rhythm (Claude Desktop cadence):
+     generous air before new user turns, tight stacking for consecutive tool calls
+     and folded work disclosures paired with their concluding answer. */
+  .ls-timeline-item[data-row-kind="user"]:not(:first-child) {
+    margin-block-start: 20px;
+  }
+
+  .ls-timeline-time-sep + .ls-timeline-item[data-row-kind="user"] {
+    margin-block-start: 0;
+  }
+
+  .ls-timeline-item[data-row-kind="user"] + .ls-timeline-item {
+    margin-block-start: 8px;
+  }
+
+  .ls-timeline-item[data-row-kind="tool"] + .ls-timeline-item[data-row-kind="tool"] {
+    margin-block-start: -4px;
+  }
+
+  .ls-timeline-item[data-row-kind="work"] + .ls-timeline-item[data-row-kind="agent"] {
+    margin-block-start: 4px;
+  }
+
+  .ls-timeline-item[data-row-kind="agent"] + .ls-timeline-item[data-row-kind="agent"] {
+    margin-block-start: 6px;
+  }
+
+  .ls-timeline-item[data-row-kind="card"],
+  .ls-timeline-item[data-row-kind="subagent"] {
+    margin-block: 2px;
+  }
+
+  /* Tighten vertical rhythm after turns carrying a hover-only action strip without pulling
+     the action buttons outside `.ls-timeline-item`'s paint-contained border box. */
+  .ls-timeline-item:has(> .ls-turn-agent > .ls-turn-agent-actions),
+  .ls-timeline-item:has(> .ls-turn-user > .ls-turn-user-meta) {
+    margin-block-end: -10px;
+  }
+
+  /* Historical offscreen virtualization without breaking native find or scrollbar height */
+  .ls-timeline-item[data-historical="true"],
+  .ls-timeline-nested-group[data-historical="true"],
+  .ls-subagent-group[data-historical="true"] {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 72px;
+  }
+
+  /* Lift paint-containment on turns containing fenced code blocks so sticky `.ls-code-header` bars work */
+  .ls-timeline-item[data-historical="true"][data-has-code="true"] {
+    content-visibility: visible;
+  }
+
+  .ls-subagent-group[data-historical="true"] {
+    contain-intrinsic-size: auto 120px;
+  }
+
+  @supports not (content-visibility: auto) {
+    .ls-timeline-item[data-historical="true"]:not([data-has-code="true"]),
+    .ls-timeline-nested-group[data-historical="true"],
+    .ls-subagent-group[data-historical="true"] {
+      contain: layout style paint;
+    }
+  }
+
+  .ls-timeline-spacer {
+    flex-shrink: 0;
+    pointer-events: none;
+    contain: strict;
+  }
+
+  /* Quiet centered clock divider between turns separated by >15 minutes */
+  .ls-timeline-time-sep {
+    display: flex;
+    justify-content: center;
+    padding-block: 10px 2px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--ls-fg-3);
+    user-select: none;
+  }
+
+  /* Hairline divider for context compaction and chapter markers */
+  .ls-timeline-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-block: 6px;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-xs);
+  }
+
+  .ls-timeline-divider[data-strong="true"] {
+    color: var(--ls-fg-2);
+    font-weight: 600;
+  }
+
+  .ls-timeline-divider__line {
+    flex: 1 1 auto;
+    block-size: var(--ls-hairline, 1px);
+    background: var(--ls-border);
+  }
+
+  .ls-timeline-divider__label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    max-inline-size: 80%;
+  }
+
+  /* Indented thread rail for rows expanded beneath a collapsed turn-work or step summary */
+  .ls-timeline-nested-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-block-start: -2px;
+    margin-inline-start: 6px;
+    padding-inline-start: 14px;
+    padding-block: 3px 4px;
+    border-inline-start: 1px solid var(--ls-border);
+  }
+
+  .ls-timeline-nested-group .ls-turn-agent {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-timeline-nested-group .ls-markdown {
+    font-size: var(--ls-text-base);
+    line-height: 1.6;
+    color: var(--ls-fg-2);
+  }
+
+  /* Intermediate status commentary inside an expanded turn-work rail skips the 26px action strip. */
+  .ls-timeline-nested-group .ls-turn-agent-actions {
+    display: none;
+  }
+
+  /* Reserve the chevron column (12px icon + 6px gap) on non-expandable rows so tool icons align vertically. */
+  .ls-timeline-nested-group .ls-tool-row-inline {
+    padding-inline-start: 18px;
+  }
+
+  .ls-timeline-nested-group .ls-timeline-item:has(> .ls-turn-agent > .ls-turn-agent-actions) {
+    margin-block-end: -2px;
+  }
+
+  /*
+   * Jump-to-bottom pill: sticky at the end of `.ls-timeline-scroller` (which has 0 bottom padding)
+   * floating cleanly above the bottom fade with generous track clearance so it never covers text.
+   */
+  .ls-jump-bottom-anchor {
+    position: sticky;
+    inset-block-end: 6px;
+    block-size: 0;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 8;
+  }
+
+  .ls-jump-bottom-btn {
+    position: relative;
+    transform: translateY(calc(-100% + 6px));
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 30px;
+    block-size: 30px;
+    padding: 0;
+    border-radius: 999px;
+    border: var(--ls-hairline) solid var(--ls-border);
+    background: var(--ls-card);
+    color: var(--ls-fg-2);
+    box-shadow: var(--ls-shadow-popover);
+    cursor: pointer;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      opacity var(--ls-dur-base) var(--ls-ease-out),
+      transform var(--ls-dur-base) var(--ls-ease-out),
+      visibility var(--ls-dur-base) var(--ls-ease-out),
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-jump-bottom-btn[data-visible="false"] {
+    pointer-events: none;
+  }
+
+  .ls-jump-bottom-btn[data-visible="true"] {
+    opacity: 1;
+    transform: translateY(-100%);
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  @container timeline-scroll not scroll-state(scrollable: bottom) {
+    .ls-jump-bottom-btn[data-visible="true"] {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+  }
+
+  .ls-jump-bottom-btn:hover {
+    background: var(--ls-card-raised);
+    border-color: var(--ls-border-strong);
+    color: var(--ls-fg);
+  }
+
+  .ls-jump-bottom-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring), var(--ls-shadow-popover);
+  }
+
+  .ls-jump-bottom-btn[data-unseen="true"]::after {
+    content: "";
+    position: absolute;
+    inset-block-start: -2px;
+    inset-inline-end: -2px;
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 999px;
+    background: var(--ls-accent);
+    border: 1px solid var(--ls-plain);
+  }
+
+  /* User Turn (right-aligned conversational bubble; agent prose stays left-aligned) */
+  .ls-turn-user {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    contain: layout style;
+  }
+
+  /* The turn's mode (Boost, Swarm…): a quiet label above the message that started it. */
+  .ls-turn-mode {
+    align-self: flex-end;
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 500;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-turn-user-bubble {
+    inline-size: fit-content;
+    max-inline-size: min(82%, 600px);
+    min-inline-size: 0;
+    padding: 10px 14px;
+    border-radius: var(--ls-radius-xl);
+    background: var(--ls-user-bubble);
+    border: var(--ls-hairline) solid var(--ls-border);
+    box-shadow: var(--ls-elev-card), var(--ls-top-rim);
+    color: var(--ls-fg);
+    text-align: start;
+    font-family: var(--font-prose);
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-bubble);
+    letter-spacing: 0;
+    text-spacing-trim: trim-start;
+    text-autospace: normal;
+    overflow-wrap: break-word;
+  }
+
+  .ls-turn-user-bubble .ls-markdown {
+    font-size: var(--ls-text-md);
+    line-height: var(--ls-leading-bubble);
+  }
+
+  .ls-turn-user-bubble .ls-markdown p {
+    margin-block: 0 8px;
+  }
+
+  .ls-turn-user-bubble .ls-markdown p:last-child {
+    margin-block-end: 0;
+  }
+
+  .ls-turn-user-bubble .ls-markdown blockquote {
+    margin-inline: 0;
+    margin-block: 0 8px;
+    padding: 7px 10px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background: color-mix(in srgb, var(--ls-fg) 4%, transparent);
+    font-size: var(--ls-text-base);
+    line-height: 1.5;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-turn-user-bubble .ls-markdown blockquote:last-child {
+    margin-block-end: 0;
+  }
+
+  .ls-turn-user-bubble .ls-markdown blockquote p {
+    margin-block: 0 4px;
+  }
+
+  .ls-turn-user-bubble .ls-markdown blockquote p:last-child {
+    margin-block-end: 0;
+  }
+
+  .ls-turn-user-bubble .ls-markdown :not(pre) > code {
+    background: var(--ls-fill);
+  }
+
+  /* Leading slash command token in sent user bubbles — unified with ComposerBox */
+  .ls-turn-user-cmd-flow {
+    min-inline-size: 0;
+  }
+
+  .ls-turn-user-cmd-flow > .ls-user-cmd-token {
+    margin-inline-start: 0;
+    padding-inline: 0;
+    cursor: default;
+    user-select: text;
+    vertical-align: baseline;
+  }
+
+  .ls-turn-user-cmd-flow:not([data-inline="true"]) > .ls-user-cmd-token + .ls-markdown {
+    margin-block-start: 4px;
+  }
+
+  .ls-turn-user-cmd-flow[data-inline="true"] > .ls-user-cmd-token {
+    margin-inline-end: 6px;
+  }
+
+  .ls-turn-user-cmd-flow[data-inline="true"] > .ls-markdown {
+    display: contents;
+  }
+
+  .ls-turn-user-cmd-flow[data-inline="true"] > .ls-markdown > p:first-child {
+    display: inline;
+  }
+
+  .ls-turn-user-cmd-flow[data-inline="true"] > .ls-markdown > p:first-child + * {
+    margin-block-start: 8px;
+  }
+
+  .ls-turn-user-meta {
+    align-self: flex-end;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-block-size: 26px;
+    margin-inline-start: 0;
+    margin-inline-end: -2px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    opacity: 0;
+    transition: opacity var(--ls-dur-fast) var(--ls-ease-out);
+    position: relative;
+    z-index: 1;
+  }
+
+  .ls-turn-user-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .ls-turn-timestamp {
+    display: inline-flex;
+    align-items: center;
+    padding-inline: 4px;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--ls-fg-3);
+    user-select: none;
+  }
+
+  .ls-turn-timestamp--reveal {
+    opacity: 0;
+    transition: opacity var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-turn-user-meta .ls-btn[data-size="icon-sm"] {
+    inline-size: 26px;
+    block-size: 26px;
+    border-radius: var(--ls-radius-xs);
+  }
+
+  .ls-turn-user:hover .ls-turn-user-meta,
+  .ls-turn-user:focus-within .ls-turn-user-meta,
+  .ls-turn-user-meta[data-always-visible="true"],
+  .ls-turn-user-meta:has(button:not([aria-label])) {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .ls-turn-user-meta,
+    .ls-turn-user-actions,
+    .ls-turn-agent-actions .ls-turn-timestamp--reveal {
+      opacity: 1;
+    }
+  }
+
+  /* User message images sit outside & above the text bubble as crisp right-aligned square thumbnails. */
+  .ls-user-images {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    max-inline-size: min(82%, 620px);
+  }
+
+  .ls-agent-images {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 8px;
+    margin-block-start: 8px;
+  }
+
+  .ls-user-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    max-inline-size: min(82%, 620px);
+  }
+
+  .ls-agent-attachments,
+  .ls-tool-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 6px;
+    margin-block-start: 8px;
+  }
+
+  .ls-turn-resource,
+  .ls-turn-audio {
+    max-inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .ls-turn-resource[open] {
+    flex-basis: 100%;
+  }
+
+  .ls-turn-resource pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-block-size: 40vh;
+    overflow: auto;
+    padding: 10px;
+    margin-block: 6px;
+    border-radius: var(--ls-radius-md);
+    background: var(--ls-inset);
+    color: var(--ls-fg);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-turn-attachment-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-inline-size: min(280px, 100%);
+    min-block-size: 26px;
+    padding-inline: 9px;
+    padding-block: 3px;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background: var(--ls-inset);
+    color: var(--ls-fg-2);
+    font: inherit;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    text-align: start;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      border-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  :is(button, summary).ls-turn-attachment-chip {
+    cursor: pointer;
+  }
+
+  :is(button, summary).ls-turn-attachment-chip:hover {
+    background: var(--ls-hover);
+    border-color: var(--ls-border-strong);
+    color: var(--ls-fg);
+  }
+
+  :is(button, summary).ls-turn-attachment-chip:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-turn-attachment-chip > svg {
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+  }
+
+  .ls-turn-attachment-chip__name {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-user-image-wrap {
+    position: relative;
+    display: inline-flex;
+    vertical-align: top;
+  }
+
+  .ls-user-image-thumb {
+    display: block;
+    inline-size: 76px;
+    block-size: 76px;
+    border-radius: var(--ls-radius-lg);
+    border: var(--ls-hairline) solid var(--ls-border);
+    background-color: var(--ls-card);
+    object-fit: cover;
+    cursor: zoom-in;
+    transition: border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-user-image-thumb:hover {
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-agent-images .ls-user-image-thumb {
+    inline-size: auto;
+    block-size: auto;
+    max-inline-size: 240px;
+    max-block-size: 180px;
+    border-radius: var(--ls-radius-md);
+  }
+
+  .ls-user-image-thumb--placeholder {
+    display: grid;
+    place-items: center;
+    inline-size: 76px;
+    block-size: 76px;
+    background-color: var(--ls-inset);
+    color: var(--ls-fg-3);
+    cursor: default;
+  }
+
+  .ls-user-image-thumb--placeholder[data-openable="true"] {
+    cursor: pointer;
+  }
+
+  .ls-turn-user-mail {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .ls-turn-user-mail[data-before-text="true"] {
+    margin-block-end: 8px;
+  }
+
+  .ls-turn-user-mail__item {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+    overflow-wrap: anywhere;
+  }
+
+  .ls-turn-user-mail__item > strong {
+    color: var(--ls-fg);
+  }
+
+  .ls-turn-user-replies {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .ls-turn-user-replies__item {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    overflow-wrap: anywhere;
+  }
+
+  .ls-turn-user-replies__item > span {
+    color: var(--ls-fg-3);
+  }
+
+  .ls-turn-user-replies__item > strong {
+    font-weight: 500;
+  }
+
+  .ls-turn-user-meta__failed {
+    min-inline-size: 0;
+    color: var(--ls-fg-2);
+    overflow-wrap: anywhere;
+  }
+
+  .ls-driver-change-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  /* Agent Turn & Editorial Markdown (Unboxed breathable prose) */
+  .ls-turn-agent {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-inline-size: 0;
+    contain: layout style;
+  }
+
+  .ls-turn-agent[data-presentation="commentary"] .ls-markdown {
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-turn-agent[data-presentation="plan"] {
+    border-inline-start: 2px solid var(--ls-border-strong);
+    padding-inline-start: 14px;
+  }
+
+  .ls-plan-explanation { color: var(--ls-fg-2); white-space: pre-wrap; }
+
+  .ls-transcript-title,
+  .ls-tool-row-summary[data-tool-emphasis] {
+    color: var(--ls-fg);
+    font-weight: 600;
+  }
+
+  .ls-document-quote {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 16px;
+  }
+
+  .ls-document-sections {
+    flex-basis: 100%;
+    margin-inline-start: 5px;
+    padding-inline-start: 6px;
+    border-inline-start: 2px solid var(--ls-border);
+    max-block-size: min(240px, 36vh);
+    overflow: auto;
+  }
+
+  .ls-document-sections span:last-child {
+    margin-inline-start: auto;
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+    font-weight: 400;
+  }
+
+  .ls-document-sections span:first-child { color: var(--ls-fg); }
+
+  .ls-transcript-fields {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .ls-transcript-fields > div {
+    display: grid;
+    grid-template-columns: min(32%, 9rem) minmax(0, 1fr);
+    gap: 8px;
+    padding-block: 3px;
+  }
+
+  .ls-transcript-fields dt { color: var(--ls-fg-2); }
+
+  .ls-transcript-fields dd { margin: 0; white-space: pre-wrap; }
+
+  .ls-turn-agent-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-block-start: -4px;
+    margin-inline-start: -6px;
+    position: relative;
+    z-index: 1;
+  }
+
+  /* Finished-Turn Work Toggle, Folded Steps, Tool Calls, Subagents & Diffs */
+  .ls-turn-work-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-inline-size: 100%;
+    margin-inline-start: -6px;
+    padding-inline: 6px;
+    padding-block: 4px;
+    border: 0;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    text-align: start;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-turn-work-btn:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-turn-work-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-turn-work-chevron {
+    display: inline-flex;
+    color: var(--ls-fg-3);
+    transition: transform var(--ls-dur-base) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-turn-work-btn:hover .ls-turn-work-chevron {
+    color: var(--ls-fg-2);
+  }
+
+  .ls-turn-work-btn[aria-expanded="true"] .ls-turn-work-chevron {
+    transform: rotate(90deg);
+  }
+
+  .ls-turn-end-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-step-summary-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-inline-size: 100%;
+    margin-inline-start: -6px;
+    padding-inline: 6px;
+    padding-block: 4px;
+    border: 0;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    text-align: start;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-step-summary-btn:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-step-summary-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-step-summary-chevron {
+    display: inline-flex;
+    transition: transform var(--ls-dur-base) var(--ls-ease-out);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-step-summary-btn[aria-expanded="true"] .ls-step-summary-chevron {
+    transform: rotate(90deg);
+  }
+
+  /* CRITICAL COLOR DISCIPLINE: Non-zero tool exits stay neutral (--ls-fg-3);
+   * ONLY genuine subagent/workflow failures use --ls-danger! */
+  .ls-step-failure-note {
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .ls-step-failure-note[data-agent-failed="true"] {
+    color: var(--ls-danger);
+    font-weight: 500;
+  }
+
+  /* Whisper-Quiet Inline Tool & Reasoning Disclosures */
+  .ls-tool-row-inline {
+    padding-block: 1px;
+  }
+
+  .ls-thought-summary-text {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-timeline-tool-log,
+  .ls-timeline-thought-log {
+    border: 0;
+    border-color: transparent;
+    background-color: transparent;
+    border-radius: 0;
+    margin-inline-start: -6px;
+    overflow: visible;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), border-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-timeline-tool-log .ls-collapsible-log__trigger,
+  .ls-timeline-thought-log .ls-collapsible-log__trigger {
+    min-block-size: 26px;
+    padding: 3px 6px;
+    border-radius: var(--ls-radius-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-timeline-tool-log .ls-collapsible-log__trigger:hover,
+  .ls-timeline-thought-log .ls-collapsible-log__trigger:hover {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-timeline-tool-log[data-open="true"] .ls-collapsible-log__trigger,
+  .ls-timeline-thought-log[data-open="true"] .ls-collapsible-log__trigger {
+    color: var(--ls-fg-2);
+  }
+
+  .ls-timeline-tool-log[data-open="true"] .ls-collapsible-log__inner,
+  .ls-timeline-thought-log[data-open="true"] .ls-collapsible-log__inner {
+    border-block-start: 0;
+    border-inline-start: var(--ls-hairline) solid var(--ls-border);
+    margin-inline-start: 14px;
+    padding: 4px 0 4px 12px;
+  }
+
+  /* Diff tools already render a self-contained `.ls-diff-block`: keep full width under trigger. */
+  .ls-timeline-tool-log[data-open="true"]:has(.ls-diff-block) .ls-collapsible-log__inner {
+    border-inline-start: 0;
+    margin-inline-start: 6px;
+    padding: 4px 0 2px;
+  }
+
+  /* Individual Tool Call Row */
+  .ls-tool-row-summary {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 6px;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-tool-row-summary > svg,
+  .ls-tool-row-summary > .ls-icon,
+  .ls-tool-row-summary > .ls-status-dot {
+    flex-shrink: 0;
+  }
+
+  .ls-tool-row-summary > .ls-status-dot {
+    margin-inline: 2px;
+  }
+
+  .ls-tool-verb {
+    color: var(--ls-fg-2);
+    flex-shrink: 0;
+  }
+
+  .ls-tool-row-summary[data-outcome="pending"] .ls-tool-verb {
+    color: var(--ls-waiting);
+    font-weight: 500;
+  }
+
+  .ls-tool-subject {
+    color: var(--ls-fg);
+    font-weight: 500;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-tool-subject[data-code="true"] {
+    font-family: var(--font-mono-inline);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 400;
+    padding-inline: 5px;
+    padding-block: 1px;
+    border-radius: var(--ls-radius-xs);
+    background: var(--ls-fill);
+    color: var(--ls-code-fg);
+  }
+
+  .ls-tool-note {
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .ls-tool-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-block-start: 4px;
+  }
+
+  .ls-tool-pre {
+    margin: 0;
+    padding: 9px 12px;
+    max-block-size: 320px;
+    overflow: auto;
+    border-radius: var(--ls-radius-sm);
+    border: 0;
+    background: var(--ls-code);
+    color: var(--ls-code-fg);
+    font-family: var(--font-mono);
+    font-variant-ligatures: none;
+    font-size: max(11px, calc(var(--ls-code-font-size, 13px) - 1px));
+    line-height: max(18px, calc(var(--ls-code-line-height, 20px) - 2px));
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .ls-tool-exit-note {
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    padding-inline: 2px;
+  }
+
+  /* Subagent Group & Spawn Rows (flat unboxed hairline list — zero nested boxes) */
+  .ls-subagent-group {
+    padding: 0;
+    margin-inline: 0;
+    margin-block: 4px;
+    border-radius: 0;
+    border: 0;
+    border-block: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background: transparent;
+    overflow: visible;
+    contain: layout style;
+  }
+
+  .ls-subagent-group__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 0;
+    background: transparent;
+    border-block-end: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--ls-fg-2);
+  }
+
+  .ls-subagent-group__summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 500;
+    min-inline-size: 0;
+  }
+
+  .ls-subagent-group__toggle {
+    appearance: none;
+    border: 0;
+    padding: 2px 6px;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-2);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-subagent-group__toggle:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-subagent-group__toggle:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-subagent-group__list > div + div {
+    border-block-start: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+  }
+
+  .ls-subagent-group__more {
+    appearance: none;
+    inline-size: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    padding: 6px 0;
+    border: 0;
+    border-block-start: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-fast) var(--ls-ease-out), color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-subagent-group__more:hover {
+    background: transparent;
+    color: var(--ls-fg);
+  }
+
+  .ls-subagent-group__more:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: -2px;
+  }
+
+  .ls-subagent-card {
+    border-radius: var(--ls-radius-sm);
+    border: 0;
+    border-block: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background: transparent;
+    overflow: clip;
+    transition: border-color var(--ls-dur-fast) var(--ls-ease-out), background-color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-subagent-card[data-grouped="true"] {
+    border: 0;
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+  }
+
+  .ls-subagent-card[data-agent-failed="true"] {
+    border-block-color: color-mix(in oklab, var(--ls-danger) 28%, var(--ls-border-subtle));
+  }
+
+  .ls-subagent-card[data-tab-open="true"] {
+    background: var(--ls-selection);
+  }
+
+  .ls-subagent-card[data-grouped="true"][data-tab-open="true"] {
+    background: var(--ls-selection);
+  }
+
+  .ls-subagent-card__head,
+  .ls-subagent-header {
+    inline-size: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 6px;
+    min-inline-size: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+  }
+
+  .ls-subagent-card[data-grouped="true"] .ls-subagent-card__head {
+    padding: 7px 12px;
+    gap: 8px;
+  }
+
+  button.ls-subagent-card__head,
+  button.ls-subagent-header,
+  .ls-subagent-card__head[role="button"] {
+    cursor: pointer;
+    transition: background-color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  button.ls-subagent-card__head:hover,
+  button.ls-subagent-header:hover,
+  .ls-subagent-card__head[role="button"]:hover {
+    background-color: var(--ls-hover);
+  }
+
+  button.ls-subagent-card__head:focus-visible,
+  button.ls-subagent-header:focus-visible,
+  .ls-subagent-card__head[role="button"]:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: -2px;
+  }
+
+  .ls-subagent-main {
+    min-inline-size: 0;
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ls-subagent-title-line {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .ls-subagent-title {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg);
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 220px;
+  }
+
+  /* Gives way before the title: a long model id must not run under the status and Cancel. */
+  .ls-subagent-model {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+    font-family: var(--font-mono);
+    flex: 0 2 auto;
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-subagent-inline-task,
+  .ls-subagent-subtitle {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-2);
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-inline-size: 0;
+  }
+
+  .ls-subagent-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ls-subagent-steps {
+    color: var(--ls-fg-3);
+  }
+
+  .ls-subagent-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--ls-fg-3);
+    white-space: nowrap;
+  }
+
+  .ls-subagent-status[data-state="running"] {
+    color: var(--ls-accent);
+    font-weight: 500;
+  }
+
+  .ls-subagent-status[data-state="failed"] {
+    color: var(--ls-danger);
+    font-weight: 500;
+  }
+
+  /* Plan, Notice, Error & Live Activity Rows (flat editorial hairline blocks — zero boxed cards) */
+  .ls-plan-card {
+    border-radius: 0;
+    border: 0;
+    border-block: var(--ls-hairline) solid var(--ls-border);
+    background: transparent;
+    overflow: visible;
+    padding-block: 4px;
+  }
+
+  .ls-plan-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 0 2px;
+  }
+
+  .ls-plan-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+  }
+
+  .ls-plan-title > span {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-plan-header > .ls-badge {
+    flex-shrink: 0;
+  }
+
+  .ls-plan-markdown {
+    padding: 8px 0 6px;
+  }
+
+  .ls-plan-entries {
+    padding: 8px 0 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .ls-plan-entry {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-plan-entry > .ls-desktop-icon {
+    margin-block-start: calc((var(--ls-leading-base) - 14px) / 2);
+    flex-shrink: 0;
+  }
+
+  .ls-plan-entry[data-status="completed"] > .ls-desktop-icon { color: var(--ls-ok); }
+
+  .ls-plan-entries[data-active="true"] .ls-plan-entry[data-status="in_progress"] > .ls-desktop-icon { color: var(--ls-accent); }
+
+  .ls-plan-entries[data-active="true"] .ls-plan-entry[data-status="in_progress"] {
+    color: var(--ls-fg);
+    font-weight: 500;
+  }
+
+  .ls-notice-card__title {
+    font-weight: 500;
+    color: var(--ls-fg);
+  }
+
+  /* Calm Session Error Block: uniform subtle hairline, zero colored left stripes */
+  .ls-error-card {
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline, 1px) solid var(--ls-border-subtle);
+    background: var(--ls-bg);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .ls-error-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .ls-error-title > svg,
+  .ls-error-title > .ls-icon {
+    color: var(--ls-danger);
+    flex-shrink: 0;
+  }
+
+  .ls-error-hint {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-error-card__footer {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-block-start: 2px;
+  }
+
+  .ls-error-card__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ls-error-card__toggle {
+    appearance: none;
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 0;
+    border: 0;
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition: color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-error-card__toggle:hover {
+    color: var(--ls-fg);
+  }
+
+  .ls-error-card__toggle:focus-visible {
+    outline: var(--ls-focus-outline);
+    outline-offset: 2px;
+    border-radius: var(--ls-radius-xs);
+  }
+
+  /* A settled permission: the command gives way, what happened to it stays whole. */
+  .ls-permission-result-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-permission-result-row__title {
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ls-permission-result-row__outcome {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .ls-live-row {
+    display: inline-flex;
+    align-items: center;
+    max-inline-size: 100%;
+    gap: 8px;
+    padding-inline: 2px;
+    padding-block: 4px;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+  }
+
+  /* Only the turn's clock: what runs is already shown as live in the row above. */
+  .ls-live-row[data-quiet="true"] .ls-live-label {
+    color: var(--ls-fg-3);
+  }
+
+  /* The running turn's mode (Boost, Swarm…) keeps its width beside a long activity text. */
+  .ls-live-mode {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--ls-fg);
+  }
+
+  /* A tool's own running text can be any length: it is cut, the clock and Stop keep their size. */
+  .ls-live-label {
+    color: var(--ls-fg-2);
+    min-inline-size: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* The visual system allows one moving thing on a running row: a light passing across the
+     text ("文字微光"). An opacity loop read as pulsing, which it bans. The highlight is clipped
+     to the glyphs, so it is the text itself that shimmers, never a decorated surface. */
+  .ls-live-row:not([data-quiet="true"]) .ls-live-label {
+    color: var(--ls-fg-2);
+    background-image: linear-gradient(
+      90deg,
+      var(--ls-fg-2) 0%,
+      var(--ls-fg-2) 40%,
+      var(--ls-fg) 50%,
+      var(--ls-fg-2) 60%,
+      var(--ls-fg-2) 100%
+    );
+    background-size: 250% 100%;
+    background-position: 100% 0;
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: ls-live-sheen 2.4s linear infinite;
+  }
+
+  @keyframes ls-live-sheen {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: 0% 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ls-live-row:not([data-quiet="true"]) .ls-live-label {
+      animation: none;
+      background-image: none;
+      -webkit-text-fill-color: currentColor;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .ls-live-row:not([data-quiet="true"]) .ls-live-label {
+      animation: none;
+      background-image: none;
+      -webkit-text-fill-color: currentColor;
+    }
+  }
+
+  .ls-live-elapsed {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-variant-numeric: tabular-nums;
+    color: var(--ls-fg-3);
+  }
+
+  /* Quiet borderless inline cancel link on the live status row (no boxed button inside chat prose) */
+  .ls-live-stop-btn {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    white-space: nowrap;
+    min-block-size: 20px;
+    padding-inline: 5px;
+    border-radius: var(--ls-radius-xs);
+    border: 0;
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color var(--ls-dur-hover) var(--ls-ease-out), color var(--ls-dur-hover) var(--ls-ease-out);
+  }
+
+  .ls-live-stop-btn:hover {
+    background: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  /* Session states and cards added with the timeline fixes */
+  .ls-timeline-earlier {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 36px;
+    padding-block: 4px;
+  }
+
+  .ls-timeline-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 48px 16px;
+    text-align: center;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-timeline-empty[data-loading="true"] {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 20px 0;
+    text-align: start;
+  }
+
+  .ls-timeline-skeleton {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    inline-size: 100%;
+  }
+
+  .ls-timeline-skeleton__user {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .ls-timeline-skeleton__agent {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .ls-wrap-up-label {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 600;
+  }
+
+  .ls-wrap-up-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 16px;
+  }
+
+  .ls-wrap-up-ask {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-2);
+  }
+
+  .ls-wrap-up-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .ls-wrap-up-chip {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 28px;
+    padding-inline: 12px;
+    border: 1px solid var(--ls-border);
+    border-radius: var(--ls-radius-sm);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    color: var(--ls-fg-3);
+  }
+
+  .ls-wrap-up-chip[data-sent="true"] {
+    color: var(--ls-fg);
+    border-color: var(--ls-border-strong);
+  }
+
+  .ls-started-session {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    inline-size: 100%;
+    padding: 10px 8px;
+    border: 0;
+    border-block: var(--ls-hairline) solid var(--ls-border-subtle);
+    border-radius: var(--ls-radius-sm);
+    background: transparent;
+    color: var(--ls-fg);
+    text-align: start;
+    font: inherit;
+  }
+
+  button.ls-started-session {
+    cursor: pointer;
+  }
+
+  button.ls-started-session:hover {
+    background: var(--ls-hover);
+  }
+
+  button.ls-started-session:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-started-session-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1;
+    min-inline-size: 0;
+  }
+
+  .ls-started-session-text > strong {
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+  }
+
+  .ls-started-session-text > small {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-3);
+  }
+}

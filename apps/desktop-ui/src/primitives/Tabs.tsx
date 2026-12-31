@@ -15,6 +15,7 @@ import {
 import { DesktopIcon, type DesktopIconName } from "../icons";
 import { Badge } from "./Badge";
 import { cn } from "./utils";
+import "./Tabs.css";
 
 type TabsVariant = "underline" | "segmented";
 

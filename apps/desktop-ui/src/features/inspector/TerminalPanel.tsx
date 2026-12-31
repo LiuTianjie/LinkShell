@@ -61,6 +61,7 @@ import {
   type TerminalSearchMatch,
 } from "./terminal-runtime";
 import { useInspectorConnection } from "./use-inspector-connection";
+import "./TerminalPanel.css";
 
 function focusSessionComposer(): void {
   requestComposerFocus();

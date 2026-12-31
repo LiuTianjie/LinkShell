@@ -28,6 +28,7 @@ import {
   terminalLightAnsiPalette,
   wcagContrast,
 } from "../src/theme";
+import { readStyles } from "./stylesheets";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const readStyle = (fileName: string) =>
@@ -214,7 +215,7 @@ describe("LinkShell Desktop brand & CSS cascade invariants", () => {
   });
 
   it("enforces cross-platform macOS traffic-light & Windows titleBarOverlay safe zones in chrome.css", () => {
-    const chromeCss = readStyle("chrome.css");
+    const chromeCss = readStyles("shell", "global");
     expect(chromeCss).not.toContain("desktop-sidebar-toggle-pin");
     expect(chromeCss).toContain("padding-inline-start: 84px;");
     expect(chromeCss).toContain("--titlebar-left-inset: 84px;");
@@ -319,8 +320,8 @@ describe("WCAG AA >= 4.5:1 multi-elevation contrast across Light and Dark modes"
     }
 
     const tokensCss = readStyle("tokens.css");
-    const chromeCss = readStyle("chrome.css");
-    const inspectorCss = readStyle("inspector.css");
+    const chromeCss = readStyles("shell", "global");
+    const inspectorCss = readStyles("inspector");
     expect(tokensCss).toContain("--ls-terminal-bg: light-dark(#faf9f6, #161614);");
     expect(tokensCss).toContain("--ls-terminal-fg: light-dark(#1a1918, #ebe8e1);");
     expect(tokensCss).toContain("--ls-terminal-chrome: light-dark(#f3f2ee, #1b1b19);");
