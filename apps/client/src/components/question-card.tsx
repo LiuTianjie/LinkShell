@@ -1,6 +1,6 @@
 import { recommendedLabel, type PendingPermission } from "@linkshell/client-core";
 import { questionAnswerError, type Question, type QuestionAnswer } from "@linkshell/wire";
-import { Fragment, useCallback, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
 import { useKeyboardState } from "react-native-keyboard-controller";
@@ -70,42 +70,42 @@ function Field({
         const selected = entry.values.includes(option.value);
         // The agent's English "(Recommended)" reads as a 推荐 tag; the label sent back is unchanged.
         const label = recommendedLabel(option.label);
-        return (
-          <Fragment key={option.value}>
-            <Pressable
-              disabled={disabled}
-              onPress={() => pick(option.value)}
-              accessibilityRole={many ? "checkbox" : "radio"}
-              accessibilityState={{ checked: selected, disabled }}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 10,
-                minHeight: 44,
-                paddingVertical: 9,
-                paddingHorizontal: 12,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                backgroundColor: selected ? colors.accentSoft : colors.fill,
-              }}
-            >
-              <Icon
-                sf={many ? (selected ? "checkmark.square.fill" : "square") : selected ? "checkmark.circle.fill" : "circle"}
-                md={many ? (selected ? "check_box" : "check_box_outline_blank") : selected ? "radio_button_checked" : "radio_button_unchecked"}
-                size={18}
-                color={selected ? colors.accent : colors.tertiaryLabel}
-              />
-              <View style={{ flex: 1, gap: 1 }}>
-                <Text style={[type.subhead, { color: colors.label, fontWeight: selected ? "600" : "400" }]}>
-                  {label.text}
-                  {label.recommended ? <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>{`  ${say({ zh: "推荐", en: "Recommended", ja: "おすすめ" })}`}</Text> : null}
-                </Text>
-                {option.description ? <Text style={[type.caption, { color: colors.secondaryLabel }]}>{option.description}</Text> : null}
-              </View>
-            </Pressable>
-            {option.preview ? <OptionPreview label={label.text} source={option.preview} /> : null}
-          </Fragment>
+        const choice = (
+          <Pressable key={option.value}
+            disabled={disabled}
+            onPress={() => pick(option.value)}
+            accessibilityRole={many ? "checkbox" : "radio"}
+            accessibilityState={{ checked: selected, disabled }}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 10,
+              minHeight: 44,
+              paddingVertical: 9,
+              paddingHorizontal: 12,
+              borderRadius: radius.control,
+              borderCurve: "continuous",
+              backgroundColor: selected ? colors.accentSoft : colors.fill,
+            }}
+          >
+            <Icon
+              sf={many ? (selected ? "checkmark.square.fill" : "square") : selected ? "checkmark.circle.fill" : "circle"}
+              md={many ? (selected ? "check_box" : "check_box_outline_blank") : selected ? "radio_button_checked" : "radio_button_unchecked"}
+              size={18}
+              color={selected ? colors.accent : colors.tertiaryLabel}
+            />
+            <View style={{ flex: 1, gap: 1 }}>
+              <Text style={[type.subhead, { color: colors.label, fontWeight: selected ? "600" : "400" }]}>
+                {label.text}
+                {label.recommended ? <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>{`  ${say({ zh: "推荐", en: "Recommended", ja: "おすすめ" })}`}</Text> : null}
+              </Text>
+              {option.description ? <Text style={[type.footnote, { color: colors.label, opacity: 0.7 }]}>{option.description}</Text> : null}
+            </View>
+          </Pressable>
         );
+        return option.preview
+          ? <OptionPreview key={option.value} label={label.text} source={option.preview}>{choice}</OptionPreview>
+          : choice;
       })}
       {typed || question.other ? (
         <TextInput

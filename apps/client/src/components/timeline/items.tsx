@@ -652,7 +652,6 @@ export const PlanCard = memo(function PlanCard({ item, active }: { item: Of<"pla
                     flex: 1,
                     color: complete ? colors.secondaryLabel : colors.label,
                     fontWeight: current ? "600" : "400",
-                    textDecorationLine: complete ? "line-through" : "none",
                   },
                 ]}
               >

@@ -6,6 +6,8 @@ import {
 } from "@linkshell/client-core";
 import { openInspectorTab } from "../inspector/inspector-tabs-store";
 import { useI18n, type Connection } from "@/core";
+import { DesktopIcon } from "@/icons";
+import { IconButton } from "@/primitives";
 import { getResolvedTheme } from "@/theme";
 
 /** Tabs hold identifiers only. If history is no longer loaded, never substitute
@@ -95,26 +97,36 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ connect
       setBusy(false);
     }
   };
+  const name = widgetName(widget);
+  const action = busy ? copy.loading : page ? copy.close : failed ? copy.retry : title;
   return (
     <section className="ls-transcript-widget" data-panel={panel}>
-      <div>
-        {(!panel || !page) && <button type="button" aria-expanded={!!page} disabled={busy} onClick={() => void toggle()}>
-          {busy ? copy.loading : page ? copy.close : failed ? copy.retry : title}
-        </button>}
-        <span>{failed ? copy.failed : widgetName(widget)}</span>
-        {!panel && widget.type === "mcp" && <button type="button" onClick={() =>
-          openInspectorTab(connection.computer.key, sessionId, {
-            id: `mcp-result:${widget.item.id}`, kind: "mcp", toolCallId: widget.item.id,
-            appId: resultAppKey(widget), title: `${copy.snapshot} · ${widget.server}`,
-          })}>{copy.panel}</button>}
-        {page && !panel && <button type="button" onClick={() => setLarge(value => !value)}>{large ? copy.shrink : copy.expand}</button>}
-      </div>
+      {(!panel || !page) && (
+        <div className="ls-widget-header">
+          <button type="button" className="ls-widget-toggle" aria-expanded={!!page}
+            disabled={busy} aria-label={`${action} · ${name}`} title={`${action} · ${name}`} onClick={() => void toggle()}>
+            <DesktopIcon name={busy ? "spinner" : widget.type === "mcp" ? "puzzle" : "file-code"} size="md" />
+            <span className="ls-widget-name">{name}</span>
+            {failed || busy ? <span>{action}</span> : <DesktopIcon name={page ? "chevron-up" : "chevron-down"} size="xs" />}
+          </button>
+          {!panel && widget.type === "mcp" && (
+            <IconButton icon="inspector-toggle" label={copy.panel} onClick={() =>
+              openInspectorTab(connection.computer.key, sessionId, {
+                id: `mcp-result:${widget.item.id}`, kind: "mcp", toolCallId: widget.item.id,
+                appId: resultAppKey(widget), title: `${copy.snapshot} · ${widget.server}`,
+              })} />
+          )}
+          {page && <IconButton icon={large ? "minimize" : "maximize"} label={large ? copy.shrink : copy.expand}
+            onClick={() => setLarge(value => !value)} />}
+        </div>
+      )}
+      {failed && <small role="status">{copy.failed}</small>}
       {failed && widget.type === "visualization" && <small>{widget.file}</small>}
       {page && (
         <>
           <iframe ref={frame} title={title} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={page}
             data-large={large} />
-          <small>{copy.local}</small>
+          <small><DesktopIcon name="lock" size="xs" />{copy.local}</small>
         </>
       )}
     </section>

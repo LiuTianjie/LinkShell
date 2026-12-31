@@ -3,13 +3,14 @@ import { Buffer } from "buffer";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { WebView } from "react-native-webview";
+import { Icon } from "@/components/icon";
 import { Text } from "@/components/fixed-text";
 import { useOptionalConnection, type Connection } from "@/lib/client";
 import { useTimelineSession } from "./context";
 import { openFile } from "@/lib/links";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
-import { type } from "@/theme/type";
+import { radius, type } from "@/theme/type";
 
 // Only fixed player code goes into the document. Chunk acknowledgements keep
 // a slow WebView from queuing a whole base64 movie on the native bridge.
@@ -88,24 +89,31 @@ function Recording({ path, label, mime, link }: Props & { link?: Connection["lin
     }
   };
 
+  const name = label || downloadName(path);
+  const format = label ? path.split(".").pop()?.toUpperCase() : null;
+  const action = open ? (percent == null ? copy.closePreview : copy.cancel) : failure ? copy.retry : copy.video;
   return (
-    <View style={{ gap: 4 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-        <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} disabled={!link}
-          style={{ minHeight: 44, justifyContent: "center" }}
+    <View>
+      <View style={{ flexDirection: "row", alignItems: "center" }}>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: open, disabled: !link }} disabled={!link}
+          accessibilityLabel={`${action} · ${name}`}
+          style={({ pressed }) => ({ flex: 1, minHeight: 44, flexDirection: "row", gap: 10, alignItems: "center", opacity: pressed || !link ? 0.55 : 1 })}
           onPress={() => { stop(); setPercent(0); setFailure(undefined); setOpen(!open); }}>
-          <Text style={[type.footnote, { color: colors.accent }]}>
-            {open ? percent == null ? copy.closePreview : `${copy.cancel} · ${percent}%` : failure ? copy.retry : copy.video}
+          <Icon sf={open ? "xmark.circle" : failure ? "arrow.clockwise.circle" : "play.circle.fill"}
+            md={open ? "cancel" : failure ? "refresh" : "play_circle"} size={24} color={colors.accent} />
+          <Text numberOfLines={2} style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "500" }]}>{name}</Text>
+          <Text style={[type.caption, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
+            {open ? (percent == null ? copy.closePreview : `${percent}%`) : failure ? copy.retry : format}
           </Text>
         </Pressable>
-        <Pressable accessibilityRole="link" style={{ flex: 1, minHeight: 44, justifyContent: "center" }}
-          accessibilityLabel={`${copy.openFile} · ${label || downloadName(path)}`} onPress={() => openFile({ path })}>
-          <Text numberOfLines={2} style={[type.footnote, { color: colors.label }]}>{failure ? `${copy.openFile} · ` : ""}{label || downloadName(path)}</Text>
+        <Pressable accessibilityRole="link" accessibilityLabel={`${copy.openFile} · ${name}`} onPress={() => openFile({ path })}
+          style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.55 : 1 })}>
+          <Icon sf="arrow.up.right.square" md="open_in_new" size={17} color={colors.secondaryLabel} />
         </Pressable>
       </View>
       {failure || !link ? <Text style={[type.caption, { color: colors.secondaryLabel }]}>{copy[failure ?? "videoFailed"]}</Text> : null}
       {open && link ? (
-        <View style={{ width: "100%", aspectRatio: 16 / 9 }}>
+        <View style={{ width: "100%", aspectRatio: 16 / 9, borderRadius: radius.chip, overflow: "hidden" }}>
           <WebView ref={frame} source={player} incognito originWhitelist={["*"]} allowFileAccess={false}
             allowUniversalAccessFromFileURLs={false} javaScriptCanOpenWindowsAutomatically={false}
             allowsInlineMediaPlayback allowsFullscreenVideo mediaPlaybackRequiresUserAction

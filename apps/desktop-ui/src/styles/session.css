@@ -1832,13 +1832,83 @@
   }
 
   .ls-recording { display: block; max-width: 100%; color: var(--ls-fg-2); }
-  .ls-recording-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
-  .ls-recording-actions button { text-align: start; overflow-wrap: anywhere; }
+  .ls-recording-actions {
+    display: flex;
+    align-items: center;
+    padding-inline: 6px;
+    margin-inline: -6px;
+    border-radius: var(--ls-radius-sm);
+  }
+  .ls-recording-actions:hover { background: var(--ls-hover); }
+  .ls-recording-toggle {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    text-align: start;
+    gap: 10px;
+    padding-block: 5px;
+    padding-inline-end: 6px;
+    cursor: pointer;
+  }
+  .ls-recording-icon {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+    color: var(--ls-accent);
+    background: var(--ls-accent-soft);
+    border-radius: 50%;
+  }
+  .ls-recording-name {
+    flex: 1;
+    overflow-wrap: anywhere;
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
+    font-weight: 500;
+    color: var(--ls-fg);
+  }
+  .ls-recording-meta {
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-variant-numeric: tabular-nums;
+  }
   .ls-recording video { display: block; max-width: 100%; max-height: 60vh; margin-block: 6px; border-radius: var(--ls-radius-md); }
 
+  .ls-question-with-preview {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 16px;
+  }
+  .ls-question-with-preview .ls-question-option { min-width: 0; }
+  .ls-question-with-preview .ls-option-preview { display: contents; }
+  .ls-question-with-preview .ls-option-preview > button {
+    margin: 4px 0 0;
+    min-height: var(--ls-ctrl-sm);
+  }
   .ls-option-preview { min-width: 0; overflow-wrap: anywhere; }
-  .ls-option-preview iframe { display: block; width: 100%; height: min(260px, 40vh); border: 0; }
-  .ls-option-preview pre { overflow: auto; max-height: min(260px, 40vh); white-space: pre; }
+  .ls-option-preview :is(iframe, pre) {
+    grid-column: 1 / -1;
+    display: block;
+    width: 100%;
+    min-width: 0;
+    margin: 6px 0;
+    border: 0;
+    border-radius: var(--ls-radius-md);
+  }
+  .ls-option-preview iframe { height: min(112px, 40vh); }
+  .ls-option-preview pre {
+    padding: 10px 12px;
+    background: var(--ls-fill);
+    overflow: auto;
+    max-height: min(260px, 40vh);
+    white-space: pre;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+  }
+
   .ls-document-quote {
     display: flex;
     flex-wrap: wrap;
@@ -1847,6 +1917,9 @@
   }
   .ls-document-sections {
     flex-basis: 100%;
+    padding: 4px;
+    border-radius: var(--ls-radius-md);
+    background: var(--ls-fill);
     max-block-size: min(240px, 36vh);
     overflow: auto;
   }
@@ -1859,7 +1932,14 @@
     overflow-wrap: anywhere;
     padding-block: 6px;
   }
-  .ls-document-sections span { color: var(--ls-fg-3); font-variant-numeric: tabular-nums; }
+  .ls-document-sections span:first-child {
+    min-width: 4ch;
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+    font-weight: 400;
+  }
+  .ls-document-sections span + span { color: var(--ls-fg); }
 
   .ls-transcript-widget {
     margin-block: 6px;
@@ -1867,24 +1947,38 @@
     border-radius: var(--ls-radius-md);
     overflow: clip;
   }
-  .ls-transcript-widget > div {
+  .ls-widget-header {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
-    padding: 6px 12px;
+    gap: 2px;
+    padding: 4px 6px;
+    background: var(--ls-fill);
     color: var(--ls-fg-2);
+  }
+  .ls-widget-toggle {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: var(--ls-radius-sm);
+    cursor: pointer;
+    text-align: start;
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
   }
-  .ls-transcript-widget span { flex: 1; overflow-wrap: anywhere; }
-  .ls-transcript-widget button {
-    color: var(--ls-accent);
-    padding-block: 4px;
-    cursor: pointer;
+  .ls-widget-toggle:enabled:hover { background: var(--ls-hover); }
+  .ls-widget-name {
+    min-width: 0;
+    overflow: clip;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ls-fg);
+    font-size: var(--ls-text-base);
+    line-height: var(--ls-leading-base);
     font-weight: 500;
   }
-  .ls-transcript-widget button:hover { text-decoration: underline; }
   .ls-transcript-widget iframe { display: block; border: 0; width: 100%; height: var(--ls-widget-height, 96px); max-height: 55vh; }
   .ls-transcript-widget iframe[data-large="true"] { height: 78vh; max-height: none; }
   .ls-transcript-widget[data-panel="true"] {
@@ -1895,7 +1989,16 @@
     border: none;
   }
   .ls-transcript-widget[data-panel="true"] iframe { flex: 1; min-height: 0; max-height: none; }
-  .ls-transcript-widget small { display: block; padding: 6px 12px; color: var(--ls-fg-2); overflow-wrap: anywhere; }
+  .ls-transcript-widget small {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    color: var(--ls-fg-2);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    overflow-wrap: anywhere;
+  }
 
   .ls-transcript-fields {
     margin: 0;
@@ -3491,9 +3594,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 0 8px;
-    border-block-end: var(--ls-hairline) solid var(--ls-border-subtle);
-    background: transparent;
+    padding: 6px 0 2px;
   }
 
   .ls-plan-title {
@@ -3537,11 +3638,14 @@
     color: var(--ls-fg-2);
   }
 
-  .ls-plan-entry[data-status="completed"] {
-    color: var(--ls-fg-3);
+  .ls-plan-entry > .ls-desktop-icon {
+    margin-block-start: calc((var(--ls-leading-base) - 14px) / 2);
+    flex-shrink: 0;
   }
+  .ls-plan-entry[data-status="completed"] > .ls-desktop-icon { color: var(--ls-ok); }
+  .ls-plan-entries[data-active="true"] .ls-plan-entry[data-status="in_progress"] > .ls-desktop-icon { color: var(--ls-accent); }
 
-  .ls-plan-entry[data-status="in_progress"] {
+  .ls-plan-entries[data-active="true"] .ls-plan-entry[data-status="in_progress"] {
     color: var(--ls-fg);
     font-weight: 500;
   }
@@ -4201,6 +4305,7 @@
   }
 
   .ls-question-option-body {
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     gap: 2px;

@@ -1,8 +1,9 @@
 import { memo, useMemo, useState } from "react";
-import { Modal, Pressable, View, useColorScheme, useWindowDimensions } from "react-native";
+import { ActivityIndicator, Modal, Pressable, StyleSheet, View, useColorScheme, useWindowDimensions } from "react-native";
 import { WebView } from "react-native-webview";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { canReplayWidget, loadTranscriptWidget, WIDGET_FAILED, widgetCopy, widgetHeight, widgetName, type TranscriptPage, type TranscriptWidget } from "@linkshell/client-core";
+import { Icon } from "@/components/icon";
 import { Text } from "@/components/fixed-text";
 import { useOptionalConnection } from "@/lib/client";
 import { useLocale } from "@/lib/locale";
@@ -21,7 +22,7 @@ function ResultPage({ page, fullscreen, fail, onHeight }: {
     baseUrl: "about:blank",
   }), [page, fullscreen]);
   return (
-    <WebView source={source} originWhitelist={["*"]} incognito allowFileAccess={false} allowUniversalAccessFromFileURLs={false}
+    <WebView source={source} style={{ backgroundColor: colors.plain }} originWhitelist={["*"]} incognito allowFileAccess={false} allowUniversalAccessFromFileURLs={false}
       javaScriptCanOpenWindowsAutomatically={false} nestedScrollEnabled
       onShouldStartLoadWithRequest={({ url }) => url === "about:blank" || url === "about:srcdoc"}
       onMessage={({ nativeEvent }) => {
@@ -30,6 +31,15 @@ function ResultPage({ page, fullscreen, fail, onHeight }: {
         if (next) onHeight?.(next);
       }}
       onError={fail} onContentProcessDidTerminate={fail} onRenderProcessGone={fail} />
+  );
+}
+
+function LocalNotice({ children }: { children: string }) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 8 }}>
+      <Icon sf="lock" md="lock" size={12} color={colors.secondaryLabel} />
+      <Text style={[type.caption, { color: colors.secondaryLabel, flexShrink: 1 }]}>{children}</Text>
+    </View>
   );
 }
 
@@ -71,19 +81,31 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ widget 
     }
   };
   const title = widget.type === "mcp" ? copy.snapshot : copy.view;
+  const action = busy ? copy.loading : page ? copy.close : failed ? copy.retry : title;
+  const name = widgetName(widget);
+  const unavailable = !sessionId || !link;
   return (
-    <View style={{ borderColor: colors.separator, borderWidth: 1, borderRadius: radius.control, overflow: "hidden" }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10 }}>
-        <Pressable accessibilityRole="button" accessibilityState={{ expanded: !!page }} disabled={!sessionId || !link || busy}
-          style={{ paddingVertical: 12 }} onPress={() => void toggle()}>
-          <Text style={[type.subhead, { color: colors.accent, fontWeight: "500" }]}>{busy ? copy.loading : page ? copy.close : failed ? copy.retry : title}</Text>
+    <View style={{ borderColor: colors.separator, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.control, overflow: "hidden" }}>
+      <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: colors.fill }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={`${action} · ${name}`}
+          accessibilityState={{ expanded: !!page, busy, disabled: unavailable || busy }} disabled={unavailable || busy}
+          style={({ pressed }) => ({
+            flex: 1, flexDirection: "row", gap: 8, alignItems: "center", minHeight: 44, paddingHorizontal: 12, opacity: pressed ? 0.55 : 1,
+          })} onPress={() => void toggle()}>
+          {busy ? <ActivityIndicator size="small" color={colors.secondaryLabel} /> :
+            <Icon sf={widget.type === "mcp" ? "puzzlepiece.extension" : "chevron.left.forwardslash.chevron.right"}
+              md={widget.type === "mcp" ? "extension" : "code"} size={17} color={colors.secondaryLabel} />}
+          <Text numberOfLines={1} style={[type.subhead, { fontWeight: "500", color: colors.label, flexShrink: 1 }]}>{name}</Text>
+          {failed || busy ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{action}</Text> :
+            <Icon sf={page ? "chevron.up" : "chevron.down"} md={page ? "expand_less" : "expand_more"} size={13} color={colors.secondaryLabel} />}
         </Pressable>
-        <Text numberOfLines={2} style={[type.caption, { color: colors.secondaryLabel, flex: 1 }]}>{failed || !sessionId || !link ? copy.failed : widgetName(widget)}</Text>
-        {page ? <Pressable accessibilityRole="button" hitSlop={8} onPress={() => setLarge(value => !value)}>
-          <Text style={[type.subhead, { color: colors.accent }]}>{copy.fullscreen}</Text>
+        {page ? <Pressable accessibilityRole="button" accessibilityLabel={copy.fullscreen} onPress={() => setLarge(true)}
+          style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.55 : 1 })}>
+          <Icon sf="arrow.up.left.and.arrow.down.right" md="fullscreen" size={16} color={colors.secondaryLabel} />
         </Pressable> : null}
       </View>
-      {(failed || !sessionId || !link) && widget.type === "visualization" ? (
+      {failed || unavailable ? <Text style={[type.footnote, { color: colors.secondaryLabel, padding: 10 }]}>{copy.failed}</Text> : null}
+      {(failed || unavailable) && widget.type === "visualization" ? (
         <Text selectable style={[type.caption, { color: colors.secondaryLabel, padding: 10 }]}>{widget.file}</Text>
       ) : null}
       {page ? <>
@@ -103,12 +125,12 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ widget 
                   <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.label }]}>{widgetName(widget)}</Text>
                 </View>
                 <ResultPage page={page} fullscreen fail={fail} />
-                <Text style={[type.caption, { padding: 10, color: colors.secondaryLabel }]}>{copy.local}</Text>
+                <LocalNotice>{copy.local}</LocalNotice>
               </SafeAreaView>
             </SafeAreaProvider>
           </Modal>
         ) : null}
-        <Text style={[type.caption, { color: colors.secondaryLabel, padding: 8 }]}>{copy.local}</Text>
+        <LocalNotice>{copy.local}</LocalNotice>
       </> : null}
     </View>
   );

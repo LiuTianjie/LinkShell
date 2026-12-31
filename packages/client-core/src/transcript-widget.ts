@@ -160,6 +160,10 @@ export async function loadTranscriptWidget(
       context.availableDisplayModes = [context.displayMode];
       const size = () => ({ width: innerWidth, height: innerHeight });
       let initialized = false, sent = false, scheduled = false;
+      matchMedia("(prefers-color-scheme: dark)").addEventListener("change", event => {
+        context.theme = event.matches ? "dark" : "light";
+        if (initialized) send({ method: "ui/notifications/host-context-changed", params: { theme: context.theme } });
+      });
       addEventListener("resize", () => {
         if (!sent || scheduled) return;
         scheduled = true;
@@ -196,10 +200,21 @@ export async function loadTranscriptWidget(
   // A second isolated frame keeps untrusted markup away from WebView's top document.
   // Both layers deny remote scripts, fetches, form submissions, popups and nested embeds.
   const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'";
+  // WebKit can give the inner frame dark text controls but leave its backing
+  // document white. Paint the foreground and canvas together in both layers.
+  const surface = ":root{color-scheme:light dark;background-color:Canvas;color:CanvasText}";
   const body = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
     <meta name="viewport" content="width=device-width,initial-scale=1"><style>
-    :root{color-scheme:${theme};font:14px/1.5 system-ui,sans-serif}body{margin:8px}*{box-sizing:border-box}
-    img,svg,canvas,table{max-width:100%}button,select,input{font:inherit}button{cursor:pointer}td,th{padding:4px 8px}
+    @layer defaults {
+      ${surface}
+      :root{font:14px/1.5 system-ui,sans-serif}body{margin:8px 12px;display:flow-root}*{box-sizing:border-box}
+      img,svg,canvas,table{max-width:100%}button,select,input{font:inherit}button{cursor:pointer}td,th{padding:4px 8px}
+      button:not([class],[style]){
+        color:inherit;background:color-mix(in srgb,currentColor 7%,transparent);border:0;
+        padding:4px 12px;min-height:${platform === "mobile" ? 44 : 30}px;border-radius:8px;font-weight:500
+      }
+      button:not([class],[style]):enabled:is(:hover,:active){background:color-mix(in srgb,currentColor 13%,transparent)}
+    }
     </style>
     <script>
       addEventListener("DOMContentLoaded", () => {
@@ -224,7 +239,7 @@ export async function loadTranscriptWidget(
   const documentBody = `<meta charset="utf-8"><meta name="referrer" content="no-referrer">
     <meta http-equiv="Content-Security-Policy" content="${policy}; frame-src about:">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <style>html,body,iframe{width:100%;height:100%;border:0;margin:0;display:block}</style>
+    <style>${surface}html,body,iframe{width:100%;height:100%;border:0;margin:0;display:block}</style>
     <iframe sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
     <script>
       const frame = document.querySelector("iframe");

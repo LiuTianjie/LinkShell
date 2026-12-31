@@ -4,7 +4,8 @@ import { documentSections, sectionQuote, transcriptCopy, transcriptDocumentBase 
 import { LinkBase, useLinkBase } from "@/lib/links";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
-import { type } from "@/theme/type";
+import { Icon } from "../icon";
+import { radius, type } from "@/theme/type";
 import { Text } from "../fixed-text";
 import { Markdown } from "../markdown";
 import { useTimelineComposerActions } from "./context";
@@ -24,23 +25,32 @@ export function DocumentQuote({ text, source }: { text: string; source: string }
   return (
     <View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 16 }}>
-        <Pressable accessibilityRole="button" style={{ minHeight: 44, justifyContent: "center" }} onPress={() => add(text)}>
-          <Text style={[type.footnote, { color: colors.accent }]}>{words.quote}</Text>
+        <Pressable accessibilityRole="button" onPress={() => add(text)}
+          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, opacity: pressed ? 0.55 : 1 })}>
+          <Icon sf="quote.opening" md="format_quote" size={14} color={colors.secondaryLabel} />
+          <Text style={[type.footnote, { color: colors.label }]}>{words.quote}</Text>
         </Pressable>
         {sections.length > 0 ? (
           <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
-            style={{ minHeight: 44, justifyContent: "center" }} onPress={() => setExpandedFor(expanded ? undefined : text)}>
-            <Text style={[type.footnote, { color: colors.accent }]}>{expanded ? words.closeSections : words.section}</Text>
+            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, opacity: pressed ? 0.55 : 1 })}
+            onPress={() => setExpandedFor(expanded ? undefined : text)}>
+            <Text style={[type.footnote, { color: colors.label }]}>{expanded ? words.closeSections : words.section}</Text>
+            <Icon sf={expanded ? "chevron.up" : "chevron.down"} md={expanded ? "expand_less" : "expand_more"}
+              size={12} color={colors.secondaryLabel} />
           </Pressable>
         ) : null}
       </View>
       {expanded ? (
-        <ScrollView nestedScrollEnabled style={{ maxHeight: 240 }} keyboardShouldPersistTaps="handled">
+        <ScrollView nestedScrollEnabled style={{ maxHeight: 240, backgroundColor: colors.fill, borderRadius: radius.chip }} keyboardShouldPersistTaps="handled">
           {sections.map(section => (
-            <Pressable key={section.start} accessibilityRole="button" style={{ minHeight: 44, alignItems: "center", flexDirection: "row", gap: 10 }}
+            <Pressable key={section.start} accessibilityRole="button"
+              style={({ pressed }) => ({
+                minHeight: 44, paddingHorizontal: 12, alignItems: "center", flexDirection: "row", gap: 10,
+                backgroundColor: pressed ? colors.fill : "transparent",
+              })}
               onPress={() => add(sectionQuote(text, source, section))}>
-              <Text style={[type.caption, { color: colors.secondaryLabel }]}>L{section.line}</Text>
-              <Text numberOfLines={2} style={[type.subhead, { color: colors.label, flex: 1 }]}>{section.title}</Text>
+              <Text style={[type.caption, { minWidth: 32, color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>L{section.line}</Text>
+              <Text numberOfLines={2} style={[type.subhead, { color: colors.label, flex: 1, paddingStart: Math.max(0, section.level - 2) * 12 }]}>{section.title}</Text>
             </Pressable>
           ))}
         </ScrollView>

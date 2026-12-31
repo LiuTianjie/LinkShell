@@ -1,6 +1,8 @@
 import { DownloadSizeLimitError, downloadFile, downloadName, MAX_RECORDING_BYTES, transcriptCopy } from "@linkshell/client-core";
 import { useCallback, useEffect, useState } from "react";
 import { useI18n, type Connection } from "@/core";
+import { DesktopIcon } from "@/icons";
+import { IconButton } from "@/primitives";
 import { openFileInInspector } from "./session-helpers";
 
 interface RecordingProps {
@@ -49,10 +51,13 @@ export function RecordingView({ connection, sessionId, label, path, mime }: Reco
     };
   }, [open, connection.link, mime, path, fail]);
 
+  const format = label ? path.split(".").pop()?.toUpperCase() : null;
+  const action = open ? (url ? copy.closePreview : copy.cancel) : failure ? copy.retry : copy.video;
   return (
     <span className="ls-recording">
       <span className="ls-recording-actions">
-        <button type="button" className="ls-tool-output-toggle" aria-expanded={open}
+        <button type="button" className="ls-recording-toggle" aria-expanded={open}
+          aria-label={`${action} · ${name}`} title={action}
           onClick={event => {
             event.preventDefault();
             event.stopPropagation();
@@ -61,15 +66,18 @@ export function RecordingView({ connection, sessionId, label, path, mime }: Reco
             setPercent(0);
             setOpen(!open);
           }}>
-          {open ? (url ? copy.closePreview : `${copy.cancel} · ${percent}%`) : failure ? copy.retry : copy.video}
+          <span className="ls-recording-icon">
+            <DesktopIcon name={open ? "close" : failure ? "refresh" : "play"} size="sm" />
+          </span>
+          <span className="ls-recording-name">{name}</span>
+          <span className="ls-recording-meta">{open ? (url ? copy.closePreview : `${percent}%`) : failure ? copy.retry : format}</span>
         </button>
-        <button type="button" className="ls-md-file-link" title={path}
-          aria-label={`${copy.openFile} · ${name}`}
+        <IconButton icon="external-link" label={`${copy.openFile} · ${name}`} tooltip={path}
           onClick={event => {
             event.preventDefault();
             event.stopPropagation();
             openFileInInspector(connection.computer.key, sessionId, path);
-          }}>{failure ? `${copy.openFile} · ${name}` : name}</button>
+          }} />
       </span>
       {failure && <span role="status">{copy[failure]}</span>}
       {open && url && <video src={url} controls playsInline preload="metadata"

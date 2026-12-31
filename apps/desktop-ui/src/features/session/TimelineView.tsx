@@ -2195,6 +2195,7 @@ export function TimelineView({
       lowerSearchQuery && timelineItemMatchesQuery(row.item, lowerSearchQuery)
         ? searchQuery
         : "";
+    const planActive = row.item.kind === "plan" && turnActive && row.item.id === view.planId;
     const isActionableTailError =
       row.item.kind === "error" && row.item.id === tailErrorRecovery.lastErrorId;
     return (
@@ -2205,14 +2206,14 @@ export function TimelineView({
         historical={isHistorical && !itemSearchQuery}
         compact={nested}
         online={online}
-        waitingForApproval={row.item.kind === "tool" && waitingToolIds.has(row.item.id)}
+        waitingForApproval={planActive ? view.permissions.length > 0 : row.item.kind === "tool" && waitingToolIds.has(row.item.id)}
         isSubagentTabOpen={activeSubagentId === row.item.id}
         connection={connection}
         sessionId={session.id}
         cwd={session.cwd}
         sessionKey={sessionKey}
         searchQuery={itemSearchQuery}
-        isTurnActive={row.item.kind === "notice" && turnActive}
+        isTurnActive={planActive || (row.item.kind === "notice" && turnActive)}
         showItemQuestions={showItemQuestions}
         wrapUpOpen={row.item.id === openWrapUpId}
         onRetryError={
@@ -2770,6 +2771,8 @@ const TimelineItemRow = memo(function TimelineItemRow({
         {item.kind === "plan" && (
           <PlanTurnCard
             item={item}
+            active={isTurnActive}
+            waiting={waitingForApproval}
             connection={connection}
             sessionId={sessionId}
             cwd={cwd}
@@ -4386,7 +4389,7 @@ function DocumentQuote({ connection, sessionId, text, source }: {
       {sections.length > 0 && (
         <button type="button" className="ls-tool-output-toggle" aria-expanded={expanded}
           onClick={() => setExpanded(value => !value)}>
-          {words.section} <DesktopIcon name={expanded ? "chevron-up" : "chevron-down"} size="xs" />
+          {expanded ? words.closeSections : words.section} <DesktopIcon name={expanded ? "chevron-up" : "chevron-down"} size="xs" />
         </button>
       )}
       {expanded && (
@@ -4394,7 +4397,8 @@ function DocumentQuote({ connection, sessionId, text, source }: {
           {sections.map(section => (
             <button key={section.start} type="button" className="ls-tool-output-toggle"
               onClick={() => add(sectionQuote(text, source, section))}>
-              <span>L{section.line}</span> {section.title}
+              <span>L{section.line}</span>
+              <span style={{ paddingInlineStart: Math.max(0, section.level - 2) * 12 }}>{section.title}</span>
             </button>
           ))}
         </div>
@@ -4405,6 +4409,8 @@ function DocumentQuote({ connection, sessionId, text, source }: {
 
 function PlanTurnCard({
   item,
+  active,
+  waiting,
   connection,
   sessionId,
   cwd,
@@ -4412,6 +4418,8 @@ function PlanTurnCard({
   onOpenImage,
 }: {
   item: Extract<TimelineItem, { kind: "plan" }>;
+  active: boolean;
+  waiting: boolean;
   connection: Connection;
   sessionId: string;
   cwd: string;
@@ -4446,18 +4454,18 @@ function PlanTurnCard({
       )}
       {item.explanation && <div className="ls-plan-explanation">{item.explanation}</div>}
       {item.entries.length > 0 && (
-        <div className="ls-plan-entries">
+        <div className="ls-plan-entries" data-active={active}>
           {item.entries.map((entry, idx) => (
             <div key={idx} className="ls-plan-entry" data-status={entry.status}>
               <DesktopIcon
                 name={
                   entry.status === "completed"
                     ? "check-circle"
-                    : entry.status === "in_progress"
-                      ? "spinner"
+                    : entry.status === "in_progress" && active
+                      ? (waiting ? "pause" : "spinner")
                       : "clock"
                 }
-                size="xs"
+                size="sm"
               />
               <span>{entry.content}</span>
             </div>

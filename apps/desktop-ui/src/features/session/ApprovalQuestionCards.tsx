@@ -720,7 +720,7 @@ function QuestionChoiceRow({
 }) {
   const { text, recommended } = recommendedLabel(option.label);
   return (
-    <>
+    <div className={option.preview ? "ls-question-with-preview" : undefined}>
       <label className="ls-question-option" data-checked={checked}>
         <input
           type={kind}
@@ -753,22 +753,25 @@ function QuestionChoiceRow({
           )}
         </span>
       </label>
-      {option.preview && <OptionPreview label={text} source={option.preview} />}
-    </>
+      {option.preview && <OptionPreview label={text} source={option.preview} attached />}
+    </div>
   );
 }
 
 /** A sibling of the label so inspecting a mockup can never choose an answer. */
-export function OptionPreview({ label, source }: { label: string; source: string }) {
+export function OptionPreview({ label, source, attached }: { label: string; source: string; attached?: boolean }) {
   const { locale } = useI18n();
   const copy = transcriptCopy(locale);
   const [open, setOpen] = useState(false);
   const theme = getResolvedTheme();
   const preview = useMemo(() => open ? questionPreview(source, theme) : undefined, [source, theme, open]);
+  const action = open ? copy.closePreview : copy.preview;
   return (
     <div className="ls-option-preview">
-      <button type="button" className="ls-tool-output-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {open ? copy.closePreview : copy.preview} · {label}
+      <button type="button" className="ls-tool-output-toggle" aria-label={`${action} · ${label}`}
+        aria-expanded={open} title={action} onClick={() => setOpen(!open)}>
+        <DesktopIcon name={open ? "chevron-up" : "eye"} size="sm" />
+        {attached ? copy.preview : label}
       </button>
       {preview?.html ? (
         <iframe title={label} sandbox="" referrerPolicy="no-referrer" srcDoc={preview.html} />
