@@ -455,10 +455,14 @@ export async function runHostForeground(version: string): Promise<void> {
     log,
     shutdown: () => { if (requestShutdown) requestShutdown(); else earlyShutdown = true; },
     upgrade: async ({ action, force, activeTurns, gateway }) => {
-      const { checkRemoteUpgrade, startRemoteUpgrade } = await import("./remote-upgrade.js");
-      return action === "start"
-        ? startRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway, force }, { env })
-        : checkRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway }, { env });
+      const { checkRemoteUpgrade, getRemoteUpgradeStatus, startRemoteUpgrade } = await import("./remote-upgrade.js");
+      if (action === "start") {
+        return startRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway, force }, { env });
+      }
+      if (action === "status") {
+        return getRemoteUpgradeStatus({ home, currentVersion: version, activeTurns, gateway }, { env });
+      }
+      return checkRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway }, { env });
     },
     gateway: {
       url: () => resolveGateway(home),

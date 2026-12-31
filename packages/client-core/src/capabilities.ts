@@ -32,6 +32,8 @@ export const MIN_HOST_PROTOCOL: Record<keyof HostFeatureCapabilities, number> = 
   live: Number.POSITIVE_INFINITY,
   // Added post-v5: only hosts explicitly advertising `capabilities.remoteUpgrade: true` have it.
   remoteUpgrade: Number.POSITIVE_INFINITY,
+  // Added post-v5: hosts supporting zero-network `machine.upgrade` `status` polling, live progress phases, and push notifications.
+  remoteUpgradeProgress: Number.POSITIVE_INFINITY,
 };
 
 /**

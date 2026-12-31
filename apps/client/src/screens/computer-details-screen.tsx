@@ -1,9 +1,18 @@
-import { hasHostFeature } from "@linkshell/client-core";
+import {
+  formatUpgradeElapsed,
+  hasHostFeature,
+  isRemoteUpgradeInFlight,
+  isRemoteUpgradeRunning,
+  remoteUpgradeChannelLabel,
+  remoteUpgradePhaseLabel,
+  remoteUpgradeSteps,
+  type RemoteUpgradeEntry,
+} from "@linkshell/client-core";
 import type { AgentInfo, GatewayStatus } from "@linkshell/wire";
 import * as Clipboard from "expo-clipboard";
 import { router } from "expo-router";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { usePageInsets } from "@/components/adaptive-page";
 import { Text } from "@/components/fixed-text";
 import { AgentTile } from "@/components/agent-tile";
@@ -14,7 +23,14 @@ import { relativeTime } from "@/lib/format";
 import { ComputerArt } from "@/components/computer-art";
 import { ComputerMetrics } from "@/components/computer-metrics";
 import { ComputerSheetHeading, ComputerAction, useComputerPresentation } from "@/components/computer-controls";
-import { useClient, useConnection } from "@/lib/client";
+import { useClient, useConnection, useConnectionFor } from "@/lib/client";
+import {
+  checkMobileRemoteUpgrade,
+  dismissMobileRemoteUpgrade,
+  observeMobileRemoteUpgrade,
+  startMobileRemoteUpgrade,
+  useMobileRemoteUpgrade,
+} from "@/lib/remote-upgrade-store";
 import { haptics } from "@/lib/haptics";
 import { deviceIdentity } from "@/lib/identity";
 import { useLocale } from "@/lib/locale";
@@ -677,6 +693,421 @@ function DevicesSection({ defaultExpanded }: { defaultExpanded: boolean }) {
   );
 }
 
+function RemoteUpgradeCard({
+  entry,
+  name,
+  onStart,
+  onRecheck,
+  onDismiss,
+}: {
+  entry: RemoteUpgradeEntry;
+  name: string;
+  onStart: () => void;
+  onRecheck: () => void;
+  onDismiss: () => void;
+}) {
+  const { locale, t, pick } = useLocale();
+  const [logsExpanded, setLogsExpanded] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const inFlight = isRemoteUpgradeInFlight(entry.stage);
+  const running = isRemoteUpgradeRunning(entry.stage);
+
+  useEffect(() => {
+    if (!inFlight) return undefined;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [inFlight, entry.startedAt]);
+
+  const title = remoteUpgradePhaseLabel(entry, locale);
+  const showVersionDelta = Boolean(
+    entry.fromVersion &&
+      entry.targetVersion &&
+      entry.fromVersion !== entry.targetVersion &&
+      entry.stage !== "up_to_date",
+  );
+  const versionText = showVersionDelta
+    ? `v${entry.fromVersion} → v${entry.targetVersion}`
+    : entry.targetVersion
+      ? `v${entry.targetVersion}`
+      : entry.fromVersion
+        ? `v${entry.fromVersion}`
+        : undefined;
+  const channelLabel =
+    entry.channel && entry.channel !== "unknown"
+      ? remoteUpgradeChannelLabel(entry.channel, locale)
+      : undefined;
+
+  const pct = Math.max(0, Math.min(100, Math.round(entry.progress)));
+  const showProgressBar =
+    entry.stage === "checking" ||
+    entry.stage === "starting" ||
+    entry.stage === "running" ||
+    entry.stage === "reconnecting" ||
+    entry.stage === "succeeded" ||
+    (entry.stage === "failed" && entry.progress > 0);
+  const showSteps =
+    entry.mode !== "interactive" &&
+    (entry.stage === "starting" ||
+      entry.stage === "running" ||
+      entry.stage === "reconnecting" ||
+      entry.stage === "succeeded" ||
+      (entry.stage === "failed" && entry.progress > 0));
+  const steps = showSteps ? remoteUpgradeSteps(entry, locale) : [];
+
+  const elapsed = inFlight
+    ? formatUpgradeElapsed(entry.startedAt, now, locale)
+    : entry.finishedAt && entry.startedAt && entry.stage === "succeeded"
+      ? formatUpgradeElapsed(entry.startedAt, entry.finishedAt, locale)
+      : undefined;
+  const statsParts: string[] = [];
+  if (entry.stage === "starting" || entry.stage === "running" || entry.stage === "reconnecting") {
+    statsParts.push(`${pct}%`);
+  }
+  if (elapsed) {
+    statsParts.push(elapsed);
+  }
+
+  const canDismiss =
+    entry.stage !== "starting" &&
+    entry.stage !== "running" &&
+    entry.stage !== "reconnecting";
+  const hasLogs = Boolean(entry.logTail && entry.logTail.length > 0);
+  const latestDetail = entry.detail ?? entry.logTail?.at(-1);
+
+  const tintColor =
+    entry.stage === "succeeded" || entry.stage === "up_to_date"
+      ? colors.ok
+      : entry.stage === "failed"
+        ? colors.danger
+        : entry.stage === "unsupported" ||
+            entry.stage === "reconnecting" ||
+            entry.stage === "interactive"
+          ? colors.waiting
+          : colors.accent;
+
+  const description = (() => {
+    if (entry.stage === "available" && entry.fromVersion && entry.targetVersion) {
+      if (entry.mode === "interactive") {
+        return pick({
+          zh: `将在 ${name} 上打开 LinkShell 更新窗口（v${entry.fromVersion} → v${entry.targetVersion}）。Mac 桌面独立版需在目标电脑确认安装；原账号登录态与设备配对会保留。`,
+          en: `Open the LinkShell updater on ${name} (v${entry.fromVersion} → v${entry.targetVersion}). Standalone Mac apps require confirming installation on that Mac; sign-in and pairings stay intact.`,
+          ja: `${name} で LinkShell 更新ウィンドウ（v${entry.fromVersion} → v${entry.targetVersion}）を開きます。Mac 単体版は本体で確認が必要です（ログイン状態とペアリングは保持されます）。`,
+        });
+      }
+      if ((entry.activeTurns ?? 0) > 0) {
+        return pick({
+          zh: `当前有 ${entry.activeTurns} 个正在运行的对话会被中断；更新前会校验本地登录凭据，保留原账号登录态与设备配对，完成后自动重连。`,
+          en: `${entry.activeTurns} active conversation(s) will be interrupted. Local credentials are verified first so sign-in and pairings stay intact, and it reconnects automatically.`,
+          ja: `実行中の ${entry.activeTurns} 件の会話は中断されます。認証情報を事前検証し、ログイン状態とペアリングを保持して自動再接続します。`,
+        });
+      }
+      return pick({
+        zh: "更新前会校验本地登录凭据，保留原账号登录态与设备配对，完成后自动重连。",
+        en: "Local credentials are verified beforehand so sign-in and paired devices stay intact, and it reconnects automatically.",
+        ja: "認証情報を事前検証し、ログイン状態とペアリングを保持したまま自動で再接続します。",
+      });
+    }
+    if (entry.stage === "reconnecting") {
+      return pick({
+        zh: "Host 重启期间会短暂断开连接（通常 5–15 秒），完成后将自动重连。",
+        en: "The host disconnects briefly while restarting (usually 5–15s) and reconnects automatically.",
+        ja: "ホスト再起動中は一時的に切断されます（通常 5〜15 秒）。完了後に自動で再接続します。",
+      });
+    }
+    if (entry.stage === "interactive") {
+      return (
+        entry.message ??
+        pick({
+          zh: "请在目标 Mac 的 LinkShell 窗口确认安装；完成后此页面将自动同步新版本。",
+          en: "Confirm installation in the LinkShell window on that Mac; this view updates automatically once it restarts.",
+          ja: "対象の Mac 上でインストールを確認してください。再起動後に新バージョンが自動で反映されます。",
+        })
+      );
+    }
+    if (entry.stage === "succeeded") {
+      return (
+        entry.message ??
+        pick({
+          zh: "已保留原账号登录态与设备配对。",
+          en: "Account sign-in and device pairings were preserved.",
+          ja: "ログイン状態とペアリングは保持されました。",
+        })
+      );
+    }
+    if (entry.stage === "unsupported") return entry.message;
+    if (entry.stage === "failed") return entry.error ?? entry.message;
+    return undefined;
+  })();
+
+  return (
+    <View
+      style={{
+        borderRadius: radius.card,
+        borderCurve: "continuous",
+        backgroundColor: colors.sheetCard,
+        padding: 14,
+        gap: 10,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        {inFlight ? (
+          <ActivityIndicator size="small" color={tintColor} />
+        ) : (
+          <Icon
+            sf={
+              entry.stage === "succeeded" || entry.stage === "up_to_date"
+                ? "checkmark.circle.fill"
+                : entry.stage === "available"
+                  ? "arrow.down.circle.fill"
+                  : entry.stage === "unsupported"
+                    ? "exclamationmark.triangle.fill"
+                    : "exclamationmark.circle.fill"
+            }
+            md={
+              entry.stage === "succeeded" || entry.stage === "up_to_date"
+                ? "check_circle"
+                : entry.stage === "available"
+                  ? "system_update"
+                  : entry.stage === "unsupported"
+                    ? "warning"
+                    : "error"
+            }
+            size={18}
+            color={tintColor}
+          />
+        )}
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text style={[type.callout, { fontWeight: "600", color: colors.label }]}>{title}</Text>
+          {versionText || channelLabel || statsParts.length > 0 ? (
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              {versionText ? (
+                <Text style={[type.caption, { fontFamily: mono, color: colors.secondaryLabel }]}>
+                  {versionText}
+                </Text>
+              ) : null}
+              {channelLabel ? (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1,
+                    borderRadius: radius.chip,
+                    backgroundColor: colors.fill,
+                  }}
+                >
+                  <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                    {channelLabel}
+                  </Text>
+                </View>
+              ) : null}
+              {statsParts.length > 0 ? (
+                <Text style={[type.caption, { color: tintColor, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>
+                  {statsParts.join(" · ")}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+        {canDismiss ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("common.close")}
+            hitSlop={8}
+            onPress={() => {
+              haptics.selection();
+              onDismiss();
+            }}
+            style={({ pressed }) => ({
+              width: 28,
+              height: 28,
+              borderRadius: 14,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: colors.fill,
+              opacity: pressed ? 0.6 : 1,
+            })}
+          >
+            <Icon sf="xmark" md="close" size={12} color={colors.secondaryLabel} weight="semibold" />
+          </Pressable>
+        ) : null}
+      </View>
+
+      {showProgressBar ? (
+        <View
+          accessibilityRole="progressbar"
+          accessibilityValue={{ min: 0, max: 100, now: pct }}
+          style={{
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: colors.fill,
+            overflow: "hidden",
+          }}
+        >
+          <View
+            style={{
+              height: "100%",
+              width: `${Math.max(inFlight ? 12 : 0, pct)}%`,
+              borderRadius: 3,
+              backgroundColor: tintColor,
+            }}
+          />
+        </View>
+      ) : null}
+
+      {steps.length > 0 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+          {steps.map((step) => {
+            const dotColor =
+              step.state === "done"
+                ? colors.ok
+                : step.state === "active"
+                  ? colors.accent
+                  : step.state === "failed"
+                    ? colors.danger
+                    : colors.separator;
+            const textColor =
+              step.state === "active"
+                ? colors.label
+                : step.state === "failed"
+                  ? colors.danger
+                  : step.state === "done"
+                    ? colors.secondaryLabel
+                    : colors.tertiaryLabel;
+            return (
+              <View key={step.id} style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dotColor }} />
+                <Text
+                  style={[
+                    type.caption,
+                    { color: textColor, fontWeight: step.state === "active" ? "600" : "400" },
+                  ]}
+                >
+                  {step.label}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {entry.stage === "available" && entry.priorFailure ? (
+        <View
+          style={{
+            padding: 10,
+            borderRadius: radius.control,
+            backgroundColor: colors.dangerSoft,
+          }}
+        >
+          <Text style={[type.footnote, { color: colors.danger }]}>{entry.priorFailure}</Text>
+        </View>
+      ) : null}
+
+      {description ? (
+        <Text style={[type.footnote, { color: entry.stage === "failed" ? colors.danger : colors.secondaryLabel }]}>
+          {description}
+        </Text>
+      ) : null}
+
+      {latestDetail || hasLogs ? (
+        <View style={{ gap: 6 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                fontFamily: mono,
+                fontSize: 11,
+                lineHeight: 15,
+                color: colors.tertiaryLabel,
+              }}
+            >
+              {latestDetail ?? ""}
+            </Text>
+            {hasLogs ? (
+              <Pressable
+                accessibilityRole="button"
+                hitSlop={6}
+                onPress={() => {
+                  haptics.selection();
+                  setLogsExpanded((v) => !v);
+                }}
+                style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+              >
+                <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>
+                  {logsExpanded
+                    ? pick({ zh: "收起日志", en: "Hide Logs", ja: "ログを隠す" })
+                    : pick({ zh: "查看日志", en: "View Logs", ja: "ログを見る" })}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+          {logsExpanded && hasLogs ? (
+            <View
+              style={{
+                padding: 10,
+                borderRadius: radius.control,
+                backgroundColor: colors.code,
+              }}
+            >
+              <Text
+                selectable
+                style={{
+                  fontFamily: mono,
+                  fontSize: 11,
+                  lineHeight: 16,
+                  color: colors.codeText,
+                }}
+              >
+                {entry.logTail!.join("\n")}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {entry.stage === "available" ? (
+        <View style={{ flexDirection: "row", gap: 10, paddingTop: 2 }}>
+          <Button
+            title={
+              entry.mode === "interactive"
+                ? pick({ zh: "在远端打开更新", en: "Open Updater", ja: "Mac で開く" })
+                : pick({ zh: "立即更新", en: "Update Now", ja: "今すぐ更新" })
+            }
+            variant="primary"
+            size="small"
+            icon={{ sf: "arrow.down.circle", md: "system_update" }}
+            wide
+            onPress={onStart}
+          />
+          <Button title={t("common.cancel")} variant="tonal" size="small" onPress={onDismiss} />
+        </View>
+      ) : entry.stage === "interactive" ? (
+        <View style={{ flexDirection: "row", gap: 10, paddingTop: 2 }}>
+          <Button
+            title={pick({ zh: "重新检查", en: "Check Again", ja: "再確認" })}
+            variant="tonal"
+            size="small"
+            icon={{ sf: "arrow.clockwise", md: "refresh" }}
+            onPress={onRecheck}
+          />
+          <Button title={t("common.close")} variant="plain" size="small" onPress={onDismiss} />
+        </View>
+      ) : entry.stage === "failed" ? (
+        <View style={{ flexDirection: "row", gap: 10, paddingTop: 2 }}>
+          <Button
+            title={pick({ zh: "重试", en: "Retry", ja: "再試行" })}
+            variant="primary"
+            size="small"
+            icon={{ sf: "arrow.clockwise", md: "refresh" }}
+            onPress={onRecheck}
+          />
+          <Button title={t("common.close")} variant="tonal" size="small" onPress={onDismiss} />
+        </View>
+      ) : !running && entry.stage === "succeeded" ? null : null}
+    </View>
+  );
+}
+
 export function ComputerDetailsScreen() {
   const { computer } = useConnection();
   return <Details key={computer.key} />;
@@ -684,122 +1115,43 @@ export function ComputerDetailsScreen() {
 
 function Details() {
   const { t, pick } = useLocale();
-  const { link } = useConnection();
   const { computer, name, machine, profile, description, transport } = useComputerPresentation();
+  const { link, store } = useConnectionFor(computer.key);
   const online = useClient((s) => s.status === "online");
   const [agentsExpanded, setAgentsExpanded] = useState(false);
-  const [checkingUpgrade, setCheckingUpgrade] = useState(false);
   const insets = usePageInsets();
   const data = useMachineMetrics();
+  const upgradeEntry = useMobileRemoteUpgrade(computer.key);
+  const upgradeBusy =
+    upgradeEntry?.stage !== "interactive" &&
+    isRemoteUpgradeInFlight(upgradeEntry?.stage);
   const supportsRemoteUpgrade = online && hasHostFeature(machine, "remoteUpgrade");
 
-  const handleRemoteUpgrade = async () => {
-    if (checkingUpgrade || !online) return;
+  useEffect(() => {
+    return observeMobileRemoteUpgrade({
+      computerKey: computer.key,
+      displayName: name,
+      link,
+      store,
+    });
+  }, [computer.key, name, link, store]);
+
+  const handleRemoteUpgradeCheck = () => {
+    if (upgradeBusy || !online) return;
     haptics.selection();
-    setCheckingUpgrade(true);
-    try {
-      const status = await link.call("machine.upgrade", { action: "check" }, 15_000);
-      if (!status.supported) {
-        Alert.alert(
-          pick({ zh: "远程更新", en: "Remote Update", ja: "リモート更新" }),
-          status.reason ?? pick({ zh: "目标电脑暂不支持远程更新。", en: "This computer does not support remote updates.", ja: "この PC はリモート更新に対応していません。" }),
-        );
-        return;
-      }
-      if (status.state === "running") {
-        Alert.alert(
-          pick({ zh: "正在更新", en: "Updating", ja: "更新中" }),
-          status.message ?? pick({ zh: "目标电脑正在后台更新，完成后将自动重连。", en: "Update in progress. It will reconnect automatically.", ja: "更新を実行中です。完了後に自動で再接続します。" }),
-        );
-        return;
-      }
-      if (!status.latestVersion) {
-        Alert.alert(
-          pick({ zh: "无法获取更新信息", en: "Update Check Failed", ja: "更新を確認できません" }),
-          pick({
-            zh: `无法从 ${name} 连接更新源获取最新版本号，请检查目标电脑网络连接后重试。`,
-            en: `Could not reach the update server from ${name}. Check its network connection and try again.`,
-            ja: `${name} から更新サーバーへ接続できませんでした。ネットワーク接続を確認して再試行してください。`,
-          }),
-        );
-        return;
-      }
-      if (!status.updateAvailable) {
-        Alert.alert(
-          pick({ zh: "已是最新版本", en: "Up to Date", ja: "最新です" }),
-          pick({
-            zh: `${name} 当前已是最新版本（v${status.currentVersion}）。`,
-            en: `${name} is already on the latest version (v${status.currentVersion}).`,
-            ja: `${name} はすでに最新バージョン（v${status.currentVersion}）です。`,
-          }),
-        );
-        return;
-      }
-      const targetVersion = status.latestVersion;
-      const baseBody =
-        status.mode === "interactive"
-          ? pick({
-              zh: `将在 ${name} 上打开 LinkShell 更新窗口（v${status.currentVersion} → v${targetVersion}）。\n\n该电脑为 Mac 桌面独立版，需在目标电脑确认安装；原账号登录态与设备配对会保留。`,
-              en: `Open the LinkShell updater on ${name} (v${status.currentVersion} → v${targetVersion})?\n\nStandalone Mac apps require confirming installation on that Mac; your sign-in and pairings stay intact.`,
-              ja: `${name} で LinkShell 更新ウィンドウ（v${status.currentVersion} → v${targetVersion}）を開きますか？\n\nMac 単体版は本体でインストール確認が必要です（ログイン状態とペアリングは保持されます）。`,
-            })
-          : status.activeTurns > 0
-            ? pick({
-                zh: `将 ${name} 从 v${status.currentVersion} 更新至 v${targetVersion}？\n\n当前有 ${status.activeTurns} 个正在运行的对话会被中断；更新前会校验本地登录凭据，保留原账号登录态与设备配对，完成后自动重连。`,
-                en: `Update ${name} from v${status.currentVersion} to v${targetVersion}?\n\n${status.activeTurns} active conversation(s) will be interrupted. Local credentials are verified first so your login and pairings stay intact.`,
-                ja: `${name} を v${status.currentVersion} から v${targetVersion} に更新しますか？\n\n実行中の ${status.activeTurns} 件の会話は中断されます。認証情報を事前検証し、ログイン状態とペアリングを保持して自動再接続します。`,
-              })
-            : pick({
-                zh: `将 ${name} 从 v${status.currentVersion} 更新至 v${targetVersion}？\n\n更新前会校验本地登录凭据，保留原账号登录态与设备配对，完成后自动重连。`,
-                en: `Update ${name} from v${status.currentVersion} to v${targetVersion}?\n\nLocal credentials are verified beforehand so your account login and paired devices stay intact, and it will reconnect automatically.`,
-                ja: `${name} を v${status.currentVersion} から v${targetVersion} に更新しますか？\n\n認証情報を事前検証し、ログイン状態とペアリングを保持したまま自動で再接続します。`,
-              });
-      const body =
-        status.state === "failed" && status.message
-          ? `${status.message}\n\n${baseBody}`
-          : baseBody;
-      Alert.alert(
-        pick({ zh: "发现新版本", en: "Update Available", ja: "新しいバージョン" }),
-        body,
-        [
-          { text: t("common.cancel"), style: "cancel" },
-          {
-            text: pick({ zh: "立即更新", en: "Update Now", ja: "今すぐ更新" }),
-            onPress: () => {
-              void link
-                .call("machine.upgrade", { action: "start", force: status.activeTurns > 0 }, 20_000)
-                .then((started) => {
-                  haptics.success();
-                  Alert.alert(
-                    pick({ zh: "已开始更新", en: "Update Started", ja: "更新を開始しました" }),
-                    started.message ??
-                      pick({
-                        zh: `${name} 正在后台更新至 v${targetVersion}（保留登录态），完成后将自动重连。`,
-                        en: `${name} is updating to v${targetVersion} (login preserved) and will reconnect automatically.`,
-                        ja: `${name} を v${targetVersion} に更新中です（ログイン状態は保持されます）。完了後に自動再接続します。`,
-                      }),
-                  );
-                })
-                .catch((reason: unknown) => {
-                  haptics.error();
-                  Alert.alert(
-                    pick({ zh: "更新失败", en: "Update Failed", ja: "更新に失敗しました" }),
-                    reason instanceof Error ? reason.message : String(reason),
-                  );
-                });
-            },
-          },
-        ],
-      );
-    } catch (reason) {
-      haptics.error();
-      Alert.alert(
-        pick({ zh: "检查更新失败", en: "Check Failed", ja: "確認に失敗しました" }),
-        reason instanceof Error ? reason.message : String(reason),
-      );
-    } finally {
-      setCheckingUpgrade(false);
-    }
+    void checkMobileRemoteUpgrade(
+      { computerKey: computer.key, displayName: name, link, store },
+      machine?.hostVersion,
+    );
+  };
+
+  const handleRemoteUpgradeStart = () => {
+    void startMobileRemoteUpgrade({
+      computerKey: computer.key,
+      displayName: name,
+      link,
+      store,
+    });
   };
   const agents = useMemo(
     () => [...(machine?.agents ?? [])].sort((a, b) => Number(b.installed) - Number(a.installed)),
@@ -920,19 +1272,24 @@ function Details() {
           icon={{ sf: "pencil", md: "edit" }}
           onPress={() => router.push({ pathname: "/rename-computer", params: { computer: computer.key } })}
         />
-        {supportsRemoteUpgrade ? (
+        {supportsRemoteUpgrade && !upgradeEntry ? (
           <ComputerAction
-            label={
-              checkingUpgrade
-                ? pick({ zh: "正在检查更新…", en: "Checking for updates…", ja: "更新を確認中…" })
-                : pick({ zh: "远程检查更新", en: "Check & update host", ja: "リモート更新を確認" })
-            }
+            label={pick({ zh: "远程检查更新", en: "Check & update host", ja: "リモート更新を確認" })}
             detail={machine?.hostVersion ? `v${machine.hostVersion}` : undefined}
             icon={{ sf: "arrow.triangle.2.circlepath", md: "system_update" }}
-            onPress={() => void handleRemoteUpgrade()}
+            onPress={handleRemoteUpgradeCheck}
           />
         ) : null}
       </View>
+      {upgradeEntry ? (
+        <RemoteUpgradeCard
+          entry={upgradeEntry}
+          name={name}
+          onStart={handleRemoteUpgradeStart}
+          onRecheck={handleRemoteUpgradeCheck}
+          onDismiss={() => dismissMobileRemoteUpgrade(computer.key)}
+        />
+      ) : null}
       {machine?.hostVersion ? (
         <Text style={[type.footnote, { textAlign: "center", color: colors.secondaryLabel }]}>
           LinkShell Host · v{machine.hostVersion}

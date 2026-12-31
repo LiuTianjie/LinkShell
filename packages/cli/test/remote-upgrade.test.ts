@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,8 +7,12 @@ import {
   checkRemoteUpgrade,
   compareVersions,
   detectUpgradeChannel,
+  getRemoteUpgradeStatus,
   readRemoteUpgradeRecord,
+  remoteUpgradeLogPath,
+  sanitizeUpgradeLogLine,
   startRemoteUpgrade,
+  writeRemoteUpgradeRecord,
 } from "../src/commands/remote-upgrade.js";
 import { inferNpmInstallPrefix } from "../src/commands/upgrade.js";
 
@@ -161,5 +165,68 @@ describe("remote machine upgrade (auth-safe)", () => {
     );
     expect(winCheck.supported).toBe(false);
     expect(winCheck.mode).toBe("unsupported");
+  });
+
+  it("serves zero-network live progress status, merges sanitized log tails, and detects crashed updater PIDs", async () => {
+    const home = tempHome();
+    const fetchLatest = vi.fn(async () => "0.10.185");
+    const startedAt = 1_000_000;
+    let nowMs = startedAt;
+
+    writeRemoteUpgradeRecord(home, {
+      state: "running",
+      channel: "npm",
+      fromVersion: "0.10.181",
+      targetVersion: "0.10.182",
+      phase: "installing",
+      progress: 42,
+      pid: 987654,
+      startedAt,
+      updatedAt: startedAt + 2_000,
+      message: "正在通过 npm 下载并安装 v0.10.182…",
+    });
+    writeFileSync(
+      remoteUpgradeLogPath(home),
+      "\x1b[32madded 4 packages in 6s\x1b[0m\nBearer secret-token-123\n⠋\n",
+      "utf8",
+    );
+
+    const status = await getRemoteUpgradeStatus(
+      { home, currentVersion: "0.10.181", activeTurns: 0, gateway: onlineGateway },
+      {
+        entryPath: "/usr/local/lib/node_modules/linkshell-cli/dist/cli/src/index.js",
+        standaloneApp: undefined,
+        fetchLatest,
+        isPidAlive: () => true,
+        now: () => nowMs,
+      },
+    );
+    expect(fetchLatest).not.toHaveBeenCalled();
+    expect(status.state).toBe("running");
+    expect(status.phase).toBe("installing");
+    expect(status.progress).toBe(42);
+    expect(status.logTail).toEqual(["added 4 packages in 6s", "Bearer [REDACTED]"]);
+    expect(status.detail).toBe("Bearer [REDACTED]");
+
+    expect(sanitizeUpgradeLogLine("   ⠋   ")).toBeUndefined();
+    expect(sanitizeUpgradeLogLine("\x1b[31mnpm ERR! EACCES\x1b[0m")).toBe("npm ERR! EACCES");
+
+    // Once the detached updater PID dies without upgrading the host and grace elapses, surface failure immediately.
+    nowMs = startedAt + 20_000;
+    writeFileSync(remoteUpgradeLogPath(home), "npm ERR! code EACCES\n", "utf8");
+    const afterCrash = await getRemoteUpgradeStatus(
+      { home, currentVersion: "0.10.181", activeTurns: 0, gateway: onlineGateway },
+      {
+        entryPath: "/usr/local/lib/node_modules/linkshell-cli/dist/cli/src/index.js",
+        standaloneApp: undefined,
+        fetchLatest,
+        isPidAlive: () => false,
+        now: () => nowMs,
+      },
+    );
+    expect(afterCrash.state).toBe("failed");
+    expect(afterCrash.phase).toBe("failed");
+    expect(afterCrash.message).toContain("EACCES");
+    expect(readRemoteUpgradeRecord(home)?.state).toBe("failed");
   });
 });

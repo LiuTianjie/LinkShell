@@ -1,30 +1,44 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
+import {
+  formatUpgradeElapsed,
+  isRemoteUpgradeInFlight,
+  isRemoteUpgradeRunning,
+  remoteUpgradeChannelLabel,
+  remoteUpgradePhaseLabel,
+  remoteUpgradeSteps,
+  type RemoteUpgradeEntry,
+} from "@linkshell/client-core";
 import type { MachineInfo, MachineMetrics } from "@linkshell/wire";
 import { DESKTOP_LOCAL, gatewayDeployment, hasDesktopSidecar } from "../../bridge/desktop-bridge";
 import {
   OFFICIAL_GATEWAY,
   canUseFusionMode,
+  checkComputerRemoteUpgrade,
   computerNames,
   connectAndStartComputerFusion,
   describeActionError,
+  dismissRemoteUpgrade,
   engine,
   gatewayLabel,
   routerStore,
   healthy,
   memoryPercent,
   observeMachineMetrics,
+  observeRemoteUpgradeOnConnection,
   serviceLabel,
+  startComputerRemoteUpgrade,
   useFusionState,
   useI18n,
   useLocalHostState,
   useManagement,
+  useRemoteUpgrade,
   useRouter,
   type Computer,
   type Connection,
   type MachineMetricsState,
 } from "../../core";
-import { DesktopIcon } from "../../icons";
+import { DesktopIcon, type DesktopIconName } from "../../icons";
 import {
   Badge,
   Button,
@@ -34,7 +48,6 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
-  showToast,
   StatusDot,
   useDialogs,
 } from "../../primitives";
@@ -251,6 +264,283 @@ function FleetResourceSparkline({
   );
 }
 
+function FleetUpgradeTray({
+  entry,
+  displayName,
+  onStart,
+  onRecheck,
+  onDismiss,
+}: {
+  entry: RemoteUpgradeEntry;
+  displayName: string;
+  onStart: () => void;
+  onRecheck: () => void;
+  onDismiss: () => void;
+}) {
+  const { locale, t } = useI18n();
+  const [logsExpanded, setLogsExpanded] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const inFlight = isRemoteUpgradeInFlight(entry.stage);
+  const running = isRemoteUpgradeRunning(entry.stage);
+
+  useEffect(() => {
+    if (!inFlight) return undefined;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [inFlight, entry.startedAt]);
+
+  const tone: "neutral" | "ok" | "waiting" | "danger" =
+    entry.stage === "succeeded" || entry.stage === "up_to_date"
+      ? "ok"
+      : entry.stage === "failed"
+        ? "danger"
+        : entry.stage === "unsupported" ||
+            entry.stage === "reconnecting" ||
+            entry.stage === "interactive"
+          ? "waiting"
+          : "neutral";
+
+  const iconName: DesktopIconName = inFlight
+    ? "spinner"
+    : entry.stage === "available"
+      ? "download"
+      : entry.stage === "succeeded" || entry.stage === "up_to_date"
+        ? "check-circle"
+        : entry.stage === "unsupported"
+          ? "alert-triangle"
+          : "alert-circle";
+
+  const title = remoteUpgradePhaseLabel(entry, locale);
+  const showVersionDelta = Boolean(
+    entry.fromVersion &&
+      entry.targetVersion &&
+      entry.fromVersion !== entry.targetVersion &&
+      entry.stage !== "up_to_date",
+  );
+  const versionText = showVersionDelta
+    ? `v${entry.fromVersion} → v${entry.targetVersion}`
+    : entry.targetVersion
+      ? `v${entry.targetVersion}`
+      : entry.fromVersion
+        ? `v${entry.fromVersion}`
+        : undefined;
+  const channelLabel =
+    entry.channel && entry.channel !== "unknown"
+      ? remoteUpgradeChannelLabel(entry.channel, locale)
+      : undefined;
+
+  const showProgressBar =
+    entry.stage === "checking" ||
+    entry.stage === "starting" ||
+    entry.stage === "running" ||
+    entry.stage === "reconnecting" ||
+    entry.stage === "succeeded" ||
+    (entry.stage === "failed" && entry.progress > 0);
+  const showSteps =
+    entry.mode !== "interactive" &&
+    (entry.stage === "starting" ||
+      entry.stage === "running" ||
+      entry.stage === "reconnecting" ||
+      entry.stage === "succeeded" ||
+      (entry.stage === "failed" && entry.progress > 0));
+  const steps = showSteps ? remoteUpgradeSteps(entry, locale) : [];
+
+  const elapsed = inFlight
+    ? formatUpgradeElapsed(entry.startedAt, now, locale)
+    : entry.finishedAt && entry.startedAt && entry.stage === "succeeded"
+      ? formatUpgradeElapsed(entry.startedAt, entry.finishedAt, locale)
+      : undefined;
+  const pct = Math.max(0, Math.min(100, Math.round(entry.progress)));
+  const statsParts: string[] = [];
+  if (entry.stage === "starting" || entry.stage === "running" || entry.stage === "reconnecting") {
+    statsParts.push(`${pct}%`);
+  }
+  if (elapsed) {
+    statsParts.push(elapsed);
+  }
+
+  const canDismiss =
+    entry.stage !== "starting" &&
+    entry.stage !== "running" &&
+    entry.stage !== "reconnecting";
+
+  const hasLogs = Boolean(entry.logTail && entry.logTail.length > 0);
+  const latestDetail = entry.detail ?? entry.logTail?.at(-1);
+
+  const availableDescription = (() => {
+    if (entry.stage !== "available" || !entry.fromVersion || !entry.targetVersion) {
+      return undefined;
+    }
+    if (entry.mode === "interactive") {
+      return t("desktop.fleet.remoteUpgradeConfirmInteractive", {
+        name: displayName,
+        current: entry.fromVersion,
+        latest: entry.targetVersion,
+      });
+    }
+    if ((entry.activeTurns ?? 0) > 0) {
+      return t("desktop.fleet.remoteUpgradeConfirmBusy", {
+        name: displayName,
+        current: entry.fromVersion,
+        latest: entry.targetVersion,
+        turns: entry.activeTurns ?? 0,
+      });
+    }
+    return t("desktop.fleet.remoteUpgradeConfirm", {
+      name: displayName,
+      current: entry.fromVersion,
+      latest: entry.targetVersion,
+    });
+  })();
+
+  const statusCopy = (() => {
+    if (entry.stage === "available") return availableDescription;
+    if (entry.stage === "reconnecting") return t("desktop.fleet.remoteUpgradeReconnectHint");
+    if (entry.stage === "interactive") {
+      return entry.message ?? t("desktop.fleet.remoteUpgradeInteractiveHint");
+    }
+    if (entry.stage === "succeeded") {
+      return entry.message ?? t("desktop.fleet.remoteUpgradePreservesAuth");
+    }
+    if (entry.stage === "unsupported") return entry.message;
+    if (entry.stage === "failed") return entry.error ?? entry.message;
+    return undefined;
+  })();
+
+  return (
+    <div
+      className="fleet-upgrade-tray"
+      data-stage={entry.stage}
+      data-tone={tone}
+      role="status"
+      aria-live="polite"
+    >
+      <div className="fleet-upgrade-tray__head">
+        <div className="fleet-upgrade-tray__title-wrap">
+          <span className="fleet-upgrade-tray__icon" aria-hidden="true">
+            <DesktopIcon name={iconName} size="sm" />
+          </span>
+          <span className="fleet-upgrade-tray__title">{title}</span>
+          {versionText ? (
+            <span className="fleet-upgrade-tray__version">{versionText}</span>
+          ) : null}
+          {channelLabel ? <Badge tone="neutral">{channelLabel}</Badge> : null}
+        </div>
+
+        <div className="fleet-upgrade-tray__right">
+          {statsParts.length > 0 ? (
+            <span className="fleet-upgrade-tray__stats">{statsParts.join(" · ")}</span>
+          ) : null}
+          {canDismiss ? (
+            <IconButton
+              icon="close"
+              size="icon-sm"
+              variant="ghost"
+              label={t("desktop.fleet.remoteUpgradeDismiss")}
+              onClick={onDismiss}
+            />
+          ) : null}
+        </div>
+      </div>
+
+      {showProgressBar ? (
+        <div
+          className="fleet-upgrade-bar"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={pct}
+          aria-label={title}
+        >
+          <span
+            className="fleet-upgrade-bar__fill"
+            data-tone={tone}
+            data-animated={inFlight ? "true" : undefined}
+            style={{ inlineSize: `${Math.max(inFlight ? 12 : 0, pct)}%` }}
+          />
+        </div>
+      ) : null}
+
+      {steps.length > 0 ? (
+        <ol className="fleet-upgrade-steps">
+          {steps.map((step) => (
+            <li key={step.id} className="fleet-upgrade-step" data-state={step.state}>
+              <span className="fleet-upgrade-step__dot" aria-hidden="true" />
+              <span>{step.label}</span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+
+      {entry.stage === "available" && entry.priorFailure ? (
+        <div className="fleet-upgrade-tray__prior-fail">{entry.priorFailure}</div>
+      ) : null}
+
+      {statusCopy ? <p className="fleet-upgrade-tray__copy">{statusCopy}</p> : null}
+
+      {latestDetail || hasLogs ? (
+        <div className="fleet-upgrade-tray__detail-row">
+          <span className="fleet-upgrade-tray__detail ls-truncate" title={latestDetail}>
+            {latestDetail ?? ""}
+          </span>
+          {hasLogs ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setLogsExpanded((prev) => !prev)}
+            >
+              {logsExpanded
+                ? t("desktop.fleet.remoteUpgradeHideLogs")
+                : t("desktop.fleet.remoteUpgradeShowLogs")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {logsExpanded && hasLogs ? (
+        <pre className="fleet-upgrade-log">{entry.logTail!.join("\n")}</pre>
+      ) : null}
+
+      {entry.stage === "available" ? (
+        <div className="fleet-upgrade-tray__actions">
+          <Button
+            size="sm"
+            variant="primary"
+            leadingIcon="download"
+            onClick={onStart}
+          >
+            {entry.mode === "interactive"
+              ? t("desktop.fleet.remoteUpgradeOpenUpdater")
+              : t("desktop.fleet.remoteUpgradeAction")}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={onDismiss}>
+            {t("desktop.shell.cancel")}
+          </Button>
+        </div>
+      ) : entry.stage === "interactive" ? (
+        <div className="fleet-upgrade-tray__actions">
+          <Button size="sm" variant="secondary" leadingIcon="refresh" onClick={onRecheck}>
+            {t("desktop.fleet.remoteUpgradeRecheck")}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={onDismiss}>
+            {t("desktop.fleet.remoteUpgradeDismiss")}
+          </Button>
+        </div>
+      ) : entry.stage === "failed" ? (
+        <div className="fleet-upgrade-tray__actions">
+          <Button size="sm" variant="primary" leadingIcon="refresh" onClick={onRecheck}>
+            {t("desktop.fleet.remoteUpgradeRetry")}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={onDismiss}>
+            {t("desktop.fleet.remoteUpgradeDismiss")}
+          </Button>
+        </div>
+      ) : !running && entry.stage === "succeeded" ? null : null}
+    </div>
+  );
+}
+
 interface ComputersFleetViewProps {
   onRequestNewSession: (computerKey?: string, cwd?: string) => void;
   onOpenLocalPairingQr?: () => void;
@@ -286,7 +576,6 @@ function FleetComputerRow({
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [renameError, setRenameError] = useState<string | undefined>();
-  const [upgrading, setUpgrading] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [metricsState, setMetricsState] = useState<MachineMetricsState>(
     () => cachedFleetMetrics.get(computer.key) ?? { history: [] },
@@ -296,6 +585,10 @@ function FleetComputerRow({
   const [liveMachine, setLiveMachine] = useState<MachineInfo | undefined>(undefined);
   const [connStatus, setConnStatus] = useState<string>("idle");
   const [retainedConn, setRetainedConn] = useState<Connection | undefined>(undefined);
+  const upgradeEntry = useRemoteUpgrade(computer.key);
+  const upgradeBusy =
+    upgradeEntry?.stage !== "interactive" &&
+    isRemoteUpgradeInFlight(upgradeEntry?.stage);
 
   const isLocal = isLocalComputer(computer);
   const isOnline = computer.machine.online || isLocal;
@@ -406,6 +699,12 @@ function FleetComputerRow({
     };
   }, [computerKey, connOnline, retainedConn]);
 
+  // Observe host-pushed remote upgrade progress and hydrate active upgrades started from other devices.
+  useEffect(() => {
+    if (isLocal || !connOnline || !retainedConn) return undefined;
+    return observeRemoteUpgradeOnConnection(computerRef.current, retainedConn, displayName);
+  }, [isLocal, connOnline, retainedConn, displayName]);
+
   const metrics = metricsState.metrics;
   const cpuPct =
     metrics && metrics.cpu.usage !== null ? Math.round(metrics.cpu.usage) : null;
@@ -440,8 +739,13 @@ function FleetComputerRow({
       parts.push(t("desktop.shell.offline"));
     } else if (isLocked) {
       parts.push(t("desktop.fleet.accessLocked"));
-    } else if (showSessionMeta) {
-      parts.push(formatSessionCountLabel(sessionCount, locale));
+    } else {
+      if (showSessionMeta) {
+        parts.push(formatSessionCountLabel(sessionCount, locale));
+      }
+      if (liveMachine?.hostVersion) {
+        parts.push(`v${liveMachine.hostVersion}`);
+      }
     }
     return parts.join(" · ");
   })();
@@ -492,102 +796,62 @@ function FleetComputerRow({
     }
   };
 
-  const handleRemoteUpgrade = async () => {
-    if (upgrading || isLocal || !isOnline) return;
-    setUpgrading(true);
-    let retained: ReturnType<typeof engine.retainComputer> | undefined;
-    try {
-      retained = engine.retainComputer(computerRef.current, { metadataOnly: true });
-      const status = await retained.connection.link.call("machine.upgrade", { action: "check" });
-      if (!status.supported) {
-        showToast({
-          tone: "waiting",
-          message: status.reason ?? t("desktop.fleet.remoteUpgradeOutdated"),
-        });
-        return;
-      }
-      if (status.state === "running") {
-        showToast({
-          tone: "neutral",
-          message:
-            status.message ??
-            t("desktop.fleet.remoteUpgradeStarted", {
-              name: displayName,
-              latest: status.targetVersion ?? status.latestVersion ?? "",
-            }),
-        });
-        return;
-      }
-      if (!status.latestVersion) {
-        showToast({
-          tone: "waiting",
-          message: t("desktop.fleet.remoteUpgradeCheckFailed", { name: displayName }),
-        });
-        return;
-      }
-      if (!status.updateAvailable) {
-        showToast({
-          tone: "ok",
-          message: t("desktop.fleet.remoteUpgradeUpToDate", {
-            name: displayName,
-            version: status.currentVersion,
-          }),
-        });
-        return;
-      }
-      const basePrompt =
-        status.mode === "interactive"
-          ? t("desktop.fleet.remoteUpgradeConfirmInteractive", {
-              name: displayName,
-              current: status.currentVersion,
-              latest: status.latestVersion,
-            })
-          : status.activeTurns > 0
-            ? t("desktop.fleet.remoteUpgradeConfirmBusy", {
-                name: displayName,
-                current: status.currentVersion,
-                latest: status.latestVersion,
-                turns: status.activeTurns,
-              })
-            : t("desktop.fleet.remoteUpgradeConfirm", {
-                name: displayName,
-                current: status.currentVersion,
-                latest: status.latestVersion,
-              });
-      const prompt =
-        status.state === "failed" && status.message
-          ? `${status.message}\n\n${basePrompt}`
-          : basePrompt;
-      const confirmed = await dialogs.confirm(prompt, {
-        confirmLabel: t("desktop.fleet.remoteUpgradeAction"),
-      });
-      if (!confirmed) return;
-      const started = await retained.connection.link.call("machine.upgrade", {
-        action: "start",
-        force: status.activeTurns > 0,
-      });
-      showToast({
-        tone: "neutral",
-        message:
-          started.message ??
-          t("desktop.fleet.remoteUpgradeStarted", {
-            name: displayName,
-            latest: started.targetVersion ?? status.latestVersion,
-          }),
-      });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      showToast({
-        tone: "danger",
-        message: /method not found|machine\.upgrade|-32601/i.test(msg)
-          ? t("desktop.fleet.remoteUpgradeOutdated")
-          : describeActionError(error, locale),
-      });
-    } finally {
-      retained?.release();
-      setUpgrading(false);
-    }
+  const handleRemoteUpgradeCheck = () => {
+    if (upgradeBusy || isLocal || !isOnline) return;
+    void checkComputerRemoteUpgrade(
+      computerRef.current,
+      displayName,
+      liveMachine?.hostVersion,
+    );
   };
+
+  const handleRemoteUpgradeStart = () => {
+    if (isLocal) return;
+    void startComputerRemoteUpgrade(computerRef.current, displayName);
+  };
+
+  const upgradeHeaderBadge = (() => {
+    if (isLocal || !upgradeEntry) return null;
+    switch (upgradeEntry.stage) {
+      case "checking":
+        return (
+          <Badge icon="spinner" tone="running">
+            {t("desktop.fleet.remoteUpgradeChecking")}
+          </Badge>
+        );
+      case "available":
+        return upgradeEntry.targetVersion ? (
+          <Badge icon="download" tone="accent">
+            {t("desktop.fleet.remoteUpgradeBadgeAvailable", {
+              version: upgradeEntry.targetVersion,
+            })}
+          </Badge>
+        ) : null;
+      case "starting":
+      case "running":
+        return (
+          <Badge icon="spinner" tone="running">
+            {t("desktop.fleet.remoteUpgradeBadgeRunning", {
+              percent: Math.round(upgradeEntry.progress),
+            })}
+          </Badge>
+        );
+      case "reconnecting":
+        return (
+          <Badge icon="spinner" tone="waiting">
+            {t("desktop.fleet.remoteUpgradeBadgeReconnecting")}
+          </Badge>
+        );
+      case "interactive":
+        return (
+          <Badge icon="download" tone="waiting">
+            {t("desktop.fleet.remoteUpgradeBadgeInteractive")}
+          </Badge>
+        );
+      default:
+        return null;
+    }
+  })();
 
   const copyMachineIdLabel = t("desktop.shell.copyMachineId");
   const localSettingsLabel = t("desktop.localManagement");
@@ -700,6 +964,7 @@ function FleetComputerRow({
               <Badge icon={routeBadge.icon} tone={routeBadge.tone}>
                 {routeBadge.label}
               </Badge>
+              {upgradeHeaderBadge}
             </span>
 
             <span className="fleet-card__meta-row">
@@ -889,13 +1154,15 @@ function FleetComputerRow({
               </MenuItem>
               {!isLocal ? (
                 <MenuItem
-                  icon="refresh"
-                  disabled={upgrading}
-                  onSelect={() => void handleRemoteUpgrade()}
+                  icon={upgradeBusy ? "spinner" : "refresh"}
+                  disabled={upgradeBusy}
+                  onSelect={handleRemoteUpgradeCheck}
                 >
-                  {upgrading
-                    ? t("desktop.fleet.remoteUpgrading")
-                    : t("desktop.fleet.remoteUpgrade")}
+                  {upgradeEntry?.stage === "checking"
+                    ? t("desktop.fleet.remoteUpgradeChecking")
+                    : upgradeBusy
+                      ? t("desktop.fleet.remoteUpgrading")
+                      : t("desktop.fleet.remoteUpgrade")}
                 </MenuItem>
               ) : null}
               <MenuSeparator />
@@ -962,6 +1229,16 @@ function FleetComputerRow({
         </Menu>
       </div>
       </div>
+
+      {!isLocal && upgradeEntry ? (
+        <FleetUpgradeTray
+          entry={upgradeEntry}
+          displayName={displayName}
+          onStart={handleRemoteUpgradeStart}
+          onRecheck={handleRemoteUpgradeCheck}
+          onDismiss={() => dismissRemoteUpgrade(computer.key)}
+        />
+      ) : null}
 
       {hasResourceDetails ? (
         <div

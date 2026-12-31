@@ -252,7 +252,7 @@ const coreMethods = {
   },
   "machine.upgrade": {
     params: z.object({
-      action: z.enum(["check", "start"]).default("check"),
+      action: z.enum(["check", "status", "start"]).default("check"),
       /** Allow interrupting active running turns when explicitly confirmed by the user. */
       force: z.boolean().optional(),
     }),
@@ -1056,6 +1056,7 @@ export function isMethodName(name: string): name is MethodName {
 
 export const notifications = {
   "machine.changed": machineInfoSchema,
+  "machine.upgrade": machineUpgradeStatusSchema,
   "agent.changed": z.object({ agent: agentInfoSchema }),
   "agent.interaction": z.object({ agent: z.string(), request: z.union([pendingPermissionSchema, z.object({ requestId: z.string(), resolved: z.literal(true) })]) }),
   "session.notice": z.object({ sessionId: z.string(), notice: sessionNoticeSchema }),

@@ -3393,6 +3393,268 @@
     color: var(--ls-fg-3);
   }
 
+  /* Inline remote-upgrade live progress tray inside FleetComputerRow */
+  .fleet-upgrade-tray {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 16px 14px;
+    background-color: var(--ls-bg);
+    box-shadow: var(--ls-elev-well);
+    border-block-start: var(--ls-hairline) solid var(--ls-border-subtle);
+  }
+
+  .fleet-upgrade-tray[data-tone="ok"] {
+    background-color: color-mix(in oklab, var(--ls-ok) 6%, var(--ls-bg));
+  }
+
+  .fleet-upgrade-tray[data-tone="danger"] {
+    background-color: color-mix(in oklab, var(--ls-danger) 6%, var(--ls-bg));
+  }
+
+  .fleet-upgrade-tray[data-tone="waiting"] {
+    background-color: color-mix(in oklab, var(--ls-waiting) 6%, var(--ls-bg));
+  }
+
+  .fleet-upgrade-tray__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+
+  .fleet-upgrade-tray__title-wrap {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+
+  .fleet-upgrade-tray__icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ls-accent);
+    flex-shrink: 0;
+  }
+
+  .fleet-upgrade-tray[data-tone="ok"] .fleet-upgrade-tray__icon {
+    color: var(--ls-ok);
+  }
+
+  .fleet-upgrade-tray[data-tone="danger"] .fleet-upgrade-tray__icon {
+    color: var(--ls-danger);
+  }
+
+  .fleet-upgrade-tray[data-tone="waiting"] .fleet-upgrade-tray__icon {
+    color: var(--ls-waiting);
+  }
+
+  .fleet-upgrade-tray__title {
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    font-weight: 600;
+    color: var(--ls-fg);
+  }
+
+  .fleet-upgrade-tray__version {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: var(--ls-radius-xs);
+    background-color: var(--ls-card);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    font-family: var(--ls-font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fleet-upgrade-tray__right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .fleet-upgrade-tray__stats {
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 600;
+    color: var(--ls-fg-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .fleet-upgrade-bar {
+    position: relative;
+    inline-size: 100%;
+    block-size: 6px;
+    border-radius: 999px;
+    background-color: var(--ls-fill);
+    overflow: clip;
+  }
+
+  .fleet-upgrade-bar__fill {
+    display: block;
+    block-size: 100%;
+    border-radius: 999px;
+    background-color: var(--ls-accent);
+    transition: inline-size 320ms var(--ls-ease-out);
+  }
+
+  .fleet-upgrade-bar__fill[data-tone="ok"] {
+    background-color: var(--ls-ok);
+  }
+
+  .fleet-upgrade-bar__fill[data-tone="danger"] {
+    background-color: var(--ls-danger);
+  }
+
+  .fleet-upgrade-bar__fill[data-tone="waiting"] {
+    background-color: var(--ls-waiting);
+  }
+
+  .fleet-upgrade-bar__fill[data-animated="true"] {
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklab, white 26%, transparent) 50%,
+      transparent 100%
+    );
+    background-size: 200% 100%;
+    animation: fleet-upgrade-shimmer 1.6s linear infinite;
+  }
+
+  @keyframes fleet-upgrade-shimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .fleet-upgrade-bar__fill[data-animated="true"] {
+      animation: none;
+    }
+  }
+
+  .fleet-upgrade-steps {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .fleet-upgrade-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-4);
+  }
+
+  .fleet-upgrade-step__dot {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    background-color: var(--ls-border-strong);
+    flex-shrink: 0;
+  }
+
+  .fleet-upgrade-step[data-state="done"] {
+    color: var(--ls-fg-2);
+  }
+
+  .fleet-upgrade-step[data-state="done"] .fleet-upgrade-step__dot {
+    background-color: var(--ls-ok);
+  }
+
+  .fleet-upgrade-step[data-state="active"] {
+    color: var(--ls-fg);
+    font-weight: 600;
+  }
+
+  .fleet-upgrade-step[data-state="active"] .fleet-upgrade-step__dot {
+    background-color: var(--ls-accent);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--ls-accent) 22%, transparent);
+  }
+
+  .fleet-upgrade-step[data-state="failed"] {
+    color: var(--ls-danger);
+    font-weight: 600;
+  }
+
+  .fleet-upgrade-step[data-state="failed"] .fleet-upgrade-step__dot {
+    background-color: var(--ls-danger);
+  }
+
+  .fleet-upgrade-tray__copy {
+    margin: 0;
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    color: var(--ls-fg-2);
+  }
+
+  .fleet-upgrade-tray__prior-fail {
+    padding: 8px 10px;
+    border-radius: var(--ls-radius-sm);
+    border: var(--ls-hairline) solid color-mix(in oklab, var(--ls-danger) 28%, transparent);
+    background-color: var(--ls-danger-soft);
+    color: var(--ls-danger);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-sm);
+  }
+
+  .fleet-upgrade-tray__detail-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+
+  .fleet-upgrade-tray__detail {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    font-family: var(--ls-font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-3);
+  }
+
+  .fleet-upgrade-log {
+    margin: 0;
+    padding: 10px 12px;
+    max-block-size: 156px;
+    overflow: auto;
+    border-radius: var(--ls-radius-md);
+    border: var(--ls-hairline) solid var(--ls-border-subtle);
+    background-color: var(--ls-card);
+    font-family: var(--ls-font-mono);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    color: var(--ls-fg-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .fleet-upgrade-tray__actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
   /* Shell notice host: failed actions surface here instead of vanishing */
   /* Top right, below the title bar (and below WorkspaceSurfaceTabs only when mounted). */
   .shell-notice {

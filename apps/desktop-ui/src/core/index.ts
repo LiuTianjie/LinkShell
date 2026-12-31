@@ -24,6 +24,7 @@ export * from "./mcp-bridge";
 export * from "./screen-client";
 export * from "./live-store";
 export * from "./fusion-store";
+export * from "./remote-upgrade-store";
 export * from "./local-host-phase";
 export * from "./management-store";
 export * from "./sidecar-events";

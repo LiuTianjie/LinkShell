@@ -172,7 +172,7 @@ export interface HostOptions {
   spawnKeepAwakeAssertion?: SpawnAssertion;
   /** Optional handler for `machine.upgrade` (injected by `linkshell-cli` so upgrades preserve auth & channel). */
   upgrade?: (params: {
-    action: "check" | "start";
+    action: "check" | "status" | "start";
     force?: boolean;
     activeTurns: number;
     gateway: GatewayStatus;
@@ -462,7 +462,11 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       ...hardware,
       hostVersion: options.version,
       protocol: HOST_PROTOCOL,
-      capabilities: { ...HOST_CAPABILITIES, remoteUpgrade: Boolean(options.upgrade) },
+      capabilities: {
+        ...HOST_CAPABILITIES,
+        remoteUpgrade: Boolean(options.upgrade),
+        remoteUpgradeProgress: Boolean(options.upgrade),
+      },
       home: homedir(),
       agents: sessionHub.agents(),
       // LINKSHELL_ICE_SERVERS: STUN servers for the direct channel, comma separated ("off": never direct).

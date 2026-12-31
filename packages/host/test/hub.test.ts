@@ -1074,6 +1074,7 @@ describe("SessionHub discovery refresh", () => {
         screenStructuredErrors: true,
         externalLockObservation: true,
         remoteUpgrade: false,
+        remoteUpgradeProgress: false,
         live: process.platform === "darwin",
       });
     } finally {

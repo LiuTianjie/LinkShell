@@ -459,6 +459,8 @@ export const hostFeatureCapabilitiesSchema = z.object({
   live: z.boolean().optional(),
   /** Host supports remote-controlled version checks and upgrades (`machine.upgrade`). */
   remoteUpgrade: z.boolean().optional(),
+  /** Host supports zero-network `machine.upgrade` `status` polling, live progress phases, and push notifications. */
+  remoteUpgradeProgress: z.boolean().optional(),
 });
 export type HostFeatureCapabilities = z.infer<typeof hostFeatureCapabilitiesSchema>;
 
@@ -565,6 +567,19 @@ export type MachineUpgradeChannel = z.infer<typeof machineUpgradeChannelSchema>;
 export const machineUpgradeStateSchema = z.enum(["idle", "running", "succeeded", "failed"]);
 export type MachineUpgradeState = z.infer<typeof machineUpgradeStateSchema>;
 
+export const machineUpgradePhaseSchema = z.enum([
+  "checking",
+  "preparing",
+  "installing",
+  "verifying_cli",
+  "restarting_host",
+  "verifying_host",
+  "interactive",
+  "succeeded",
+  "failed",
+]);
+export type MachineUpgradePhase = z.infer<typeof machineUpgradePhaseSchema>;
+
 export const machineUpgradeStatusSchema = z.object({
   supported: z.boolean(),
   mode: z.enum(["automatic", "interactive", "unsupported"]),
@@ -575,6 +590,16 @@ export const machineUpgradeStatusSchema = z.object({
   activeTurns: z.number().int().nonnegative(),
   preservesAuth: z.boolean(),
   state: machineUpgradeStateSchema,
+  /** Current stage of the remote upgrade (absent on hosts older than remoteUpgradeProgress). */
+  phase: machineUpgradePhaseSchema.optional(),
+  /** Coarse 0–100 progress estimate (absent on older hosts). */
+  progress: z.number().min(0).max(100).optional(),
+  /** Timestamp (ms) of the latest progress or log update from the updater. */
+  updatedAt: z.number().optional(),
+  /** Latest non-empty sanitized output line from the package manager or host updater. */
+  detail: z.string().optional(),
+  /** Recent sanitized log lines (bounded tail) for expandable live diagnostics. */
+  logTail: z.array(z.string()).max(20).optional(),
   startedAt: z.number().optional(),
   finishedAt: z.number().optional(),
   targetVersion: z.string().optional(),
