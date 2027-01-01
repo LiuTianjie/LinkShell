@@ -4,7 +4,7 @@ build:
   dockerfile: packages/gateway/Dockerfile
   platform: linux/amd64
 region: cn
-node: aly
+node: aly-bgp
 exposure: node-edge
 domain: gateway.itool.tech
 port: 8787
