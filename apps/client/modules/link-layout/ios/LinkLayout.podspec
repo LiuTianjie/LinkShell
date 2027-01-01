@@ -9,6 +9,8 @@ Pod::Spec.new do |s|
   s.source = { git: '' }
   s.static_framework = true
   s.dependency 'ExpoModulesCore'
+  s.vendored_frameworks = 'Frameworks/LinkDictation.xcframework'
+  s.resource_bundles = { 'LinkDictationNotices' => ['Models/NOTICES.txt'] }
   s.frameworks = 'Network', 'UserNotifications'
   s.source_files = '**/*.swift'
   xcconfig = { 'DEFINES_MODULE' => 'YES' }

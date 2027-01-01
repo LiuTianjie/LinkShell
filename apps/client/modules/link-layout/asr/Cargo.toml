@@ -1,0 +1,19 @@
+[package]
+name = "link-dictation"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+flate2 = "1.1"
+sha2 = "0.10.9"
+tinyasr = { path = "vendor" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"
+panic = "abort"

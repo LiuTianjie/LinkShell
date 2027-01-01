@@ -43,3 +43,11 @@ yarn-error.*
 
 # Rust transport XCFramework built by scripts/build-transport-ios.mjs
 /modules/link-screen/ios/Frameworks/LinkShellTransport.xcframework/
+
+# Pinned TinyASR dependencies and mobile libraries
+/modules/link-layout/asr/vendor/
+/modules/link-layout/asr/target/
+/modules/link-layout/asr/assets/
+/modules/link-layout/ios/Frameworks/LinkDictation.xcframework/
+/modules/link-layout/android/src/main/jniLibs/
+/modules/link-layout/ios/Models/

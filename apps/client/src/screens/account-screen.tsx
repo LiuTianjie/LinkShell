@@ -327,6 +327,14 @@ function PreferencesSection() {
             );
           })
         : null}
+      <Separator inset={58} />
+      <Row
+        icon={{ sf: "mic", md: "mic" }}
+        title={pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" })}
+        detail={pick({ zh: "模型管理、热词与纠错记忆", en: "Models, vocabulary and corrections", ja: "モデル管理・辞書・修正の学習" })}
+        accessory={<Icon sf="chevron.right" md="chevron_right" size={15} color={colors.tertiaryLabel} />}
+        onPress={() => router.push("/dictation")}
+      />
       {Platform.OS === "android" ? (
         <>
           <Separator inset={58} />

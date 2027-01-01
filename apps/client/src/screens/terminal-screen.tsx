@@ -101,7 +101,7 @@ export function TerminalContent({
   onClosed?: () => void;
 }) {
   const { link } = useConnection();
-  const { pick, t } = useLocale();
+  const { pick, t, speechLocale } = useLocale();
   const connection = useOptionalConnection();
   const { send: sendSessionPrompt } = useActions();
   // Sessions are read when output is sent, not subscribed: any session's update anywhere
@@ -491,12 +491,16 @@ export function TerminalContent({
 
   const terminalVoice = useVoiceInput({
     currentText: voiceDraft,
+    localeId: speechLocale,
+    draftId: id,
+    terminal: true,
+    context: [info?.cwd ?? ""],
     onChangeText: setVoiceDraft,
     onSendAfterStop: (finalText) => {
-      if (!attaching.current && finalText.trim()) {
-        send(`${finalText.trim()}\r`);
-        setVoiceDraft("");
-      }
+      if (attaching.current || !finalText.trim() || /[\r\n]/.test(finalText)) return;
+      void writeRawToPty(sanitizeTerminalPasteText(finalText.trim()) + "\r").then(() => {
+        setVoiceDraft((current) => current === finalText ? "" : current);
+      }).catch((error) => Alert.alert(pick({ zh: "发送失败", en: "Send failed", ja: "送信失敗" }), describeActionError(error)));
     },
     onError: (msg) => Alert.alert(pick({ zh: "语音输入", en: "Voice input", ja: "音声入力" }), msg),
   });
@@ -781,12 +785,13 @@ export function TerminalContent({
                       levels={terminalVoice.levels}
                       canceling={terminalVoice.canceling}
                       processing={terminalVoice.processing}
-                      hasText={voiceDraft.trim().length > 0}
+                      finishing={terminalVoice.finishing}
+                      hasText={!!terminalVoice.partialText.trim()}
                       onCancel={() => {
                         void terminalVoice.cancel();
                       }}
                       onFinish={() => void terminalVoice.stop(false)}
-                      onSendNow={() => void terminalVoice.stop(true)}
+                      onSendNow={/[\r\n]/.test(voiceDraft) ? undefined : () => void terminalVoice.stop(true)}
                       onInjectPhrase={(phrase) => setVoiceDraft(phrase)}
                     />
                   </View>
@@ -796,7 +801,7 @@ export function TerminalContent({
                     <TextInput
                       accessibilityLabel={pick({ zh: "语音识别草稿", en: "Voice draft", ja: "音声入力の下書き" })}
                       value={voiceDraft}
-                      onChangeText={setVoiceDraft}
+                      onChangeText={(next) => { terminalVoice.editDraft(next); setVoiceDraft(next); }}
                       multiline
                       autoCorrect={false}
                       style={[type.callout, { color: colors.label, maxHeight: 100, minHeight: 44 }]}
@@ -805,7 +810,20 @@ export function TerminalContent({
                       <Button title={pick({ zh: "清除", en: "Clear", ja: "クリア" })} variant="tonal" size="small" onPress={() => setVoiceDraft("")} />
                       <Button title={pick({ zh: "插入终端", en: "Insert", ja: "挿入" })} variant="primary" size="small" onPress={() => {
                         if (attaching.current) return;
-                        void pasteSafeChunked(voiceDraft.trim()).then(() => setVoiceDraft("")).catch(() => {});
+                        const insert = () => {
+                          if (attaching.current) return;
+                          const remember = terminalVoice.prepareEdit(voiceDraft);
+                          void pasteSafeChunked(voiceDraft.trim()).then(() => {
+                            remember?.();
+                            setVoiceDraft((current) => current === voiceDraft ? "" : current);
+                          }).catch((error) => Alert.alert(pick({ zh: "插入失败", en: "Could not insert", ja: "挿入できませんでした" }), describeActionError(error)));
+                        };
+                        if (!/[\r\n]/.test(voiceDraft)) return insert();
+                        Alert.alert(
+                          pick({ zh: "插入多行文本？", en: "Insert multiple lines?", ja: "複数行を挿入しますか？" }),
+                          pick({ zh: "部分程序会将换行当作回车，可能立即执行命令。", en: "Some programs treat newlines as Enter and may run commands immediately.", ja: "改行を Enter として扱うプログラムでは、コマンドがすぐに実行される場合があります。" }),
+                          [{ text: t("common.cancel"), style: "cancel" }, { text: pick({ zh: "插入", en: "Insert", ja: "挿入" }), onPress: insert }],
+                        );
                       }} />
                     </View>
                   </View>

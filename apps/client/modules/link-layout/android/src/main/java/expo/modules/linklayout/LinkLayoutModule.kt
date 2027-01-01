@@ -132,15 +132,26 @@ class LinkLayoutModule : Module() {
     AsyncFunction("setAppLanguage") { locale: String? ->
       AppLanguage.store(appContext.reactContext ?: throw Exceptions.ReactContextLost(), locale)
     }
-    AsyncFunction("startSpeech") { localeId: String? ->
+    AsyncFunction("dictationAsset") { file: String, action: Int, promise: Promise ->
+      val context = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+      moduleScope.launch(Dispatchers.IO) {
+        val result = try {
+          DictationNative.asset(DictationNative.directory(context).path, context.cacheDir.path, file, action)
+        } catch (_: Exception) { -1 } catch (_: LinkageError) { -1 }
+        promise.resolve(result)
+      }
+    }
+    AsyncFunction("startDictation") { id: String, language: String, hints: String, processing: String, promise: Promise ->
+      pendingTts = null
+      tts?.stop()
       val input = speech ?: SpeechInput(appContext.reactContext ?: throw Exceptions.ReactContextLost()) { event, body -> sendEvent(event, body) }.also { speech = it }
-      input.start(localeId)
+      input.start(id, language, hints, processing, promise)
     }.runOnQueue(Queues.MAIN)
-    AsyncFunction("stopSpeech") { promise: Promise ->
+    AsyncFunction("stopDictation") { id: String, promise: Promise ->
       val input = speech
-      if (input == null) promise.resolve(mapOf("text" to "")) else input.stop(promise)
+      if (input == null) promise.resolve(mapOf("text" to "")) else input.stop(id, promise)
     }.runOnQueue(Queues.MAIN)
-    AsyncFunction("cancelSpeech") { speech?.cancel() }.runOnQueue(Queues.MAIN)
+    AsyncFunction("cancelDictation") { id: String -> speech?.cancel(id) }.runOnQueue(Queues.MAIN)
     AsyncFunction("speakText") { text: String, localeId: String? ->
       speakText(text, localeId)
     }.runOnQueue(Queues.MAIN)
@@ -216,7 +227,7 @@ class LinkLayoutModule : Module() {
         fullscreenOrientation = null
         fullscreenActivity = null
         clearRequest()
-        speech?.cancel()
+        speech?.destroy()
         speech = null
         pendingTts = null
         tts?.stop()
@@ -228,6 +239,7 @@ class LinkLayoutModule : Module() {
   }
 
   private fun speakText(text: String, localeId: String?) {
+    if (speech?.active == true) return
     val trimmed = text.trim()
     if (trimmed.isEmpty()) return
     val context = appContext.reactContext ?: return
@@ -253,6 +265,7 @@ class LinkLayoutModule : Module() {
   }
 
   private fun dispatchTts(text: String, localeId: String?) {
+    if (speech?.active == true) return
     val engine = tts ?: return
     val locale = if (!localeId.isNullOrBlank()) Locale.forLanguageTag(localeId) else Locale.getDefault()
     engine.language = locale

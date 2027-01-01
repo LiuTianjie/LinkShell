@@ -140,9 +140,10 @@ interface NativeLayoutModuleType {
   requestLandscape?: () => Promise<void>;
   clearOrientationRequest?: () => Promise<void>;
   requestAndroidLayoutMetrics?: () => Promise<LayoutMetrics | null>;
-  startSpeech?: (localeId?: string | null) => Promise<{ ok: boolean; reason?: string }>;
-  stopSpeech?: () => Promise<{ text: string } | void>;
-  cancelSpeech?: () => Promise<void>;
+  dictationAsset?: (name: string, action: number) => Promise<number>;
+  startDictation?: (id: string, language: string, hints: string, processing: string) => Promise<{ ok: boolean; reason?: string }>;
+  stopDictation?: (id: string) => Promise<{ text: string }>;
+  cancelDictation?: (id: string) => Promise<void>;
   speakText?: (text: string, localeId?: string | null) => Promise<void>;
   stopSpeaking?: () => Promise<void>;
   ensureNotificationPermission?: () => Promise<boolean>;
@@ -209,21 +210,25 @@ export function clearOrientationRequest(): Promise<void> {
   return nativeLayout?.clearOrientationRequest?.() ?? Promise.resolve();
 }
 
-export function startNativeSpeech(localeId?: string): Promise<{ ok: boolean; reason?: string }> {
-  if (!nativeLayout?.startSpeech) return Promise.resolve({ ok: false, reason: moduleText({ zh: "当前平台暂不支持原生语音识别", en: "Speech recognition isn't available on this device", ja: "このデバイスでは音声認識を利用できません" }) });
-  return nativeLayout.startSpeech(localeId ?? null);
+export function dictationAsset(name: string, action: "check" | "install" | "remove") {
+  return nativeLayout?.dictationAsset?.(name, { check: 0, install: 1, remove: 2 }[action]) ?? Promise.resolve(-1);
 }
 
-export function stopNativeSpeech(): Promise<{ text: string } | void> {
-  return nativeLayout?.stopSpeech?.() ?? Promise.resolve();
+export function startNativeSpeech(id: string, language: string, hints: string, processing: string): Promise<{ ok: boolean; reason?: string }> {
+  return nativeLayout?.startDictation?.(id, language, hints, processing) ?? Promise.resolve({ ok: false });
 }
 
-export function cancelNativeSpeech(): Promise<void> {
-  return nativeLayout?.cancelSpeech?.() ?? Promise.resolve();
+export async function stopNativeSpeech(id: string): Promise<{ text: string }> {
+  if (!nativeLayout?.stopDictation) throw new Error(moduleText({ zh: "无法完成听写", en: "Couldn't finish dictation", ja: "音声入力を完了できません" }));
+  return nativeLayout.stopDictation(id);
+}
+
+export function cancelNativeSpeech(id: string): Promise<void> {
+  return nativeLayout?.cancelDictation?.(id) ?? Promise.resolve();
 }
 
 export function hasNativeSpeechSupport(): boolean {
-  return typeof nativeLayout?.startSpeech === "function";
+  return !!(nativeLayout?.dictationAsset && nativeLayout.startDictation && nativeLayout.stopDictation && nativeLayout.cancelDictation);
 }
 
 export function speakNativeText(text: string, localeId?: string): Promise<void> {
@@ -328,17 +333,23 @@ export function subscribeNativeLanHosts(listener: (event: { hosts: DiscoveredLan
   }
 }
 
-export function subscribeNativeSpeech(handlers: {
+export function subscribeNativeSpeech(id: string, handlers: {
   onResult?: (event: { text: string; isFinal: boolean }) => void;
   onLevel?: (event: { db: number; level: number }) => void;
   onError?: (event: { message: string }) => void;
 }): () => void {
-  if (!nativeLayout?.addListener || typeof nativeLayout?.startSpeech !== "function") return () => {};
+  if (!nativeLayout?.addListener || typeof nativeLayout?.startDictation !== "function") return () => {};
   const subs: { remove: () => void }[] = [];
   try {
-    if (handlers.onResult) subs.push(nativeLayout.addListener("onSpeechResult", handlers.onResult));
-    if (handlers.onLevel) subs.push(nativeLayout.addListener("onSpeechLevel", handlers.onLevel));
-    if (handlers.onError) subs.push(nativeLayout.addListener("onSpeechError", handlers.onError));
+    if (handlers.onResult) subs.push(nativeLayout.addListener("onSpeechResult", (event: { id: string } & { text: string; isFinal: boolean }) => {
+      if (event.id === id) handlers.onResult?.(event);
+    }));
+    if (handlers.onLevel) subs.push(nativeLayout.addListener("onSpeechLevel", (event: { id: string } & { db: number; level: number }) => {
+      if (event.id === id) handlers.onLevel?.(event);
+    }));
+    if (handlers.onError) subs.push(nativeLayout.addListener("onSpeechError", (event: { id: string } & { message: string }) => {
+      if (event.id === id) handlers.onError?.(event);
+    }));
   } catch {
     // Older native binary without speech events.
   }

@@ -485,6 +485,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const sendWithText = async (overrideText?: string) => {
     if (sendingRef.current) return;
     const rawText = overrideText ?? text;
+    const remember = overrideText === undefined ? voice.prepareEdit(rawText) : undefined;
     const body = rawText.trim();
     const currentAttachments = attachments;
     const currentQuotes = quotes;
@@ -556,6 +557,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
         return;
       }
       if (delivery !== "failed") {
+        remember?.();
         if (deferClear) {
           setText("");
           setAttachments([]);
@@ -594,6 +596,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const voice = useVoiceInput({
     currentText: text,
     localeId: speechLocale,
+    context: [props.cwd ?? "", agentLook(props.agent).short, props.sessionModel ?? ""],
+    draftId: props.sessionId,
     onChangeText: setText,
     onSendAfterStop: (finalText) => void sendWithText(finalText),
     onError: (message) => {
@@ -1100,9 +1104,12 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                 <TextInput
                   ref={input}
                   value={displayText}
-                  onChangeText={(nextBody) =>
-                    setText(activeSlashTag ? `/${activeSlashTag.rawName} ${nextBody}` : nextBody)
-                  }
+                  selection={voice.recording ? { start: displayText.length, end: displayText.length } : undefined}
+                  onChangeText={(nextBody) => {
+                    const next = activeSlashTag ? `/${activeSlashTag.rawName} ${nextBody}` : nextBody;
+                    voice.editDraft(next);
+                    setText(next);
+                  }}
                   onKeyPress={(e) => {
                     if (
                       e.nativeEvent.key === "Backspace" &&
@@ -1115,7 +1122,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                   }}
                   onSelectionChange={(e) => setSelectionEnd(e.nativeEvent.selection.end)}
                   // Typing goes on through a reconnect or offline outbox; hard blocks disable input.
-                  editable={!desktopDriving && !hardBlocked}
+                  editable={!desktopDriving && !hardBlocked && !voice.recording}
                   multiline
                   placeholder={
                     blocked
@@ -1291,7 +1298,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                       levels={voice.levels}
                       canceling={voice.canceling}
                       processing={voice.processing}
-                      hasText={hasContent}
+                      finishing={voice.finishing}
+                      hasText={!!voice.partialText.trim()}
                       onCancel={() => void voice.cancel()}
                       onFinish={() => void voice.stop(false)}
                       onSendNow={() => void voice.stop(true)}

@@ -1,0 +1,4 @@
+module LinkDictation {
+  header "LinkDictation.h"
+  export *
+}

@@ -262,6 +262,7 @@ export default function RootLayout() {
                     headerShown: false,
                   }}
                 />
+                <Stack.Screen name="dictation" options={{ title: pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" }), headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
                 <Stack.Screen name="account" options={{ title: t("nav.account"), headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
                 <Stack.Screen
                   name="connect"

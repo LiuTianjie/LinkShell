@@ -90,6 +90,7 @@ if (platform === "ios") {
   run("node", ["scripts/build-transport-android.mjs"]);
 }
 
+run("node", ["scripts/build-dictation.mjs", platform]);
 run("npx", ["expo", "prebuild", "--platform", platform, "--clean"]);
 
 const outDir = join(root, "build", "release");

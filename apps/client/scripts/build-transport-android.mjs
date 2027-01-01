@@ -78,7 +78,7 @@ export function detectAndroidNdk() {
   return join(ndkBase, versions[0]);
 }
 
-function detectToolchainBin(ndkDir) {
+export function detectToolchainBin(ndkDir) {
   const prebuiltRoot = join(ndkDir, "toolchains/llvm/prebuilt");
   const candidates = ["darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-aarch64"];
   for (const tag of candidates) {
@@ -104,7 +104,7 @@ function newestMtimeMs(dir) {
   return newest;
 }
 
-function parseRequestedAbis(argv) {
+export function parseRequestedAbis(argv) {
   const arg = argv.find((a) => a.startsWith("--abis="));
   if (!arg) return TARGETS;
   const wanted = new Set(

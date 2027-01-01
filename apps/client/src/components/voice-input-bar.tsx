@@ -1,4 +1,5 @@
 import { Pressable, View } from "react-native";
+import { useStore, type StoreApi } from "zustand";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { Text } from "@/components/fixed-text";
 import { useLocale } from "@/lib/locale";
@@ -15,9 +16,10 @@ function formatDuration(seconds: number): string {
 
 interface VoiceInputBarProps {
   elapsedSeconds: number;
-  levels: number[];
+  levels: StoreApi<number[]>;
   canceling?: boolean;
   processing?: boolean;
+  finishing?: boolean;
   hasText: boolean;
   onCancel: () => void;
   onFinish: () => void;
@@ -38,9 +40,10 @@ const QUICK_VOICE_PHRASES = [
  */
 export function VoiceInputBar({
   elapsedSeconds,
-  levels,
+  levels: meter,
   canceling = false,
   processing = false,
+  finishing = false,
   hasText,
   onCancel,
   onFinish,
@@ -48,6 +51,7 @@ export function VoiceInputBar({
   onInjectPhrase,
 }: VoiceInputBarProps) {
   const { pick } = useLocale();
+  const levels = useStore(meter);
   return (
     <Animated.View
       entering={FadeIn.duration(180)}
@@ -133,7 +137,7 @@ export function VoiceInputBar({
           )}
 
           {processing ? (
-            <Text accessibilityLiveRegion="polite" numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75} style={[type.caption, { flex: 1, color: colors.secondaryLabel, textAlign: "center" }]}>{pick({ zh: "正在处理语音…", en: "Processing…", ja: "音声を処理中…" })}</Text>
+            <Text accessibilityLiveRegion="polite" numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75} style={[type.caption, { flex: 1, color: colors.secondaryLabel, textAlign: "center" }]}>{finishing ? pick({ zh: "正在校正…", en: "Refining…", ja: "修正中…" }) : pick({ zh: "准备听写…", en: "Starting…", ja: "準備中…" })}</Text>
           ) : canceling ? (
             <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75} style={[type.caption, { flex: 1, color: colors.danger, fontWeight: "600", textAlign: "center" }]}>
               {pick({ zh: "松开手指取消录音", en: "Release to cancel", ja: "指を離すとキャンセル" })}
@@ -157,6 +161,7 @@ export function VoiceInputBar({
                     key={index}
                     style={{
                       width: 3,
+                      flexShrink: 1,
                       height: barHeight,
                       borderRadius: 1.5,
                       backgroundColor: colors.accent,

@@ -35,7 +35,7 @@ interface SpeechEvents {
 
 export interface SpeechTransport {
   available(): boolean;
-  start(isCurrent: () => boolean): Promise<{ ok: boolean; reason?: string }>;
+  start(isCurrent: () => boolean): Promise<{ ok: boolean; reason?: string; handled?: boolean }>;
   stop(): Promise<{ text: string } | void>;
   cancel(): Promise<void>;
   subscribe(events: SpeechEvents): () => void;
@@ -108,7 +108,7 @@ export class VoiceSession {
         }
         if (!result.ok) {
           this.close();
-          this.events.error(result.reason ?? localText({ zh: "无法启动语音输入", en: "Couldn't start voice input", ja: "音声入力を開始できません" }));
+          if (!result.handled) this.events.error(result.reason ?? localText({ zh: "无法启动语音输入", en: "Couldn't start voice input", ja: "音声入力を開始できません" }));
           return false;
         }
         this.setPhase("recording");

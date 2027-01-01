@@ -1,6 +1,5 @@
 import AVFoundation
 import ExpoModulesCore
-import Speech
 import UIKit
 #if canImport(ActivityKit)
 import ActivityKit
@@ -72,14 +71,7 @@ public class LinkLayoutModule: Module {
   private weak var presentationScene: UIWindowScene?
   private var previousOrientation: UIInterfaceOrientation?
 
-  // Native iOS speech recognition state (lazy initialized only when recording starts).
-  private var audioEngine: AVAudioEngine?
-  private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-  private var recognitionTask: SFSpeechRecognitionTask?
-  private var speechRecognizer: SFSpeechRecognizer?
-  private var speechGeneration = 0
-  private var lastLevelSentAt: TimeInterval = 0
-  private var simulatorWaveTimer: Timer?
+  private var dictation: OfflineDictation?
   private var activeActivityId: String?
   private let activityQueue = LiveActivitySerialQueue()
   private var pushTokenTasks: [String: Task<Void, Never>] = [:]
@@ -127,11 +119,16 @@ public class LinkLayoutModule: Module {
         self.screenAudioDuplex = (notification.userInfo?["duplex"] as? Bool) ?? false
       }
     }
+    OnAppEntersBackground { [weak self] in
+      // Do not depend on the JS thread being scheduled before suspension.
+      self?.releaseMicrophone()
+    }
     OnDestroy { [weak self] in
       self?.lanDiscovery?.stop()
       self?.lanDiscovery = nil
       if let self {
         Task { @MainActor in
+          self.releaseMicrophone()
           LiveActivityEarlyObserver.shared.detach()
           self.pushToStartTask?.cancel()
           self.pushToStartTask = nil
@@ -197,33 +194,45 @@ public class LinkLayoutModule: Module {
       if AppLanguage.current != before { LocalApprovalNotifications.shared.refreshCategory() }
     }
 
-    AsyncFunction("startSpeech") { [weak self] (localeId: String?, promise: Promise) in
-      guard let self else {
-        promise.resolve(["ok": false, "reason": appText(zh: "模块已卸载", en: "The module was unloaded", ja: "モジュールが解放されました")])
-        return
+    AsyncFunction("dictationAsset") { (name: String, action: Int, promise: Promise) in
+      DispatchQueue.global(qos: .utility).async {
+        promise.resolve(OfflineDictation.asset(name, action: action))
       }
-      self.startNativeSpeech(localeId: localeId, promise: promise)
     }
 
-    AsyncFunction("stopSpeech") { [weak self] in
-      self?.stopNativeSpeech(cancel: false)
+    AsyncFunction("startDictation") { [weak self] (id: String, language: String, hints: String, processing: String, promise: Promise) in
+      guard let self else { promise.resolve(["ok": false]); return }
+      self.startDictation(id: id, language: language, hints: hints, processing: processing, promise: promise)
     }.runOnQueue(.main)
 
-    AsyncFunction("cancelSpeech") { [weak self] in
-      self?.stopNativeSpeech(cancel: true)
+    AsyncFunction("stopDictation") { [weak self] (id: String, promise: Promise) in
+      guard let self, self.dictation?.id == id, let sink = self.releaseMicrophone() else {
+        promise.reject("ERR_DICTATION", OfflineDictation.failure)
+        return
+      }
+      DispatchQueue.global(qos: .userInitiated).async {
+        if let text = sink.finish() {
+          promise.resolve(["text": text])
+        } else {
+          promise.reject("ERR_DICTATION", OfflineDictation.failure)
+        }
+      }
+    }.runOnQueue(.main)
+
+    AsyncFunction("cancelDictation") { [weak self] (id: String) in
+      if self?.dictation?.id == id { self?.releaseMicrophone() }
     }.runOnQueue(.main)
 
     AsyncFunction("speakText") { [weak self] (text: String, localeId: String?) in
       guard let self else { return }
       let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else { return }
+      guard self.dictation == nil, !trimmed.isEmpty else { return }
       if self.speechSynthesizer.isSpeaking {
         self.speechSynthesizer.stopSpeaking(at: .immediate)
       }
       let audioSession = AVAudioSession.sharedInstance()
       // Never clobber an active link-screen VPIO duplex session or active screen audio playback.
-      let duplexActive = self.audioEngine?.isRunning == true
-        || self.screenAudioDuplex
+      let duplexActive = self.screenAudioDuplex
         || audioSession.category == .playAndRecord
       if !duplexActive && !self.screenAudioActive {
         try? audioSession.setCategory(
@@ -419,162 +428,35 @@ public class LinkLayoutModule: Module {
     }
   }
 
-  private func startNativeSpeech(localeId: String?, promise: Promise) {
-    SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
-      guard let self else { return }
-      #if !targetEnvironment(simulator)
-      guard authStatus == .authorized else {
-        promise.resolve(["ok": false, "reason": appText(zh: "请在系统设置中允许 LinkShell 使用语音识别", en: "Allow LinkShell to use Speech Recognition in Settings", ja: "設定で LinkShell の音声認識を許可してください")])
-        return
-      }
-      #endif
-      let requestMic: (@escaping (Bool) -> Void) -> Void = { completion in
-        if #available(iOS 17.0, *) {
-          AVAudioApplication.requestRecordPermission(completionHandler: completion)
-        } else {
-          AVAudioSession.sharedInstance().requestRecordPermission(completion)
-        }
-      }
-      requestMic { [weak self] granted in
-        DispatchQueue.main.async {
-          guard let self else { return }
-          #if !targetEnvironment(simulator)
-          guard granted else {
-            promise.resolve(["ok": false, "reason": appText(zh: "请在系统设置中允许 LinkShell 使用麦克风", en: "Allow LinkShell to use the microphone in Settings", ja: "設定で LinkShell のマイクを許可してください")])
-            return
-          }
-          #endif
-          self.beginAudioAndRecognition(localeId: localeId, promise: promise)
-        }
-      }
-    }
-  }
-
-  private func beginAudioAndRecognition(localeId: String?, promise: Promise) {
-    stopNativeSpeech(cancel: true)
-    let generation = speechGeneration
-
-    let session = AVAudioSession.sharedInstance()
-    do {
-      try session.setCategory(
-        .playAndRecord,
-        mode: .measurement,
-        options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .duckOthers]
-      )
-      // Prefer external / AirPods / headset microphone over the phone's bottom mic.
-      if let inputs = session.availableInputs {
-        let preferredTypes: [AVAudioSession.Port] = [.bluetoothHFP, .headsetMic, .usbAudio, .carAudio]
-        if let match = preferredTypes.lazy.compactMap({ port in inputs.first(where: { $0.portType == port }) }).first {
-          try? session.setPreferredInput(match)
-        }
-      }
-      try session.setActive(true, options: .notifyOthersOnDeactivation)
-    } catch {
-      #if !targetEnvironment(simulator)
-      promise.resolve(["ok": false, "reason": error.localizedDescription])
+  private func startDictation(id: String, language: String, hints: String, processing: String, promise: Promise) {
+    releaseMicrophone()
+    if speechSynthesizer.isSpeaking { speechSynthesizer.stopSpeaking(at: .immediate) }
+    guard let sink = OfflineDictation(id: id, language: language, hints: hints, processing: processing, event: { [weak self] name, body in
+      guard let self, self.dictation?.id == id else { return }
+      if name == "onSpeechError" { self.releaseMicrophone() }
+      self.sendEvent(name, body)
+    }) else {
+      promise.resolve(["ok": false, "reason": OfflineDictation.failure])
       return
-      #endif
     }
-
-    let chosenLocale = Locale(identifier: localeId ?? Locale.preferredLanguages.first ?? "zh-CN")
-    let recognizer = SFSpeechRecognizer(locale: chosenLocale) ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
-    self.speechRecognizer = recognizer
-
-    let engine = AVAudioEngine()
-    self.audioEngine = engine
-    let request = SFSpeechAudioBufferRecognitionRequest()
-    request.shouldReportPartialResults = true
-    if #available(iOS 16.0, *) {
-      request.addsPunctuation = true
+    dictation = sink
+    let started = sink.start(playback: screenAudioActive, duplex: screenAudioDuplex) { ok in
+      if ok { promise.resolve(["ok": true]) }
+      else { promise.resolve(["ok": false, "reason": OfflineDictation.failure]) }
     }
-    self.recognitionRequest = request
-
-    if let recognizer, recognizer.isAvailable {
-      self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-        DispatchQueue.main.async {
-          guard let self, self.speechGeneration == generation else { return }
-          if let result {
-            let text = result.bestTranscription.formattedString
-            self.sendEvent("onSpeechResult", [
-              "text": text,
-              "isFinal": result.isFinal
-            ])
-          }
-          if let error {
-            self.sendEvent("onSpeechError", ["message": error.localizedDescription])
-          }
-        }
-      }
-    }
-
-    let inputNode = engine.inputNode
-    let format = inputNode.outputFormat(forBus: 0)
-    if format.channelCount > 0 && format.sampleRate > 0 {
-      inputNode.removeTap(onBus: 0)
-      var lastTapLevelAt: TimeInterval = 0
-      inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-        request.append(buffer)
-        let now = CACurrentMediaTime()
-        guard now - lastTapLevelAt >= 0.075 else { return }
-        lastTapLevelAt = now
-        let (db, normalized) = Self.measureLevel(buffer: buffer)
-        DispatchQueue.main.async { [weak self] in
-          guard let self, self.speechGeneration == generation else { return }
-          self.sendEvent("onSpeechLevel", ["db": db, "level": normalized])
-        }
-      }
-      do {
-        engine.prepare()
-        try engine.start()
-      } catch {
-        #if !targetEnvironment(simulator)
-        stopNativeSpeech(cancel: true)
-        promise.resolve(["ok": false, "reason": error.localizedDescription])
-        return
-        #endif
-      }
-    }
-
-    #if targetEnvironment(simulator)
-    // Simulators often provide zero-amplitude audio buffers; emit a gentle metering wave so UI can be verified.
-    simulatorWaveTimer?.invalidate()
-    simulatorWaveTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-      guard let self else { return }
-      let t = CACurrentMediaTime()
-      let level = 0.25 + 0.45 * abs(sin(t * 4.2)) * abs(cos(t * 2.7))
-      let db = -45.0 + level * 38.0
-      self.sendEvent("onSpeechLevel", ["db": db, "level": level])
-    }
-    #endif
-
-    promise.resolve(["ok": true])
+    if !started { releaseMicrophone() }
   }
 
-  private func stopNativeSpeech(cancel: Bool) {
-    // finish/cancel may still deliver callbacks after JS starts another session.
-    // Retire their identity before asking the old task to stop.
-    speechGeneration &+= 1
-    simulatorWaveTimer?.invalidate()
-    simulatorWaveTimer = nil
+  @discardableResult
+  private func releaseMicrophone() -> OfflineDictation? {
+    guard let sink = dictation else { return nil }
+    dictation = nil
+    sink.close()
+    restoreAudio()
+    return sink
+  }
 
-    if let engine = audioEngine {
-      if engine.isRunning {
-        engine.stop()
-      }
-      engine.inputNode.removeTap(onBus: 0)
-    }
-    audioEngine = nil
-
-    recognitionRequest?.endAudio()
-    recognitionRequest = nil
-
-    if cancel {
-      recognitionTask?.cancel()
-    } else {
-      recognitionTask?.finish()
-    }
-    recognitionTask = nil
-
+  private func restoreAudio() {
     if self.screenAudioActive || self.screenAudioDuplex {
       // Let link-screen restore its VPIO / playback AVAudioSession without deactivating global audio.
       NotificationCenter.default.post(name: Notification.Name("com.bd.linkshell.audioSessionReleased"), object: nil)
@@ -1031,21 +913,6 @@ public class LinkLayoutModule: Module {
     }
     #endif
     return registrations
-  }
-
-  private static func measureLevel(buffer: AVAudioPCMBuffer) -> (Double, Double) {
-    guard let channelData = buffer.floatChannelData?[0] else { return (-60.0, 0.05) }
-    let frameLength = Int(buffer.frameLength)
-    guard frameLength > 0 else { return (-60.0, 0.05) }
-    var sum: Float = 0
-    for i in 0..<frameLength {
-      let sample = channelData[i]
-      sum += sample * sample
-    }
-    let rms = sqrt(sum / Float(frameLength))
-    let db = Double(max(-60.0, min(0.0, 20.0 * log10(max(rms, 0.000_01)))))
-    let normalized = max(0.05, min(1.0, (db + 52.0) / 46.0))
-    return (db, normalized)
   }
 
   private func syncNativeLiveActivity(payload: [String: Any]) async -> Bool {
