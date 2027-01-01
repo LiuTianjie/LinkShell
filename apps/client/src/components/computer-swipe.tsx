@@ -1,5 +1,6 @@
 import { useRef, type ReactNode } from "react";
-import { Alert, type ColorValue } from "react-native";
+import { Alert, Pressable, View, type ColorValue } from "react-native";
+import { Icon } from "./icon";
 import ReanimatedSwipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import { ListSwipeAction } from "@/components/list-swipe-action";
 import { GatewayUnreachable, useComputers, type Computer } from "@/lib/computers";
@@ -58,10 +59,11 @@ function confirmRemoveComputer(computer: Computer, name: string, done?: () => vo
  * A computer's row that swipes left to 移除, like a system list. `children` gets `remove` so the
  * row's own button can offer the same to VoiceOver, which cannot swipe a row open.
  */
-export function ComputerSwipe({ computer, name, enabled, background, children }: {
+export function ComputerSwipe({ computer, name, enabled, editing, background, children }: {
   computer: Computer;
   name: string;
   enabled: boolean;
+  editing?: boolean;
   background: ColorValue;
   children: (remove?: () => void) => ReactNode;
 }) {
@@ -72,6 +74,18 @@ export function ComputerSwipe({ computer, name, enabled, background, children }:
     haptics.selection();
     confirmRemoveComputer(computer, name, () => swipe.current?.close());
   };
+  const removeLabel = pick({ zh: `移除 ${name}`, en: `Remove ${name}`, ja: `${name} を削除` });
+  if (editing) {
+    return (
+      <View style={{ flexDirection: "row", alignItems: "center" }}>
+        <View style={{ flex: 1, minWidth: 0 }}>{children()}</View>
+        <Pressable accessibilityRole="button" accessibilityLabel={removeLabel} onPress={remove}
+          style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.55 : 1 })}>
+          <Icon sf="trash" md="delete" size={18} color={colors.danger} />
+        </Pressable>
+      </View>
+    );
+  }
   return (
     <ReanimatedSwipeable
       ref={swipe}
@@ -86,7 +100,7 @@ export function ComputerSwipe({ computer, name, enabled, background, children }:
           sf="trash"
           md="delete"
           label={pick({ zh: "移除", en: "Remove", ja: "削除" })}
-          accessibilityLabel={pick({ zh: `移除 ${name}`, en: `Remove ${name}`, ja: `${name} を削除` })}
+          accessibilityLabel={removeLabel}
           backgroundColor={colors.danger}
           color={colors.plain}
         />

@@ -460,10 +460,11 @@ describe("Mobile layout & navigation invariants", () => {
     expect(terminalSource).toContain("useIPadKeyboard(embedded && active && embeddedFocused, embedded)");
   });
 
-  it("keeps AccountScreen surface unified, never counts connecting relays as online, and deduplicates native mic sync", () => {
+  it("keeps preferences independent of computer discovery and deduplicates native mic sync", () => {
     const accountSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/account-screen.tsx"), "utf8");
-    expect(accountSource).not.toContain('|| status === "connecting"');
-    expect(accountSource).toContain("const currentIsOffline = grouped.offline.some((item) => item.key === current.key);");
+    expect(accountSource).not.toContain("useComputers");
+    expect(accountSource).toContain("<PreferencesSection />");
+    expect(accountSource).toContain("onChange={setTheme}");
     expect(accountSource).toContain("backgroundColor: colors.plain");
 
     const projectsSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/projects-screen.tsx"), "utf8");

@@ -210,6 +210,7 @@ export function ComputerList({
             <ComputerSwipe
               computer={computer}
               name={name}
+              editing={editing && inTab}
               enabled={(inTab || !isCurrent) && computerRemovable(computer, online)}
               background={surface}
             >

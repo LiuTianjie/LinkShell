@@ -19,7 +19,7 @@ const DESKTOP_INSTALL = "https://liutianjie.github.io/LinkShell/#install";
 
 /** Onboarding only after the account's computer list has finished restoring. */
 export function Welcome() {
-  const { locale, preference, setPreference, t } = useLocale();
+  const { locale, preference, setPreference, t, pick } = useLocale();
   const discovery = useComputerDiscovery();
   const recovering = useConnectionRecovering();
   const account = useAccount((state) => state.session);
@@ -33,10 +33,14 @@ export function Welcome() {
         <EmptyState
           icon={{ sf: "wifi.exclamationmark", md: "wifi_off" }}
           title={discovery === "refused" ? t("welcome.checkConnection") : t("welcome.cannotLoadComputers")}
-          message={discovery === "refused" ? t("welcome.connectionRefusedHint") : t("welcome.offlineSavedHint")}
+          message={discovery === "refused" ? pick({
+            zh: "连接被拒绝，请在设置中检查登录状态，或在电脑页重新配对。",
+            en: "Connection refused. Check your sign-in in Settings or pair again in Computers.",
+            ja: "接続が拒否されました。設定でログイン状態を確認するか、PC タブで再度ペアリングしてください。",
+          }) : t("welcome.offlineSavedHint")}
           action={{ title: t("connection.reconnect"), onPress: retryComputerDiscovery }}
         />
-        <Button title={t("welcome.accountAndComputers")} variant="plain" onPress={() => router.push("/account")} />
+        <Button title={t("nav.settings")} variant="plain" onPress={() => router.push("/account")} />
       </View>
     );
   }
@@ -116,7 +120,7 @@ export function Welcome() {
 
       <View style={{ gap: 10 }}>
         <Button title={t("welcome.scanQrToAdd")} variant="primary" size="large" wide onPress={() => router.push("/pair")} />
-        <Button title={account ? t("welcome.accountAndComputers") : t("welcome.signInAccount")} variant="tonal" size="large" wide onPress={() => router.push(account ? "/account" : "/sign-in")} />
+        <Button title={account ? t("nav.settings") : t("welcome.signInAccount")} variant="tonal" size="large" wide onPress={() => router.push(account ? "/account" : "/sign-in")} />
         <Button title={t("connection.lanDirect")} variant="plain" onPress={() => router.push("/connect")} />
         <Text style={[type.footnote, { color: colors.tertiaryLabel, textAlign: "center", paddingHorizontal: 12 }]}>
           {t("welcome.footerHint")}
