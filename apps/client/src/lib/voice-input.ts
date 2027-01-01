@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { AppState } from "react-native";
 import { cancelNativeSpeech, hasNativeSpeechSupport, startNativeSpeech, stopNativeSpeech, subscribeNativeSpeech } from "../../modules/link-layout";
-import { localePack, recognitionLanguage, savedChoice } from "./dictation-packs";
+import { recognitionLanguage, savedChoice } from "./dictation-packs";
 import { voiceLexicon } from "./voice-lexicon";
 import { haptics } from "./haptics";
 import { localText } from "./locale-text";
@@ -64,7 +64,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
   // Meter updates should not render the entire composer or terminal 12 times per second.
   const [levels] = useState(() => createStore<number[]>(quietLevels));
   const mounted = useRef(true);
-  const active = useRef({ id: "", key: "", locale: "", correct: (text: string) => text });
+  const active = useRef({ id: "", key: "", correct: (text: string) => text });
   const dictated = useRef<DictatedDraft | null>(null);
   const recognized = useRef("");
   const [session] = useState(() => new VoiceSession({
@@ -92,10 +92,9 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       const permission = await AudioModule.requestRecordingPermissionsAsync();
       if (!permission.granted) return { ok: false, reason: localText({ zh: "请在系统设置中允许 LinkShell 使用麦克风", en: "Allow LinkShell to use the microphone in Settings", ja: "設定で LinkShell にマイクの使用を許可してください" }) };
       if (!canStart()) return { ok: false };
-      const locale = language.startsWith("auto:") ? localePack(language.slice(5).split(",")[0]!) : language;
       const lexicon = voiceLexicon(settings, context ?? [], terminal);
       const { id } = active.current;
-      active.current = { id, key, locale, correct: lexicon.correct };
+      active.current = { id, key, correct: lexicon.correct };
       return startNativeSpeech(id, language, lexicon.hints, settings.processing ?? "auto");
     },
     stop: async () => {
@@ -139,7 +138,6 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       callbacks.current.onError?.(message);
     },
     send: (text) => { if (mounted.current) callbacks.current.onSendAfterStop?.(text); },
-    localeId: () => active.current.locale,
   }));
 
   useEffect(() => {
@@ -179,7 +177,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
   const stop = useCallback(async (send = false) => {
     setCanceling(false);
     const merged = await session.stop(send);
-    const speech = recognized.current.trim();
+    const speech = recognized.current;
     if (!send && merged && speech && merged.endsWith(speech)) {
       dictated.current = { key: active.current.key, prefix: merged.slice(0, -speech.length), speech };
     }

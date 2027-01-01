@@ -44,14 +44,14 @@ describe("native voice input sessions", () => {
     ui.transport.stop = () => final.promise;
     await ui.session.start("先检查");
     ui.result("正在识"); ui.result("正在识别");
-    expect(ui.events.text).toHaveBeenLastCalledWith("先检查，正在识别", "正在识别");
+    expect(ui.events.text).toHaveBeenLastCalledWith("先检查正在识别", "正在识别");
     const stopped = ui.session.stop(true);
     expect(ui.session.phase).toBe("stopping");
     expect(ui.events.send).not.toHaveBeenCalled();
     ui.result("最终文字", true);
     final.resolve({ text: "最终文字" });
-    expect(await stopped).toBe("先检查，最终文字");
-    expect(ui.events.send).toHaveBeenCalledExactlyOnceWith("先检查，最终文字");
+    expect(await stopped).toBe("先检查最终文字");
+    expect(ui.events.send).toHaveBeenCalledExactlyOnceWith("先检查最终文字");
   });
 
   it("keeps a naturally completed transcript as a draft and releases the microphone", async () => {
@@ -154,7 +154,7 @@ describe("native voice input sessions", () => {
     expect(ui.events.text).toHaveBeenLastCalledWith("保留文字", "保留文字");
     await ui.session.start("保留文字"); ui.result("更多文字");
     await ui.session.cancel(false);
-    expect(ui.events.text).toHaveBeenLastCalledWith("保留文字，更多文字", "更多文字");
+    expect(ui.events.text).toHaveBeenLastCalledWith("保留文字更多文字", "更多文字");
     expect(ui.events.send).not.toHaveBeenCalled();
   });
 
@@ -174,11 +174,11 @@ describe("native voice input sessions", () => {
     expect(ui.events.text).toHaveBeenLastCalledWith("尚未确认的文字", "尚未确认的文字");
   });
 
-  it("merges voice transcripts with locale-aware separators for en, ja, and zh", () => {
-    expect(mergeVoiceTranscript("check the logs", "and fix the bug", "en-US")).toBe("check the logs and fix the bug");
-    expect(mergeVoiceTranscript("hello!", "world", "en-US")).toBe("hello! world");
-    expect(mergeVoiceTranscript("ログを確認", "バグを修正", "ja-JP")).toBe("ログを確認、バグを修正");
-    expect(mergeVoiceTranscript("先检查", "再提交", "zh-CN")).toBe("先检查，再提交");
-    expect(mergeVoiceTranscript("check", "结果", "zh-CN")).toBe("check 结果");
+  it("keeps model punctuation and user whitespace without inventing separators", () => {
+    expect(mergeVoiceTranscript("check the logs", "and fix the bug.")).toBe("check the logs and fix the bug.");
+    expect(mergeVoiceTranscript("hello!", "world")).toBe("hello! world");
+    expect(mergeVoiceTranscript("ログを確認", "してね。")).toBe("ログを確認してね。");
+    expect(mergeVoiceTranscript("先检查", "再提交？")).toBe("先检查再提交？");
+    expect(mergeVoiceTranscript("第一行。\n  ", "下一行...")).toBe("第一行。\n  下一行...");
   });
 });

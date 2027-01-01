@@ -84,9 +84,9 @@ function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
 }
 
 describe("voice input helpers", () => {
-  it("merges recognized speech with Chinese or English punctuation cleanly", () => {
+  it("appends dictation without inserting punctuation", () => {
     expect(mergeVoiceTranscript("", "帮我跑一下测试")).toBe("帮我跑一下测试");
-    expect(mergeVoiceTranscript("先看下日志", "再修这个 bug")).toBe("先看下日志，再修这个 bug");
+    expect(mergeVoiceTranscript("先看下日志", "再修这个 bug")).toBe("先看下日志再修这个 bug");
     expect(mergeVoiceTranscript("run", "pnpm test")).toBe("run pnpm test");
   });
 

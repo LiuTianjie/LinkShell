@@ -1,30 +1,11 @@
 import { localText } from "./locale-text";
 
-export function mergeVoiceTranscript(prefix: string, transcript: string, localeId?: string): string {
-  const cleanPrefix = prefix.trimEnd();
-  const cleanSpeech = transcript.trim();
-  if (!cleanSpeech) return prefix;
-  if (!cleanPrefix) return cleanSpeech;
-  if (typeof localeId === "string" && /^en\b/i.test(localeId)) {
-    return `${cleanPrefix} ${cleanSpeech}`;
-  }
-  if (typeof localeId === "string" && /^ja\b/i.test(localeId)) {
-    if (/[、。！？!?.,;:]$/.test(cleanPrefix)) {
-      return /[a-zA-Z0-9]$/.test(cleanPrefix) || /^[a-zA-Z0-9]/.test(cleanSpeech)
-        ? `${cleanPrefix} ${cleanSpeech}`
-        : `${cleanPrefix}${cleanSpeech}`;
-    }
-    const asciiBoundary = /[a-zA-Z0-9]$/.test(cleanPrefix) || /^[a-zA-Z0-9]/.test(cleanSpeech);
-    return `${cleanPrefix}${asciiBoundary ? " " : "、"}${cleanSpeech}`;
-  }
-  if (/[，。！？、；：]$/.test(cleanPrefix)) {
-    return `${cleanPrefix}${cleanSpeech}`;
-  }
-  const needsSpace =
-    /[a-zA-Z0-9]$/.test(cleanPrefix) ||
-    /^[a-zA-Z0-9]/.test(cleanSpeech) ||
-    /[.,!?;:]$/.test(cleanPrefix);
-  return `${cleanPrefix}${needsSpace ? " " : "，"}${cleanSpeech}`;
+// TinyASR owns punctuation. Only separate adjacent English words across
+// recordings. Preserve the user's existing whitespace, including indentation.
+export function mergeVoiceTranscript(prefix: string, transcript: string): string {
+  if (!transcript.trim()) return prefix;
+  const gap = /[a-z0-9.!?,;:]$/i.test(prefix) && /^[a-z0-9]/i.test(transcript);
+  return prefix + (gap ? " " : "") + transcript;
 }
 
 interface SpeechEvents {
@@ -58,7 +39,6 @@ export class VoiceSession {
     level: SpeechEvents["onLevel"];
     error: (message: string) => void;
     send: (text: string) => void;
-    localeId?: () => string | undefined;
   }) {}
 
   private setPhase(phase: VoicePhase) { this.phase = phase; this.events.phase(phase); }
@@ -69,7 +49,7 @@ export class VoiceSession {
   }
   private update(text: string) {
     this.transcript = text;
-    this.events.text(mergeVoiceTranscript(this.prefix, text, this.events.localeId?.()), text);
+    this.events.text(mergeVoiceTranscript(this.prefix, text), text);
   }
 
   async start(prefix: string): Promise<boolean> {
@@ -134,7 +114,7 @@ export class VoiceSession {
       const result = await this.transport.stop();
       if (generation !== this.generation) return null;
       if (result) this.update(result.text);
-      const merged = mergeVoiceTranscript(this.prefix, this.transcript, this.events.localeId?.());
+      const merged = mergeVoiceTranscript(this.prefix, this.transcript);
       const recognized = !!this.transcript.trim();
       this.close();
       if (send && recognized) this.events.send(merged);

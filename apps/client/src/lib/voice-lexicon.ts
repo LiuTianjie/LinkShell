@@ -14,13 +14,6 @@ export interface DictationPreferences {
 
 export const defaultDictation: DictationPreferences = { language: "app", vocabulary: "", learn: true, learned: [] };
 
-const developerTerms = [
-  "LinkShell", "Codex", "Claude Code", "GitHub", "React Native", "TypeScript", "WebSocket",
-  "Docker", "Redis", "Android", "iOS", "SwiftUI", "Kotlin", "pnpm", "Expo", "Node.js",
-  "JavaScript", "Python", "Flutter", "PostgreSQL", "SQLite", "Rust", "Gradle", "Xcode",
-  "TestFlight", "token", "API", "MCP", "CLI", "CI", "SDK", "JSON",
-];
-
 function distinct(words: string[], limit: number) {
   const seen = new Set<string>();
   return words.filter((word) => {
@@ -45,20 +38,14 @@ export function voiceLexicon(prefs: DictationPreferences, context: string[], ter
   }
   const project = context.flatMap((item) => item.split(/[\\/]/).filter(Boolean).slice(-1))
     .map((word) => word.replace(/[\r\n\0]/g, "").slice(0, 48));
-  const hints = distinct([...terms, ...project, ...(prefs.learn ? prefs.learned.slice(0, 12) : []), ...developerTerms], 32);
-  // Format exact names (including split/joined Latin spellings), never guess shell syntax.
-  for (const term of [...terms, ...developerTerms.filter((s) => /[A-Z].*[A-Z]|[a-z][A-Z]/.test(s))]) {
-    if (!/^[A-Za-z][A-Za-z. ]{1,47}$/.test(term)) continue;
-    for (const spelling of [term, term.replaceAll(" ", "")]) {
-      if (!aliases.has(spelling.toLowerCase())) aliases.set(spelling.toLowerCase(), term);
-    }
-  }
+  const hints = distinct([...terms, ...project, ...(prefs.learn ? prefs.learned.slice(0, 12) : [])], 32).join("\n");
+  if (terminal || !aliases.size) return { hints, correct: (text: string) => text };
   const keys = [...aliases.keys()].sort((a, b) => b.length - a.length)
     .map((word) => word.replace(/[.*+?^$\x7b\x7d()|[\]\\]/g, "\\$&"));
   const pattern = new RegExp("(^|[^a-z0-9_./@-])(" + keys.join("|") + ")(?![a-z0-9_/@-]|\\.[a-z0-9])", "gi");
   return {
-    hints: hints.join("\n"),
-    correct: (text: string) => terminal ? text : text.replace(pattern, (_, prefix: string, raw: string) =>
+    hints,
+    correct: (text: string) => text.replace(pattern, (_, prefix: string, raw: string) =>
       prefix + (aliases.get(raw.toLowerCase()) ?? raw)),
   };
 }

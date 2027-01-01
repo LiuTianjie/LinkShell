@@ -22,13 +22,11 @@ struct Transcript {
     partial: String,
 }
 
+// Follow TinyASR's Word.join across event boundaries, including partials.
 fn append(out: &mut String, prefix: &str, words: Vec<Word>) {
     for w in words {
         let previous = if out.is_empty() { prefix } else { out.as_str() };
-        if !w.join
-            && !previous.is_empty()
-            && !previous.ends_with(['\n', '。', '？', '！', '，', '、'])
-            && !w.text.starts_with('\n')
+        if !w.join && !previous.is_empty() && !previous.ends_with('\n') && !w.text.starts_with('\n')
         {
             out.push(' ');
         }
@@ -180,13 +178,14 @@ fn recognize(
     models.set_para_file(Some(&dir.join("tinypar.tpar"))).ok()?;
     models.set_threads(2);
     let opts = Options {
-        beam: 4,
         low_cpu: cfg!(target_pointer_width = "32"),
         ..Default::default()
     };
     let mut session = Session::new(&models, &lang, opts).ok()?;
     let phrases: Vec<_> = hints.lines().take(32).collect();
-    session.set_context_phrases(&phrases, 0.0);
+    if !phrases.is_empty() {
+        session.set_context_phrases(&phrases, 0.0);
+    }
     let mut text = Transcript::default();
     for block in std::iter::once(start).chain(audio) {
         if cancelled.load(Ordering::Relaxed) {

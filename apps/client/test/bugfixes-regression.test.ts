@@ -405,7 +405,7 @@ describe("P1 Mobile UX pure helpers & structural contracts", () => {
     expect(composerSrc).toContain("allowOutbox: true");
     expect(composerSrc).toContain("const hardBlocked = Boolean(blocked && !blocked.allowOutbox);");
     expect(composerSrc).toContain("holdingVoice");
-    expect(composerSrc).toContain("mergeVoiceTranscript(current, phrase, speechLocale)");
+    expect(composerSrc).toContain("mergeVoiceTranscript(current, phrase)");
 
     const sessionSrc = readFileSync(resolve(CLIENT_ROOT, "src/screens/session-screen.tsx"), "utf8");
     expect(sessionSrc).toContain("commandSendRef.current(content, steer, clientMessageId, sendOptions)");

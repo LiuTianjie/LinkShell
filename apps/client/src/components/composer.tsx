@@ -1254,7 +1254,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                       onSendNow={() => void voice.stop(true)}
                       onInjectPhrase={(phrase) => {
                         haptics.selection();
-                        setText((current) => mergeVoiceTranscript(current, phrase, speechLocale));
+                        setText((current) => mergeVoiceTranscript(current, phrase));
                       }}
                     />
                   </View>

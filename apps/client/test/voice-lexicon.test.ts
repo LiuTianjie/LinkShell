@@ -16,8 +16,10 @@ describe("on-device dictation vocabulary", () => {
   });
 
   it("honors explicit aliases, preserving terminal text and code paths", () => {
-    const pref = { ...defaultDictation, vocabulary: "林克秀 => LinkShell\nfoo.bar => Example" };
+    const pref = { ...defaultDictation, vocabulary: "林克秀 => LinkShell\nfoo.bar => Example\nReact Native" };
     const input = "林克秀，foo.bar，fooXbar，/src/foo.bar";
+    const raw = "github reactnative react native.";
+    expect(voiceLexicon(pref, []).correct(raw)).toBe(raw);
     expect(voiceLexicon(pref, []).correct(input)).toBe("LinkShell，Example，fooXbar，/src/foo.bar");
     expect(voiceLexicon(pref, [], true).correct(input)).toBe(input);
   });
