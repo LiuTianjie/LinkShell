@@ -26,7 +26,6 @@ interface SidebarFilterChip {
  */
 export function PadSidebarHeader({
   summary,
-  lowBatteryBanner,
   query,
   onChangeQuery,
   searching,
@@ -39,7 +38,6 @@ export function PadSidebarHeader({
   onChangeSortMode,
 }: {
   summary: ReactNode;
-  lowBatteryBanner: ReactNode;
   query: string;
   onChangeQuery: (text: string) => void;
   searching: boolean;
@@ -121,7 +119,6 @@ export function PadSidebarHeader({
           </PadSpringPressable>
         </View>
       </View>
-      {lowBatteryBanner}
       {expanded ? (
         <View style={{ gap: 8 }}>
           {searchOpen ? <PageSearch compact autoFocus value={query} onChangeText={onChangeQuery} placeholder={`${t("common.search")}…`} /> : null}

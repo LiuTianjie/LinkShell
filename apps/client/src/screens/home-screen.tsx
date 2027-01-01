@@ -1,5 +1,5 @@
 import { needsAttention, sessionTitle } from "@/lib/describe";
-import { LegendList } from "@legendapp/list/react-native";
+import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import type { ClientState, Locale } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
 import { router, Stack } from "expo-router";
@@ -1761,6 +1761,7 @@ function HomeList({
           borderRadius: radius.control,
           borderCurve: "continuous",
           backgroundColor: colors.dangerSoft,
+          marginBottom: 8,
         }}
       >
         <Icon sf="battery.25" md="battery_alert" size={15} color={colors.danger} />
@@ -1794,9 +1795,206 @@ function HomeList({
     />
   );
 
+  const listRef = useRef<LegendListRef>(null);
+  const listScope = allScope ? null : computer.key;
+  // The controls are now reachable even hundreds of rows down the list.
+  useEffect(() => {
+    void listRef.current?.scrollToOffset({ offset: 0, animated: false });
+  }, [listScope, filter, sortMode, query]);
+
+  const listLayout = {
+    paddingHorizontal: sidebar ? 8 : compact ? 12 : 16,
+    ...(padCenteredEmpty ? { maxWidth: 480, width: "100%", alignSelf: "center" } as const : {}),
+  };
+
   return (
     <>
+      <View style={listLayout}>
+        {padRail ? (
+          <PadSidebarHeader
+            summary={summaryNode}
+            query={query}
+            onChangeQuery={setQuery}
+            searching={searching}
+            searchOpen={showSearch}
+            onToggleSearch={toggleSearch}
+            filter={filter}
+            onChangeFilter={setFilter}
+            filterChips={filterChips}
+            sortMode={sortMode}
+            onChangeSortMode={setHomeSortMode}
+          />
+        ) : (
+          <View
+            style={{
+              paddingTop: (inlineControls ? 8 : 16) + (Platform.OS === "ios" ? 0 : insets.top),
+              paddingBottom: 8,
+              gap: inlineControls ? 8 : 12,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                {summaryNode}
+              </View>
+              {listLoaded && !empty && !searching ? (
+                <AppMenu
+                  title={pick({ zh: "会话排序方式", en: "Sort & group sessions", ja: "セッションの並び替え" })}
+                  shouldOpenOnLongPress={false}
+                  onOpenMenu={() => haptics.selection()}
+                  actions={[
+                    {
+                      id: "project",
+                      title: pick({ zh: "按项目分组", en: "Group by Project", ja: "プロジェクト別" }),
+                      image: "folder",
+                      state: sortMode === "project" ? "on" : "off",
+                    },
+                    {
+                      id: "recent",
+                      title: pick({ zh: "按最近活跃时间", en: "Sort by Recent Activity", ja: "最近のアクティビティ順" }),
+                      image: "clock",
+                      state: sortMode === "recent" ? "on" : "off",
+                    },
+                  ]}
+                  onPressAction={({ nativeEvent }) => setHomeSortMode(nativeEvent.event as HomeSortMode)}
+                >
+                  <View
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      sortMode === "project"
+                        ? pick({ zh: "当前：按项目分组，切换排序方式", en: "Grouped by project. Change sort", ja: "プロジェクト別表示。並び替えを変更" })
+                        : pick({ zh: "当前：按最近活跃时间，切换排序方式", en: "Sorted by recent activity. Change sort", ja: "最近のアクティビティ順。並び替えを変更" })
+                    }
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      minHeight: inlineControls ? 28 : 30,
+                      paddingHorizontal: 9,
+                      borderRadius: radius.control,
+                      borderCurve: "continuous",
+                      backgroundColor: colors.fill,
+                    }}
+                  >
+                    <Icon
+                      sf={sortMode === "project" ? "folder" : "clock"}
+                      md={sortMode === "project" ? "folder_open" : "schedule"}
+                      size={12}
+                      color={colors.secondaryLabel}
+                    />
+                    {!narrowHeader ? (
+                      <>
+                        <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                          {sortMode === "project"
+                            ? pick({ zh: "按项目", en: "By Project", ja: "プロジェクト別" })
+                            : pick({ zh: "按活跃", en: "Recent", ja: "最近順" })}
+                        </Text>
+                        <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} />
+                      </>
+                    ) : null}
+                  </View>
+                </AppMenu>
+              ) : null}
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                {showSearch || (listLoaded && !empty) ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={showSearch ? t("common.cancel") : t("common.search")}
+                    accessibilityState={{ expanded: showSearch }}
+                    onPress={toggleSearch}
+                    style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+                  >
+                    <Icon sf={showSearch ? "xmark" : "magnifyingglass"} md={showSearch ? "close" : "search"} size={18} color={colors.label} />
+                  </Pressable>
+                ) : null}
+                {inlineControls || Platform.OS !== "ios" ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={NEW_SESSION.label}
+                    onPress={() => {
+                      haptics.selection();
+                      NEW_SESSION.onPress();
+                    }}
+                    style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+                  >
+                    <Icon {...NEW_SESSION.icon} size={21} color={colors.label} weight="medium" />
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+            {showSearch ? (
+              <PageSearch
+                compact
+                autoFocus
+                value={query}
+                onChangeText={setQuery}
+                placeholder={
+                  allScope
+                    ? pick({ zh: "搜索所有电脑的会话…", en: "Search all computers…", ja: "すべての PC を検索…" })
+                    : `${t("common.search")}…`
+                }
+              />
+            ) : null}
+            {!searching && filterChips.length > 1 ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ gap: 7, paddingHorizontal: 2 }}
+              >
+                {filterChips.map((chip) => {
+                  const active = filter === chip.key;
+                  return (
+                    <Pressable
+                      key={chip.key}
+                      onPress={() => {
+                        haptics.selection();
+                        setFilter(chip.key);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      accessibilityLabel={chip.label}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        height: 32,
+                        paddingHorizontal: 12,
+                        borderRadius: 16,
+                        borderCurve: "continuous",
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: "transparent",
+                        backgroundColor: active ? colors.fillStrong : "transparent",
+                        opacity: pressed ? 0.6 : 1,
+                      })}
+                    >
+                      <Text
+                        style={[
+                          type.caption,
+                          {
+                            color: active ? colors.label : colors.secondaryLabel,
+                            fontWeight: active ? "600" : "500",
+                          },
+                        ]}
+                      >
+                        {chip.label}
+                      </Text>
+                      {chip.count !== undefined ? (
+                        <View style={{ height: 18, alignItems: "center", justifyContent: "center" }}>
+                          <Text style={[type.caption2, { color: colors.secondaryLabel, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>
+                            {chip.count}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            ) : null}
+          </View>
+        )}
+      </View>
       <LegendList
+        ref={listRef}
         data={listData}
         keyExtractor={(item) => item.key}
         getItemType={(item) => item.type}
@@ -1809,9 +2007,8 @@ function HomeList({
         keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{
-          paddingHorizontal: sidebar ? 8 : compact ? 12 : 16,
+          ...listLayout,
           paddingBottom: padRail ? 12 : 24 + chrome.bottomInset,
-          ...(padCenteredEmpty ? { maxWidth: 480, width: "100%", alignSelf: "center" } : {}),
         }}
         style={{ flex: 1, backgroundColor: colors.background }}
         refreshing={refreshing}
@@ -1820,190 +2017,7 @@ function HomeList({
         onEndReachedThreshold={0.4}
         ListHeaderComponent={
           <View>
-            {padRail ? (
-              <PadSidebarHeader
-                summary={summaryNode}
-                lowBatteryBanner={lowBatteryBanner}
-                query={query}
-                onChangeQuery={setQuery}
-                searching={searching}
-                searchOpen={showSearch}
-                onToggleSearch={toggleSearch}
-                filter={filter}
-                onChangeFilter={setFilter}
-                filterChips={filterChips}
-                sortMode={sortMode}
-                onChangeSortMode={setHomeSortMode}
-              />
-            ) : (
-            <View
-              style={{
-                paddingTop: (inlineControls ? 8 : 16) + (Platform.OS === "ios" ? 0 : insets.top),
-                paddingBottom: 8,
-                gap: inlineControls ? 8 : 12,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  {summaryNode}
-                </View>
-                {listLoaded && !empty && !searching ? (
-                  <AppMenu
-                    title={pick({ zh: "会话排序方式", en: "Sort & group sessions", ja: "セッションの並び替え" })}
-                    shouldOpenOnLongPress={false}
-                    onOpenMenu={() => haptics.selection()}
-                    actions={[
-                      {
-                        id: "project",
-                        title: pick({ zh: "按项目分组", en: "Group by Project", ja: "プロジェクト別" }),
-                        image: "folder",
-                        state: sortMode === "project" ? "on" : "off",
-                      },
-                      {
-                        id: "recent",
-                        title: pick({ zh: "按最近活跃时间", en: "Sort by Recent Activity", ja: "最近のアクティビティ順" }),
-                        image: "clock",
-                        state: sortMode === "recent" ? "on" : "off",
-                      },
-                    ]}
-                    onPressAction={({ nativeEvent }) => setHomeSortMode(nativeEvent.event as HomeSortMode)}
-                  >
-                    <View
-                      accessibilityRole="button"
-                      accessibilityLabel={
-                        sortMode === "project"
-                          ? pick({ zh: "当前：按项目分组，切换排序方式", en: "Grouped by project. Change sort", ja: "プロジェクト別表示。並び替えを変更" })
-                          : pick({ zh: "当前：按最近活跃时间，切换排序方式", en: "Sorted by recent activity. Change sort", ja: "最近のアクティビティ順。並び替えを変更" })
-                      }
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 5,
-                        minHeight: inlineControls ? 28 : 30,
-                        paddingHorizontal: 9,
-                        borderRadius: radius.control,
-                        borderCurve: "continuous",
-                        backgroundColor: colors.fill,
-                      }}
-                    >
-                      <Icon
-                        sf={sortMode === "project" ? "folder" : "clock"}
-                        md={sortMode === "project" ? "folder_open" : "schedule"}
-                        size={12}
-                        color={colors.secondaryLabel}
-                      />
-                      {!narrowHeader ? (
-                        <>
-                          <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
-                            {sortMode === "project"
-                              ? pick({ zh: "按项目", en: "By Project", ja: "プロジェクト別" })
-                              : pick({ zh: "按活跃", en: "Recent", ja: "最近順" })}
-                          </Text>
-                          <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} />
-                        </>
-                      ) : null}
-                    </View>
-                  </AppMenu>
-                ) : null}
-                <View style={{ flexDirection: "row", alignItems: "center" }}>
-                  {showSearch || (listLoaded && !empty) ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={showSearch ? t("common.cancel") : t("common.search")}
-                      accessibilityState={{ expanded: showSearch }}
-                      onPress={toggleSearch}
-                      style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-                    >
-                      <Icon sf={showSearch ? "xmark" : "magnifyingglass"} md={showSearch ? "close" : "search"} size={18} color={colors.label} />
-                    </Pressable>
-                  ) : null}
-                  {inlineControls || Platform.OS !== "ios" ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={NEW_SESSION.label}
-                      onPress={() => {
-                        haptics.selection();
-                        NEW_SESSION.onPress();
-                      }}
-                      style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-                    >
-                      <Icon {...NEW_SESSION.icon} size={21} color={colors.label} weight="medium" />
-                    </Pressable>
-                  ) : null}
-                </View>
-              </View>
-              {lowBatteryBanner}
-              {showSearch ? (
-                <PageSearch
-                  compact
-                  autoFocus
-                  value={query}
-                  onChangeText={setQuery}
-                  placeholder={
-                    allScope
-                      ? pick({ zh: "搜索所有电脑的会话…", en: "Search all computers…", ja: "すべての PC を検索…" })
-                      : `${t("common.search")}…`
-                  }
-                />
-              ) : null}
-              {!searching && filterChips.length > 1 ? (
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  keyboardShouldPersistTaps="handled"
-                  contentContainerStyle={{ gap: 7, paddingHorizontal: 2 }}
-                >
-                  {filterChips.map((chip) => {
-                    const active = filter === chip.key;
-                    return (
-                      <Pressable
-                        key={chip.key}
-                        onPress={() => {
-                          haptics.selection();
-                          setFilter(chip.key);
-                        }}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected: active }}
-                        accessibilityLabel={chip.label}
-                        style={({ pressed }) => ({
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 4,
-                          height: 32,
-                          paddingHorizontal: 12,
-                          borderRadius: 16,
-                          borderCurve: "continuous",
-                          borderWidth: StyleSheet.hairlineWidth,
-                          borderColor: "transparent",
-                          backgroundColor: active ? colors.fillStrong : "transparent",
-                          opacity: pressed ? 0.6 : 1,
-                        })}
-                      >
-                        <Text
-                          style={[
-                            type.caption,
-                            {
-                              color: active ? colors.label : colors.secondaryLabel,
-                              fontWeight: active ? "600" : "500",
-                            },
-                          ]}
-                        >
-                          {chip.label}
-                        </Text>
-                        {chip.count !== undefined ? (
-                          <View style={{ height: 18, alignItems: "center", justifyContent: "center" }}>
-                            <Text style={[type.caption2, { color: colors.secondaryLabel, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>
-                              {chip.count}
-                            </Text>
-                          </View>
-                        ) : null}
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
-              ) : null}
-            </View>
-            )}
+            {lowBatteryBanner}
             {!searching &&
             liveActivityPayload.active &&
             ((liveActivityPayload.phase === "stale" && !settling) ||
