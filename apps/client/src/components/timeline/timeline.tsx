@@ -2,7 +2,7 @@ import { transcriptAdapter, type TranscriptMode, type TimelineItem } from "@link
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { useHeaderHeight } from "expo-router/react-navigation";
-import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, useColorScheme, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "@/components/fixed-text";
 import type { SharedValue } from "react-native-reanimated";
@@ -44,6 +44,8 @@ const EARLIER_SCREENS = 2;
 /** History before what's shown, loaded a page at a time. */
 interface EarlierHistory {
   loading: boolean;
+  /** Keep the same header and scroll geometry in a hidden history tab. */
+  paused?: boolean;
   /** Adds one page above; false when it couldn't. */
   load: () => Promise<boolean>;
 }
@@ -129,8 +131,12 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   // there until the user scrolls away, and follow new rows while pinned.
   const list = useRef<LegendListRef>(null);
   const pinned = useRef(anchorEnd);
+  // The native list and our tail updates must agree about following output.
+  // Otherwise the list can pull a reader back down while the finger is up.
+  const [follow, setFollow] = useState(anchorEnd);
   const dragging = useRef(false);
   const momentum = useRef(false);
+  const gesture = useRef(0);
   /** The last offset the scroll view reported, and when. */
   const reported = useRef({ y: 0, at: 0 });
   const restored = useRef(0);
@@ -151,7 +157,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const [, redraw] = useState(0);
   const added = items.length > 0 && shown.current.length > 0 && items[0]!.id !== shown.current[0]!.id;
   const state = added ? list.current?.getState() : undefined;
-  const coasting = momentum.current && !!state && reported.current.y < state.scrollLength;
+  const coasting = (dragging.current || momentum.current) && !!state && reported.current.y < state.scrollLength;
   if (!added || !coasting || overdue.current) {
     const first = added ? shown.current.find(item => visible(item, adapter)) : undefined;
     if (first) seams.current.add(first.id);
@@ -162,7 +168,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const waitingRef = useRef(waiting);
   waitingRef.current = waiting;
   useEffect(() => {
-    if (!waiting) return;
+    if (!waiting || dragging.current) return;
     const timer = setTimeout(() => {
       overdue.current = true;
       redraw((count) => count + 1);
@@ -183,6 +189,38 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   }, [visibleItems, open, turnActive, agent, mode, turnBreaks, turnDurations]);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
+  // A fold at a page boundary can consume the list's first anchor. Keep the
+  // other visible keys as fallbacks. Let native anchoring finish first, and
+  // never issue a correction across a new gesture or during deceleration.
+  const anchor = useRef<{ gesture: number; offsets: Map<string, number> } | null>(null);
+  if (added && !waiting && state && !pinned.current && !dragging.current && !momentum.current) {
+    const offsets = new Map<string, number>();
+    for (let i = Math.max(0, state.start); i <= state.end; i++) {
+      const row: Row | undefined = state.data[i];
+      if (row && row.type !== "time") offsets.set(row.key, state.positionAtIndex(i) - state.scroll);
+    }
+    anchor.current = { gesture: gesture.current, offsets };
+  }
+  useLayoutEffect(() => {
+    const saved = anchor.current;
+    if (!saved) return;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        anchor.current = null;
+        if (gesture.current !== saved.gesture || pinned.current || dragging.current || momentum.current) return;
+        const next = list.current?.getState();
+        if (!next) return;
+        for (const [key, offset] of saved.offsets) {
+          const y = next.positionByKey(key);
+          if (y === undefined) continue;
+          const target = Math.max(0, y - offset);
+          if (Math.abs(next.scroll - target) > 1) void list.current?.scrollToOffset({ offset: target, animated: false });
+          break;
+        }
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [rows]);
   const pendingScrollItemRef = useRef<{ id: string; animated: boolean } | null>(null);
 
   const scrollToItemId = useCallback((itemId: string, animated = true) => {
@@ -251,6 +289,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       scrollToItemId,
       followNow: () => {
         pinned.current = true;
+        setFollow(true);
         void list.current?.scrollToEnd({ animated: true });
       },
     }),
@@ -303,6 +342,9 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const earlierRef = useRef(earlier);
   earlierRef.current = earlier;
   const fetching = useRef(false);
+  const prefetchScreens = useRef(EARLIER_SCREENS);
+  const readingEarlier = useRef(false);
+  const skippedFold = useRef(false);
   const mountedRef = useRef(true);
   const loadEarlierTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -325,14 +367,26 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const loadEarlier = useCallback(
     (asked = false) => {
       const current = earlierRef.current;
-      if (!mountedRef.current || !current || current.loading || fetching.current || !settled.current || (stalled.current && !asked)) return;
+      if (!mountedRef.current || !current || current.paused || current.loading || waitingRef.current) return;
+      if (asked && loadEarlierTimerRef.current) {
+        clearTimeout(loadEarlierTimerRef.current);
+        loadEarlierTimerRef.current = null;
+        fetching.current = false;
+      }
+      if (fetching.current || (!asked && (!settled.current || stalled.current))) return;
       fetching.current = true;
+      if (asked) skippedFold.current = false;
+      const rowCount = rowsRef.current.length;
+      const started = Date.now();
       void current
         .load()
         .then(
           (landed) => {
             if (!mountedRef.current) return;
             stalled.current = !landed;
+            // Leave more runway after a slow page, but only fetch in the
+            // direction the reader is actually moving.
+            if (landed) prefetchScreens.current = Math.min(5, EARLIER_SCREENS + Math.floor((Date.now() - started) / 500));
             const after = () => {
               if (!mountedRef.current) return;
               loadEarlierTimerRef.current = null;
@@ -342,7 +396,15 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
                 return;
               }
               fetching.current = false;
-              if (landed && nearStart(EARLIER_SCREENS)) loadEarlier();
+              if (!landed) return;
+              // A page can contain only updates to existing tool calls.
+              // Cross one such page at rest without draining a long transcript.
+              if (rowsRef.current.length <= rowCount && !skippedFold.current && nearStart(1)) {
+                skippedFold.current = true;
+                loadEarlier();
+              } else if (readingEarlier.current && (dragging.current || momentum.current) && nearStart(prefetchScreens.current)) {
+                loadEarlier();
+              }
             };
             if (loadEarlierTimerRef.current) clearTimeout(loadEarlierTimerRef.current);
             loadEarlierTimerRef.current = setTimeout(after, 400);
@@ -362,10 +424,11 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   useEffect(() => {
     if (!hasEarlier) return;
     const timer = setTimeout(() => {
-      if (nearStart(1)) loadEarlier();
+      const state = list.current?.getState();
+      if (state && state.scrollLength > 0 && state.contentLength <= state.scrollLength + 1) loadEarlier();
     }, 1600);
     return () => clearTimeout(timer);
-  }, [hasEarlier, loadEarlier, nearStart]);
+  }, [hasEarlier, loadEarlier]);
 
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -391,19 +454,28 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
         return;
       }
       reported.current = { y: contentOffset.y, at: Date.now() };
-      if (fromEnd < 48) pinned.current = true;
-      else if (dragging.current || momentum.current || settled.current) pinned.current = false;
+      if (dragging.current || momentum.current || (settled.current && fromEnd < 12)) {
+        const next = fromEnd < 12;
+        if (next !== pinned.current) {
+          pinned.current = next;
+          if (!dragging.current && !momentum.current) setFollow(next);
+        }
+      }
       // Only as the user scrolls there: a page can't be held in place while the system animates to the top.
-      if (contentOffset.y >= layoutMeasurement.height * EARLIER_SCREENS) stalled.current = false;
-      else if (dragging.current || momentum.current) loadEarlier();
+      if (dragging.current || momentum.current) {
+        if (Math.abs(contentOffset.y - before.y) > 1) readingEarlier.current = contentOffset.y < before.y;
+        if (contentOffset.y >= layoutMeasurement.height * prefetchScreens.current) stalled.current = false;
+        else if (readingEarlier.current) loadEarlier();
+      }
       onScroll?.(event);
     },
     [onScroll, loadEarlier],
   );
   // The user's scroll has come to rest: bring in a page that waited, and look whether the top is near.
   const onRest = useCallback(() => {
+    setFollow(pinned.current);
     if (waitingRef.current) redraw((count) => count + 1);
-    if (nearStart(EARLIER_SCREENS)) loadEarlier();
+    if (readingEarlier.current && nearStart(1)) loadEarlier();
   }, [loadEarlier, nearStart]);
 
   const renderItem = useCallback(
@@ -526,8 +598,8 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       recycleItems
       alignItemsAtEnd={alignEnd}
       initialScrollAtEnd={anchorEnd}
-      maintainScrollAtEnd={anchorEnd}
-      maintainScrollAtEndThreshold={0.15}
+      maintainScrollAtEnd={anchorEnd && follow}
+      maintainScrollAtEndThreshold={0.03}
       maintainVisibleContentPosition
       keyboardLiftBehavior="whenAtEnd"
       keyboardOffset={keyboardOffset}
@@ -555,15 +627,25 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       }
       onScroll={handleScroll}
       onScrollBeginDrag={() => {
+        gesture.current++;
+        skippedFold.current = false;
+        readingEarlier.current = false;
         dragging.current = true;
         momentum.current = false;
+        settled.current = true;
+        setFollow(false);
       }}
       onScrollEndDrag={() => {
         dragging.current = false;
-        onRest();
+        // iOS announces deceleration just after finger-up. Inserting at
+        // that seam moves the bounce target to the top of the older page.
+        requestAnimationFrame(() => {
+          if (mountedRef.current && !dragging.current && !momentum.current) onRest();
+        });
       }}
       onMomentumScrollBegin={() => {
         momentum.current = true;
+        setFollow(false);
       }}
       onMomentumScrollEnd={() => {
         dragging.current = false;

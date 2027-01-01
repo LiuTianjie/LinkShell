@@ -1,4 +1,19 @@
 @layer components {
+  .ls-html-toggle {
+    min-block-size: 24px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-accent);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .ls-html-toggle:hover {
+    background-color: var(--ls-fill);
+  }
+
   /* Antigravity-aligned inline sidecar toggle pill (e.g. `[Open the Swarm UI](sidecar://swarm/swarm_board/...)`) */
   .ls-sidecar-pill {
     display: inline-flex;

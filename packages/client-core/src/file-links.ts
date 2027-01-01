@@ -13,7 +13,7 @@ interface ParseFileLinkOptions {
 
 export type MarkdownSegment =
   | { kind: "markdown"; text: string }
-  | { kind: "image"; url: string; alt: string };
+  | { kind: "image"; url: string; alt: string; href?: string };
 
 const EDITOR_URI_RE = /^(?:vscode|vscode-insiders|cursor|zed|windsurf):\/\/file(\/.*)$/i;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
@@ -303,6 +303,7 @@ export function parentDirectory(path: string): string {
 }
 
 interface ParsedImageToken {
+  href?: string;
   end: number;
   url: string;
   alt: string;
@@ -433,7 +434,7 @@ function parseLinkedImageAt(source: string, start: number): ParsedImageToken | n
   if (!inner || source[inner.end] !== "]" || source[inner.end + 1] !== "(") return null;
   const outer = parseLinkDestination(source, inner.end + 1);
   if (!outer) return null;
-  return { end: outer.end, url: inner.url, alt: inner.alt };
+  return { ...inner, end: outer.end, ...(outer.url !== inner.url ? { href: outer.url } : {}) };
 }
 
 function parseHtmlImgAt(source: string, start: number): ParsedImageToken | null {
@@ -698,7 +699,7 @@ export function splitMarkdownImages(markdown: string): MarkdownSegment[] {
   const lines = markdown.split("\n");
   const segments: MarkdownSegment[] = [];
   let textBuffer: string[] = [];
-  let deferredTableImages: { url: string; alt: string }[] = [];
+  let deferredTableImages: MarkdownSegment[] = [];
   let fenceChar = "";
   let fenceLen = 0;
 
@@ -714,9 +715,7 @@ export function splitMarkdownImages(markdown: string): MarkdownSegment[] {
   const flushDeferredTableImages = () => {
     if (deferredTableImages.length === 0) return;
     flushText();
-    for (const img of deferredTableImages) {
-      segments.push({ kind: "image", url: img.url, alt: img.alt });
-    }
+    segments.push(...deferredTableImages);
     deferredTableImages = [];
   };
 
@@ -777,17 +776,18 @@ export function splitMarkdownImages(markdown: string): MarkdownSegment[] {
         parseHtmlImgAt(line, cursor);
 
       if (token) {
+        const image: MarkdownSegment = { kind: "image", url: token.url, alt: token.alt, ...(token.href ? { href: token.href } : {}) };
         if (inTable) {
           // Keep the GFM table structure valid and render its images immediately below the table.
           outLine += token.alt || "图片";
-          deferredTableImages.push({ url: token.url, alt: token.alt });
+          deferredTableImages.push(image);
         } else {
           if (outLine.trim().length > 0) {
             textBuffer.push(outLine);
           }
           outLine = "";
           flushText();
-          segments.push({ kind: "image", url: token.url, alt: token.alt });
+          segments.push(image);
           lineHasExtracted = true;
         }
         cursor = token.end;

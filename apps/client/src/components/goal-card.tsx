@@ -4,7 +4,7 @@ import { Pressable, View } from "react-native";
 import { Text } from "./fixed-text";
 import { Icon } from "./icon";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { type } from "@/theme/type";
 import { compactNumber } from "@/lib/format";
 import { useLocale } from "@/lib/locale";
 import { localText, type LocalizedTriplet } from "@/lib/locale-text";
@@ -27,7 +27,7 @@ for (const key of Object.keys(GOAL_STATUS_TEXT) as SessionGoal["status"][]) {
 export function GoalCard({ sessionId, goal }: { sessionId: string; goal: SessionGoal }) {
   const { pick } = useLocale();
   const status = pick(GOAL_STATUS_TEXT[goal.status]);
-  return <Pressable accessibilityRole="button" accessibilityLabel={pick({ zh: `目标：${goal.objective}，${status}`, en: `Goal: ${goal.objective}, ${status}`, ja: `ゴール：${goal.objective}、${status}` })} onPress={() => router.push({ pathname: "/session/[id]/goal", params: { id: sessionId } })} style={({ pressed }) => ({ borderRadius: radius.card, borderCurve: "continuous", padding: 12, gap: 6, backgroundColor: colors.inset, opacity: pressed ? 0.6 : 1 })}>
+  return <Pressable accessibilityRole="button" accessibilityLabel={pick({ zh: `目标：${goal.objective}，${status}`, en: `Goal: ${goal.objective}, ${status}`, ja: `ゴール：${goal.objective}、${status}` })} onPress={() => router.push({ pathname: "/session/[id]/goal", params: { id: sessionId } })} style={({ pressed }) => ({ paddingVertical: 10, paddingHorizontal: 4, gap: 6, opacity: pressed ? 0.6 : 1 })}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <Icon sf="target" md="flag" size={16} color={colors.accent} />
       <Text style={[type.footnote, { flex: 1, color: colors.accent, fontWeight: "600" }]}>{pick({ zh: `目标 · ${status}`, en: `Goal · ${status}`, ja: `ゴール · ${status}` })}</Text>

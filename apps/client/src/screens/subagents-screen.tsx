@@ -22,7 +22,7 @@ import { useLocale } from "@/lib/locale";
 import { useNow } from "@/lib/use-now";
 import { useSwarmProbe } from "@/lib/use-swarm";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { type } from "@/theme/type";
 
 /** Its own once-a-second clock, so a running sub-agent re-renders only this text, not the whole list. */
 function RunningFor({ startedAt }: { startedAt: number }) {
@@ -51,7 +51,7 @@ const Row = memo(function Row({ sessionId, entry, depth, last, now, onOpen }: { 
       accessibilityLabel={[primaryTitle, secondaryTask, entry.running ? t("session.running") : outcome].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
       accessibilityHint={pick({ zh: "查看这个子智能体的全部过程", en: "Shows everything this subagent did", ja: "このサブエージェントの全過程を表示" })}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 14 + indent }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 4 + indent }}>
         <SubagentGlyph sessionId={sessionId} toolCallId={entry.toolCallId} size={depth > 0 ? 26 : 32} />
         <View
           style={{
@@ -60,9 +60,9 @@ const Row = memo(function Row({ sessionId, entry, depth, last, now, onOpen }: { 
             alignItems: "center",
             gap: 8,
             paddingVertical: 11,
-            paddingRight: 14,
+            paddingRight: 4,
             borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
-            borderBottomColor: colors.separator,
+            borderBottomColor: colors.fill,
           }}
         >
           <View style={{ flex: 1, gap: 2 }}>
@@ -201,7 +201,7 @@ export function SubagentsScreen() {
           ) : list.length === 0 ? (
             runs.length || tasks.length ? null : <EmptyState icon={{ sf: "square.stack.3d.up", md: "layers" }} title={pick({ zh: "这个会话没有子智能体", en: "No subagents in this session", ja: "このセッションにサブエージェントはいません" })} message={pick({ zh: "Agent 把任务分给子智能体后，会列在这里。", en: "When the agent hands work to subagents, they appear here.", ja: "Agent がサブエージェントに作業を任せると、ここに表示されます。" })} />
           ) : (
-            <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
+            <View>
               {list.map(({ entry, depth }, index) => (
                 <Row key={entry.toolCallId} sessionId={id} entry={entry} depth={depth} last={index === list.length - 1} now={now} onOpen={open} />
               ))}

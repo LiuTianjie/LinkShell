@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { router } from "expo-router";
 import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
+import { PressableFeedback } from "./pressable-feedback";
 import { ComputerArt } from "./computer-art";
 import { ComputerSwipe, computerRemovable } from "./computer-swipe";
 import { Text } from "./fixed-text";
@@ -88,7 +89,7 @@ export function ComputerList({
               onSelectAll();
             }}
             style={({ pressed }) => ({
-              minHeight: 72,
+              minHeight: 62,
               paddingHorizontal: 8,
               paddingVertical: 10,
               flexDirection: "row",
@@ -101,11 +102,11 @@ export function ComputerList({
           >
             <View
               style={{
-                width: 66,
-                height: 52,
+                width: 46,
+                height: 38,
                 borderRadius: radius.control,
                 borderCurve: "continuous",
-                backgroundColor: allSelected ? colors.card : colors.fill,
+                backgroundColor: "transparent",
                 alignItems: "center",
                 justifyContent: "center",
               }}
@@ -148,7 +149,7 @@ export function ComputerList({
             </View>
           </Pressable>
           {!allSelected ? (
-            <View style={{ marginLeft: 87, marginTop: 4, height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
+            <View style={{ marginLeft: 64, marginTop: 4, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
           ) : null}
         </View>
       ) : null}
@@ -188,7 +189,7 @@ export function ComputerList({
         return (
           <View key={computer.key}>
             {index > 0 && !selected && (allSelected || computers[index - 1]?.key !== current) ? (
-              <View style={{ marginLeft: 87, height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
+              <View style={{ marginLeft: 64, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
             ) : null}
             <ComputerSwipe
               computer={computer}
@@ -197,7 +198,7 @@ export function ComputerList({
               background={colors.sheet}
             >
               {(remove) => (
-                <Pressable
+                <PressableFeedback
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
                   accessibilityLabel={[
@@ -225,19 +226,19 @@ export function ComputerList({
                     }
                     onSelect(computer.key);
                   }}
-                  style={({ pressed }) => ({
-                    minHeight: 82,
+                  style={{
+                    minHeight: 62,
                     paddingHorizontal: 8,
                     paddingVertical: 10,
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 10,
-                    backgroundColor: pressed ? colors.fill : selected ? colors.accentSoft : colors.sheet,
+                    backgroundColor: selected ? colors.accentSoft : colors.sheet,
                     borderRadius: radius.control,
                     borderCurve: "continuous",
-                  })}
+                  }}
                 >
-                  <ComputerArt profile={profile} width={66} height={52} />
+                  <ComputerArt profile={profile} width={46} height={38} />
                   <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                     {/* One line, cut in the middle: names without spaces would otherwise break mid-word. */}
                     <Text numberOfLines={1} ellipsizeMode="middle" style={[type.headline, { color: colors.label }]}>
@@ -274,7 +275,7 @@ export function ComputerList({
                       {editing ? renameCopy : label}
                     </Text>
                   </View>
-                </Pressable>
+                </PressableFeedback>
               )}
             </ComputerSwipe>
           </View>

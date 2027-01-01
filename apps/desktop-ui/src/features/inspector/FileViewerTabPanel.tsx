@@ -1,3 +1,4 @@
+import { HtmlPreview } from "./HtmlPreview";
 import {
   isValidElement,
   lazy,
@@ -38,7 +39,6 @@ import {
   normalizeMathDelimiters,
   readFileAtLine,
   slugifyMarkdownHeading,
-  staticHtmlPreview,
   type DownloadProgress,
   type KnownFileRevision,
 } from "@linkshell/client-core";
@@ -862,7 +862,7 @@ export function FileViewerTabPanel({
         ? "preview"
         : "source",
   );
-  const html = useMemo(() => loadedFile?.kind === "text" && isHtmlPath(loadedFile.path) && markdownMode === "preview" ? staticHtmlPreview(loadedFile.text) : undefined, [loadedFile, markdownMode]);
+  const html = useMemo(() => loadedFile?.kind === "text" && isHtmlPath(loadedFile.path) && markdownMode === "preview" ? toCachedFileReadResult(loadedFile) : undefined, [loadedFile, markdownMode]);
   const previewMarkdown = useMemo(
     () =>
       loadedFile?.kind === "text" && isMarkdownPath(loadedFile.path) && markdownMode === "preview"
@@ -3011,7 +3011,7 @@ export function FileViewerTabPanel({
             />
           </Suspense>
         ) : html !== undefined ? (
-          <><iframe sandbox="" title={t("desktop.inspector.preview")} referrerPolicy="no-referrer" srcDoc={html} className="ls-file-html-preview" />{loadMoreBanner}</>
+          <HtmlPreview key={reloadTick} connection={connection} file={html} cwd={cwd} />
         ) : isMermaidPath(loadedFile.path) && markdownMode === "preview" ? (
           <div className="inspector-markdown-body ls-markdown">
             {loadMoreBanner}

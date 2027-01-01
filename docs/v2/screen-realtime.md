@@ -564,7 +564,7 @@ Mac 桌面恢复 `DesktopScreen.tsx` 的界面与信令桥接。`LinkShell --des
   - **首动零等待输入**：`packages/host/src/screen-viewer/controls-script.ts`、`apps/desktop-ui/src/core/screen-client.ts` 与 `apps/web/src/live/screen-receiver.ts` 将实时指针移动升级为「首动立即发送 + rAF 尾沿合并」，首动延迟最多减少 16 ms，同时保持点击前定位单包走可靠通道。
 - **移动端连接状态机与退出阻塞彻底修复**：
   - 删除 `apps/client/src/lib/screen-session.tsx` 中 `path === "connecting"` 时的 3000 ms 人工死等；原生 iOS/Android `link-screen` 在设置 URL/挂载后立即并行启动 WebRTC 协商，不再串行阻塞等待 WebView 加载完成，提前到达的统计和画面状态排队回放。
-  - 建立单调推进的阶段状态机（`connecting` → `receiving` → `live`，`advanceScreenConnectStage`），由 `ScreenSessionProvider` 统一持有唯一加载遮罩直至首帧真正渲染，观看页在 `chrome.nativeLoading: true` 下通过 `html.app-managed-loading` 隐藏重复 `#note` 文案，杜绝连接态闪烁/回跳。
+  - 建立单调推进的阶段状态机（`connecting` → `receiving` → `live`，`advanceScreenConnectStage`），由 `ScreenSessionProvider` 统一持有唯一加载遮罩直至首帧真正渲染，移动端的三条播放路径均带 `nativeLoading=1`。Host 为这类请求生成的观看页只保留错误和播放授权提示，不生成加载动画、步骤栏，也不启动第二个慢连接计时器。网页 `ready` 只表示控制界面可用，旧 Host 缺少首帧通知时由 App 监听原观看页的 `#note` 状态。独立浏览器仍自行显示进度。
   - `screen-screen.tsx` 通过 `resolveScreenHeaderInset`（至少 `safeTop + 56`）避免 iOS 26 透明导航栏高度偏小导致覆盖层遮挡返回按钮，移除 iOS 透明栏冲突底色，放开连接中的右滑返回手势（`screenGestureEnabled`），并在加载卡片上提供常驻可用的「返回」按钮（立即调用 `cancel()` 并退出页面）。
 
 **实机回环对照（2026-11-26，同一台 Mac，5120×2880 显示器采集 1920×1080@60 fps 动态画面，`apps/mac/tools/loopback.mjs`）**：

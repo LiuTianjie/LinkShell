@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Pressable, View } from "react-native";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { Text } from "@/components/fixed-text";
+import { SmoothDisclosure } from "@/lib/motion";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { phaseLabel, type AttentionPhase } from "@/lib/session-attention";
@@ -150,41 +151,39 @@ export function AttentionIsland({ payload, onOpenHero }: AttentionIslandProps) {
           />
         </View>
 
-        {expanded ? (
-          <View style={{ gap: 8, paddingTop: 2 }}>
-            {payload.subtitle ? (
-              <Text numberOfLines={2} style={[type.footnote, { color: ISLAND_PALETTE.subtitle }]}>
-                {payload.subtitle}
-              </Text>
-            ) : null}
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <Text numberOfLines={1} style={[type.caption, { color: ISLAND_PALETTE.meta, flex: 1 }]}>
-                {[payload.computerName, payload.project, agentName].filter(Boolean).join(" · ")}
-              </Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                {waiting > 0 ? (
-                  <Text style={[type.caption, { color: onDark("waiting"), fontWeight: "600" }]}>{pick({ zh: `${waiting} 等你处理`, en: `${waiting} need you`, ja: `確認待ち ${waiting}` })}</Text>
-                ) : null}
-                {failed > 0 ? (
-                  <Text style={[type.caption, { color: onDark("danger"), fontWeight: "600" }]}>{pick({ zh: `${failed} 出错`, en: `${failed} failed`, ja: `エラー ${failed}` })}</Text>
-                ) : null}
-                {running > 0 ? (
-                  <Text style={[type.caption, { color: onDark("running"), fontWeight: "600" }]}>{pick({ zh: `${running} 运行中`, en: `${running} running`, ja: `実行中 ${running}` })}</Text>
-                ) : null}
-                <Pressable
-                  onPress={() => {
-                    haptics.selection();
-                    setExpanded(false);
-                  }}
-                  hitSlop={8}
-                  style={({ pressed }) => ({ paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.chip, borderCurve: "continuous", backgroundColor: ISLAND_PALETTE.raised, opacity: pressed ? 0.6 : 1 })}
-                >
-                  <Text style={[type.caption, { color: ISLAND_PALETTE.strong, fontWeight: "600" }]}>{pick({ zh: "收起", en: "Hide", ja: "閉じる" })}</Text>
-                </Pressable>
-              </View>
+        <SmoothDisclosure open={expanded} style={{ gap: 8, paddingTop: 2 }}>
+          {payload.subtitle ? (
+            <Text numberOfLines={2} style={[type.footnote, { color: ISLAND_PALETTE.subtitle }]}>
+              {payload.subtitle}
+            </Text>
+          ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text numberOfLines={1} style={[type.caption, { color: ISLAND_PALETTE.meta, flex: 1 }]}>
+              {[payload.computerName, payload.project, agentName].filter(Boolean).join(" · ")}
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              {waiting > 0 ? (
+                <Text style={[type.caption, { color: onDark("waiting"), fontWeight: "600" }]}>{pick({ zh: `${waiting} 等你处理`, en: `${waiting} need you`, ja: `確認待ち ${waiting}` })}</Text>
+              ) : null}
+              {failed > 0 ? (
+                <Text style={[type.caption, { color: onDark("danger"), fontWeight: "600" }]}>{pick({ zh: `${failed} 出错`, en: `${failed} failed`, ja: `エラー ${failed}` })}</Text>
+              ) : null}
+              {running > 0 ? (
+                <Text style={[type.caption, { color: onDark("running"), fontWeight: "600" }]}>{pick({ zh: `${running} 运行中`, en: `${running} running`, ja: `実行中 ${running}` })}</Text>
+              ) : null}
+              <Pressable
+                onPress={() => {
+                  haptics.selection();
+                  setExpanded(false);
+                }}
+                hitSlop={8}
+                style={({ pressed }) => ({ paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.chip, borderCurve: "continuous", backgroundColor: ISLAND_PALETTE.raised, opacity: pressed ? 0.6 : 1 })}
+              >
+                <Text style={[type.caption, { color: ISLAND_PALETTE.strong, fontWeight: "600" }]}>{pick({ zh: "收起", en: "Hide", ja: "閉じる" })}</Text>
+              </Pressable>
             </View>
           </View>
-        ) : null}
+        </SmoothDisclosure>
       </Pressable>
     </Animated.View>
   );

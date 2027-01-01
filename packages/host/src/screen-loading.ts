@@ -1,12 +1,19 @@
 import { escapeHtml, VIEWER_LANGS, type ViewerCopy, type ViewerLocale } from "./screen-viewer/lang.js";
 
-// Shared by the browser viewer and the phone's WebView, including native video reception.
+// Only the standalone browser draws progress. Mobile needs the error and playback prompts.
 export const SCREEN_LOADING_STYLE = String.raw`
   #note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
     padding: max(28px, env(safe-area-inset-top)) 24px max(88px, env(safe-area-inset-bottom));
     color: #f4f4f7; text-align: center; pointer-events: none; background: rgba(8,9,14,.94); }
   .screen-loading-card { width: min(100%, 340px); }
-  /* Colours are the brand accent on dark (brand-colors.json accent[1], #8d9bff); the only motion is the loading sweep. */
+  #screen-loading-title { margin: 0; font-size: calc(17px * var(--text-scale, 1)); font-weight: 600; letter-spacing: -.3px; }
+  #screen-loading-detail { margin: 10px 0 0; color: rgba(255,255,255,.52); font-size: calc(13px * var(--text-scale, 1)); line-height: 1.7; overflow-wrap: anywhere; }
+  #screen-loading-retry { pointer-events: auto; margin-top: 22px; min-height: 44px; padding: 0 20px; border-radius: 22px;
+    border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.07); color: #eeeef4; font: inherit; font-size: 13px; cursor: pointer; }
+  #screen-loading-retry:hover { background: rgba(255,255,255,.13); }
+`;
+
+export const BROWSER_PROGRESS_STYLE = String.raw`
   .screen-loading-art { position: relative; width: 104px; height: 84px; margin: 0 auto 28px; color: #8d9bff; }
   .screen-loading-monitor { position: absolute; inset: 6px 4px 17px; border: 1px solid rgba(141,155,255,.5); border-radius: 8px;
     background: rgba(141,155,255,.05); overflow: hidden; }
@@ -17,17 +24,12 @@ export const SCREEN_LOADING_STYLE = String.raw`
   .screen-loading-stand { position: absolute; bottom: 8px; left: 50%; width: 26px; height: 10px; transform: translateX(-50%);
     border-bottom: 1px solid rgba(141,155,255,.5); }
   .screen-loading-stand::before { content: ''; position: absolute; left: 50%; height: 9px; border-left: 1px solid rgba(141,155,255,.5); }
-  #screen-loading-title { margin: 0; font-size: calc(17px * var(--text-scale, 1)); font-weight: 600; letter-spacing: -.3px; }
-  #screen-loading-detail { margin: 10px 0 0; color: rgba(255,255,255,.52); font-size: calc(13px * var(--text-scale, 1)); line-height: 1.7; overflow-wrap: anywhere; }
   .screen-loading-steps { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 24px;
     color: rgba(255,255,255,.3); font-size: calc(11px * var(--text-scale, 1)); }
   .screen-loading-steps i { width: 24px; height: 1px; background: rgba(255,255,255,.12); }
   .screen-loading-steps .current { color: #8d9bff; }
   .screen-loading-steps .complete { color: rgba(255,255,255,.68); }
   #note[data-state="error"] .screen-loading-steps { display: none; }
-  #screen-loading-retry { pointer-events: auto; margin-top: 22px; min-height: 44px; padding: 0 20px; border-radius: 22px;
-    border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.07); color: #eeeef4; font: inherit; font-size: 13px; cursor: pointer; }
-  #screen-loading-retry:hover { background: rgba(255,255,255,.13); }
   #screen-loading-retry:focus-visible { outline: 2px solid #8d9bff; outline-offset: 4px; }
   #note[data-state="error"] .screen-loading-monitor::after,
   #note[data-state="blocked"] .screen-loading-monitor::after,
@@ -46,18 +48,18 @@ const LOADING_KEYS = [
 const loadingCopy = (locale: ViewerLocale) => Object.fromEntries(LOADING_KEYS.map((key) => [key, VIEWER_LANGS[locale][key]]));
 
 /** The loading card as first drawn, in the page's language; the script keeps it current from there. */
-export function screenLoadingHtml(locale: ViewerLocale = "zh"): string {
+export function screenLoadingHtml(locale: ViewerLocale = "zh", appManaged = false): string {
   const copy = VIEWER_LANGS[locale] ?? VIEWER_LANGS.zh;
   const t = (key: (typeof LOADING_KEYS)[number]) => escapeHtml(copy[key]);
   return `
-<div id="note" data-state="connecting">
+<div id="note" data-state="connecting"${appManaged ? ' class="gone"' : ""}>
   <div class="screen-loading-card">
-    <div class="screen-loading-art" aria-hidden="true"><div class="screen-loading-monitor"></div><div class="screen-loading-stand"></div></div>
+    ${appManaged ? "" : `<div class="screen-loading-art" aria-hidden="true"><div class="screen-loading-monitor"></div><div class="screen-loading-stand"></div></div>`}
     <div role="status" aria-live="polite" aria-atomic="true">
-      <h2 id="screen-loading-title">${t("loadConnecting")}</h2>
-      <p id="screen-loading-detail">${t("loadConnectingDetail")}</p>
+      <h2 id="screen-loading-title">${appManaged ? "" : t("loadConnecting")}</h2>
+      <p id="screen-loading-detail">${appManaged ? "" : t("loadConnectingDetail")}</p>
     </div>
-    <div class="screen-loading-steps" aria-hidden="true"><span id="screen-step-connect" class="current">${t("stepConnect")}</span><i></i><span id="screen-step-picture">${t("stepPicture")}</span><i></i><span id="screen-step-desktop">${t("stepDesktop")}</span></div>
+    ${appManaged ? "" : `<div class="screen-loading-steps" aria-hidden="true"><span id="screen-step-connect" class="current">${t("stepConnect")}</span><i></i><span id="screen-step-picture">${t("stepPicture")}</span><i></i><span id="screen-step-desktop">${t("stepDesktop")}</span></div>`}
     <button id="screen-loading-retry" class="gone" type="button">${t("retry")}</button>
   </div>
 </div>`;
@@ -80,6 +82,7 @@ function createScreenLoading(root, retry, report, copy) {
     phase === 'receiving' ? w.loadReceivingDetail :
     phase === 'recovering' ? w.loadRecoveringDetail : w.loadConnectingDetail; };
   function draw() {
+    if (!connectStep && phase !== 'error' && phase !== 'blocked') return;
     const w = words();
     title.textContent = phase === 'connecting' ? w.loadConnecting : phase === 'receiving' ? w.loadReceiving :
       phase === 'recovering' ? w.loadRecovering : phase === 'paused' ? w.loadPaused : phase === 'blocked' ? w.loadBlocked : phase === 'error' ? w.loadError : w.loadReady;
@@ -95,9 +98,9 @@ function createScreenLoading(root, retry, report, copy) {
     phase = next;
     said = message || '';
     root.dataset.state = phase;
-    root.classList.toggle('gone', phase === 'ready');
+    root.classList.toggle('gone', phase === 'ready' || (!connectStep && phase !== 'error' && phase !== 'blocked'));
     if (!pending()) { clearTimeout(timer); timer = 0; slow = false; }
-    else if (!wasPending) {
+    else if (connectStep && !wasPending) {
       timer = setTimeout(() => {
         if (!pending() || disposed) return;
         slow = true;
@@ -107,8 +110,8 @@ function createScreenLoading(root, retry, report, copy) {
     }
     draw();
     button.classList.toggle('gone', phase !== 'error' && !slow);
-    connectStep.className = phase === 'connecting' ? 'current' : 'complete';
-    pictureStep.className = phase === 'receiving' || phase === 'recovering' ? 'current' : '';
+    if (connectStep) connectStep.className = phase === 'connecting' ? 'current' : 'complete';
+    if (pictureStep) pictureStep.className = phase === 'receiving' || phase === 'recovering' ? 'current' : '';
     report(phase);
   }
   button.addEventListener('click', (event) => { event.stopPropagation(); retry(); });

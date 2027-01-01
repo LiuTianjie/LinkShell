@@ -32,6 +32,7 @@ import { StatusDot, sessionDot } from "./status";
 
 /** The agent tile beside a row's title. */
 const ICON = 20;
+export const SIDEBAR_ROW_HEIGHT = 40;
 
 export type RowPosition = "first" | "middle" | "last" | "only";
 
@@ -66,7 +67,7 @@ export function SessionAvatar({ session, size = 36 }: { session: SessionSummary;
             padding: size < 28 ? 1.5 : 2,
             // A ring round the status dot: a circle, like the dot.
             borderRadius: 999,
-            backgroundColor: colors.card,
+            backgroundColor: colors.background,
           }}
         >
           <StatusDot color={dot.color} />
@@ -122,6 +123,7 @@ export function ListRow({
   accessibilityLabel,
   menu,
   selected = false,
+  sidebar = false,
 }: {
   leading: React.ReactNode;
   title: string;
@@ -144,20 +146,13 @@ export function ListRow({
   /** Long-press actions. */
   menu?: RowMenuItem[];
   selected?: boolean;
+  sidebar?: boolean;
 }) {
   const floating = useRef<FloatingMenuHandle>(null);
   // The app's own long-press menu everywhere. The system context menu on a
   // Link took the whole row out of the accessibility tree: VoiceOver skipped it.
   const floatingMenu = !!menu?.length;
-  const top = position === "first" || position === "only";
   const bottom = position === "last" || position === "only";
-  const corners = {
-    borderTopLeftRadius: top ? radius.card : 0,
-    borderTopRightRadius: top ? radius.card : 0,
-    borderBottomLeftRadius: bottom ? radius.card : 0,
-    borderBottomRightRadius: bottom ? radius.card : 0,
-    borderCurve: "continuous",
-  } as const;
   const row = (
     <PressableFeedback
       onPress={onPress}
@@ -166,10 +161,28 @@ export function ListRow({
       accessibilityState={{ selected }}
       accessibilityLabel={accessibilityLabel}
     >
-      {({ pressed }) => (
-      <View style={{ backgroundColor: selected ? colors.accentSoft : colors.card, ...corners, paddingLeft: 14 }}>
-        <PressedWash pressed={pressed} style={corners} />
-        <View style={{ paddingVertical: 11, paddingRight: 14, gap: 3 }}>
+      {({ pressed }) => sidebar ? (
+        <View style={{
+          flexDirection: "row", alignItems: "center", minHeight: SIDEBAR_ROW_HEIGHT, gap: 8, paddingHorizontal: 8,
+          borderRadius: radius.control, borderCurve: "continuous",
+          backgroundColor: selected ? colors.accentSoft : "transparent",
+        }}>
+          <PressedWash pressed={pressed} style={{ borderRadius: radius.control }} />
+          {leading}
+          <Text numberOfLines={1} style={[type.subhead, { flex: 1, minWidth: 0, fontWeight: selected ? "600" : "400", color: colors.label }]}>
+            {title.replace(/\s+/g, " ")}
+          </Text>
+          {accessory}
+          {trailingDetail ? (
+            <Text numberOfLines={1} ellipsizeMode="middle" style={[type.caption2, { maxWidth: "22%", color: colors.tertiaryLabel }]}>
+              {trailingDetail}
+            </Text>
+          ) : null}
+        </View>
+      ) : (
+      <View style={{ backgroundColor: selected ? colors.accentSoft : colors.background, paddingLeft: 4 }}>
+        <PressedWash pressed={pressed} />
+        <View style={{ paddingVertical: 11, paddingRight: 4, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             {leading}
             <Text
@@ -218,13 +231,8 @@ export function ListRow({
           </View>
         </View>
         {bottom ? null : (
-          // Rows rarely end on a whole pixel; the card runs a pixel under the next row so
-          // two anti-aliased edges never leave a seam of page showing between them.
-          <View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: -1, height: 2, backgroundColor: colors.card }} />
-        )}
-        {bottom ? null : (
           <View
-            style={{ position: "absolute", left: 14 + ICON + 8, right: 0, bottom: 0, height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }}
+            style={{ position: "absolute", left: 4 + ICON + 8, right: 0, bottom: 0, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }}
           />
         )}
       </View>
@@ -235,7 +243,7 @@ export function ListRow({
   return (
     <OwnedFloatingMenu
       handle={floating}
-      onOpenMenu={() => haptics.medium()}
+      previewBackground={colors.background}
       actions={menu!.map((item, index) => ({ id: String(index), title: item.title, image: item.icon.sf, attributes: { destructive: item.destructive } }))}
       onPressAction={({ nativeEvent }) => menu![Number(nativeEvent.event)]?.onPress()}
     >
@@ -260,6 +268,7 @@ export const SessionRow = memo(function SessionRow({
   now,
   onPress,
   selected = false,
+  sidebar = false,
   pinned: pinnedProp,
   snoozed: snoozedProp,
 }: {
@@ -271,6 +280,7 @@ export const SessionRow = memo(function SessionRow({
   now: number;
   onPress?: () => void;
   selected?: boolean;
+  sidebar?: boolean;
   pinned?: boolean;
   snoozed?: boolean;
 }) {
@@ -353,11 +363,16 @@ export const SessionRow = memo(function SessionRow({
   return (
     <ListRow
       selected={selected}
-      leading={<SessionAvatar session={session} size={ICON} />}
+      sidebar={sidebar}
+      leading={<SessionAvatar session={session} size={sidebar ? 16 : ICON} />}
       title={title}
       time={relativeTime(session.updatedAt, now)}
       accessory={
-        needsUserInput(session) ? (
+        sidebar ? (
+          pinned ? <Icon sf="pin.fill" md="push_pin" size={11} color={colors.accent} />
+            : hasDraft || hasQuotes ? <Icon sf="pencil" md="edit" size={12} color={colors.secondaryLabel} />
+            : snoozed ? <Icon sf="clock.fill" md="schedule" size={11} color={colors.tertiaryLabel} /> : null
+        ) : needsUserInput(session) ? (
           <UserInputBadge />
         ) : (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>

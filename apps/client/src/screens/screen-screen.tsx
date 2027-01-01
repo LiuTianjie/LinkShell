@@ -125,7 +125,16 @@ export function ScreenScreen() {
       setViewport((previous) => previous?.x === x && previous.y === y && previous.width === width && previous.height === height ? previous : { x, y, width, height });
     });
   }, []);
-  const [fullscreen, setFullscreen] = useState(false);
+  const window = useWindowDimensions();
+  const landscape = window.width > window.height;
+  // A wide window needs no rotation lock. Respect an explicit exit until it goes portrait again.
+  const [lockedFull, setLockedFull] = useState(false);
+  const [exitedLandscape, setExitedLandscape] = useState(false);
+  useEffect(() => {
+    if (!landscape || !focused) setExitedLandscape(false);
+  }, [landscape, focused]);
+  const canPresent = !failure && (linkStatus === "online" || linkStatus === "connecting");
+  const fullscreen = canPresent && (lockedFull || (landscape && !exitedLandscape));
   const fullscreenRef = useRef(fullscreen);
   fullscreenRef.current = fullscreen;
   const topInset = resolveScreenHeaderInset({ fullscreen, headerHeight, safeTop: insets.top });
@@ -139,12 +148,10 @@ export function ScreenScreen() {
     if (router.canGoBack()) router.back();
     else router.replace("/");
   }, [cancel]);
-  const window = useWindowDimensions();
-  // Measure the picture's frame independently of the requested rotation (including folding and resizing).
-  const landscape = window.width > window.height;
   const present = useCallback((full: boolean) => {
     inject(owner, `window.linkshellPresent && window.linkshellPresent(${full}); true;`);
-    setFullscreen(full);
+    setLockedFull(full);
+    setExitedLandscape(!full);
     if (full) void requestLandscape().catch((error: unknown) => console.warn("[screen] landscape request failed", error));
     else void clearOrientationRequest().catch(() => {});
   }, [inject, owner]);
@@ -222,17 +229,11 @@ export function ScreenScreen() {
     );
   }, [inject, owner, showLiveEntry, liveActive]);
 
-  // Keep fullscreen UI and orientation lock synchronized when the screen blurs/focuses.
   useEffect(() => {
-    if (!focused) {
-      if (fullscreenRef.current) setFullscreen(false);
-      void clearOrientationRequest().catch(() => {});
-    } else if (fullscreenRef.current) {
-      void requestLandscape().catch(() => {});
-    } else {
-      void clearOrientationRequest().catch(() => {});
-    }
-  }, [focused]);
+    if (focused && canPresent) return;
+    setLockedFull(false);
+    void clearOrientationRequest().catch(() => {});
+  }, [focused, canPresent]);
 
   // Sync any already-running Dive session and Dive Memory state on host when opening or reconnecting.
   useEffect(() => {
@@ -253,11 +254,6 @@ export function ScreenScreen() {
     lastLiveErrorKeyRef.current = key;
     Alert.alert(pick({ zh: "Dive 已断开", en: "Dive disconnected", ja: "Dive が切断されました" }), liveError);
   }, [liveState, liveError, liveId, pick]);
-
-  // A screen that failed has only the header to leave by.
-  useEffect(() => {
-    if (failure) present(false);
-  }, [failure, present]);
 
   // Android's back leaves the full screen before it leaves the viewer.
   useEffect(() => {

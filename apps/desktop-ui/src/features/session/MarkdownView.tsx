@@ -44,6 +44,7 @@ import {
   openInspectorTab,
   toggleSwarmInspectorTab,
 } from "../inspector/inspector-tabs-store";
+import { HtmlPreview } from "../inspector/HtmlPreview";
 import { useSwarmDiscovery } from "../inspector/swarm-discovery";
 import { RecordingView } from "./RecordingView";
 import { CopyImageButton, downloadImageFile } from "./ImageLightboxDialog";
@@ -390,6 +391,8 @@ export function MarkdownTable({ children }: { children: ReactNode }) {
 }
 
 interface CodeFenceProps {
+  connection?: Connection;
+  cwd?: string;
   code: string;
   language?: string;
   streaming?: boolean;
@@ -397,6 +400,8 @@ interface CodeFenceProps {
 }
 
 export const CodeFence = memo(function CodeFence({
+  connection,
+  cwd,
   code,
   language,
   streaming = false,
@@ -404,6 +409,8 @@ export const CodeFence = memo(function CodeFence({
 }: CodeFenceProps) {
   const labels = usePrimitiveLabels();
   const [wrapped, setWrapped] = useState(false);
+  const [preview, setPreview] = useState(false);
+  const canPreview = !streaming && /^html?$/i.test(language ?? "");
   const trimmedCode = code.replace(/\n$/, "");
   // Never disable Shiki syntax highlighting while searching: modern engines highlight matches via
   // `CSS.highlights` with zero DOM mutation, and the legacy fallback walks inside Shiki spans.
@@ -436,9 +443,15 @@ export const CodeFence = memo(function CodeFence({
       <div className="ls-code-header">
         <span className="ls-code-lang">{language || "text"}</span>
         <div className="ls-code-actions">
+          {canPreview && (
+            <button type="button" className="ls-html-toggle" onClick={() => setPreview(value => !value)}>
+              {preview ? labels.source : labels.previewHtml}
+            </button>
+          )}
           <button
             type="button"
             className="ls-code-wrap-btn"
+            hidden={canPreview && preview}
             data-active={wrapped ? "true" : undefined}
             aria-pressed={wrapped}
             aria-label={wrapLabel}
@@ -450,9 +463,13 @@ export const CodeFence = memo(function CodeFence({
           <CopyButton value={trimmedCode} revealOnHover />
         </div>
       </div>
-      <pre className="ls-code-pre" data-wrapped={wrapped ? "true" : undefined} tabIndex={0}>
-        <code>{rendered}</code>
-      </pre>
+      {canPreview && preview ? (
+        <HtmlPreview connection={connection} cwd={cwd} source={trimmedCode} />
+      ) : (
+        <pre className="ls-code-pre" data-wrapped={wrapped ? "true" : undefined} tabIndex={0}>
+          <code>{rendered}</code>
+        </pre>
+      )}
     </div>
   );
 });
@@ -862,6 +879,8 @@ const SingleMarkdownBlock = memo(function SingleMarkdownBlock({
           }
           return (
             <CodeFence
+              connection={connection ?? (computerKey ? engine.connectionForKey(computerKey) : undefined)}
+              cwd={cwd}
               code={rawText}
               language={langMatch?.[1]}
               streaming={streaming}

@@ -18,23 +18,23 @@ export function AcpSheet({ title, children, actions, onClose, focusMessage }: { 
   useEffect(() => { if (focusMessage) scroll.current?.scrollTo({ y: 0, animated: true }); }, [focusMessage]);
   return <ScrollView ref={scroll} style={{ flex: 1, backgroundColor: colors.sheet }} automaticallyAdjustKeyboardInsets keyboardDismissMode="interactive" keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, paddingTop: Platform.OS === "android" ? 24 : 16, paddingBottom: Math.max(insets.bottom, 16) + 24 }}>
     <SheetHeader title={title} actions={actions} onClose={onClose} />
-    <View style={{ width: "100%", maxWidth: 600, alignSelf: "center", gap: 24 }}>{children}</View>
+    <View style={{ width: "100%", maxWidth: 600, alignSelf: "center", gap: 18 }}>{children}</View>
   </ScrollView>;
 }
 
 export function AcpSection({ title, detail, children, padded = true }: { title?: string; detail?: string; children: ReactNode; padded?: boolean }) {
   return <View style={{ gap: 8 }}>
-    {title ? <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", paddingHorizontal: 12 }]}>{title}</Text> : null}
-    <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden", ...(padded ? { padding: 16, gap: 16 } : {}) }}>{children}</View>
-    {detail ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 12 }]}>{detail}</Text> : null}
+    {title ? <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", paddingHorizontal: 4 }]}>{title}</Text> : null}
+    <View style={{ paddingHorizontal: padded ? 4 : 0, gap: padded ? 12 : 0 }}>{children}</View>
+    {detail ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>{detail}</Text> : null}
   </View>;
 }
 
-export function AcpDivider() { return <View style={{ height: StyleSheet.hairlineWidth, marginLeft: 56, backgroundColor: colors.separator }} />; }
+export function AcpDivider() { return <View style={{ height: StyleSheet.hairlineWidth, marginLeft: 44, backgroundColor: colors.fill }} />; }
 
 export function AcpRow({ title, detail, icon, trailing, onPress, disabled, busy, destructive }: { title: string; detail?: string; icon: Symbol; trailing?: ReactNode; onPress?(): void; disabled?: boolean; busy?: boolean; destructive?: boolean }) {
   const tint = destructive ? colors.danger : colors.accent;
-  const content = <View style={{ minHeight: 64, paddingHorizontal: 16, paddingVertical: 12, flexDirection: "row", alignItems: "center", gap: 12, opacity: disabled ? 0.45 : 1 }}>
+  const content = <View style={{ minHeight: 48, paddingHorizontal: 4, paddingVertical: 9, flexDirection: "row", alignItems: "center", gap: 12, opacity: disabled ? 0.45 : 1 }}>
     <View style={{ width: 28, height: 28, alignItems: "center", justifyContent: "center" }}><Icon {...icon} size={21} color={tint} /></View>
     <View style={{ flex: 1, gap: 3 }}><Text style={[type.subhead, { fontWeight: "500", color: destructive ? colors.danger : colors.label }]}>{title}</Text>{detail ? <Text numberOfLines={2} style={[type.footnote, { color: colors.secondaryLabel }]}>{detail}</Text> : null}</View>
     {busy ? <ActivityIndicator size="small" color={colors.accent} /> : trailing ?? (onPress ? <Icon sf="chevron.right" md="chevron_right" size={13} color={colors.tertiaryLabel} weight="semibold" /> : null)}

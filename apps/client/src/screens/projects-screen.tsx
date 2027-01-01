@@ -31,7 +31,8 @@ import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
 import { NEW_SESSION } from "@/components/new-session-action";
 import { PageSearch, StatusBarFade } from "@/components/page-header";
-import { type, radius } from "@/theme/type";
+import { Segmented } from "@/components/segmented";
+import { type } from "@/theme/type";
 
 function openProject(project: ProjectGroup, computerKey?: string) {
   if (computerKey) useComputers.getState().select(computerKey);
@@ -47,7 +48,7 @@ function activityOf(project: ProjectGroup, locale: Locale): string {
   ].filter(Boolean).join(" · ");
 }
 
-function ProjectCard({ project, now, computerKey }: { project: ProjectGroup; now: number; computerKey?: string }) {
+function ProjectCell({ project, now, computerKey }: { project: ProjectGroup; now: number; computerKey?: string }) {
   const { locale, pick } = useLocale();
   const activity = activityOf(project, locale);
   const hasWaiting = project.sessions.some((session) => session.state === "waiting" || session.pendingPermissions > 0 || Boolean(session.asyncQuestions?.length));
@@ -59,14 +60,12 @@ function ProjectCard({ project, now, computerKey }: { project: ProjectGroup; now
       accessibilityLabel={pick({ zh: `${project.name}，${project.sessionCount} 个会话`, en: `${project.name}, ${enSessions(project.sessionCount)}`, ja: `${project.name}、${project.sessionCount} 件のセッション` })}
       style={({ pressed }) => ({
         flex: 1,
-        padding: 15,
+        paddingVertical: 12,
+        paddingHorizontal: 4,
         gap: 6,
-        minHeight: 100,
-        borderRadius: radius.card,
-        borderCurve: "continuous",
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: colors.separator,
-        backgroundColor: pressed ? colors.fill : colors.card,
+        borderBottomWidth: StyleSheet.hairlineWidth,
+        borderBottomColor: colors.fill,
+        backgroundColor: pressed ? colors.fill : "transparent",
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
@@ -153,7 +152,7 @@ function ComputerProjects({ computer, overview, query, now, wide }: {
         </Pressable>
       ) : !overview.loaded ? <LoadingState label={pick({ zh: "正在读取项目…", en: "Loading projects…", ja: "プロジェクトを読み込み中…" })} /> : null}
       {overview.loaded && projects.length === 0 ? <Text style={[type.footnote, { color: colors.secondaryLabel, padding: 12 }]}>{query ? pick({ zh: "没有匹配的项目", en: "No matching projects", ja: "一致するプロジェクトはありません" }) : pick({ zh: "还没有项目", en: "No projects yet", ja: "プロジェクトはまだありません" })}</Text> : null}
-      {wide ? <AdaptiveGrid minimum={310}>{projects.map((project) => <ProjectCard key={project.key} project={project} now={now} computerKey={computer.key} />)}</AdaptiveGrid> : projects.map((project, index) => <ProjectRow key={project.key} project={project} position={positionOf(index, projects.length)} now={now} computerKey={computer.key} />)}
+      {wide ? <AdaptiveGrid minimum={310}>{projects.map((project) => <ProjectCell key={project.key} project={project} now={now} computerKey={computer.key} />)}</AdaptiveGrid> : projects.map((project, index) => <ProjectRow key={project.key} project={project} position={positionOf(index, projects.length)} now={now} computerKey={computer.key} />)}
       {overview.partial ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "显示最近活动，进入项目可加载更早的会话。", en: "Showing recent activity. Open a project to load older sessions.", ja: "最近のアクティビティを表示中。プロジェクトを開くと以前のセッションも読み込めます。" })}</Text> : null}
     </View>
   );
@@ -163,12 +162,12 @@ export function ProjectsScreen() {
   const { t, pick } = useLocale();
   const { fontScale } = useWindowDimensions();
   const chrome = useNavChrome();
-  const cardMinimum = 310;
-  const wide = useContentWidth() >= Math.round((cardMinimum * 2 + 48) * Math.max(1, fontScale));
+  const cellMinimum = 310;
+  const wide = useContentWidth() >= Math.round((cellMinimum * 2 + 48) * Math.max(1, fontScale));
   const autoInset = !chrome.inlineControls && Platform.OS === "ios";
   const scopeOptions = [
-    ["current", pick({ zh: "当前电脑", en: "This computer", ja: "この PC" })],
-    ["all", pick({ zh: "所有电脑", en: "All computers", ja: "すべて" })],
+    { value: "current", label: pick({ zh: "当前电脑", en: "This computer", ja: "この PC" }) },
+    { value: "all", label: pick({ zh: "所有电脑", en: "All computers", ja: "すべて" }) },
   ] as const;
   const searchPlaceholder = pick({ zh: "搜索项目", en: "Search projects", ja: "プロジェクトを検索" });
   const projects = useClient((state) => state.projects);
@@ -180,6 +179,7 @@ export function ProjectsScreen() {
   const displayStatus = useConnectionStatus();
   const offline = unreachable(displayStatus);
   const hasComputer = useHasComputer();
+  const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<"current" | "all">(() => getHomeScope());
   const focused = useIsFocused();
@@ -221,6 +221,7 @@ export function ProjectsScreen() {
       <ScrollView
         contentInsetAdjustmentBehavior={autoInset ? "automatic" : "never"}
         keyboardDismissMode="on-drag"
+        keyboardShouldPersistTaps="handled"
         style={{ flex: 1, backgroundColor: colors.background }}
         contentContainerStyle={{
           paddingHorizontal: wide ? 20 : 16,
@@ -229,136 +230,59 @@ export function ProjectsScreen() {
           ...(wide ? { width: "100%", maxWidth: 1120, alignSelf: "center" } : null),
         }}
       >
-        {!chrome.inlineControls ? <HeaderActions actions={[{ ...NEW_SESSION, kind: "button" }]} /> : null}
-        {wide ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10, minHeight: 46, paddingBottom: 6 }}>
-            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, flexShrink: 1, minWidth: 0 }}>
-              <Text accessibilityRole="header" numberOfLines={1} style={[type.title, { color: colors.label, flexShrink: 1 }]}>
-                {t("nav.projects")}
-              </Text>
-              {effectiveScope === "current" && loaded ? (
-                <Text style={[type.subhead, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: "500" }]}>
-                  {shown.length}
+        {hasComputer && !chrome.inlineControls ? <HeaderActions actions={[{ ...NEW_SESSION, kind: "button" }]} /> : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44 }}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            {searchOpen ? (
+              <PageSearch compact autoFocus value={query} onChangeText={setQuery} placeholder={searchPlaceholder} />
+            ) : (
+              <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+                <Text accessibilityRole="header" numberOfLines={1} style={[type.title, { color: colors.label, flexShrink: 1 }]}>
+                  {t("nav.projects")}
                 </Text>
-              ) : null}
-            </View>
-            <View style={{ flex: 1, minWidth: 8 }} />
-            {computers.length > 1 ? (
-              <View
-                accessibilityRole="tablist"
-                style={{
-                  flexDirection: "row",
-                  backgroundColor: colors.fill,
-                  borderRadius: radius.control,
-                  borderCurve: "continuous",
-                  padding: 3,
-                  minWidth: 164,
-                  flexShrink: 1,
-                }}
-              >
-                {scopeOptions.map(([value, label]) => (
-                  <Pressable
-                    key={value}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected: scope === value }}
-                    onPress={() => {
-                      haptics.selection();
-                      setScope(value);
-                    }}
-                    style={{
-                      flex: 1,
-                      minWidth: 72,
-                      minHeight: 30,
-                      paddingHorizontal: 10,
-                      // Concentric with the track's control radius inside its 3pt padding.
-                      borderRadius: radius.control - 3,
-                      borderCurve: "continuous",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      backgroundColor: scope === value ? colors.card : "transparent",
-                    }}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[type.caption, { color: scope === value ? colors.label : colors.secondaryLabel, fontWeight: scope === value ? "600" : "500" }]}
-                    >
-                      {label}
-                    </Text>
-                  </Pressable>
-                ))}
+                {effectiveScope === "current" && loaded ? (
+                  <Text style={[type.subhead, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>{shown.length}</Text>
+                ) : null}
               </View>
-            ) : null}
-            <View style={{ width: 220, minWidth: 150, flexShrink: 1 }}>
-              <PageSearch compact value={query} onChangeText={setQuery} placeholder={searchPlaceholder} />
-            </View>
-            {chrome.inlineControls ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={NEW_SESSION.label}
-                onPress={() => {
-                  haptics.selection();
-                  NEW_SESSION.onPress();
-                }}
-                hitSlop={4}
-                style={({ pressed }) => ({
-                  width: 36,
-                  height: 36,
-                  borderRadius: radius.control,
-                  borderCurve: "continuous",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: pressed ? colors.fillStrong : colors.fill,
-                })}
-              >
-                <Icon sf="square.and.pencil" md="edit_square" size={16} color={colors.label} />
-              </Pressable>
-            ) : null}
+            )}
           </View>
-        ) : (
-          <View style={{ gap: 12 }}>
-            <PageSearch value={query} onChangeText={setQuery} placeholder={searchPlaceholder} action={chrome.inlineControls ? NEW_SESSION : undefined} />
-            {computers.length > 1 ? (
-              <View
-                accessibilityRole="tablist"
-                style={{
-                  flexDirection: "row",
-                  backgroundColor: colors.fill,
-                  borderRadius: radius.control,
-                  borderCurve: "continuous",
-                  padding: 3,
-                }}
-              >
-                {scopeOptions.map(([value, label]) => (
-                  <Pressable
-                    key={value}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected: scope === value }}
-                    onPress={() => setScope(value)}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      minHeight: 38,
-                      paddingHorizontal: 10,
-                      // Concentric with the track's control radius inside its 3pt padding.
-                      borderRadius: radius.control - 3,
-                      borderCurve: "continuous",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      backgroundColor: scope === value ? colors.card : "transparent",
-                    }}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[type.subhead, { color: scope === value ? colors.label : colors.secondaryLabel, fontWeight: scope === value ? "600" : "500" }]}
-                    >
-                      {label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            ) : null}
+          {wide && computers.length > 1 ? (
+            <Segmented size="small" options={scopeOptions} value={scope} onChange={setScope} />
+          ) : null}
+          {hasComputer ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: searchOpen }}
+              accessibilityLabel={searchOpen ? t("common.cancel") : searchPlaceholder}
+              onPress={() => {
+                haptics.selection();
+                setQuery("");
+                setSearchOpen(!searchOpen);
+              }}
+              style={({ pressed }) => ({ width: 40, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+            >
+              <Icon sf={searchOpen ? "xmark" : "magnifyingglass"} md={searchOpen ? "close" : "search"} size={18} color={colors.label} />
+            </Pressable>
+          ) : null}
+          {hasComputer && chrome.inlineControls ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={NEW_SESSION.label}
+              onPress={() => {
+                haptics.selection();
+                NEW_SESSION.onPress();
+              }}
+              style={({ pressed }) => ({ width: 40, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+            >
+              <Icon {...NEW_SESSION.icon} size={21} color={colors.label} />
+            </Pressable>
+          ) : null}
+        </View>
+        {!wide && computers.length > 1 ? (
+          <View style={{ marginTop: 6, marginBottom: 4 }}>
+            <Segmented options={scopeOptions} value={scope} onChange={setScope} />
           </View>
-        )}
+        ) : null}
         {effectiveScope === "current" ? <ConnectionBanner /> : null}
         {!hasComputer ? (
           <Welcome />
@@ -380,8 +304,8 @@ export function ProjectsScreen() {
           )
         ) : wide ? (
           <View style={{ marginTop: 10 }}>
-            <AdaptiveGrid minimum={cardMinimum}>
-              {shown.map((project) => <ProjectCard key={project.key} project={project} now={now} computerKey={selected.key} />)}
+            <AdaptiveGrid minimum={cellMinimum}>
+              {shown.map((project) => <ProjectCell key={project.key} project={project} now={now} computerKey={selected.key} />)}
             </AdaptiveGrid>
           </View>
         ) : (

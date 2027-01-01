@@ -469,7 +469,7 @@ describe("Stage 1 Foundation Primitives & Design Tokens", () => {
     // 1. Brand ::selection aligned with theme.ts xterm selectionBackground
     expect(tokensCss).toContain("::selection");
     expect(tokensCss).toContain(
-      "background: light-dark(rgba(172, 74, 45, 0.18), rgba(227, 132, 102, 0.24));",
+      "background: light-dark(rgba(76, 95, 213, 0.18), rgba(141, 155, 255, 0.24));",
     );
     expect(tokensCss).toContain("color: inherit;");
 

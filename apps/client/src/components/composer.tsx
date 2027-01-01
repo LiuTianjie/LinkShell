@@ -3,14 +3,10 @@ import {
   buildPromptContentBlocks,
   groupModelPickerEntries,
   hasHostFeature,
-  isUtf8TextBytes,
-  MAX_ATTACHMENT_BYTES,
-  MAX_INLINE_BYTES,
   requireHostFeature,
   resolveSubmissionId,
   turnModeLabel,
   UPLOAD_TIMEOUT_MS,
-  validateAttachmentSize,
   type PendingPermission,
   type PendingSubmission,
   type QueueEntry,
@@ -20,10 +16,7 @@ import { randomUUID } from "expo-crypto";
 import { Image } from "expo-image";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
-import { File, Paths } from "expo-file-system";
-import { Buffer } from "buffer";
 import {
-  base64ByteLength,
   draftAttachmentToInput,
   restoreComposerDraft,
   type DraftAttachment,
@@ -33,7 +26,7 @@ import { ActivityIndicator, Alert, Pressable, ScrollView, View, type LayoutChang
 import { Text, TextInput } from "@/components/fixed-text";
 import { KeyboardAwareScrollView, useKeyboardState, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
 import { useContentHeight } from "@/lib/content-height";
-import { composerCardsHeight, composerCardsKeyboardOffset, composerViewport, shouldStackComposerMetaRow } from "@/lib/composer-layout";
+import { COMPOSER_BUTTON_SIZE, composerCardsHeight, composerCardsKeyboardOffset, composerViewport, shouldStackComposerMetaRow } from "@/lib/composer-layout";
 import Animated, { useReducedMotion } from "react-native-reanimated";
 import { subscribeComposerFocus, useComposerDraft, useComposerQuotes } from "@/lib/use-composer-draft";
 import { composeTextWithQuotes } from "@/lib/composer-quotes";
@@ -45,7 +38,7 @@ import { useActions, useClient, useConnection } from "@/lib/client";
 import { applyAtMention, extractAtMention } from "@/lib/coding-ux";
 import { commandDetail, commandQuery, matchCommands, normalizeCommandText, type Command } from "@/lib/commands";
 import { haptics } from "@/lib/haptics";
-import { imageMimeType } from "@/lib/image-type";
+import { isDraftImage, MAX_IMAGES, pickedAttachment } from "@/lib/picked-attachment";
 import { formatComposerConfigSummary, isRisky, isToggle, optionLabel, valueHint, valueLabel } from "@/lib/labels";
 import { describeActionError, useLocale, type LocalizedTriplet } from "@/lib/locale";
 import { queuedSendAction } from "@/lib/queued-send-action";
@@ -115,7 +108,6 @@ function parseLeadingMobileSlashTag(
   };
 }
 
-const MAX_ATTACHMENTS = 4;
 /** How far the cards' glass shadow reaches past them (pt); the composer's side padding bounds `side`. */
 const CARD_SHADOW = { top: 10, side: 10, bottom: 14 };
 
@@ -339,10 +331,52 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     return () => clearTimeout(timer);
   }, [focused, commandPicked]);
 
+  const imageRoom = Math.max(0, MAX_IMAGES - attachments.filter(isDraftImage).length);
+  const imageLimit = () => showFlash(pick({
+    zh: `每条消息最多添加 ${MAX_IMAGES} 张图片`,
+    en: `Up to ${MAX_IMAGES} images per message`,
+    ja: `画像は1メッセージにつき最大${MAX_IMAGES}枚です`,
+  }));
+
+  const addPicked = async (assets: { uri: string; name: string; mimeType?: string | null }[], kind?: "image" | "audio") => {
+    const picked: DraftAttachment[] = [];
+    let room = imageRoom;
+    let skipped = false;
+    try {
+      for (const asset of assets) {
+        const item = await pickedAttachment(asset.uri, asset.name, asset.mimeType, kind);
+        if (isDraftImage(item) && room-- <= 0) {
+          item.source?.dispose();
+          skipped = true;
+          continue;
+        }
+        picked.push(item);
+      }
+      const capabilities = props.agentInfo?.capabilities;
+      if (!canUploadFiles && attachmentsNeedUpload([...attachments, ...picked].map(draftAttachmentToInput), capabilities)) {
+        requireHostFeature(machine, "fileManage");
+        throw new Error(pick({
+          zh: "缺少会话目录，无法上传附件",
+          en: "Missing session directory. Cannot upload attachments.",
+          ja: "セッションディレクトリが不明なため添付ファイルをアップロードできません",
+        }));
+      }
+    } catch (error) {
+      for (const item of picked) item.source?.dispose();
+      throw error;
+    }
+    if (skipped) imageLimit();
+    if (picked.length) {
+      setAttachments((current) => [...current, ...picked]);
+      haptics.selection();
+    }
+  };
+
   const addImage = async (camera: boolean) => {
-    const options: ImagePicker.ImagePickerOptions = { mediaTypes: ["images"], base64: true, quality: canUploadFiles ? 1 : 0.75, allowsMultipleSelection: !camera, selectionLimit: 4 };
-    const maxBytes = canUploadFiles ? MAX_ATTACHMENT_BYTES : MAX_INLINE_BYTES;
-    const limitMb = Math.round(maxBytes / (1024 * 1024));
+    if (!imageRoom) return imageLimit();
+    const options: ImagePicker.ImagePickerOptions = {
+      mediaTypes: ["images"], quality: 1, allowsMultipleSelection: !camera && imageRoom > 1, selectionLimit: imageRoom,
+    };
     try {
       if (camera) {
         const permissionRes = await ImagePicker.requestCameraPermissionsAsync();
@@ -356,110 +390,20 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       }
       const result = camera ? await ImagePicker.launchCameraAsync(options) : await ImagePicker.launchImageLibraryAsync(options);
       if (result.canceled) return;
-      const readable = result.assets.filter((asset) => !!asset.base64);
-      const picked = readable
-        .map((asset, index): DraftAttachment | null => {
-          const base64 = asset.base64!;
-          const size = base64ByteLength(base64);
-          if (size > maxBytes) return null;
-          const mimeType = imageMimeType(base64, asset.mimeType);
-          const ext = mimeType.split("/")[1]?.replace("jpeg", "jpg") ?? "jpg";
-          return {
-            id: randomUUID(),
-            kind: "image",
-            name: asset.fileName?.trim() || `image-${index + 1}.${ext}`,
-            size,
-            isText: false,
-            uri: asset.uri,
-            mimeType,
-            data: base64,
-          };
-        })
-        .filter((entry): entry is DraftAttachment => entry !== null);
-      if (readable.length < result.assets.length) {
-        // Not a size problem: the system handed over no data (a photo still in iCloud, say).
-        Alert.alert(
-          pick({ zh: "有图片没能读取", en: "Some images couldn't be read", ja: "読み込めない画像がありました" }),
-          pick({ zh: "系统没有给出图片内容，可以等它下载到本机后再选一次。", en: "The system returned no data for them. Wait until they are downloaded to this device and pick again.", ja: "画像データを取得できませんでした。端末にダウンロードされてからもう一度選択してください。" }),
-        );
-      }
-      if (picked.length < readable.length) {
-        Alert.alert(
-          pick({ zh: `图片超过 ${limitMb} MB 上限`, en: `Image exceeds ${limitMb} MB limit`, ja: `画像が ${limitMb} MB の上限を超えています` }),
-          pick({
-            zh: `单张图片不能超过 ${limitMb} MB，已跳过过大的图片，请压缩或换一张更小的图片。`,
-            en: `Each image must be ${limitMb} MB or smaller. Oversized images were skipped.`,
-            ja: `1枚あたり ${limitMb} MB 以下にしてください。`,
-          }),
-        );
-      }
-      if (picked.length) {
-        if (!canUploadFiles && attachmentsNeedUpload(picked.map(draftAttachmentToInput), props.agentInfo?.capabilities)) {
-          if (!hasHostFeature(machine, "fileManage")) {
-            requireHostFeature(machine, "fileManage");
-          }
-          throw new Error(
-            pick({
-              zh: "缺少会话目录，无法上传该图片",
-              en: "Missing session directory; cannot upload this image",
-              ja: "セッションディレクトリが不明なため画像をアップロードできません",
-            }),
-          );
-        }
-        const room = Math.max(0, MAX_ATTACHMENTS - attachments.length);
-        if (picked.length > room) showFlash(pick({ zh: `最多 ${MAX_ATTACHMENTS} 个附件，多出的没有添加`, en: `Up to ${MAX_ATTACHMENTS} attachments; the rest were not added`, ja: `添付は最大 ${MAX_ATTACHMENTS} 件です。残りは追加されませんでした` }));
-        setAttachments((current) => [...current, ...picked].slice(0, MAX_ATTACHMENTS));
-        haptics.selection();
-      }
+      await addPicked(result.assets.map((asset, index) => ({
+        uri: asset.uri,
+        name: asset.fileName?.trim() || `image-${index + 1}.${asset.mimeType?.split("/")[1]?.replace("jpeg", "jpg") ?? "jpg"}`,
+        mimeType: asset.mimeType,
+      })), "image");
     } catch (error) {
       Alert.alert(pick({ zh: "没能添加图片", en: "Could not add image", ja: "画像を追加できませんでした" }), describeActionError(error));
     }
   };
   const inputDisabled = hardBlocked || desktopDriving;
   const addDocument = async (audio: boolean) => {
-    const maxBytes = canUploadFiles ? MAX_ATTACHMENT_BYTES : MAX_INLINE_BYTES;
     try {
-      const result = await DocumentPicker.getDocumentAsync({ type: audio ? "audio/*" : "*/*", copyToCacheDirectory: true, multiple: false });
-      if (result.canceled) return;
-      const asset = result.assets[0]!;
-      const file = new File(asset.uri);
-      try {
-        validateAttachmentSize({ name: asset.name, size: asset.size ?? file.size }, locale, maxBytes);
-        const rawBytes = new Uint8Array(await file.arrayBuffer());
-        validateAttachmentSize({ name: asset.name, size: rawBytes.byteLength }, locale, maxBytes);
-        const mimeType = asset.mimeType ?? "application/octet-stream";
-        const isText = !audio && isUtf8TextBytes(rawBytes);
-        const docText = isText ? Buffer.from(rawBytes).toString("utf8") : undefined;
-        const picked: DraftAttachment = {
-          id: randomUUID(),
-          kind: audio ? "audio" : "resource",
-          name: asset.name,
-          size: rawBytes.byteLength,
-          isText,
-          uri: `attachment:${encodeURIComponent(asset.name)}`,
-          mimeType,
-          data: Buffer.from(rawBytes).toString("base64"),
-          ...(docText !== undefined ? { text: docText } : {}),
-        };
-        if (!canUploadFiles && attachmentsNeedUpload([draftAttachmentToInput(picked)], props.agentInfo?.capabilities)) {
-          if (!hasHostFeature(machine, "fileManage")) {
-            requireHostFeature(machine, "fileManage");
-          }
-          throw new Error(
-            pick({
-              zh: "缺少会话目录，无法上传该文件",
-              en: "Missing session directory; cannot upload this file",
-              ja: "セッションディレクトリが不明なためファイルをアップロードできません",
-            }),
-          );
-        }
-        if (attachments.length >= MAX_ATTACHMENTS) showFlash(pick({ zh: `最多 ${MAX_ATTACHMENTS} 个附件，多出的没有添加`, en: `Up to ${MAX_ATTACHMENTS} attachments; the rest were not added`, ja: `添付は最大 ${MAX_ATTACHMENTS} 件です。残りは追加されませんでした` }));
-        setAttachments((current) => [...current, picked].slice(0, MAX_ATTACHMENTS));
-      } finally {
-        if (file.uri.startsWith(Paths.cache.uri)) {
-          try { file.delete(); } catch { /* Cache eviction is best effort. */ }
-        }
-      }
+      const result = await DocumentPicker.getDocumentAsync({ type: audio ? "audio/*" : "*/*", copyToCacheDirectory: true, multiple: true });
+      if (!result.canceled) await addPicked(result.assets, audio ? "audio" : undefined);
     } catch (error) {
       Alert.alert(pick({ zh: "没能添加附件", en: "Could not add attachment", ja: "添付ファイルを追加できませんでした" }), describeActionError(error));
     }
@@ -496,7 +440,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     setSending(true);
     let clearedInput = false;
     try {
-      const inputs = currentAttachments.map((item, idx) => draftAttachmentToInput(item, idx));
+      const inputs = currentAttachments.map(draftAttachmentToInput);
       if (attachmentsNeedUpload(inputs, props.agentInfo?.capabilities)) {
         if (!hasHostFeature(machine, "fileManage")) {
           requireHostFeature(machine, "fileManage");
@@ -530,8 +474,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       if (!deferClear) {
         // Also for a message sent by voice: its words are already in the input, and left there a
         // second tap on send would say them again.
-        setText("");
-        setAttachments([]);
+        setText((current) => current === text ? "" : current);
+        setAttachments((current) => current.filter((entry) => !currentAttachments.includes(entry)));
         clearQuotes();
         clearedInput = true;
       }
@@ -557,10 +501,11 @@ export const Composer = memo(function Composer(props: ComposerProps) {
         return;
       }
       if (delivery !== "failed") {
+        for (const item of currentAttachments) item.source?.dispose();
         remember?.();
         if (deferClear) {
-          setText("");
-          setAttachments([]);
+          setText((current) => current === text ? "" : current);
+          setAttachments((current) => current.filter((entry) => !currentAttachments.includes(entry)));
           clearQuotes();
         }
         setExternalLockFallback(null);
@@ -660,7 +605,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       showFlash(pick({ zh: "部分附件不在这台手机上，只取回了文字", en: "Some attachments aren't on this phone; only the text came back", ja: "一部の添付ファイルはこの端末にないため、テキストのみ戻しました" }));
     }
     if (restored.text) setText((current) => [restored.text, current.trim()].filter(Boolean).join("\n\n"));
-    if (restored.attachments.length) setAttachments((current) => [...restored.attachments, ...current].slice(0, MAX_ATTACHMENTS));
+    if (restored.attachments.length) setAttachments((current) => [...restored.attachments, ...current]);
   };
 
   const stop = async () => {
@@ -930,7 +875,11 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                         <Image source={{ uri: image.uri }} style={{ width: 64, height: 64, borderRadius: radius.control }} contentFit="cover" />
                       )}
                       <Pressable
-                        onPress={() => setAttachments((current) => current.filter((_, i) => i !== index))}
+                        disabled={sending}
+                        onPress={() => {
+                          image.source?.dispose();
+                          setAttachments((current) => current.filter((_, i) => i !== index));
+                        }}
                         accessibilityRole="button"
                         style={{
                           position: "absolute",
@@ -1207,7 +1156,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                         canAttachAudio={canAttachAudio}
                         canAttachFiles={canAttachFiles}
                         hasCommands={hasCommands}
-                        disabled={inputDisabled || (!canAttachImages && !canAttachAudio && !canAttachFiles && !hasCommands)}
+                        disabled={sending || inputDisabled || (!canAttachImages && !canAttachAudio && !canAttachFiles && !hasCommands)}
                         onPickPhoto={() => void addImage(false)}
                         onTakePhoto={() => void addImage(true)}
                         onPickAudio={() => void addDocument(true)}
@@ -1268,16 +1217,16 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                       else void voice.stop(false);
                     }}
                     style={({ pressed }) => ({
-                      width: 44,
-                      height: 44,
-                      borderRadius: 22,
+                      width: COMPOSER_BUTTON_SIZE,
+                      height: COMPOSER_BUTTON_SIZE,
+                      borderRadius: COMPOSER_BUTTON_SIZE / 2,
                       backgroundColor: colors.fill,
                       alignItems: "center",
                       justifyContent: "center",
                       opacity: inputDisabled ? 0.45 : pressed ? 0.6 : 1,
                     })}
                   >
-                    <Icon sf="mic.fill" md="mic" size={22} color={colors.label} />
+                    <Icon sf="mic.fill" md="mic" size={17} color={colors.label} />
                   </Pressable>
                   {turnActive ? <RoundButton label={t("session.stop")} onPress={() => void stop()} busy={stopping} tone="stop" /> : null}
                   {turnActive && !hasContent ? null : (
@@ -1346,11 +1295,11 @@ export function RoundButton({
       accessibilityLabel={label}
       hitSlop={8}
       style={({ pressed }) => ({
-        minHeight: 44,
-        minWidth: 44,
-        paddingVertical: 6,
-        paddingHorizontal: wide ? 12 : 0,
-        borderRadius: 22,
+        minHeight: COMPOSER_BUTTON_SIZE,
+        minWidth: COMPOSER_BUTTON_SIZE,
+        paddingVertical: 4,
+        paddingHorizontal: wide ? 9 : 0,
+        borderRadius: COMPOSER_BUTTON_SIZE / 2,
         backgroundColor: background,
         flexDirection: "row",
         alignItems: "center",
@@ -1362,9 +1311,9 @@ export function RoundButton({
       {busy ? (
         <ActivityIndicator size="small" color={foreground} />
       ) : tone === "stop" ? (
-        <View style={{ width: 18, height: 18, borderRadius: 4, backgroundColor: foreground }} />
+        <View style={{ width: 10, height: 10, borderRadius: 2, backgroundColor: foreground }} />
       ) : (
-        <Icon sf="arrow.up" md="arrow_upward" size={22} color={foreground} weight="bold" />
+        <Icon sf="arrow.up" md="arrow_upward" size={17} color={foreground} weight="bold" />
       )}
       {wide ? <Text style={[type.footnote, { color: foreground, fontWeight: "600" }]}>{label}</Text> : null}
     </Pressable>

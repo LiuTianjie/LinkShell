@@ -42,11 +42,7 @@ const LAST_AGENT_KEY = "new.agent";
 /** The "agent" choice that opens a plain terminal instead. */
 const TERMINAL = "terminal";
 
-/**
- * Compact neutral pill for Agent / Terminal selection docked directly at the top
- * of the launch composer card. Uses calm neutral elevation — zero thick orange borders.
- */
-function AgentPill({
+function AgentTab({
   selected,
   disabled = false,
   label,
@@ -75,19 +71,19 @@ function AgentPill({
         flexDirection: "row",
         alignItems: "center",
         gap: 7,
-        minHeight: 36,
+        minHeight: 44,
         paddingLeft: 7,
         paddingRight: 11,
         paddingVertical: 5,
-        borderRadius: radius.control,
-        borderCurve: "continuous",
-        backgroundColor: selected ? colors.fillStrong : pressed ? colors.fill : "transparent",
+        borderBottomWidth: 2,
+        borderBottomColor: selected ? colors.accent : "transparent",
+        backgroundColor: pressed ? colors.fill : "transparent",
         opacity: disabled ? 0.45 : 1,
       })}
     >
       {children}
       <View style={{ gap: 0 }}>
-        <Text numberOfLines={1} style={[type.footnote, { color: colors.label, fontWeight: selected ? "600" : "500" }]}>
+        <Text numberOfLines={1} style={[type.footnote, { color: selected ? colors.accent : colors.label, fontWeight: selected ? "600" : "500" }]}>
           {label}
         </Text>
         {note ? (
@@ -112,11 +108,6 @@ function usable(agent: AgentInfo): boolean {
   return agent.installed && agent.auth?.state !== "missing" && agent.tier !== "terminal";
 }
 
-/**
- * Unified mobile New Session composer: Agent picker, workspace directory / worktree toggle,
- * task prompt, and model/mode controls all sit inside one cohesive launch card so picking
- * what runs, where it runs, and what to ask never feels split apart.
- */
 export function NewSessionScreen() {
   const insets = usePageInsets();
   const params = useLocalSearchParams<{ cwd?: string; agent?: string; computerKey?: string }>();
@@ -310,16 +301,6 @@ export function NewSessionScreen() {
     <View style={{ flex: 1 }}>
       <SheetHeader
         title={pick({ zh: "新会话", en: "New Session", ja: "新規セッション" })}
-        actions={[
-          {
-            key: "start",
-            label: terminal ? pick({ zh: "打开终端", en: "Open Terminal", ja: "ターミナルを開く" }) : pick({ zh: "开始", en: "Start", ja: "開始" }),
-            icon: { sf: "arrow.up", md: "arrow_upward" },
-            onPress: () => void start(),
-            disabled: !ready,
-            prominent: true,
-          },
-        ]}
       />
 
       {/* Wrapped: a sheet stretches a scroll view that's a direct child of the screen over the whole sheet. */}
@@ -381,9 +362,7 @@ export function NewSessionScreen() {
                   paddingVertical: 5,
                   borderRadius: radius.control,
                   borderCurve: "continuous",
-                  backgroundColor: colors.sheetCard,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: colors.separator,
+                  backgroundColor: colors.fill,
                 }}
               >
                 <LinkDot health={online ? "online" : "offline"} />
@@ -398,29 +377,18 @@ export function NewSessionScreen() {
 
           {selectedAgent ? <AgentInteractions agent={selectedAgent.id} /> : null}
 
-          {/* Unified Launch Card: Agent + Directory + Prompt + Model/Config + Start button */}
-          <View
-            style={{
-              backgroundColor: colors.sheetCard,
-              borderRadius: radius.panel,
-              borderCurve: "continuous",
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: colors.separator,
-              overflow: "hidden",
-            }}
-          >
-            {/* Row 1: Agent & Terminal strip */}
+          <View>
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
               keyboardShouldPersistTaps="handled"
-              contentContainerStyle={{ alignItems: "center", gap: 4, paddingHorizontal: 10, paddingVertical: 8 }}
+              contentContainerStyle={{ alignItems: "center", gap: 4, paddingVertical: 6 }}
             >
               {agents.map((agent) => {
                 const selected = !terminal && agent.id === selectedAgent?.id;
                 const ok = usable(agent);
                 return (
-                  <AgentPill
+                  <AgentTab
                     key={agent.id}
                     selected={selected}
                     disabled={!ok}
@@ -429,21 +397,20 @@ export function NewSessionScreen() {
                     onPress={() => setAgentId(agent.id)}
                   >
                     <AgentTile agent={agent.id} size={22} />
-                  </AgentPill>
+                  </AgentTab>
                 );
               })}
               {agents.length > 0 ? (
-                <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: colors.separator, marginHorizontal: 4 }} />
+                <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: colors.fill, marginHorizontal: 4 }} />
               ) : null}
-              <AgentPill selected={terminal} label={pick({ zh: "终端", en: "Terminal", ja: "ターミナル" })} onPress={() => setAgentId(TERMINAL)}>
+              <AgentTab selected={terminal} label={pick({ zh: "终端", en: "Terminal", ja: "ターミナル" })} onPress={() => setAgentId(TERMINAL)}>
                 <TerminalTile size={22} />
-              </AgentPill>
+              </AgentTab>
             </ScrollView>
 
-            <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
+            <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
 
-            {/* Row 2: Workspace directory + Git branch + Worktree toggle right inside the same card */}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8 }}>
               <AppMenu
                 title={pick({ zh: "在哪个目录里运行", en: "Run in which folder", ja: "実行するフォルダ" })}
                 shouldOpenOnLongPress={false}
@@ -540,7 +507,7 @@ export function NewSessionScreen() {
             </View>
 
             {cwd && !quick ? (
-              <Text numberOfLines={1} ellipsizeMode="middle" style={[type.caption2, { color: colors.tertiaryLabel, paddingHorizontal: 16, paddingBottom: 6 }]}>
+              <Text numberOfLines={1} ellipsizeMode="middle" style={[type.caption2, { color: colors.tertiaryLabel, paddingHorizontal: 8, paddingBottom: 8 }]}>
                 {shortPath(cwd)}
                 {worktree && git
                   ? ` · ${branch ? pick({ zh: `从 ${branchLabel(branch, 18)} 分出新目录`, en: `New branch from ${branchLabel(branch, 18)}`, ja: `${branchLabel(branch, 18)} から分離` }) : pick({ zh: "独立分支目录", en: "Isolated branch", ja: "独立ブランチ" })}${git.dirty ? pick({ zh: "（不含未提交改动）", en: " (clean)", ja: "（未コミット除外）" }) : ""}`
@@ -548,9 +515,8 @@ export function NewSessionScreen() {
               </Text>
             ) : null}
 
-            <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
+            <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
 
-            {/* Row 3: Task / Command Input directly inside the launch card */}
             <TextInput
               value={prompt}
               onChangeText={setPrompt}
@@ -578,19 +544,18 @@ export function NewSessionScreen() {
                 // Mono only for a typed command: the Chinese placeholder in a mono face falls back unevenly.
                 terminal && prompt ? { fontFamily: mono, fontSize: 15 } : null,
                 {
-                  minHeight: terminal ? 58 : 116,
+                  minHeight: terminal ? 48 : 88,
                   maxHeight: 220,
                   color: colors.label,
-                  paddingHorizontal: 14,
-                  paddingTop: 12,
+                  paddingHorizontal: 4,
+                  paddingTop: 14,
                   paddingBottom: 10,
                   textAlignVertical: "top",
                 },
               ]}
             />
 
-            {/* Row 4: Integrated bottom toolbar — compact Model / Mode / Effort chips + Primary Start button */}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingBottom: 10, paddingTop: 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.fillStrong, paddingTop: 12 }}>
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
@@ -818,9 +783,9 @@ export function NewSessionScreen() {
                   alignItems: "center",
                   justifyContent: "center",
                   gap: 5,
-                  minHeight: 36,
-                  paddingHorizontal: 14,
-                  borderRadius: 18,
+                  minHeight: 44,
+                  paddingHorizontal: 16,
+                  borderRadius: 22,
                   backgroundColor: ready ? colors.accentFill : colors.fillStrong,
                   opacity: pressed ? 0.6 : 1,
                 })}
@@ -838,108 +803,6 @@ export function NewSessionScreen() {
               </Pressable>
             </View>
           </View>
-
-          {/* Quick 1-tap recent projects row */}
-          {recent.length > 0 ? (
-            <View style={{ gap: 8 }}>
-              <Text style={[type.caption, { color: colors.tertiaryLabel, fontWeight: "600", paddingHorizontal: 4 }]}>
-                {pick({ zh: "最近项目", en: "Recent projects", ja: "最近のプロジェクト" })}
-              </Text>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                keyboardShouldPersistTaps="handled"
-                style={{ marginHorizontal: -16 }}
-                contentContainerStyle={{ gap: 7, paddingHorizontal: 16 }}
-              >
-                {machine?.home ? (
-                  <Pressable
-                    onPress={() => {
-                      haptics.selection();
-                      setCwd(undefined);
-                    }}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: quick }}
-                    style={({ pressed }) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      height: 32,
-                      paddingHorizontal: 11,
-                      borderRadius: radius.control,
-                      borderCurve: "continuous",
-                      backgroundColor: quick ? colors.fillStrong : colors.sheetCard,
-                      borderWidth: StyleSheet.hairlineWidth,
-                      borderColor: colors.separator,
-                      opacity: pressed ? 0.6 : 1,
-                    })}
-                  >
-                    <Icon sf="bubble.left.and.bubble.right" md="forum" size={12} color={quick ? colors.label : colors.secondaryLabel} />
-                    <Text style={[type.caption, { color: quick ? colors.label : colors.secondaryLabel, fontWeight: quick ? "600" : "500" }]}>
-                      {pick({ zh: "快速会话", en: "Quick Session", ja: "クイック" })}
-                    </Text>
-                  </Pressable>
-                ) : null}
-                {recent.map((project) => {
-                  const active = project.cwd === cwd;
-                  return (
-                    <Pressable
-                      key={project.cwd}
-                      onPress={() => {
-                        haptics.selection();
-                        setCwd(project.cwd);
-                      }}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: active }}
-                      style={({ pressed }) => ({
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 5,
-                        height: 32,
-                        paddingHorizontal: 11,
-                        borderRadius: radius.control,
-                        borderCurve: "continuous",
-                        backgroundColor: active ? colors.fillStrong : colors.sheetCard,
-                        borderWidth: StyleSheet.hairlineWidth,
-                        borderColor: colors.separator,
-                        opacity: pressed ? 0.6 : 1,
-                      })}
-                    >
-                      <Icon sf="folder" md="folder" size={12} color={active ? colors.label : colors.secondaryLabel} />
-                      <Text numberOfLines={1} style={[type.caption, { color: active ? colors.label : colors.secondaryLabel, fontWeight: active ? "600" : "500", maxWidth: 150 }]}>
-                        {project.name}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-                <Pressable
-                  onPress={() => {
-                    haptics.selection();
-                    router.push("/browse");
-                  }}
-                  accessibilityRole="button"
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 5,
-                    height: 32,
-                    paddingHorizontal: 11,
-                    borderRadius: radius.control,
-                    borderCurve: "continuous",
-                    backgroundColor: colors.sheetCard,
-                    borderWidth: StyleSheet.hairlineWidth,
-                    borderColor: colors.separator,
-                    opacity: pressed ? 0.6 : 1,
-                  })}
-                >
-                  <Icon sf="folder.badge.plus" md="create_new_folder" size={12} color={colors.secondaryLabel} />
-                  <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>
-                    {pick({ zh: "浏览…", en: "Browse…", ja: "参照…" })}
-                  </Text>
-                </Pressable>
-              </ScrollView>
-            </View>
-          ) : null}
 
           {/* Quiet contextual notes */}
           <View style={{ gap: 6, paddingHorizontal: 4 }}>

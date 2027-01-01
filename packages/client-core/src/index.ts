@@ -48,3 +48,4 @@ export * from "./live.js";
 export * from "./observability.js";
 export * from "./terminal-replay.js";
 export * from "./remote-upgrade.js";
+export { buildHtmlDocument, type HtmlDocument } from "./html-document.js";

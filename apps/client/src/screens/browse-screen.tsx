@@ -1,7 +1,7 @@
 import type { DirectoryEntry } from "@linkshell/wire";
 import { router } from "expo-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
 import { KeyboardAwareScrollView, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
 import { usePageInsets } from "@/components/adaptive-page";
@@ -72,7 +72,7 @@ function Row({ entry, detail, onPress, last }: { entry: DirectoryEntry; detail?:
         flexDirection: "row",
         alignItems: "center",
         gap: 12,
-        paddingLeft: 14,
+        paddingLeft: 4,
         backgroundColor: pressed ? colors.fill : undefined,
       })}
     >
@@ -102,9 +102,9 @@ function Row({ entry, detail, onPress, last }: { entry: DirectoryEntry; detail?:
           alignItems: "center",
           gap: 8,
           paddingVertical: 11,
-          paddingRight: 14,
+          paddingRight: 4,
           borderBottomWidth: last ? 0 : 0.5,
-          borderBottomColor: colors.separator,
+          borderBottomColor: colors.fill,
         }}
       >
         <View style={{ flex: 1, gap: 1 }}>
@@ -407,9 +407,8 @@ export function BrowseScreen() {
                 paddingRight: 6,
                 minHeight: 52,
                 paddingVertical: 4,
-                borderRadius: radius.card,
-                borderCurve: "continuous",
-                backgroundColor: colors.sheetCard,
+                borderBottomWidth: StyleSheet.hairlineWidth,
+                borderBottomColor: colors.fillStrong,
               }}
             >
               <Icon sf="folder.badge.plus" md="create_new_folder" size={18} color={colors.accent} />
@@ -446,7 +445,7 @@ export function BrowseScreen() {
               {searchMode ? (searching ? pick({ zh: "正在搜索…", en: "Searching…", ja: "検索中…" }) : pick({ zh: `没有找到「${query.trim()}」`, en: `Nothing found for "${query.trim()}"`, ja: `「${query.trim()}」は見つかりませんでした` })) : pick({ zh: "这里没有子目录", en: "No subfolders here", ja: "サブフォルダはありません" })}
             </Text>
           ) : (
-            <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
+            <View>
               {rows.map((entry, index) => (
                 <Row
                   key={entry.path}

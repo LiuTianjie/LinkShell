@@ -71,7 +71,7 @@ export function TerminalTile({ size = 20, dimmed = false, busy = false }: { size
         <Icon sf="chevron.right" md="chevron_right" size={size * 0.56} color={dimmed ? TERMINAL_TILE.ended : TERMINAL_TILE.prompt} weight="bold" />
       </View>
       {busy ? (
-        <View style={{ position: "absolute", right: -4, bottom: -4, padding: 1.5, borderRadius: 999, backgroundColor: colors.card }}>
+        <View style={{ position: "absolute", right: -4, bottom: -4, padding: 1.5, borderRadius: 999, backgroundColor: colors.background }}>
           <StatusDot />
         </View>
       ) : null}
@@ -84,6 +84,7 @@ export const TerminalRow = memo(function TerminalRow({
   computerKey,
   computerName,
   position = "only",
+  sidebar = false,
   showProject = true,
   now,
 }: {
@@ -91,6 +92,7 @@ export const TerminalRow = memo(function TerminalRow({
   computerKey?: string;
   computerName?: string;
   position?: RowPosition;
+  sidebar?: boolean;
   showProject?: boolean;
   now: number;
 }) {
@@ -100,7 +102,8 @@ export const TerminalRow = memo(function TerminalRow({
   const project = showProject && !state.named ? baseName(terminal.cwd) : undefined;
   return (
     <ListRow
-      leading={<TerminalTile busy={state.busy} dimmed={state.ended} />}
+      sidebar={sidebar}
+      leading={<TerminalTile size={sidebar ? 16 : 20} busy={state.busy} dimmed={state.ended} />}
       title={state.title}
       titleMono={state.mono}
       time={relativeTime(terminal.activeAt, now)}

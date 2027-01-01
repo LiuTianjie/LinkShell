@@ -44,6 +44,7 @@ interface PrimitiveLabels {
   unwrapLines: string;
   diagram: string;
   source: string;
+  previewHtml: string;
   diagramLoading: string;
   diagramError: string;
   downloadSvg: string;
@@ -104,6 +105,7 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     unwrapLines: "取消换行",
     diagram: "图表",
     source: "源码",
+    previewHtml: "预览 HTML",
     diagramLoading: "正在渲染图表…",
     diagramError: "图表语法有误，已显示源码",
     downloadSvg: "下载 SVG",
@@ -160,6 +162,7 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     unwrapLines: "Unwrap lines",
     diagram: "Diagram",
     source: "Source",
+    previewHtml: "Preview HTML",
     diagramLoading: "Rendering diagram…",
     diagramError: "Invalid diagram syntax — showing source",
     downloadSvg: "Download SVG",
@@ -216,6 +219,7 @@ const LABELS: Record<PrimitiveLocale, PrimitiveLabels> = {
     unwrapLines: "折り返し解除",
     diagram: "図",
     source: "ソース",
+    previewHtml: "HTML をプレビュー",
     diagramLoading: "図を描画中…",
     diagramError: "図の構文エラーのためソースを表示しています",
     downloadSvg: "SVG を保存",

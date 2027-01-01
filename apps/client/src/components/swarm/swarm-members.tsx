@@ -45,12 +45,10 @@ function MemberCard({
   const inner = (
     <View
       style={{
-        backgroundColor: colors.card,
-        borderRadius: radius.card,
-        borderCurve: "continuous",
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: colors.separator,
-        padding: 14,
+        borderBottomWidth: StyleSheet.hairlineWidth,
+        borderBottomColor: colors.fill,
+        paddingHorizontal: 4,
+        paddingVertical: 10,
         gap: 8,
         opacity: retired ? 0.72 : 1,
       }}

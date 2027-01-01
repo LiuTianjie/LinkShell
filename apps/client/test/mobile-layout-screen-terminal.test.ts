@@ -464,7 +464,7 @@ describe("Mobile layout & navigation invariants", () => {
     const accountSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/account-screen.tsx"), "utf8");
     expect(accountSource).not.toContain('|| status === "connecting"');
     expect(accountSource).toContain("const currentIsOffline = grouped.offline.some((item) => item.key === current.key);");
-    expect(accountSource).toContain("backgroundColor: colors.background");
+    expect(accountSource).toContain("backgroundColor: colors.plain");
 
     const projectsSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/projects-screen.tsx"), "utf8");
     expect(projectsSource).toContain('t("nav.projects")');

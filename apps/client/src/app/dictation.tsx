@@ -8,10 +8,10 @@ function DictationScreen() {
   const owner = useAccount((state) => state.session?.userId);
   return (
     <KeyboardAwareScrollView keyboardShouldPersistTaps="handled" bottomOffset={24}
-      contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: Math.max(24, insets.bottom) + 20 }}>
+      contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 16, paddingBottom: Math.max(24, insets.bottom) + 20 }}>
       <DictationSettings key={owner ?? "local"} />
     </KeyboardAwareScrollView>
   );
 }
 
-export default adaptiveScreen(DictationScreen, { maxWidth: 680, surface: "background" });
+export default adaptiveScreen(DictationScreen, { maxWidth: 680, surface: "plain" });

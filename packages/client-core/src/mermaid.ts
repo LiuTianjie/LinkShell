@@ -8,7 +8,7 @@
  *   `<foreignObject>`, zero `<style>`, zero CSS custom properties — renders identically in
  *   browsers, Electron, standalone `data:image/svg+xml` lightboxes/exports, and native mobile
  *   `react-native-svg`.
- * - Calibrated to LinkShell's Warm Neutral + Terracotta Clay visual system in both light and dark
+ * - Calibrated to LinkShell's Warm Neutral + Brand Blue visual system in both light and dark
  *   appearances.
  * - Bounded LRU cache + in-flight deduplication so virtualized timelines remount instantaneously
  *   with zero layout shift.
@@ -68,16 +68,23 @@ export function hasMermaidFence(markdown: string): boolean {
  * non-Mermaid code blocks (e.g. a `markdown` example block) are preserved verbatim.
  */
 export function splitMarkdownMermaid(markdown: string): MarkdownMermaidSegment[] {
-  if (!hasMermaidFence(markdown)) {
+  return splitPreviewFences(markdown, false) as MarkdownMermaidSegment[];
+}
+
+type PreviewSegment = MarkdownMermaidSegment | { kind: "html"; code: string; raw: string };
+
+// One fence scanner keeps HTML examples inside other code blocks literal.
+export function splitPreviewFences(markdown: string, html = true): PreviewSegment[] {
+  if (!hasMermaidFence(markdown) && !(html && /[`~]{3,}[ \t]*html?\b/i.test(markdown))) {
     return [{ kind: "markdown", text: markdown }];
   }
 
   const lines = markdown.split("\n");
-  const segments: MarkdownMermaidSegment[] = [];
+  const segments: PreviewSegment[] = [];
   let mdLines: string[] = [];
 
   let activeFence:
-    | { char: string; length: number; isMermaid: boolean; rawOpenLine: string; bodyLines: string[] }
+    | { char: string; length: number; kind?: "mermaid" | "html"; rawOpenLine: string; bodyLines: string[] }
     | null = null;
 
   const flushMd = () => {
@@ -97,12 +104,13 @@ export function splitMarkdownMermaid(markdown: string): MarkdownMermaidSegment[]
     if (!activeFence) {
       if (indent <= 3) {
         const mermaidOpen = MERMAID_FENCE_OPEN_RE.exec(trimmedStart);
-        if (mermaidOpen) {
-          const fence = mermaidOpen[1]!;
+        const preview = mermaidOpen ?? (html ? /^(`{3,}|~{3,})\s*html?(?:[\s{].*)?$/i.exec(trimmedStart) : null);
+        if (preview) {
+          const fence = preview[1]!;
           activeFence = {
             char: fence[0]!,
             length: fence.length,
-            isMermaid: true,
+            kind: mermaidOpen ? "mermaid" : "html",
             rawOpenLine: line,
             bodyLines: [],
           };
@@ -114,7 +122,6 @@ export function splitMarkdownMermaid(markdown: string): MarkdownMermaidSegment[]
           activeFence = {
             char: fence[0]!,
             length: fence.length,
-            isMermaid: false,
             rawOpenLine: line,
             bodyLines: [],
           };
@@ -133,12 +140,14 @@ export function splitMarkdownMermaid(markdown: string): MarkdownMermaidSegment[]
         trimmedStart,
       );
 
-    if (activeFence.isMermaid) {
+    if (activeFence.kind) {
       if (isClose) {
         const code = activeFence.bodyLines.join("\n").trim();
         if (code.length > 0) {
           flushMd();
-          segments.push({ kind: "mermaid", code });
+          segments.push(activeFence.kind === "html"
+            ? { kind: "html", code, raw: [activeFence.rawOpenLine, ...activeFence.bodyLines, line].join("\n") }
+            : { kind: "mermaid", code });
         } else {
           mdLines.push(activeFence.rawOpenLine, ...activeFence.bodyLines, line);
         }
@@ -154,8 +163,8 @@ export function splitMarkdownMermaid(markdown: string): MarkdownMermaidSegment[]
     }
   }
 
-  // Unclosed Mermaid fence (typically while streaming): keep raw Markdown untouched.
-  if (activeFence?.isMermaid) {
+  // Unclosed preview fence (typically while streaming): keep raw Markdown untouched.
+  if (activeFence?.kind) {
     mdLines.push(activeFence.rawOpenLine, ...activeFence.bodyLines);
   }
   flushMd();
@@ -167,8 +176,8 @@ const DEFAULT_MERMAID_FONT =
   '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, sans-serif';
 
 /**
- * Calibrated Mermaid `themeVariables` aligned with LinkShell's Warm Neutral + Terracotta Clay
- * visual system (`docs/design/visual-system.md`), eliminating default purple/indigo accents.
+ * Calibrated Mermaid `themeVariables` aligned with LinkShell's Warm Neutral + Brand Blue
+ * visual system (`docs/design/visual-system.md`).
  */
 function buildMermaidThemeVariables(
   theme: MermaidTheme,
@@ -223,25 +232,25 @@ function buildMermaidThemeVariables(
       noteBorderColor: "#4a4842",
       noteTextColor: "#bcb9b0",
       activationBkgColor: "#2e2c28",
-      activationBorderColor: "#e38466",
+      activationBorderColor: "#8d9bff",
       sectionBkgColor: "#1c1c1a",
       altSectionBkgColor: "#232320",
       sectionBkgColor2: "#272623",
       gridColor: "#33322e",
       taskBkgColor: "#2e2c28",
-      taskBorderColor: "#e38466",
+      taskBorderColor: "#8d9bff",
       taskTextColor: "#f2f0ea",
       taskTextOutsideColor: "#f2f0ea",
-      activeTaskBkgColor: "#b54f32",
-      activeTaskBorderColor: "#e38466",
+      activeTaskBkgColor: "#5263e8",
+      activeTaskBorderColor: "#8d9bff",
       doneTaskBkgColor: "#23362c",
       doneTaskBorderColor: "#54c48c",
       critBkgColor: "#452326",
       critBorderColor: "#f2747b",
-      todayLineColor: "#e38466",
+      todayLineColor: "#8d9bff",
 
       // Categorical palette (pie, gitGraph, mindmap, xyChart) — warm dark editorial tones
-      pie1: "#e38466",
+      pie1: "#8d9bff",
       pie2: "#54c48c",
       pie3: "#eab34d",
       pie4: "#78a9d6",
@@ -255,7 +264,7 @@ function buildMermaidThemeVariables(
       pieStrokeColor: "#171715",
       pieOuterStrokeColor: "#3c3a35",
 
-      git0: "#e38466",
+      git0: "#8d9bff",
       git1: "#54c48c",
       git2: "#78a9d6",
       git3: "#eab34d",
@@ -318,25 +327,25 @@ function buildMermaidThemeVariables(
     noteBorderColor: "#d5d2ca",
     noteTextColor: "#4a4844",
     activationBkgColor: "#f1f0eb",
-    activationBorderColor: "#ac4a2d",
+    activationBorderColor: "#4c5fd5",
     sectionBkgColor: "#f6f5f1",
     altSectionBkgColor: "#ffffff",
     sectionBkgColor2: "#f1f0eb",
     gridColor: "#e4e2dc",
     taskBkgColor: "#f1f0eb",
-    taskBorderColor: "#ac4a2d",
+    taskBorderColor: "#4c5fd5",
     taskTextColor: "#1a1918",
     taskTextOutsideColor: "#1a1918",
-    activeTaskBkgColor: "#ac4a2d",
-    activeTaskBorderColor: "#963e24",
+    activeTaskBkgColor: "#4c5fd5",
+    activeTaskBorderColor: "#4254c7",
     doneTaskBkgColor: "#e5f2ea",
     doneTaskBorderColor: "#1d7849",
     critBkgColor: "#fae8e9",
     critBorderColor: "#c43038",
-    todayLineColor: "#ac4a2d",
+    todayLineColor: "#4c5fd5",
 
     // Categorical palette (pie, gitGraph, mindmap, xyChart) — warm light editorial tones
-    pie1: "#ac4a2d",
+    pie1: "#4c5fd5",
     pie2: "#1d7849",
     pie3: "#915900",
     pie4: "#2b5f8f",
@@ -350,7 +359,7 @@ function buildMermaidThemeVariables(
     pieStrokeColor: "#fcfbf8",
     pieOuterStrokeColor: "#d5d2ca",
 
-    git0: "#ac4a2d",
+    git0: "#4c5fd5",
     git1: "#1d7849",
     git2: "#2b5f8f",
     git3: "#915900",

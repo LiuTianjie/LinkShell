@@ -384,8 +384,8 @@ public struct WatchAgentBadge: View {
 /// behind white text, which the paler `accent` and `waiting` can't carry.
 /// `apps/web/test/brand-colors.test.ts` checks that these copies match the JSON.
 public enum WatchPalette {
-  public static let accent = Color(red: 0xe3 / 255, green: 0x84 / 255, blue: 0x66 / 255)
-  public static let accentFill = Color(red: 0xb5 / 255, green: 0x4f / 255, blue: 0x32 / 255)
+  public static let accent = Color(red: 0x8d / 255, green: 0x9b / 255, blue: 1)
+  public static let accentFill = Color(red: 0x52 / 255, green: 0x63 / 255, blue: 0xe8 / 255)
   public static let waiting = Color(red: 0xea / 255, green: 0xb3 / 255, blue: 0x4d / 255)
   public static let waitingFill = Color(red: 0x9c / 255, green: 0x60 / 255, blue: 0)
   public static let ok = Color(red: 0x54 / 255, green: 0xc4 / 255, blue: 0x8c / 255)

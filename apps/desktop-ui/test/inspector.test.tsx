@@ -2857,12 +2857,12 @@ describe("Phase 2B Slice 3: Inspector Workbench, Atomic Dockable Terminal & Stan
     expect(remainingTabs[0]?.dataset.active).toBe("true");
   });
 
-  it("enforces calm neutral focus rings, physics-aware motion tokens, origin-aware popovers, and smooth bottom dock CSS invariants", () => {
+  it("enforces subtle focus rings, physics-aware motion tokens, origin-aware popovers, and smooth bottom dock CSS invariants", () => {
     const tokensCss = readStyles("tokens");
     const primitivesCss = readStyles("primitives", "global");
     const inspectorCss = readStyles("inspector", "terminal");
 
-    // Req #3: calm warm-ink focus indicator (no harsh solid var(--ls-accent) ring)
+    // Translucent focus indicator (no harsh solid var(--ls-accent) ring)
     expect(tokensCss).not.toContain("--ls-focus-ring: 0 0 0 2px var(--ls-accent);");
     expect(tokensCss).not.toContain("--ls-focus-outline: 2px solid var(--ls-accent);");
     expect(tokensCss).toContain("--ls-input-focus-ring:");

@@ -17,7 +17,7 @@ import { nativeStatusBar } from "@/lib/native-status-bar";
 import { useOptionalConnection } from "@/lib/client";
 import { useContentWidth } from "@/lib/content-width";
 import { baseName } from "@/lib/format";
-import { fileTarget, openFile, openLink, useLinkBase } from "@/lib/links";
+import { fileTarget, localPreview, openFile, openLink, useLinkBase } from "@/lib/links";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { localText } from "@/lib/locale-text";
@@ -658,9 +658,10 @@ function linkIcon(uri: string): { sf: "globe" | "folder" | "doc"; md: "language"
   return { sf: "doc", md: "description" };
 }
 
-/** A file or URL the message refers to. Web links open; local files just name themselves. */
+/** A file or URL the message refers to. */
 export const LinkChip = memo(function LinkChip({ block, onBubble = false }: { block: LinkBlock; onBubble?: boolean }) {
   const base = useLinkBase();
+  const sessionId = useTimelineSession();
   const web = /^https?:/i.test(block.uri);
   const skill = block.kind === "skill";
   const resolved = !web && !skill ? fileTarget(block.uri, base) : undefined;
@@ -680,7 +681,7 @@ export const LinkChip = memo(function LinkChip({ block, onBubble = false }: { bl
   const { pick } = useLocale();
   return (
     <Pressable
-      onPress={() => openLink(block.uri, base)}
+      onPress={() => openLink(block.uri, base, sessionId)}
       accessibilityRole="link"
       accessibilityLabel={skill ? pick({ zh: `技能 ${name}`, en: `Skill ${name}`, ja: `スキル ${name}` }) : name}
       style={{
@@ -714,7 +715,7 @@ function ResourceLinkImage({ block, maxWidth, maxHeight }: { block: LinkBlock; m
     () => ({ type: "image", mimeType: block.mimeType ?? "image/*", uri: block.uri }),
     [block.mimeType, block.uri],
   );
-  if (failed) return <LinkChip block={block} />;
+  if (failed || localPreview(block.uri)) return <LinkChip block={block} />;
   return (
     <SingleImage
       block={imageBlock}
@@ -925,6 +926,10 @@ export const MarkdownImage = memo(function MarkdownImage({ url, alt }: { url: st
     setFailed(null);
   }, [url]);
 
+  // A loopback image belongs to the computer. Open it through the port forward on demand.
+  if (localPreview(url) || (failed && /^https?:/i.test(url))) {
+    return <LinkChip block={{ type: "resource_link", uri: url, name: alt || url }} />;
+  }
   const mime = hostFile && recordingMime(hostFile.path);
   if (mime && hostFile) {
     return <RecordingView key={hostFile.path} path={hostFile.path} label={alt?.trim()} mime={mime} />;
@@ -983,7 +988,7 @@ export const MarkdownImage = memo(function MarkdownImage({ url, alt }: { url: st
       widthFactor={1}
       contentFit="contain"
       accessibilityLabel={alt?.trim() || (hostFile ? baseName(hostFile.path) : pick({ zh: "查看图片", en: "View image", ja: "画像を表示" }))}
-      onError={hostFile ? (message) => setFailed({ message }) : undefined}
+      onError={(message) => setFailed({ message })}
     />
   );
 });

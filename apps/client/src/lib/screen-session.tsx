@@ -28,6 +28,7 @@ import {
   isScreenAudioAvailable,
   mobileScreenMatch,
   resolveScreenPlaybackFailure,
+  legacyScreenProgressScript,
   screenAppLoadingGuardScript,
   screenAudioBridgeInstallScript,
   screenAudioInjectScript,
@@ -220,6 +221,8 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const backgroundPaused = useRef(AppState.currentState === "background");
   const [failure, setFailure] = useState<string | null>(null);
   const [stageState, setStageState] = useState<ScreenConnectState>(() => createScreenConnectState(snapshot.generation));
+  // A blocked player needs a tap in the WebView. Uncover it without claiming a first frame.
+  const [promptGeneration, setPromptGeneration] = useState<number | null>(null);
   const stageStateRef = useRef(stageState);
   stageStateRef.current = stageState;
   const autoReconnects = useRef(0);
@@ -626,7 +629,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       const viewer: Viewer = {
         link, accountId, generation, forward, displays, playback, via, initialTarget: { display: targetDisplay, width: target.width },
         source: { uri: `${forward.url}?${query.toString()}` },
-        bootstrap: `window.__linkshellChrome = Object.assign({}, window.__linkshellChrome || {}, ${initialChrome}, ${JSON.stringify({ nativePicture: playback === "native", nativeLoading: true })}); window.__linkshellSession = ${JSON.stringify(target)}; true;`,
+        bootstrap: `${screenAppLoadingGuardScript()} window.__linkshellChrome = Object.assign({}, window.__linkshellChrome || {}, ${initialChrome}, ${JSON.stringify({ nativePicture: playback === "native", nativeLoading: true })}); window.__linkshellSession = ${JSON.stringify(target)}; true;`,
       };
       if (lease.install(generation, viewer)) {
         desired.current.display = targetDisplay;
@@ -777,7 +780,9 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       const nextPath = message.path === "lan" || message.path === "direct" || message.path === "relay" ? message.path : null;
       setVideoPath((previous) => (previous === nextPath ? previous : nextPath));
     } else if (message.type === "screenLoading") {
-      if (message.phase === "ready" || message.phase === "blocked") {
+      if (message.phase === "blocked" || message.phase === "error") {
+        setPromptGeneration(current.generation);
+      } else if (message.phase === "ready") {
         advanceStage(current.generation, "live");
       } else if (message.phase === "receiving") {
         advanceStage(current.generation, "receiving");
@@ -788,11 +793,11 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         saveScreenMode(message.mode);
       }
       if (message.type === "ready") {
-        // Older hosts without nativeLoading support render their own loading screen inside WebView;
-        // newer hosts (and native playback on any host) keep RN loading active until first frame.
-        const rnManagedLoading = message.nativeLoading === true || current.playback === "native";
-        advanceStage(current.generation, rnManagedLoading ? "receiving" : "live");
-        web.current?.injectJavaScript(screenAppLoadingGuardScript(rnManagedLoading));
+        // Page readiness only confirms the controls are loaded. The decoder may still fall back.
+        advanceStage(current.generation, "receiving");
+        if (message.nativeLoading !== true) {
+          web.current?.injectJavaScript(legacyScreenProgressScript());
+        }
         sendChrome();
         sendSession(lease.getSnapshot().active && AppState.currentState !== "background");
       }
@@ -814,7 +819,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         ? 'if (window.__linkshellScreenAndroidReady === true && !window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));'
         : 'if (!window.linkshellNative) window.ReactNativeWebView.postMessage(JSON.stringify({type:"nativeUnavailable"}));'
       : "";
-    const loadingGuard = screenAppLoadingGuardScript(true);
+    const loadingGuard = screenAppLoadingGuardScript();
     web.current?.injectJavaScript(`${nativeMissingCheck} if (typeof window.linkshellSession !== "function") window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLegacy"})); ${loadingGuard} ${audioBridge} ${audioSync} ${nativePointerBridge} true;`);
     sendChrome();
     sendSession(lease.getSnapshot().active && AppState.currentState !== "background");
@@ -854,7 +859,9 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const clipTop = Math.min(viewport?.height ?? 0, Math.max(0, presentation?.clipInsets.top ?? 0));
   const clipLeft = Math.min(viewport?.width ?? 0, Math.max(0, presentation?.clipInsets.left ?? 0));
   const clipRight = Math.min((viewport?.width ?? 0) - clipLeft, Math.max(0, presentation?.clipInsets.right ?? 0));
-  const connectStage: ScreenConnectStage = stageState.generation === snapshot.generation ? stageState.stage : "connecting";
+  // Lease notifications can render before the matching React state update during fallback.
+  const connectStage: ScreenConnectStage = stageState.generation !== snapshot.generation && stageState.stage === "live"
+    ? "connecting" : stageState.stage;
   const connectAttempt = stageState.attempt;
   const pictureReady = viewer !== null && connectStage === "live";
   const preparing = connectStage !== "connecting";
@@ -868,7 +875,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     pictureReady,
   });
   const showOverlay = overlay.showOverlay;
-  const showLoading = overlay.loadingActive;
+  const showLoading = overlay.loadingActive && !(viewer && promptGeneration === viewer.generation);
   const audioAvailable = isScreenAudioAvailable(playback, nativeAudioAvailable);
   const micAvailable = playback === "native" ? nativeMicAvailable === true && micStatus?.supported === true : micStatus?.supported === true;
   const canMatch = mobileScreenMatch(Dimensions.get("window"), Dimensions.get("screen")) !== undefined;
@@ -912,7 +919,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
             active={showLoading}
             fadeOut={overlay.fadeOutOnHide}
             attempt={connectAttempt}
-            stage={connectStage === "connecting" ? "connecting" : "receiving"}
+            stage={connectStage}
             onRetry={retry}
             onCancel={presentation?.onCancel}
             top={clipTop}

@@ -19,6 +19,7 @@ export interface DraftAttachment {
   mimeType: string;
   data: string;
   uploadedPath?: string;
+  source?: Pick<ComposerAttachmentInput, "readBase64" | "readChunks" | "readText"> & { dispose(): void };
 }
 
 interface ComposerDraft {
@@ -72,6 +73,7 @@ export function draftAttachmentToInput(
       if (attachment.text !== undefined) return Buffer.from(attachment.text, "utf8").toString("base64");
       return "";
     },
+    ...attachment.source,
     ...(isText && attachment.text !== undefined ? { readText: async () => attachment.text! } : {}),
   };
 }

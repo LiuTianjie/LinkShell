@@ -2,6 +2,7 @@ import { Pressable, View } from "react-native";
 import { useStore, type StoreApi } from "zustand";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { Text } from "@/components/fixed-text";
+import { COMPOSER_BUTTON_SIZE } from "@/lib/composer-layout";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
@@ -102,16 +103,16 @@ export function VoiceInputBar({
           accessibilityLabel={pick({ zh: "取消语音输入", en: "Cancel voice input", ja: "音声入力をキャンセル" })}
           hitSlop={6}
           style={({ pressed }) => ({
-            width: 38,
-            height: 38,
-            borderRadius: 19,
+            width: COMPOSER_BUTTON_SIZE,
+            height: COMPOSER_BUTTON_SIZE,
+            borderRadius: COMPOSER_BUTTON_SIZE / 2,
             backgroundColor: canceling ? colors.danger : colors.fill,
             opacity: pressed ? 0.6 : 1,
             alignItems: "center",
             justifyContent: "center",
           })}
         >
-          <Icon sf="xmark" md="close" size={19} color={canceling ? colors.onAccent : colors.secondaryLabel} weight="bold" />
+          <Icon sf="xmark" md="close" size={16} color={canceling ? colors.onAccent : colors.secondaryLabel} weight="bold" />
         </Pressable>
 
         <View
@@ -120,13 +121,13 @@ export function VoiceInputBar({
             flexDirection: "row",
             alignItems: "center",
             gap: 8,
-            height: 38,
+            height: COMPOSER_BUTTON_SIZE,
             paddingHorizontal: 12,
-            borderRadius: 19,
+            borderRadius: COMPOSER_BUTTON_SIZE / 2,
             backgroundColor: canceling ? colors.dangerSoft : colors.accentSoft,
           }}
         >
-          {/* A hint takes the dot and timer's room: beside them it got ~28pt at 320pt and wrapped inside the 38pt capsule. */}
+          {/* A hint takes the dot and timer's room: beside them it got ~28pt at 320pt and wrapped inside the capsule. */}
           {processing || canceling ? null : (
             <>
               <StatusDot color={colors.accent} />
@@ -181,10 +182,10 @@ export function VoiceInputBar({
           accessibilityLabel={pick({ zh: "完成语音转写", en: "Finish dictation", ja: "音声入力を完了" })}
           hitSlop={6}
           style={({ pressed }) => ({
-            minHeight: 38,
+            minHeight: COMPOSER_BUTTON_SIZE,
             opacity: processing ? 0.5 : pressed ? 0.6 : 1,
             paddingHorizontal: 12,
-            borderRadius: 19,
+            borderRadius: COMPOSER_BUTTON_SIZE / 2,
             backgroundColor: colors.fill,
             alignItems: "center",
             justifyContent: "center",
@@ -201,16 +202,16 @@ export function VoiceInputBar({
             accessibilityLabel={pick({ zh: "结束录音并发送", en: "Stop and send", ja: "録音を終えて送信" })}
             hitSlop={6}
             style={({ pressed }) => ({
-              width: 38,
-              height: 38,
-              borderRadius: 19,
+              width: COMPOSER_BUTTON_SIZE,
+              height: COMPOSER_BUTTON_SIZE,
+              borderRadius: COMPOSER_BUTTON_SIZE / 2,
               backgroundColor: hasText ? colors.accentFill : colors.fillStrong,
               alignItems: "center",
               justifyContent: "center",
               opacity: pressed ? 0.6 : 1,
             })}
           >
-            <Icon sf="arrow.up" md="arrow_upward" size={21} color={hasText ? colors.onAccent : colors.tertiaryLabel} weight="bold" />
+            <Icon sf="arrow.up" md="arrow_upward" size={17} color={hasText ? colors.onAccent : colors.tertiaryLabel} weight="bold" />
           </Pressable>
         ) : null}
       </View>

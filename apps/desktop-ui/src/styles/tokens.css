@@ -7,16 +7,16 @@
     /* -----------------------------------------------------------------------
      * 1. Canonical Brand & Semantic Status Tokens (brand-colors.json locked)
      *    Kept as unregistered live light-dark() properties so scoped dark
-     *    wells re-resolve descendants automatically. Zero indigo/violet.
+     *    wells re-resolve descendants automatically.
      * ----------------------------------------------------------------------- */
-    --ls-accent: light-dark(#ac4a2d, #e38466);
-    --ls-accent-fill: light-dark(#ac4a2d, #b54f32);
-    --ls-accent-hover: light-dark(#963e24, #c65a3b);
-    --ls-accent-soft: light-dark(rgba(172, 74, 45, 0.10), rgba(227, 132, 102, 0.16));
+    --ls-accent: light-dark(#4c5fd5, #8d9bff);
+    --ls-accent-fill: light-dark(#4c5fd5, #5263e8);
+    --ls-accent-hover: light-dark(#4254c7, #4d5fe0);
+    --ls-accent-soft: light-dark(rgba(76, 95, 213, 0.10), rgba(141, 155, 255, 0.16));
     --ls-on-accent: #ffffff;
 
-    --ls-running: light-dark(#ac4a2d, #e38466);
-    --ls-running-soft: light-dark(rgba(172, 74, 45, 0.10), rgba(227, 132, 102, 0.16));
+    --ls-running: var(--ls-accent);
+    --ls-running-soft: var(--ls-accent-soft);
 
     --ls-waiting: light-dark(#915900, #eab34d);
     --ls-waiting-fill: light-dark(#915900, #9c6000);
@@ -38,7 +38,7 @@
     --ls-ground: light-dark(#ebe9e2, #10100f);
     --ls-sidebar: light-dark(#ebe9e2, #10100f);
     --ls-sidebar-translucent: light-dark(rgba(235, 233, 226, 0.78), rgba(16, 16, 15, 0.78));
-    --ls-sidebar-accent: light-dark(rgba(23, 22, 21, 0.06), rgba(243, 241, 235, 0.075));
+    --ls-sidebar-accent: var(--ls-accent-soft);
     --ls-sidebar-hover-opaque: light-dark(#e2e0d8, #191917);
 
     --ls-plain: light-dark(#fcfbf8, #1a1a18);
@@ -59,18 +59,11 @@
     --ls-sheet-card: light-dark(#ffffff, #262522);
     --ls-elevated: var(--ls-popover);
 
-    /* Monochrome High-Contrast Primary Keycaps + Subtle Precision Sheen */
-    --ls-primary-bg: light-dark(#171615, #f0eee8);
-    --ls-primary-fg: light-dark(#fcfbf8, #141413);
-    --ls-primary-hover: light-dark(#2a2826, #ffffff);
-    --ls-primary-gradient: light-dark(
-      linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0) 100%),
-      linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, rgba(0, 0, 0, 0.04) 100%)
-    );
-    --ls-accent-gradient: light-dark(
-      linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(0, 0, 0, 0.06) 100%),
-      linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(0, 0, 0, 0.10) 100%)
-    );
+    --ls-primary-bg: var(--ls-accent-fill);
+    --ls-primary-fg: var(--ls-on-accent);
+    --ls-primary-hover: var(--ls-accent-hover);
+    --ls-primary-gradient: var(--ls-accent-gradient);
+    --ls-accent-gradient: linear-gradient(180deg, transparent, rgba(0, 0, 0, 0.06));
 
     /* Machined Control Surfaces (Header pills, Switchers, Segmented thumbs, Keycaps) */
     --ls-control-bg: light-dark(#ffffff, #242321);
@@ -85,8 +78,8 @@
     );
     --ls-keycap-bg: light-dark(#f7f6f2, #22211f);
     --ls-stage-aura: light-dark(
-      radial-gradient(640px 260px at 50% 0%, rgba(172, 74, 45, 0.055) 0%, rgba(172, 74, 45, 0) 72%),
-      radial-gradient(640px 260px at 50% 0%, rgba(227, 132, 102, 0.075) 0%, rgba(227, 132, 102, 0) 72%)
+      radial-gradient(640px 260px at 50% 0%, rgba(235, 233, 226, 0.36) 0%, rgba(235, 233, 226, 0) 72%),
+      radial-gradient(640px 260px at 50% 0%, rgba(243, 241, 235, 0.04) 0%, rgba(243, 241, 235, 0) 72%)
     );
 
     --ls-terminal-bg: light-dark(#faf9f6, #161614);
@@ -117,17 +110,17 @@
 
     --ls-hover: light-dark(rgba(23, 22, 21, 0.05), rgba(243, 241, 235, 0.06));
     --ls-active: light-dark(rgba(23, 22, 21, 0.085), rgba(243, 241, 235, 0.095));
-    --ls-selection: light-dark(rgba(23, 22, 21, 0.08), rgba(243, 241, 235, 0.105));
+    --ls-selection: var(--ls-accent-soft);
     --ls-fill: light-dark(rgba(23, 22, 21, 0.055), rgba(243, 241, 235, 0.07));
     --ls-fill-strong: light-dark(rgba(23, 22, 21, 0.105), rgba(243, 241, 235, 0.125));
 
     --ls-rim-light: none;
     --ls-rim-island: none;
 
-    /* Calm high-contrast warm-ink focus indicator (>= 3:1 non-text WCAG 1.4.11) */
-    --ls-focus-ring: 0 0 0 2px color-mix(in oklab, var(--ls-fg) 42%, transparent);
-    --ls-focus-outline: 2px solid color-mix(in oklab, var(--ls-fg) 46%, transparent);
-    --ls-input-focus-ring: 0 0 0 3px var(--ls-fill);
+    --ls-focus-color: color-mix(in oklab, var(--ls-accent) 85%, transparent);
+    --ls-focus-ring: 0 0 0 2px var(--ls-focus-color);
+    --ls-focus-outline: 2px solid var(--ls-focus-color);
+    --ls-input-focus-ring: 0 0 0 3px var(--ls-accent-soft);
     --ls-backdrop: light-dark(rgba(23, 22, 21, 0.34), rgba(0, 0, 0, 0.62));
 
     --ls-shadow-control: none;
@@ -153,7 +146,7 @@
       inset 0 1px 0 rgba(255, 255, 255, 0.28)
     );
     --ls-elev-accent: light-dark(
-      0 1px 2px rgba(172, 74, 45, 0.32),
+      0 1px 2px rgba(76, 95, 213, 0.32),
       0 1px 3px rgba(0, 0, 0, 0.46)
     );
     --ls-elev-accent-rim: light-dark(
@@ -423,9 +416,9 @@
     }
   }
 
-  /* Brand terracotta text selection aligned with xterm light/dark selectionBackground */
+  /* Brand blue text selection aligned with xterm light/dark selectionBackground */
   ::selection {
-    background: light-dark(rgba(172, 74, 45, 0.18), rgba(227, 132, 102, 0.24));
+    background: light-dark(rgba(76, 95, 213, 0.18), rgba(141, 155, 255, 0.24));
     color: inherit;
   }
 

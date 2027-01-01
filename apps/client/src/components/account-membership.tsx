@@ -177,7 +177,7 @@ export function AccountMembership({ userId, embedded = false }: { userId: string
 
   return (
     <View style={{ gap: 4 }}>
-      <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", padding: 16, gap: 14 }}>
+      <View style={{ paddingVertical: 12, gap: 12 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
           {/* Status is informational only, using neutral fill styling. */}
           <View style={{ width: 30, height: 30, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.fill, alignItems: "center", justifyContent: "center" }}>

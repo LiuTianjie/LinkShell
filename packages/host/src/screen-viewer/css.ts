@@ -27,6 +27,12 @@ export const VIEWER_STYLE = String.raw`
   #bar::-webkit-scrollbar { display: none; }
   #bar::after { content: ""; flex: none; width: 2px; height: 2px; }
   #bar .tool { touch-action: pan-x; }
+  #bar #grip { touch-action: none; cursor: grab; color: rgba(255,255,255,0.72); }
+  #bar #moretools { order: 1; }
+  /* Clipboard and connection info open the same panel. Keep one entry on phones. */
+  #bar.mobile #info,
+  #bar.mobile:not(.more) :is(#clipbar,#audiobar,#micbar,#divebar),
+  #bar.mobile.more :is(#mode,#keyboard,#quick,#fit,#full) { display: none; }
   #bar.side { flex-direction: column; overflow-x: hidden; overflow-y: auto; touch-action: pan-y; }
   #bar.side .tool { touch-action: pan-y; }
   #bar.fade-r { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent); }

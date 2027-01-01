@@ -20,12 +20,16 @@ const brandAliases: Palette = {
   runningSoft: pair(brandColors.accentSoft),
   success: pair(brandColors.ok),
   warning: pair(brandColors.waiting),
+  primaryKeycapBg: pair(brandColors.accentFill),
+  primaryKeycapHover: pair(brandColors.accentHover),
+  primaryKeycapFg: ["#ffffff", "#ffffff"],
+  sidebarAccent: pair(brandColors.accentSoft),
   primaryForeground: ["#ffffff", "#ffffff"],
   monitorCpu: pair(brandColors.accent),
 };
 
 /**
- * 7-tier Warm Neutral & Terracotta Clay multi-elevation surface and typography ramp
+ * 7-tier Warm Neutral & Brand Blue multi-elevation surface and typography ramp
  * for LinkShell Desktop (macOS & Windows).
  * Every light and dark surface satisfies WCAG AA >= 4.5:1 for both `secondaryLabel` and
  * `tertiaryLabel`, with `contrast(secondaryLabel) > contrast(tertiaryLabel) + 1.0`.
@@ -35,7 +39,6 @@ const desktopNeutrals: Palette = {
   ground: ["#ebe9e2", "#10100f"],
   sidebar: ["#ebe9e2", "#10100f"],
   sidebarTranslucent: ["rgba(235,233,226,0.78)", "rgba(16,16,15,0.78)"],
-  sidebarAccent: ["rgba(23,22,21,0.06)", "rgba(243,241,235,0.075)"],
 
   // L2 Sculpted Floating Workspace Island Canvas (100% opaque to protect text contrast & GPU compositing)
   plain: ["#fcfbf8", "#1a1a18"],
@@ -58,11 +61,6 @@ const desktopNeutrals: Palette = {
   // L6 Floating Top-Layer Surfaces (Menus, Popovers, Command Center, Modals, Tooltips)
   sheetCard: ["#ffffff", "#262522"],
   popover: ["#ffffff", "#262522"],
-
-  // Monochrome High-Contrast Primary Keycaps
-  primaryKeycapBg: ["#171615", "#f0eee8"],
-  primaryKeycapFg: ["#fcfbf8", "#141413"],
-  primaryKeycapHover: ["#2a2826", "#ffffff"],
 
   // Machined Control Surfaces (Header pills, Switchers, Segmented thumbs)
   controlBg: ["#ffffff", "#242321"],
@@ -134,9 +132,9 @@ export const desktopPalette: Palette = {
 export const terminalDarkAnsiPalette = {
   background: "#161614",
   foreground: "#ebe8e1",
-  cursor: "#e38466",
+  cursor: brandColors.accent[1]!,
   cursorAccent: "#161614",
-  selectionBackground: "rgba(227, 132, 102, 0.24)",
+  selectionBackground: "rgba(141, 155, 255, 0.24)",
   black: "#232320",
   red: "#f2747b",
   green: "#54c48c",
@@ -159,9 +157,9 @@ export const terminalDarkAnsiPalette = {
 export const terminalLightAnsiPalette = {
   background: "#faf9f6",
   foreground: "#1a1918",
-  cursor: "#ac4a2d",
+  cursor: brandColors.accent[0]!,
   cursorAccent: "#faf9f6",
-  selectionBackground: "rgba(172, 74, 45, 0.18)",
+  selectionBackground: "rgba(76, 95, 213, 0.18)",
   black: "#1a1918",
   red: "#c43038",
   green: "#1d7849",

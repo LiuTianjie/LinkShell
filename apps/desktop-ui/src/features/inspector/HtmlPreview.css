@@ -1,0 +1,21 @@
+@layer components {
+  .ls-file-html-preview {
+    flex: 1 1 auto;
+    display: block;
+    inline-size: 100%;
+    min-block-size: 240px;
+    border: 0;
+    background: white;
+    color-scheme: light;
+  }
+  .ls-code-fence .ls-file-html-preview {
+    block-size: min(60vh, 560px);
+  }
+  .ls-html-note {
+    padding: 6px 10px;
+    color: var(--ls-fg-3);
+    font-size: var(--ls-text-sm);
+    line-height: var(--ls-leading-sm);
+    text-align: center;
+  }
+}

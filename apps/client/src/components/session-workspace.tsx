@@ -1,11 +1,10 @@
 import { ComputerPreviewVisible } from "@/lib/use-computer-preview";
 import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ActivityIndicator, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useReducedMotion } from "react-native-reanimated";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
-import { Text, TextInput } from "@/components/fixed-text";
+import { Text } from "@/components/fixed-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { router } from "expo-router";
 import { ChangesContent } from "@/screens/changes-screen";
@@ -22,18 +21,16 @@ import { useLocale } from "@/lib/locale";
 import { terminalState } from "@/lib/terminals";
 import { ConsumedTopInset, usePageInsets } from "./adaptive-page";
 import { MountedMotionPane, type PaneFrame } from "./mounted-motion-pane";
-import { usePorts } from "@/lib/ports";
+import { PreviewPicker } from "@/screens/ports-screen";
 import { useClient } from "@/lib/client";
 import { useLayoutGeometry } from "@/lib/use-layout-geometry";
 import { workspaceLayout } from "@/lib/workspace-layout";
 import { hasSideToolbar, homeNavigationLayout } from "@/lib/home-layout";
 import { SessionFoldLayoutContext } from "@/lib/session-fold-layout";
 import { colors } from "@/theme/colors";
-import { mono, radius, type } from "@/theme/type";
+import { radius, type } from "@/theme/type";
 import { Icon, type IconProps } from "./icon";
 import { Button } from "./button";
-import { PortRow } from "./port-row";
-import { positionOf } from "./session-row";
 import { haptics } from "@/lib/haptics";
 import { LayoutProbe } from "../../modules/link-layout";
 
@@ -128,39 +125,27 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
   const foldLayout = useMemo(() => laptop ? { bottomReserved: bottom } : null, [laptop, bottom]);
   const activeToolsOpen = toolsOpen && (allowEmbeddedTools || (panel !== "terminal" && panel !== "files"));
   const chatVisible = split || !activeToolsOpen;
-  const gap = allowEmbeddedTools ? 12 : baseGap;
-  const leftMargin = allowEmbeddedTools && sideToolbar ? 12 : 0;
-  const rightMargin = 12;
   const defaultToolWidth = Math.min(440, Math.max(340, Math.round(width * 0.44)));
-  const availableForSplit = Math.max(0, width - leftMargin - gap - rightMargin);
-  const resolvedTool = padToolWidth.resolve(defaultToolWidth, width, availableForSplit);
-  const toolWidth = resolvedTool.width;
+  const resolvedTool = padToolWidth.resolve(defaultToolWidth, width, width);
+  // Only a physical hinge needs empty space between the two panes.
+  const gap = folded ? baseGap : 0;
+  const toolWidth = !split || laptop ? width : allowEmbeddedTools ? resolvedTool.width : folded ? after : Math.round(width / 2);
   // In tabletop/laptop mode, keep chat strictly below the horizontal hinge so messages/composer never straddle the crease.
   const laptopChatTop = Math.max(chatTop, before + baseGap);
   const chat: PaneFrame = laptop
     ? { left: 0, top: laptopChatTop, width, height: Math.max(0, height - laptopChatTop - bottom) }
-    : folded && !activeToolsOpen
-      ? { left: before + baseGap, top: chatTop, width: after, height: Math.max(0, height - chatTop) }
-      : allowEmbeddedTools
-        ? {
-            left: leftMargin,
-            top: chatTop,
-            width: chatVisible
-              ? Math.max(0, width - leftMargin - (activeToolsOpen ? toolWidth + gap + rightMargin : rightMargin))
-              : 0,
-            height: Math.max(0, height - chatTop),
-          }
-        : { left: 0, top: chatTop, width: chatVisible ? activeToolsOpen && split ? before : width : 0, height: Math.max(0, height - chatTop) };
-  const tools: PaneFrame = split && axis === "column"
-    ? { left: 0, top: safeTop, width, height: activeToolsOpen ? Math.max(0, before - safeTop) : 0 }
-    : allowEmbeddedTools
-      ? {
-          left: activeToolsOpen ? width - toolWidth - rightMargin : width,
-          top: safeTop,
-          width: activeToolsOpen ? toolWidth : 0,
-          height: Math.max(0, height - safeTop - 12),
-        }
-      : { left: activeToolsOpen ? split ? before + baseGap : 0 : width, top: safeTop, width: activeToolsOpen ? Math.max(0, split ? after - 12 : width) : 0, height: Math.max(0, height - safeTop - 12) };
+    : {
+        left: folded && !activeToolsOpen ? before + baseGap : 0,
+        top: chatTop,
+        width: !chatVisible ? 0 : activeToolsOpen ? width - toolWidth - gap : folded ? after : width,
+        height: Math.max(0, height - chatTop),
+      };
+  const tools: PaneFrame = {
+    left: activeToolsOpen ? width - toolWidth : width,
+    top: safeTop,
+    width: activeToolsOpen ? toolWidth : 0,
+    height: Math.max(0, (laptop ? before : height) - safeTop),
+  };
   const consumedChatTop = Platform.OS === "android" ? insets.top : chat.top;
   const consumedToolsTop = Platform.OS === "android" ? insets.top : tools.top;
   const safePanel: Panel = !allowEmbeddedTools && (panel === "terminal" || panel === "files") ? "changes" : panel;
@@ -174,7 +159,7 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
           </MountedMotionPane>
           {allowEmbeddedTools && activeToolsOpen && chatVisible ? (
             <PadPaneResizer
-              left={tools.left - gap / 2 - 12}
+              left={tools.left - 12}
               top={tools.top}
               height={tools.height}
               toolWidth={toolWidth}
@@ -186,10 +171,10 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
             />
           ) : null}
           <MountedMotionPane
-            fixedWidth={allowEmbeddedTools ? toolWidth : Math.max(0, split && axis === "row" ? after - 12 : width)}
+            fixedWidth={toolWidth}
             frame={tools}
             visible={activeToolsOpen}
-            style={{ borderRadius: radius.panel, borderCurve: "continuous", backgroundColor: colors.background, borderWidth: split ? StyleSheet.hairlineWidth : 0, borderColor: colors.separator }}
+            style={{ backgroundColor: colors.plain, borderLeftWidth: split && !folded ? StyleSheet.hairlineWidth : 0, borderLeftColor: colors.fill }}
           >
             <ConsumedTopInset height={consumedToolsTop}>
               <SessionTools
@@ -506,65 +491,5 @@ export function SessionTools({
         ) : null}
       </View>
     </View>
-  );
-}
-
-function PreviewPicker({ cwd, onOpen, active }: { cwd?: string; onOpen: (port: number) => void; active: boolean }) {
-  const { pick } = useLocale();
-  const { ports, error } = usePorts(active);
-  const insets = usePageInsets();
-  const [typed, setTyped] = useState("");
-  const port = Number(typed);
-  const valid = Number.isInteger(port) && port > 0 && port < 65536;
-  const sorted = useMemo(() => [...(ports ?? [])].sort((a, b) => Number(b.cwd === cwd) - Number(a.cwd === cwd)), [ports, cwd]);
-  return (
-    <KeyboardAwareScrollView keyboardShouldPersistTaps="handled" bottomOffset={16} contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 16, gap: 16 }}>
-      <View style={{ alignItems: "flex-start", gap: 10, paddingVertical: 12 }}>
-        <Icon sf="globe" md="language" size={40} color={colors.secondaryLabel} />
-        <Text style={[type.title, { color: colors.label }]}>
-          {pick({ zh: "查看运行结果", en: "Preview Running App", ja: "実行結果をプレビュー" })}
-        </Text>
-        <Text style={[type.subhead, { color: colors.secondaryLabel }]}>
-          {pick({
-            zh: "打开电脑上的网页，在这里查看效果，继续和 Agent 对话。",
-            en: "Open a local web server from your computer here while continuing to chat with the agent.",
-            ja: "PC 上のローカル Web サーバーをここで確認しながら Agent と対話できます。",
-          })}
-        </Text>
-      </View>
-      {ports === null && !error ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <ActivityIndicator size="small" color={colors.secondaryLabel} />
-          <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
-            {pick({ zh: "正在查找网页服务…", en: "Scanning local servers…", ja: "Web サービスを検索中…" })}
-          </Text>
-        </View>
-      ) : null}
-      {ports?.length === 0 ? (
-        <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
-          {pick({
-            zh: "还没有发现网页服务，也可以直接输入端口。",
-            en: "No local web servers found yet. You can also enter a port directly.",
-            ja: "Web サービスはまだ見つかりません。ポート番号を直接入力することもできます。",
-          })}
-        </Text>
-      ) : null}
-      {sorted.map((entry, index) => <PortRow key={entry.port} entry={entry} position={positionOf(index, sorted.length)} onPress={() => onOpen(entry.port)} />)}
-      {error ? <Text style={[type.footnote, { color: colors.danger }]}>{error}</Text> : null}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: colors.fill, padding: 10, borderRadius: radius.control, borderCurve: "continuous" }}>
-        <Text style={{ fontFamily: mono, color: colors.secondaryLabel }}>localhost:</Text>
-        <TextInput
-          accessibilityLabel={pick({ zh: "预览端口", en: "Preview port", ja: "プレビューポート" })}
-          value={typed}
-          onChangeText={(value) => setTyped(value.replace(/\D/g, "").slice(0, 5))}
-          placeholder="3000"
-          placeholderTextColor={colors.placeholder as string}
-          keyboardType="number-pad"
-          onSubmitEditing={() => valid && onOpen(port)}
-          style={{ flex: 1, minHeight: 44, color: colors.label, fontFamily: mono }}
-        />
-        <Button title={pick({ zh: "打开", en: "Open", ja: "開く" })} size="small" disabled={!valid} onPress={() => onOpen(port)} />
-      </View>
-    </KeyboardAwareScrollView>
   );
 }

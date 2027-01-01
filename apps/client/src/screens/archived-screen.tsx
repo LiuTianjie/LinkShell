@@ -2,10 +2,9 @@ import { LegendList } from "@legendapp/list/react-native";
 import type { SessionSummary } from "@linkshell/wire";
 import { useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { View } from "react-native";
 import { usePageInsets } from "@/components/adaptive-page";
 import { SessionRow, positionOf } from "@/components/session-row";
-import { EmptyState, LoadingState, unreachable, WaitingForComputer } from "@/components/state-views";
+import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
 import { useActions, useClient, useConnection, useRetainedComputers } from "@/lib/client";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { listComputers, useComputers } from "@/lib/computers";
@@ -24,7 +23,7 @@ interface ArchivedEntry {
 /** Archived sessions: out of the way, one long-press from coming back. */
 export function ArchivedScreen() {
   const insets = usePageInsets();
-  const { pick } = useLocale();
+  const { pick, t } = useLocale();
   const params = useLocalSearchParams<{ scope?: string }>();
   const saved = useComputers((state) => state.saved);
   const live = useComputers((state) => state.live);
@@ -40,24 +39,28 @@ export function ArchivedScreen() {
   const sessionsById = useClient((state) => state.sessions);
   const { loadArchived } = useActions();
   const [loaded, setLoaded] = useState(false);
-  const offline = useClient((state) => unreachable(state.status));
+  const status = useClient((state) => state.status);
+  const [retry, setRetry] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const now = useNow();
 
   const retained = useRetainedComputers(computers, allScope);
-  const online = useClient((state) => state.status === "online");
+  const online = status === "online";
   const nextBefore = useClient((state) => state.archivedNextBefore);
   const paging = useRef(false);
 
-  // Single-computer archived loading (existing behavior).
+  // Ignore stale results if the selected computer changes during a retry.
   useEffect(() => {
     if (allScope || !online) return;
+    let active = true;
     setError(null);
+    setLoaded(false);
     loadArchived().then(
-      () => setLoaded(true),
-      (reason: unknown) => setError(describeActionError(reason)),
+      () => { if (active) setLoaded(true); },
+      (reason: unknown) => { if (active) setError(describeActionError(reason)); },
     );
-  }, [allScope, loadArchived, online]);
+    return () => { active = false; };
+  }, [allScope, loadArchived, online, computer.key, retry]);
 
   // All-computers archived loading across every online retained connection.
   const loadedArchiveKeysRef = useRef<Set<string>>(new Set());
@@ -156,6 +159,13 @@ export function ArchivedScreen() {
     ? allAnyOnline && archived.length === 0 && (allLoadedCount === 0 || allHasMore)
     : !loaded || nextBefore !== undefined;
 
+  const archiveLabel = pick({ zh: "归档的会话", en: "archived sessions", ja: "アーカイブ済みのセッション" });
+  const archiveContent = stillLoading ? (
+    <LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} />
+  ) : (
+    <EmptyState icon={{ sf: "archivebox", md: "archive" }} title={pick({ zh: "没有归档的会话", en: "No archived sessions", ja: "アーカイブ済みのセッションはありません" })} message={pick({ zh: "长按会话可以归档，归档后不会出现在首页。", en: "Long-press a session to archive it. Archived sessions leave the home page.", ja: "セッションを長押しするとアーカイブできます。アーカイブするとホームに表示されなくなります。" })} />
+  );
+
   return (
     <LegendList<ArchivedEntry>
       onEndReached={more}
@@ -176,15 +186,13 @@ export function ArchivedScreen() {
       contentContainerStyle={{ padding: 16, paddingBottom: Math.max(16, insets.bottom + 16) }}
       style={{ flex: 1, backgroundColor: colors.background }}
       ListEmptyComponent={
-        !allScope && error ? (
-          <EmptyState icon={{ sf: "exclamationmark.triangle", md: "warning" }} title={pick({ zh: "读取失败", en: "Couldn't load", ja: "読み込めませんでした" })} message={error} />
-        ) : stillLoading ? (
-          !allScope && offline ? <WaitingForComputer what={pick({ zh: "归档的会话", en: "archived sessions", ja: "アーカイブ済みのセッション" })} /> : <LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} />
-        ) : (
-          <View style={{ paddingTop: 40 }}>
-            <EmptyState icon={{ sf: "archivebox", md: "archive" }} title={pick({ zh: "没有归档的会话", en: "No archived sessions", ja: "アーカイブ済みのセッションはありません" })} message={pick({ zh: "长按会话可以归档，归档后不会出现在首页。", en: "Long-press a session to archive it. Archived sessions leave the home page.", ja: "セッションを長押しするとアーカイブできます。アーカイブするとホームに表示されなくなります。" })} />
-          </View>
-        )
+        !allScope && status === "locked" ? (
+          <LockedComputer />
+        ) : (allScope ? !allAnyOnline : unreachable(status) || status === "idle") ? (
+          <WaitingForComputer what={archiveLabel} />
+        ) : !allScope && error ? (
+          <EmptyState icon={{ sf: "exclamationmark.triangle", md: "warning" }} title={pick({ zh: "读取失败", en: "Couldn't load", ja: "読み込めませんでした" })} message={error} action={online ? { title: t("common.retry"), onPress: () => setRetry((n) => n + 1) } : undefined} />
+        ) : archiveContent
       }
     />
   );

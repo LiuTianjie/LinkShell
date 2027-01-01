@@ -1,6 +1,7 @@
 import type { MenuAction } from "@react-native-menu/menu";
 import { AppMenu } from "@/components/app-menu";
 import { View } from "react-native";
+import { COMPOSER_BUTTON_SIZE } from "@/lib/composer-layout";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
 import { Icon } from "./icon";
@@ -55,14 +56,14 @@ export function PlusMenu({ canAttachImages, canAttachAudio, canAttachFiles, hasC
         style={{
           width: 44,
           height: 44,
-          borderRadius: 22,
-          backgroundColor: colors.fill,
           alignItems: "center",
           justifyContent: "center",
           opacity: disabled ? 0.5 : 1,
         }}
       >
-        <Icon sf="plus" md="add" size={15} weight="medium" />
+        <View style={{ width: COMPOSER_BUTTON_SIZE, height: COMPOSER_BUTTON_SIZE, borderRadius: COMPOSER_BUTTON_SIZE / 2, backgroundColor: colors.fill, alignItems: "center", justifyContent: "center" }}>
+          <Icon sf="plus" md="add" size={14} weight="medium" />
+        </View>
       </View>
     </AppMenu>
   );

@@ -62,6 +62,23 @@ const micAutoBtn = $("micautoswitch");
 if (micAutoBtn) pressable(micAutoBtn, () => { if (typeof toggleMicAutoSwitch === "function") toggleMicAutoSwitch(); });
 const micInstallBtn = $("micinstall");
 if (micInstallBtn) pressable(micInstallBtn, () => { if (typeof requestMicInstall === "function") requestMicInstall(); });
+if (app) {
+  bar.classList.add("mobile");
+  $("grip").classList.remove("gone");
+  const more = $("moretools");
+  const dots = more.innerHTML;
+  more.classList.remove("gone");
+  pressable(more, () => {
+    closeMenu();
+    const open = !bar.classList.contains("more");
+    bar.classList.toggle("more", open);
+    more.innerHTML = open ? ICON.close : dots;
+    more.classList.toggle("on", open);
+    more.setAttribute("aria-expanded", String(open));
+    bar.scrollLeft = bar.scrollTop = 0;
+    layout();
+  });
+}
 pressable($("info"), toggleConnectionPanel);
 tappable($("closeinfo"), closeMenu);
 // On a phone the button is there only while the key bar is not, which is while the page knows of no keyboard:
@@ -579,7 +596,7 @@ function applyLang(force) {
   }
   $("privacyhead").textContent = copy.privacyHead;
   $("langhead").textContent = copy.langHead;
-  for (const [id, label] of [["mode", copy.barMode], ["keyboard", copy.barKeyboard], ["quick", copy.barQuick], ["clipbar", copy.barClip], ["fit", copy.barFit], ["info", copy.barInfo], ["full", copy.barFull], ["orb", copy.orbExpand],
+  for (const [id, label] of [["grip", copy.barGrip], ["moretools", copy.barMore], ["mode", copy.barMode], ["keyboard", copy.barKeyboard], ["quick", copy.barQuick], ["clipbar", app ? copy.barClip + " · " + copy.barInfo : copy.barClip], ["fit", copy.barFit], ["info", copy.barInfo], ["full", copy.barFull], ["orb", copy.orbExpand],
     ["sheetkeys", copy.barKeyboard], ["sheetclose", copy.close], ["quickkey", copy.barQuick], ["composekey", copy.composeAria], ["hide", copy.hideKeys], ["composeclose", copy.composeClose],
     ["words", copy.wordsAria], ["typing", copy.typingAria], ["shortcut", copy.shortcutAria], ["makerkey", copy.makerKey], ["makername", copy.makerName]]) {
     $(id).setAttribute("aria-label", label);

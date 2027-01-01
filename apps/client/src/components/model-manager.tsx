@@ -1,6 +1,6 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
-import { ActivityIndicator, Alert, Pressable, Switch, View } from "react-native";
+import { ActivityIndicator, Alert, Pressable, StyleSheet, Switch, View } from "react-native";
 import { cancelModelDownload, checkModels, downloadModels, removeModels, useDictationModels } from "@/lib/dictation-models";
 import {
   detector, downloadBytes, filesToRemove, installedBytes, installedLanguages, languages, localePack,
@@ -10,7 +10,9 @@ import {
 import { detectDeviceSystemLocale, useLocale } from "@/lib/locale";
 import type { DictationPreferences, VoiceLanguage } from "@/lib/voice-lexicon";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { type } from "@/theme/type";
+import { SettingsMenu } from "./settings-list";
+import { hasNativeSpeechSupport } from "../../modules/link-layout";
 import { Button } from "./button";
 import { Text } from "./fixed-text";
 import { Icon } from "./icon";
@@ -92,34 +94,34 @@ export function ModelManager({ prefs, onSave }: Props) {
     : pick({ zh: "共享组件", en: "Shared files", ja: "共通ファイル" });
 
   return (
-    <View style={{ backgroundColor: colors.card, borderRadius: radius.card, padding: 16, gap: 12 }}>
+    <View style={{ gap: 10 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Text style={[type.headline, { color: colors.label, flex: 1 }]}>{firstUse
-          ? pick({ zh: "选择离线语音模型", en: "Choose offline models", ja: "音声モデルを選択" })
+        <Text accessibilityRole="header" style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", flex: 1 }]}>{firstUse
+          ? pick({ zh: "选择语言", en: "Choose offline models", ja: "音声モデルを選択" })
           : pick({ zh: "模型管理", en: "Manage models", ja: "モデル管理" })}</Text>
         {checking ? <ActivityIndicator size="small" color={colors.accent} /> : checked && ready.length ? (
           <Text style={note}>{modelSize(installedBytes(ready))}</Text>
         ) : null}
       </View>
       <Text style={note}>{pick({
-        zh: "可多选。下载后由 TinyASR 在本机转写，录音不会上传。取消勾选会停用该语言，保留已下载的文件。",
+        zh: "可多选。取消勾选会停用该语言，保留已下载的模型。",
         en: "Select one or more languages. TinyASR works offline and keeps audio on your device. Unchecking a language keeps its files.",
         ja: "複数選択できます。音声は端末内で処理され、送信されません。選択を解除してもファイルは残ります。",
       })}</Text>
-      {checked && languages.map((lang) => {
+      {checked && <View>{languages.map((lang, index) => {
         const selectedRow = selected.includes(lang);
         const present = installed.includes(lang);
         const file = packs[speech[lang]];
         return (
-          <View key={lang} style={{ flexDirection: "row", alignItems: "center", borderTopWidth: 0.5, borderTopColor: colors.separator }}>
+          <View key={lang} style={{ flexDirection: "row", alignItems: "center", borderTopWidth: index ? StyleSheet.hairlineWidth : 0, borderTopColor: colors.fillStrong }}>
             <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: selectedRow, disabled: busy }} disabled={busy}
               onPress={() => toggle(lang)} style={({ pressed }) => ({
-                flex: 1, flexDirection: "row", alignItems: "center", gap: 12, paddingTop: 12, minHeight: 55, opacity: pressed ? 0.6 : 1,
+                flex: 1, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 6, minHeight: 52, opacity: pressed ? 0.6 : 1,
               })}>
               <Icon sf={selectedRow ? "checkmark.circle.fill" : "circle"} md={selectedRow ? "check_circle" : "radio_button_unchecked"}
-                size={23} color={selectedRow ? colors.accent : colors.tertiaryLabel} />
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text style={[type.callout, { color: colors.label, fontWeight: "600" }]}>{labels[lang]}</Text>
+                size={20} color={selectedRow ? colors.accent : colors.tertiaryLabel} />
+              <View style={{ flex: 1, flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", columnGap: 8 }}>
+                <Text style={[type.callout, { color: colors.label }]}>{labels[lang]}</Text>
                 <Text style={note}>{present
                   ? pick({ zh: "已下载", en: "Installed", ja: "導入済み" }) + " · " + modelSize(file.installedBytes)
                   : modelSize(file.bytes)}</Text>
@@ -129,11 +131,11 @@ export function ModelManager({ prefs, onSave }: Props) {
               disabled={busy} onPress={() => confirmRemove(lang)} /> : null}
           </View>
         );
-      })}
+      })}</View>}
       {checked && selected.length > 1 ? (
-        <View style={{ borderTopWidth: 0.5, borderTopColor: colors.separator, paddingTop: 12, gap: 6 }}>
+        <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.fillStrong, paddingTop: 12, gap: 6 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-            <Text style={[type.subhead, { flex: 1, fontWeight: "600", color: colors.label }]}>{autoTitle}</Text>
+            <Text style={[type.callout, { flex: 1, color: colors.label }]}>{autoTitle}</Text>
             <Switch value={auto} disabled={busy} accessibilityLabel={autoTitle} trackColor={{ true: colors.accentFill }}
               onValueChange={(value) => setDraft(normalizeChoice(selected, value ? "auto" : "app", speechLocale))} />
           </View>
@@ -144,20 +146,10 @@ export function ModelManager({ prefs, onSave }: Props) {
           })}</Text>
         </View>
       ) : null}
-      {checked && !auto && modes.length > 1 ? (
-        <View style={{ gap: 8 }}>
-          <Text style={note}>{pick({ zh: "听写语言", en: "Dictation language", ja: "音声入力の言語" })}</Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {modes.map((mode) => (
-              <Pressable key={mode} disabled={busy} onPress={() => setDraft({ selected, language: mode })}
-                accessibilityRole="radio" accessibilityState={{ selected: language === mode }}
-                style={{ backgroundColor: language === mode ? colors.accentSoft : colors.fill, paddingHorizontal: 12, minHeight: 40,
-                  justifyContent: "center", borderRadius: radius.control }}>
-                <Text style={[type.footnote, { color: language === mode ? colors.accent : colors.label }]}>{manualLabels[mode]}</Text>
-              </Pressable>
-            ))}
-          </View>
-        </View>
+      {checked && !busy && modes.length > 1 && language !== "auto" ? (
+        <SettingsMenu title={pick({ zh: "听写语言", en: "Dictation language", ja: "音声入力の言語" })}
+          options={modes.map((value) => ({ value, label: manualLabels[value] }))}
+          selected={language} onChange={(value) => setDraft({ selected, language: value })} />
       ) : null}
       {transfer ? (
         <View style={{ gap: 6 }} accessibilityLiveRegion="polite">
@@ -180,7 +172,7 @@ export function ModelManager({ prefs, onSave }: Props) {
         </View>
       ) : null}
       {error ? <Text accessibilityRole="alert" style={[type.footnote, { color: colors.danger }]}>{error}</Text> : null}
-      {!checked && !checking && error ? <Button title={retry} onPress={() => void checkModels(true)} /> : null}
+      {!checked && !checking && error && hasNativeSpeechSupport() ? <Button variant="plain" title={retry} onPress={() => void checkModels(true)} /> : null}
       {checked && !busy ? (
         <>
           {missing.some((file) => shared.includes(file)) ? <Text style={note}>{pick({

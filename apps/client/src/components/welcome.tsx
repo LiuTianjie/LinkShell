@@ -1,11 +1,11 @@
 import * as Clipboard from "expo-clipboard";
 import { Link, router } from "expo-router";
-import { Pressable, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { haptics } from "@/lib/haptics";
 import { MOBILE_LOCALE_OPTIONS, useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
-import { mono, radius, type } from "@/theme/type";
+import { mono, type } from "@/theme/type";
 import { Button } from "./button";
 import { Icon } from "./icon";
 import { EmptyState, LoadingState } from "./state-views";
@@ -79,7 +79,7 @@ export function Welcome() {
         </Text>
       </View>
 
-      <View style={{ backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", padding: 16, gap: 10 }}>
+      <View style={{ paddingTop: 16, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.fillStrong, gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Icon sf="desktopcomputer" md="desktop_windows" size={20} color={colors.label} />
           <Text style={[type.headline, { color: colors.label }]}>{t("welcome.desktopTitle")}</Text>
@@ -102,7 +102,7 @@ export function Welcome() {
         }}
         accessibilityRole="button"
         accessibilityLabel={t("common.copy")}
-        style={({ pressed }) => ({ backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", padding: 16, gap: 10, opacity: pressed ? 0.6 : 1 })}
+        style={({ pressed }) => ({ paddingTop: 16, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.fillStrong, gap: 8, opacity: pressed ? 0.6 : 1 })}
       >
         <Text style={[type.headline, { color: colors.label }]}>{t("welcome.cliTitle")}</Text>
         <Text selectable style={{ fontFamily: mono, fontSize: 13.5, lineHeight: 21, color: colors.label }}>
@@ -116,7 +116,7 @@ export function Welcome() {
 
       <View style={{ gap: 10 }}>
         <Button title={t("welcome.scanQrToAdd")} variant="primary" size="large" wide onPress={() => router.push("/pair")} />
-        <Button title={account ? t("welcome.accountAndComputers") : t("welcome.signInAccount")} variant="tonal" size="large" wide onPress={() => router.push("/account")} />
+        <Button title={account ? t("welcome.accountAndComputers") : t("welcome.signInAccount")} variant="tonal" size="large" wide onPress={() => router.push(account ? "/account" : "/sign-in")} />
         <Button title={t("connection.lanDirect")} variant="plain" onPress={() => router.push("/connect")} />
         <Text style={[type.footnote, { color: colors.tertiaryLabel, textAlign: "center", paddingHorizontal: 12 }]}>
           {t("welcome.footerHint")}

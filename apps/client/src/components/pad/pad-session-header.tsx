@@ -169,7 +169,7 @@ export const PadSessionHeader = memo(function PadSessionHeader({
         gap: 8,
         overflow: "hidden",
         borderBottomWidth: StyleSheet.hairlineWidth,
-        borderBottomColor: colors.separator,
+        borderBottomColor: colors.fill,
         backgroundColor: colors.plain,
       }}
     >

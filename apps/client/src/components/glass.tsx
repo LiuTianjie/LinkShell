@@ -6,7 +6,7 @@ import { colors, palette } from "@/theme/colors";
 
 const liquidGlass = isLiquidGlassAvailable() && isGlassEffectAPIAvailable();
 
-function useReduceTransparency(): boolean {
+export function useReduceTransparency(): boolean {
   const [reduce, setReduce] = useState(false);
   useEffect(() => {
     void AccessibilityInfo.isReduceTransparencyEnabled().then(setReduce);

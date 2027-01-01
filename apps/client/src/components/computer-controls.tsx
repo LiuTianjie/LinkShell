@@ -9,7 +9,8 @@ import { useComputers } from "@/lib/computers";
 import { useLocale } from "@/lib/locale";
 import { haptics } from "@/lib/haptics";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { SettingsRow } from "./settings-list";
+import { type } from "@/theme/type";
 
 export function useComputerPresentation() {
   const { computer } = useConnection();
@@ -83,47 +84,6 @@ export function ComputerAction({
   expanded?: boolean;
   onPress: () => void;
 }) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={expanded == null ? undefined : { expanded }}
-      onPress={() => {
-        haptics.selection();
-        onPress();
-      }}
-      style={({ pressed }) => ({
-        minHeight: 46,
-        paddingVertical: 8,
-        paddingHorizontal: 4,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-        borderRadius: radius.control,
-        backgroundColor: pressed ? colors.fill : "transparent",
-      })}
-    >
-      {icon ? <Icon {...icon} size={18} color={colors.secondaryLabel} /> : null}
-      {detail ? (
-        <>
-          {/* The label keeps its line; the value gives way, cut in the middle so a long name keeps its ends. */}
-          <Text numberOfLines={1} style={[type.callout, { flexShrink: 0, maxWidth: "70%", color: colors.label, fontWeight: "600" }]}>{label}</Text>
-          <Text
-            numberOfLines={1}
-            ellipsizeMode="middle"
-            style={[type.footnote, { flex: 1, textAlign: "right", color: colors.secondaryLabel }]}
-          >
-            {detail}
-          </Text>
-        </>
-      ) : (
-        <Text style={[type.callout, { flex: 1, color: colors.label, fontWeight: "600" }]}>{label}</Text>
-      )}
-      <Icon
-        sf={expanded == null ? "chevron.right" : expanded ? "chevron.up" : "chevron.down"}
-        md={expanded == null ? "chevron_right" : expanded ? "expand_less" : "expand_more"}
-        size={13}
-        color={colors.secondaryLabel}
-      />
-    </Pressable>
-  );
+  return <SettingsRow title={label} value={detail} expanded={expanded} icon={icon}
+    onPress={() => { haptics.selection(); onPress(); }} />;
 }

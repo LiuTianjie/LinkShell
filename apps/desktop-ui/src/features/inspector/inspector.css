@@ -1,5 +1,5 @@
 @layer components {
-  /* Flat high-contrast monochrome primary action button */
+  /* Primary action button */
   .inspector-keycap-btn {
     background-color: var(--ls-primary-bg);
     color: var(--ls-primary-fg);

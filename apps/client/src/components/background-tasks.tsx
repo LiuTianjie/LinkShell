@@ -8,7 +8,7 @@ import { Icon } from "./icon";
 import { StatusDot } from "./status";
 import { Button } from "./button";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { type } from "@/theme/type";
 import { duration } from "@/lib/format";
 import { useNow } from "@/lib/use-now";
 import { useLocale } from "@/lib/locale";
@@ -44,7 +44,7 @@ export function TaskList({ sessionId, tasks }: { sessionId: string; tasks: Backg
   const hidden = ended.length - keep;
   return <View style={{ gap: 10, marginBottom: 18 }}>
     <Text style={[type.headline, { color: colors.label, paddingHorizontal: 4, paddingTop: Platform.OS === "android" ? 16 : 0 }]}>{pick({ zh: "后台任务", en: "Background Tasks", ja: "バックグラウンドタスク" })}</Text>
-    {[...live, ...(expanded ? ended : ended.slice(0, keep))].map((task) => <PressableFeedback key={task.id} accessibilityRole="button" accessibilityLabel={pick({ zh: `${task.title}，${pick(TASK_STATUS_TEXT[task.state])}`, en: `${task.title}, ${pick(TASK_STATUS_TEXT[task.state])}`, ja: `${task.title}、${pick(TASK_STATUS_TEXT[task.state])}` })} onPress={() => router.push({ pathname: "/session/[id]/task/[task]", params: { id: sessionId, task: task.id } })} style={{ padding: 14, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.sheetCard, flexDirection: "row", gap: 12, alignItems: "center" }}>
+    {[...live, ...(expanded ? ended : ended.slice(0, keep))].map((task) => <PressableFeedback key={task.id} accessibilityRole="button" accessibilityLabel={pick({ zh: `${task.title}，${pick(TASK_STATUS_TEXT[task.state])}`, en: `${task.title}, ${pick(TASK_STATUS_TEXT[task.state])}`, ja: `${task.title}、${pick(TASK_STATUS_TEXT[task.state])}` })} onPress={() => router.push({ pathname: "/session/[id]/task/[task]", params: { id: sessionId, task: task.id } })} style={{ paddingVertical: 10, paddingHorizontal: 4, flexDirection: "row", gap: 12, alignItems: "center" }}>
       <Icon sf="terminal" md="terminal" size={22} color={colors.secondaryLabel} />
       <View style={{ flex: 1, gap: 5 }}>
         <Text numberOfLines={2} style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>{task.title}</Text>

@@ -1,5 +1,5 @@
 import { router, Stack } from "expo-router";
-import { useHeaderHeight } from "expo-router/react-navigation";
+import { SettingsDivider as Separator, SettingsMenu, SettingsRow, SettingsSection as Section } from "@/components/settings-list";
 import { Image } from "expo-image";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Linking, Platform, Pressable, StyleSheet, useColorScheme, View } from "react-native";
@@ -20,7 +20,7 @@ import { LinkDot } from "@/components/status";
 import { haptics } from "@/lib/haptics";
 import { MOBILE_LOCALE_OPTIONS, useLocale, type Locale } from "@/lib/locale";
 import { colors, palette } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { type } from "@/theme/type";
 
 // Account, preferences, and computers on one clean grouped page:
 // who you are signed in as, membership state, UI language, and every computer this phone can reach.
@@ -37,34 +37,9 @@ function localizedSignUpUrl(locale: Locale): string {
   return locale === "zh" ? SIGN_UP_URL : SIGN_UP_URL.replace("/zh/register", "/en/register");
 }
 
-function Section({ title, footer, children }: { title?: string; footer?: string; children: React.ReactNode }) {
-  return (
-    <View style={{ gap: 7 }}>
-      {title ? (
-        <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", paddingHorizontal: 14 }]}>
-          {title}
-        </Text>
-      ) : null}
-      <View style={{ backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
-        {children}
-      </View>
-      {footer ? (
-        <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingHorizontal: 14 }]}>
-          {footer}
-        </Text>
-      ) : null}
-    </View>
-  );
-}
-
-function Separator({ inset = 16 }: { inset?: number }) {
-  return <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator, marginLeft: inset }} />;
-}
-
 function Row({
   icon,
   iconTint = colors.secondaryLabel,
-  iconBackground = colors.fill,
   title,
   badge,
   detail,
@@ -78,7 +53,6 @@ function Row({
 }: {
   icon?: Pick<IconProps, "sf" | "md">;
   iconTint?: IconProps["color"];
-  iconBackground?: IconProps["color"];
   title: string;
   badge?: string;
   detail?: string;
@@ -109,45 +83,18 @@ function Row({
         flexDirection: "row",
         alignItems: "center",
         gap: 12,
-        minHeight: compact ? 46 : 50,
-        paddingHorizontal: 16,
+        minHeight: compact ? 48 : 52,
         paddingVertical: compact ? 8 : 10,
         backgroundColor: pressed ? colors.fill : undefined,
       })}
     >
-      {icon ? (
-        <View
-          style={{
-            width: 30,
-            height: 30,
-            borderRadius: radius.control,
-            borderCurve: "continuous",
-            backgroundColor: iconBackground,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Icon {...icon} size={15} color={iconTint} weight="medium" />
-        </View>
-      ) : null}
+      {icon ? <View style={{ width: 22, alignItems: "center" }}><Icon {...icon} size={19} color={iconTint} /></View> : null}
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
           <Text numberOfLines={1} style={[type.callout, { flexShrink: 1, color: tint, fontWeight: badge ? "600" : "400" }]}>
             {title}
           </Text>
-          {badge ? (
-            <View
-              style={{
-                paddingHorizontal: 7,
-                paddingVertical: 2,
-                borderRadius: radius.chip,
-                borderCurve: "continuous",
-                backgroundColor: colors.accentSoft,
-              }}
-            >
-              <Text numberOfLines={1} style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>{badge}</Text>
-            </View>
-          ) : null}
+          {badge ? <Text style={[type.footnote, { color: colors.accent }]}>{badge}</Text> : null}
         </View>
         {detail ? (
           <Text numberOfLines={detailLines} style={[type.footnote, { color: colors.secondaryLabel }]}>
@@ -232,12 +179,10 @@ function ProviderButton({ provider, busy, disabled, onPress }: { provider: OAuth
 
 function PreferencesSection() {
   const { locale, preference, setPreference, t, pick } = useLocale();
-  const [languageExpanded, setLanguageExpanded] = useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateStatusText, setUpdateStatusText] = useState<string | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
 
-  const currentOption = MOBILE_LOCALE_OPTIONS.find((opt) => opt.value === preference) ?? MOBILE_LOCALE_OPTIONS[0]!;
 
   const checkAndroidUpdate = async () => {
     if (Platform.OS !== "android" || updateBusy) return;
@@ -273,71 +218,16 @@ function PreferencesSection() {
 
   return (
     <Section title={pick({ zh: "偏好设置", en: "Preferences", ja: "設定" })}>
-      <Row
-        icon={{ sf: "globe", md: "language" }}
-        iconTint={colors.secondaryLabel}
-        title={t("locale.label")}
-        accessory={
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{currentOption.label(locale)}</Text>
-            <Icon
-              sf={languageExpanded ? "chevron.up" : "chevron.down"}
-              md={languageExpanded ? "expand_less" : "expand_more"}
-              size={12}
-              color={colors.tertiaryLabel}
-              weight="semibold"
-            />
-          </View>
-        }
-        onPress={() => {
-          haptics.selection();
-          setLanguageExpanded((value) => !value);
-        }}
-      />
-      {languageExpanded
-        ? MOBILE_LOCALE_OPTIONS.map((option) => {
-            const selected = preference === option.value;
-            return (
-              <View key={option.value}>
-                <Separator inset={58} />
-                <Pressable
-                  accessibilityRole="radio"
-                  accessibilityState={{ selected }}
-                  onPress={() => {
-                    haptics.selection();
-                    setPreference(option.value);
-                    setLanguageExpanded(false);
-                  }}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    minHeight: 44,
-                    paddingLeft: 58,
-                    paddingRight: 16,
-                    backgroundColor: pressed ? colors.fill : undefined,
-                  })}
-                >
-                  <Text style={[type.subhead, { color: selected ? colors.accent : colors.label, fontWeight: selected ? "600" : "400" }]}>
-                    {option.label(locale)}
-                  </Text>
-                  {selected ? <Icon sf="checkmark" md="check" size={14} color={colors.accent} weight="bold" /> : null}
-                </Pressable>
-              </View>
-            );
-          })
-        : null}
-      <Separator inset={58} />
-      <Row
-        icon={{ sf: "mic", md: "mic" }}
+      <SettingsMenu icon={{ sf: "globe", md: "language" }} title={t("locale.label")} selected={preference}
+        options={MOBILE_LOCALE_OPTIONS.map(({ value, label }) => ({ value, label: label(locale) }))}
+        onChange={setPreference} />
+      <Separator inset={34} />
+      <SettingsRow icon={{ sf: "mic", md: "mic" }}
         title={pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" })}
-        detail={pick({ zh: "模型管理、热词与纠错记忆", en: "Models, vocabulary and corrections", ja: "モデル管理・辞書・修正の学習" })}
-        accessory={<Icon sf="chevron.right" md="chevron_right" size={15} color={colors.tertiaryLabel} />}
-        onPress={() => router.push("/dictation")}
-      />
+        onPress={() => router.push("/dictation")} />
       {Platform.OS === "android" ? (
         <>
-          <Separator inset={58} />
+          <Separator inset={34} />
           <Row
             icon={{ sf: "arrow.down.circle", md: "system_update" }}
             iconTint={colors.accent}
@@ -363,17 +253,31 @@ function PreferencesSection() {
   );
 }
 
-function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; emailOpen: boolean; onEmailOpenChange: (open: boolean) => void }) {
+export function SignInScreen() {
+  const width = useContentWidth() - 40;
+  const insets = usePageInsets();
+  const account = useAccount((s) => s.session);
+  useEffect(() => {
+    if (account) {
+      if (router.canGoBack()) router.back();
+      else router.replace("/account");
+    }
+  }, [account]);
+  return (
+    <KeyboardAwareScrollView keyboardShouldPersistTaps="handled" bottomOffset={24}
+      contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 12, paddingBottom: Math.max(24, insets.bottom) }}>
+      <SignInForm width={width} />
+    </KeyboardAwareScrollView>
+  );
+}
+
+function SignInForm({ width }: { width: number }) {
   const { locale, pick } = useLocale();
   const { fontScale } = useWindowDimensions();
   const providersInline = width >= 320 * fontScale;
   const signIn = useAccount((state) => state.signIn);
   const signInWith = useAccount((state) => state.signInWith);
   const [email, setEmail] = useState("");
-  const emailRef = useRef<TextInput>(null);
-  useEffect(() => {
-    if (emailOpen) emailRef.current?.focus();
-  }, [emailOpen]);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [provider, setProvider] = useState<OAuthProvider | null>(null);
@@ -381,7 +285,7 @@ function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; em
   const passwordRef = useRef<TextInput>(null);
   const working = busy || provider !== null;
   const ready = /\S+@\S+\.\S+/.test(email) && password.length > 0 && !working;
-  const loginDisabled = working || (emailOpen && !ready);
+  const loginDisabled = !ready;
 
   const continueWith = async (next: OAuthProvider) => {
     if (working) return;
@@ -430,9 +334,8 @@ function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; em
         </View>
       </View>
       <View style={{ gap: 12 }}>
-        <View style={{ display: emailOpen ? "flex" : "none", backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
+        <View style={{ borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fillStrong }}>
           <TextInput
-            ref={emailRef}
             value={email}
             onChangeText={setEmail}
             accessibilityLabel={pick({ zh: "邮箱", en: "Email", ja: "メールアドレス" })}
@@ -465,14 +368,10 @@ function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; em
         </View>
         {error ? <Text style={[type.footnote, { color: colors.danger, paddingHorizontal: 4 }]}>{error}</Text> : null}
         <Pressable
-          onPress={() => (emailOpen ? void submit() : onEmailOpenChange(true))}
+          onPress={() => void submit()}
           disabled={loginDisabled}
           accessibilityRole="button"
-          accessibilityLabel={
-            emailOpen
-              ? pick({ zh: "使用邮箱登录", en: "Sign in with email", ja: "メールでサインイン" })
-              : pick({ zh: "登录 LinkShell", en: "Sign in to LinkShell", ja: "LinkShell にサインイン" })
-          }
+          accessibilityLabel={pick({ zh: "使用邮箱登录", en: "Sign in with email", ja: "メールでサインイン" })}
           accessibilityState={{ disabled: loginDisabled, busy }}
           style={({ pressed }) => ({
             minHeight: 52,
@@ -490,7 +389,6 @@ function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; em
             <ActivityIndicator color={colors.onAccent} />
           ) : (
             <Text
-              key={emailOpen ? "submit" : "open"}
               numberOfLines={1}
               style={[
                 type.headline,
@@ -501,9 +399,7 @@ function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; em
                 },
               ]}
             >
-              {emailOpen
-                ? pick({ zh: "登录", en: "Sign in", ja: "サインイン" })
-                : pick({ zh: "登录 LinkShell", en: "Sign in to LinkShell", ja: "LinkShell にサインイン" })}
+              {pick({ zh: "登录", en: "Sign in", ja: "サインイン" })}
             </Text>
           )}
         </Pressable>
@@ -521,8 +417,7 @@ function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; em
           </View>
         </View>
       </View>
-      {emailOpen ? (
-        <Pressable
+      <Pressable
           onPress={() => void Linking.openURL(localizedSignUpUrl(locale))}
           accessibilityRole="link"
           style={{ alignSelf: "center", minHeight: 44, paddingHorizontal: 12, justifyContent: "center" }}
@@ -533,8 +428,7 @@ function SignInForm({ width, emailOpen, onEmailOpenChange }: { width: number; em
               {pick({ zh: "注册 iTool 账号", en: "Create iTool account", ja: "iTool アカウント作成" })}
             </Text>
           </Text>
-        </Pressable>
-      ) : null}
+      </Pressable>
     </View>
   );
 }
@@ -576,7 +470,7 @@ function AccountStats({ onlineCount, offlineCount, directCount, totalCount }: { 
   );
 }
 
-function AccountCard({
+function AccountProfile({
   userId,
   email,
   stats,
@@ -589,7 +483,7 @@ function AccountCard({
   const initial = (email ?? "?").slice(0, 1).toUpperCase();
   return (
     <Section>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 14 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 14 }}>
         <View style={{ width: 46, height: 46, borderRadius: 23, backgroundColor: colors.accentFill, alignItems: "center", justifyContent: "center" }}>
           <Text style={[type.title3, { fontWeight: "600", color: colors.onAccent }]}>{initial}</Text>
         </View>
@@ -606,11 +500,11 @@ function AccountCard({
           </Text>
         </View>
       </View>
-      <Separator inset={16} />
+      <Separator inset={0} />
       <AccountMembership key={userId} userId={userId} embedded />
       {stats ? (
         <>
-          <Separator inset={16} />
+          <Separator inset={0} />
           <AccountStats onlineCount={stats.online} offlineCount={stats.offline} directCount={stats.direct} totalCount={stats.total} />
         </>
       ) : null}
@@ -625,7 +519,6 @@ function SignOutSection() {
       <Row
         icon={{ sf: "rectangle.portrait.and.arrow.right", md: "logout" }}
         iconTint={colors.danger}
-        iconBackground={colors.dangerSoft}
         title={t("common.signOut")}
         tint={colors.danger}
         compact
@@ -649,43 +542,13 @@ function SignOutSection() {
 }
 
 function AddComputerActions() {
-  const { t } = useLocale();
-  const actions: { key: string; icon: Pick<IconProps, "sf" | "md">; label: string; onPress: () => void }[] = [
-    { key: "pair", icon: { sf: "qrcode.viewfinder", md: "qr_code_scanner" }, label: t("welcome.scanQrToAdd"), onPress: () => router.push("/pair") },
-    { key: "direct", icon: { sf: "wifi", md: "wifi" }, label: t("connection.lanDirect"), onPress: () => router.push("/connect") },
-  ];
+  const { t, pick } = useLocale();
   return (
-    <View style={{ flexDirection: "row", gap: 10 }}>
-      {actions.map((action) => (
-        <Pressable
-          key={action.key}
-          accessibilityRole="button"
-          accessibilityLabel={action.label}
-          onPress={() => {
-            haptics.selection();
-            action.onPress();
-          }}
-          style={({ pressed }) => ({
-            flex: 1,
-            minHeight: 42,
-            paddingHorizontal: 12,
-            borderRadius: radius.card,
-            borderCurve: "continuous",
-            backgroundColor: pressed ? colors.fill : colors.card,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 8,
-          })}
-        >
-          <Icon {...action.icon} size={15} color={colors.accent} weight="medium" />
-          {/* Two lines rather than an ellipsis: at 320pt in en/ja half a row cannot hold the whole action. */}
-          <Text numberOfLines={2} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600", textAlign: "center", paddingVertical: 4 }]}>
-            {action.label}
-          </Text>
-        </Pressable>
-      ))}
-    </View>
+    <Section title={pick({ zh: "添加电脑", en: "Add computer", ja: "PC を追加" })}>
+      <SettingsRow icon={{ sf: "qrcode.viewfinder", md: "qr_code_scanner" }} title={t("welcome.scanQrToAdd")} onPress={() => router.push("/pair")} />
+      <Separator inset={34} />
+      <SettingsRow icon={{ sf: "wifi", md: "wifi" }} title={t("connection.lanDirect")} onPress={() => router.push("/connect")} />
+    </Section>
   );
 }
 
@@ -715,7 +578,7 @@ function ComputerRow({ computer, current, grouped = false }: { computer: Compute
         : `${t("connection.lanDirect")} · ${computer.url.replace(/^wss?:\/\//, "")}`;
 
   return (
-    <ComputerSwipe computer={computer} name={name} enabled={computerRemovable(computer, online)} background={colors.card}>
+    <ComputerSwipe computer={computer} name={name} enabled={computerRemovable(computer, online)} background={colors.plain}>
       {(remove) => (
         <Row
           icon={computer.kind === "relay" ? { sf: "laptopcomputer", md: "laptop_mac" } : { sf: "wifi", md: "wifi" }}
@@ -742,14 +605,12 @@ function ComputerRow({ computer, current, grouped = false }: { computer: Compute
 
 export function AccountScreen() {
   const { t, pick } = useLocale();
-  const headerHeight = useHeaderHeight();
   const insets = usePageInsets();
   const parentWidth = useContentWidth();
   const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
   const width = measuredWidth ?? parentWidth;
   const { fontScale } = useWindowDimensions();
   const account = useAccount((state) => state.session);
-  const [emailOpen, setEmailOpen] = useState(false);
   const [offlineExpanded, setOfflineExpanded] = useState<boolean | null>(null);
   const saved = useComputers((state) => state.saved);
   const live = useComputers((state) => state.live);
@@ -782,9 +643,8 @@ export function AccountScreen() {
 
   const currentIsOffline = grouped.offline.some((item) => item.key === current.key);
   const showOffline = offlineExpanded ?? (currentIsOffline || (grouped.online.length === 0 && grouped.connecting.length === 0 && grouped.direct.length === 0));
-  const showManagement = Boolean(account);
-  const columns = showManagement && width >= Math.max(760, 720 * fontScale);
-  const leftColumnWidth = columns ? Math.min(352, Math.max(300, Math.round((width - 72) * 0.36))) : Math.min(account ? 460 : 420, width - 32);
+  const columns = width >= Math.max(760, 720 * fontScale);
+  const leftColumnWidth = columns ? Math.min(352, Math.max(300, Math.round((width - 72) * 0.36))) : Math.min(640, width - 40);
 
   const computersFooter = pick({
     zh: `${computers.length ? "向左滑动可移除电脑 · " : ""}所有账号、配对与局域网隧道通信均端到端加密。`,
@@ -802,20 +662,18 @@ export function AccountScreen() {
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="on-drag"
       contentInsetAdjustmentBehavior="never"
-      style={{ flex: 1, backgroundColor: colors.background }}
+      style={{ flex: 1, backgroundColor: colors.plain }}
       contentContainerStyle={{
         flexGrow: 1,
-        justifyContent: showManagement || emailOpen || computers.length > 0 ? "flex-start" : "center",
-        paddingHorizontal: columns ? 24 : 16,
-        paddingTop: showManagement ? 12 : Math.max(headerHeight, insets.top + 56) + 8,
+        paddingHorizontal: columns ? 24 : 20,
+        paddingTop: 16,
         paddingBottom: Math.max(insets.bottom, 24) + 32,
       }}
     >
       <Stack.Screen
         options={{
-          title: account ? t("nav.account") : "",
-          headerLargeTitleEnabled: false,
-          headerTransparent: !account,
+          title: pick({ zh: "设置", en: "Settings", ja: "設定" }),
+          headerStyle: { backgroundColor: colors.plain as string },
           headerShadowVisible: false,
         }}
       />
@@ -824,56 +682,44 @@ export function AccountScreen() {
           flexDirection: columns ? "row" : "column",
           alignItems: columns ? "flex-start" : "center",
           justifyContent: "center",
-          gap: columns ? 24 : 20,
+          gap: columns ? 36 : 28,
           width: "100%",
           ...(columns ? { maxWidth: 980, alignSelf: "center" } : null),
         }}
       >
-        <View style={{ width: leftColumnWidth, minWidth: 0, gap: 16 }}>
+        <View style={{ width: leftColumnWidth, minWidth: 0, gap: 24 }}>
           {account ? (
-            <AccountCard
+            <AccountProfile
               userId={account.userId}
               email={account.email}
-              stats={showManagement && computers.length > 0 ? { online: grouped.online.length, offline: grouped.offline.length, direct: grouped.direct.length, total: computers.length } : undefined}
+              stats={computers.length > 0 ? { online: grouped.online.length, offline: grouped.offline.length, direct: grouped.direct.length, total: computers.length } : undefined}
             />
           ) : (
-            <SignInForm width={leftColumnWidth} emailOpen={emailOpen} onEmailOpenChange={setEmailOpen} />
+            <Pressable accessibilityRole="button" onPress={() => router.push("/sign-in")}
+              style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 14, paddingVertical: 10, opacity: pressed ? 0.6 : 1 })}>
+              <Image source={require("../../assets/mark.png")} style={{ width: 48, height: 48 }} contentFit="contain" />
+              <View style={{ flex: 1, gap: 3 }}>
+                <Text style={[type.headline, { color: colors.label }]}>{pick({ zh: "登录 LinkShell", en: "Sign in to LinkShell", ja: "LinkShell にサインイン" })}</Text>
+                <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{pick({ zh: "同步同一账号下的电脑", en: "Sync computers on your account", ja: "アカウントの PC を同期" })}</Text>
+              </View>
+              <Icon sf="chevron.right" md="chevron_right" size={14} color={colors.tertiaryLabel} weight="semibold" />
+            </Pressable>
           )}
-          {columns || !showManagement ? <PreferencesSection /> : null}
-          {!showManagement && computers.length > 0 ? (
-            <Section title={`${t("nav.computers")} (${computers.length})`}>
+          <PreferencesSection />
+          {columns && account ? <SignOutSection /> : null}
+        </View>
+
+        <View style={columns ? { flex: 1, minWidth: 0, gap: 24, paddingLeft: 32, borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.fillStrong } : { width: leftColumnWidth, minWidth: 0, gap: 26 }}>
+          {!account ? (computers.length ? (
+            <Section title={t("nav.computers")}>
               {computers.map((computer, index) => (
                 <View key={computer.key}>
-                  {index > 0 ? <Separator inset={58} /> : null}
+                  {index > 0 ? <Separator inset={34} /> : null}
                   <ComputerRow computer={computer} current={computer.key === current.key} />
                 </View>
               ))}
             </Section>
-          ) : null}
-          {!showManagement ? (
-            <View style={{ flexDirection: "row", justifyContent: "center", gap: 16 }}>
-              <Pressable
-                onPress={() => router.push("/pair")}
-                accessibilityRole="button"
-                style={({ pressed }) => ({ minHeight: 44, paddingHorizontal: 12, paddingVertical: 10, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-              >
-                <Text style={[type.footnote, { color: colors.secondaryLabel, textAlign: "center" }]}>{t("welcome.scanQrToAdd")}</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => router.push("/connect")}
-                accessibilityRole="button"
-                style={({ pressed }) => ({ minHeight: 44, paddingHorizontal: 12, paddingVertical: 10, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-              >
-                <Text style={[type.footnote, { color: colors.secondaryLabel, textAlign: "center" }]}>{t("connection.lanDirect")}</Text>
-              </Pressable>
-            </View>
-          ) : null}
-          {columns && account ? <SignOutSection /> : null}
-        </View>
-
-        {showManagement ? (
-          <View style={columns ? { flex: 1, minWidth: 0, gap: 16 } : { width: leftColumnWidth, minWidth: 0, gap: 16 }}>
-            <AddComputerActions />
+          ) : null) : <>
             {computers.length === 0 ? (
               <Section title={t("nav.computers")} footer={computersFooter}>
                 <View style={{ paddingHorizontal: 16, paddingVertical: 18, gap: 4 }}>
@@ -882,9 +728,9 @@ export function AccountScreen() {
                   </Text>
                   <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
                     {pick({
-                      zh: "在电脑端登录同一账号即可自动出现，也可通过上方方式添加。",
-                      en: "Sign in to the same account on your computer, or add one above.",
-                      ja: "PC で同じアカウントにサインインするか、上から追加できます。",
+                      zh: "在电脑端登录同一账号即可自动出现，也可在下方添加。",
+                      en: "Sign in to the same account on your computer, or add one below.",
+                      ja: "PC で同じアカウントにサインインするか、下から追加できます。",
                     })}
                   </Text>
                 </View>
@@ -895,7 +741,7 @@ export function AccountScreen() {
                   <Section title={`${pick({ zh: "在线", en: "Online", ja: "オンライン" })} (${grouped.online.length})`}>
                     {grouped.online.map((computer, index) => (
                       <View key={computer.key}>
-                        {index > 0 ? <Separator inset={58} /> : null}
+                        {index > 0 ? <Separator inset={34} /> : null}
                         <ComputerRow computer={computer} current={computer.key === current.key} grouped />
                       </View>
                     ))}
@@ -905,7 +751,7 @@ export function AccountScreen() {
                   <Section title={`${t("connection.connecting")} (${grouped.connecting.length})`}>
                     {grouped.connecting.map((computer, index) => (
                       <View key={computer.key}>
-                        {index > 0 ? <Separator inset={58} /> : null}
+                        {index > 0 ? <Separator inset={34} /> : null}
                         <ComputerRow computer={computer} current={computer.key === current.key} grouped />
                       </View>
                     ))}
@@ -915,7 +761,7 @@ export function AccountScreen() {
                   <Section title={`${t("connection.lanDirect")} (${grouped.direct.length})`}>
                     {grouped.direct.map((computer, index) => (
                       <View key={computer.key}>
-                        {index > 0 ? <Separator inset={58} /> : null}
+                        {index > 0 ? <Separator inset={34} /> : null}
                         <ComputerRow computer={computer} current={computer.key === current.key} grouped />
                       </View>
                     ))}
@@ -953,7 +799,7 @@ export function AccountScreen() {
                     {showOffline
                       ? grouped.offline.map((computer) => (
                           <View key={computer.key}>
-                            <Separator inset={16} />
+                            <Separator inset={0} />
                             <ComputerRow computer={computer} current={computer.key === current.key} grouped />
                           </View>
                         ))
@@ -966,10 +812,10 @@ export function AccountScreen() {
                 )}
               </>
             )}
-            {!columns ? <PreferencesSection /> : null}
-            {!columns && account ? <SignOutSection /> : null}
-          </View>
-        ) : null}
+          </>}
+          <AddComputerActions />
+          {!columns && account ? <SignOutSection /> : null}
+        </View>
       </View>
     </KeyboardAwareScrollView>
   );

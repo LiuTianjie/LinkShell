@@ -224,7 +224,7 @@ export function ConnectScreen() {
           <Text style={[type.caption, { color: colors.tertiaryLabel }]}>
             {throughGateway
               ? pick({
-                  zh: "在同一 Wi-Fi 下优先走局域网毫秒级直连；离开局域网时自动无缝回退至加密网关。",
+                  zh: "同一 Wi-Fi 下优先直连，离开后自动切换到加密网关。",
                   en: "Connects directly over local Wi-Fi and falls back automatically to the encrypted gateway when away.",
                   ja: "同一 Wi-Fi では LAN 直結を優先し、外出時は暗号化ゲートウェイへ自動フォールバックします。",
                 })
@@ -245,18 +245,15 @@ export function ConnectScreen() {
               alignItems: "center",
               justifyContent: "space-between",
               gap: 12,
-              backgroundColor: colors.card,
-              borderRadius: radius.control,
-              borderCurve: "continuous",
-              paddingHorizontal: 14,
+              paddingHorizontal: 4,
               paddingVertical: 10,
             }}
           >
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={[type.callout, { color: colors.label }]}>
                 {pick({
-                  zh: "局域网端到端隧道握手",
-                  en: "LAN E2EE Tunnel Handshake",
+                  zh: "加密局域网连接",
+                  en: "Encrypt LAN connections",
                   ja: "LAN エンドツーエンド暗号化トンネル",
                 })}
               </Text>
@@ -300,14 +297,7 @@ export function ConnectScreen() {
             {pick({ zh: "局域网发现的电脑", en: "Discovered on LAN", ja: "LAN 上のコンピュータ" })}
           </Text>
           {lanHosts.length > 0 ? (
-            <View
-              style={{
-                backgroundColor: colors.card,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                overflow: "hidden",
-              }}
-            >
+            <View>
               {lanHosts.map((host, index) => {
                 const discoveredUrl = lanHostUrl(host);
                 if (!discoveredUrl) return null;
@@ -321,7 +311,7 @@ export function ConnectScreen() {
                 return (
                   <View key={`${discoveredUrl}-${host.machineId ?? host.fingerprint ?? host.name}`}>
                     {index > 0 ? (
-                      <View style={{ marginLeft: 14, height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
+                      <View style={{ marginLeft: 30, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
                     ) : null}
                     <Pressable
                       accessibilityRole="button"
@@ -330,7 +320,7 @@ export function ConnectScreen() {
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 10,
-                        paddingHorizontal: 14,
+                        paddingHorizontal: 4,
                         paddingVertical: 11,
                         backgroundColor: pressed ? colors.fill : "transparent",
                       })}
@@ -374,10 +364,7 @@ export function ConnectScreen() {
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 8,
-                backgroundColor: colors.card,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                paddingHorizontal: 14,
+                paddingHorizontal: 4,
                 paddingVertical: 12,
               }}
             >
@@ -394,7 +381,7 @@ export function ConnectScreen() {
         </View>
       ) : null}
 
-      <View style={{ gap: 8, paddingTop: 4 }}>
+      {!online ? <View style={{ gap: 8, paddingTop: 4 }}>
         <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
           {pick({
             zh: "在电脑终端确保 Host 守护进程已启动：",
@@ -424,7 +411,7 @@ export function ConnectScreen() {
           </Text>
           <Icon sf="doc.on.doc" md="content_copy" size={14} color={colors.secondaryLabel} />
         </Pressable>
-      </View>
+      </View> : null}
     </KeyboardAwareScrollView>
   );
 }

@@ -56,7 +56,7 @@ describe("Android appearance while the app remains loaded", () => {
     expect(colors.accent).toEqual({ dynamic: { light: brandColors.accent[0], dark: brandColors.accent[1] } });
   });
 
-  it("keeps plain-string palette accent aligned with Terracotta brand tokens (zero indigo)", async () => {
+  it("keeps plain-string palette accent aligned with the shared brand tokens", async () => {
     const { palette } = await import("@/theme/colors");
     expect(palette.light.accent).toBe(brandColors.accent[0]);
     expect(palette.dark.accent).toBe(brandColors.accent[1]);

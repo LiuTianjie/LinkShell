@@ -294,7 +294,7 @@
     box-shadow: var(--ls-focus-ring);
   }
 
-  /* 26x26 Precision Terracotta Armed Send Keycap + Machined Stop Control */
+  /* Brand blue for send, neutral for stop. */
   .ls-composer-send-btn {
     display: inline-flex;
     align-items: center;

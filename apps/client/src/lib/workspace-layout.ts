@@ -60,7 +60,7 @@ export function homeSplitMetrics(params: {
       threePane: false,
       showSidebar,
       sidebarWidth: before,
-      toolWidth: Math.max(0, split && axis === "row" ? after - 12 : width),
+      toolWidth: Math.max(0, split && axis === "row" ? after : width),
     };
   }
   if (!split) {

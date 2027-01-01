@@ -855,7 +855,7 @@ export function ChangesContent({
             {mode === "git" && gitTruncated ? (
               <Text style={[type.caption, { color: colors.waiting, paddingHorizontal: 4 }]}>{t("changes.truncated")}</Text>
             ) : null}
-            <View style={{ backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
+            <View>
               {files.map((entry, index) => (
                 <FileRow
                   key={`${mode}:${entry.path}`}
@@ -1030,7 +1030,7 @@ export function ChangesContent({
               value={commitMessageDraft}
               onChangeText={setCommitMessageDraft}
               placeholder={pick({
-                zh: "输入提交说明（直接执行 git commit，零 Token 消耗）",
+                zh: "输入提交说明",
                 en: "Commit message (runs git commit directly)",
                 ja: "コミットメッセージを入力",
               })}

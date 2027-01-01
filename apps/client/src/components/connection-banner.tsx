@@ -98,11 +98,10 @@ export function ConnectionBanner() {
   );
   // Non-blocking upgrade notice whenever an unlocked host lags behind `HOST_PROTOCOL` (v5).
   const outdated = useClient((state) => isHostOutdated(state.machine));
-  const hairline = StyleSheet.hairlineWidth ?? 0.5;
-  const cardBorder = { borderWidth: hairline, borderColor: colors.separator };
+  const row = { paddingVertical: 12, paddingHorizontal: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fillStrong };
   if (status === "online" && outdated) {
     return (
-      <View style={{ marginTop: 8, flexDirection: "row", alignItems: "center", gap: 12, padding: 14, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.card, ...cardBorder }}>
+      <View style={{ marginTop: 8, flexDirection: "row", alignItems: "center", gap: 12, ...row }}>
         <Icon sf="arrow.down.circle" md="system_update" size={18} color={colors.secondaryLabel} />
         <View style={{ flex: 1, gap: 2 }}>
           <Text style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>{pick({ zh: "电脑上的 LinkShell 比 App 旧", en: "LinkShell on the computer is older than the app", ja: "PC の LinkShell がアプリより古いです" })}</Text>
@@ -122,11 +121,7 @@ export function ConnectionBanner() {
           flexDirection: "row",
           alignItems: "center",
           gap: 12,
-          padding: 14,
-          borderRadius: radius.card,
-          borderCurve: "continuous",
-          backgroundColor: colors.card,
-          ...cardBorder,
+          ...row,
           overflow: "hidden",
         }}
       >
@@ -167,7 +162,7 @@ export function ConnectionBanner() {
         accessibilityRole="button"
         accessibilityHint={pick({ zh: "输入访问密码", en: "Enter the access password", ja: "アクセスパスワードを入力" })}
         outerStyle={{ marginTop: 8 }}
-        style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 14, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.card, ...cardBorder, overflow: "hidden" }}
+        style={{ flexDirection: "row", alignItems: "center", gap: 12, ...row, overflow: "hidden" }}
       >
         <Icon sf="lock.fill" md="lock" size={18} color={colors.secondaryLabel} />
         <View style={{ flex: 1, gap: 2 }}>
@@ -196,11 +191,7 @@ export function ConnectionBanner() {
         flexDirection: "row",
         alignItems: "center",
         gap: 12,
-        padding: 14,
-        borderRadius: radius.card,
-        borderCurve: "continuous",
-        backgroundColor: colors.card,
-        ...cardBorder,
+        ...row,
         overflow: "hidden",
       }}
     >

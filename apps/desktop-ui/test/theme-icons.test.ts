@@ -297,8 +297,8 @@ describe("WCAG AA >= 4.5:1 multi-elevation contrast across Light and Dark modes"
     expect(getTerminalAnsiPalette("dark")).toEqual(terminalDarkAnsiPalette);
     expect(terminalLightAnsiPalette.background).toBe("#faf9f6");
     expect(terminalDarkAnsiPalette.background).toBe("#161614");
-    expect(terminalLightAnsiPalette.cursor).toBe("#ac4a2d");
-    expect(terminalDarkAnsiPalette.cursor).toBe("#e38466");
+    expect(terminalLightAnsiPalette.cursor).toBe(brandColors.accent[0]);
+    expect(terminalDarkAnsiPalette.cursor).toBe(brandColors.accent[1]);
 
     for (const key of [
       "foreground",

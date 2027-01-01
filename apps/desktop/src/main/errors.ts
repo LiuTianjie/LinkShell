@@ -46,6 +46,7 @@ export const DESKTOP_ERROR_CODES = [
   "invalidKeepAwake",
   "updateInProgress",
   "pathGone",
+  "attachmentChanged",
   "unsupportedOpenWith",
   "appNotFound",
   "xcodeMacOnly",

@@ -9,7 +9,7 @@ import { Icon, type IconProps } from "./icon";
 
 export function LoadingState({ label }: { label?: string }) {
   return (
-    <View style={{ paddingVertical: 64, alignItems: "center", gap: 12 }}>
+    <View style={{ paddingVertical: 32, alignItems: "center", gap: 12 }}>
       <ActivityIndicator color={colors.secondaryLabel} />
       {label ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{label}</Text> : null}
     </View>
@@ -28,10 +28,10 @@ export function EmptyState({
   action?: { title: string; onPress: () => void };
 }) {
   return (
-    <View style={{ paddingVertical: 56, paddingHorizontal: 32, alignItems: "center", gap: 10 }}>
+    <View style={{ paddingVertical: 32, paddingHorizontal: 16, alignItems: "center", gap: 10 }}>
       {/* The symbol alone, as system empty states draw it: a tinted square behind it reads as decoration. */}
       <View style={{ marginBottom: 4 }}>
-        <Icon {...icon} size={40} color={colors.secondaryLabel} />
+        <Icon {...icon} size={30} color={colors.secondaryLabel} />
       </View>
       <Text style={[type.headline, { color: colors.label, textAlign: "center" }]}>{title}</Text>
       {message ? (

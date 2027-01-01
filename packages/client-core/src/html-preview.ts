@@ -6,7 +6,7 @@ const elements = new Set("article section main header footer aside nav div span 
 const omitted = new Set("head script style template noscript svg math iframe object embed audio video canvas".split(" "));
 const escape = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 // A Claude option can be a styled mockup. Keep only non-interactive box and
-// typography properties with literal values. Host file previews remain unstyled.
+// typography properties with literal values. File previews use the separate sandboxed document builder.
 const optionStyle = /^(?:color|background(?:-color)?|border(?:-(?:radius|color|style|width|top|right|bottom|left))?|margin(?:-(?:top|right|bottom|left))?|padding(?:-(?:top|right|bottom|left))?|gap|font-(?:size|weight|style|family)|text-align|line-height|display|flex(?:-direction|-wrap)?|justify-content|align-items|width|height|max-width|min-height)$/i;
 function mockupStyle(raw: string) {
   const style: string[] = [];

@@ -27,6 +27,8 @@ export interface ComposerAttachmentInput {
   isText?: boolean;
   /** Already uploaded host path (skips `fs.upload` on retries or restored queued links). */
   uploadedPath?: string;
+  /** A file-backed draft can yield one encoded chunk per acknowledged write. */
+  readChunks?(): Iterable<string> | AsyncIterable<string>;
   readBase64(): Promise<string>;
   readText?(): Promise<string>;
 }
@@ -157,11 +159,23 @@ export function routeAttachment(
   return "upload";
 }
 
-export function attachmentsNeedUpload(
-  attachments: readonly Pick<ComposerAttachmentInput, "mimeType" | "size" | "isText" | "uploadedPath">[],
-  capabilities?: AgentCapabilities,
-): boolean {
-  return attachments.some((item) => routeAttachment(item, capabilities) === "upload");
+type AttachmentMetadata = Pick<ComposerAttachmentInput, "mimeType" | "size" | "isText" | "uploadedPath">;
+
+// Several individually inlineable photos can exceed the combined message limit.
+// Use the same plan before choosing a worktree and when sending the actual message.
+function attachmentRoutes(attachments: readonly AttachmentMetadata[], capabilities?: AgentCapabilities) {
+  let remaining = MAX_INLINE_BYTES;
+  return attachments.map((item): AttachmentRoute => {
+    const route = routeAttachment(item, capabilities);
+    if (route === "upload" || route === "resource_link") return route;
+    if (item.size > remaining) return "upload";
+    remaining -= item.size;
+    return route;
+  });
+}
+
+export function attachmentsNeedUpload(attachments: readonly AttachmentMetadata[], capabilities?: AgentCapabilities): boolean {
+  return attachmentRoutes(attachments, capabilities).includes("upload");
 }
 
 /**
@@ -175,26 +189,32 @@ export async function uploadAttachmentBase64(options: {
   callUpload: UploadCall;
   timeoutMs?: number;
 }): Promise<MethodResult<"fs.upload">> {
-  const { dir, name, callUpload, timeoutMs = UPLOAD_TIMEOUT_MS } = options;
   const clean = options.base64.replace(/\s+/g, "");
-  if (clean.length <= UPLOAD_CHUNK_BASE64_CHARS) {
-    return callUpload({ dir, name, data: clean }, timeoutMs);
+  function* chunks() {
+    for (let start = 0; start < clean.length; start += UPLOAD_CHUNK_BASE64_CHARS) {
+      yield clean.slice(start, start + UPLOAD_CHUNK_BASE64_CHARS);
+    }
   }
-  let appendPath: string | undefined;
-  let offset = 0;
-  let lastResult: MethodResult<"fs.upload"> | undefined;
-  for (let start = 0; start < clean.length; start += UPLOAD_CHUNK_BASE64_CHARS) {
-    const slice = clean.slice(start, start + UPLOAD_CHUNK_BASE64_CHARS);
-    lastResult = await callUpload(
-      appendPath === undefined
-        ? { dir, name, data: slice }
-        : { dir, name, data: slice, appendPath, offset },
-      timeoutMs,
-    );
-    appendPath = lastResult.path;
-    offset = lastResult.size;
+  return uploadAttachmentChunks({ ...options, chunks: chunks() });
+}
+
+export async function uploadAttachmentChunks({
+  dir, name, callUpload, chunks, timeoutMs = UPLOAD_TIMEOUT_MS,
+}: {
+  dir: string;
+  name: string;
+  callUpload: UploadCall;
+  chunks: Iterable<string> | AsyncIterable<string>;
+  timeoutMs?: number;
+}): Promise<MethodResult<"fs.upload">> {
+  let result: MethodResult<"fs.upload"> | undefined;
+  for await (const data of chunks) {
+    result = await callUpload({
+      dir, name, data,
+      ...(result ? { appendPath: result.path, offset: result.size } : {}),
+    }, timeoutMs);
   }
-  return lastResult!;
+  return result ?? callUpload({ dir, name, data: "" }, timeoutMs);
 }
 
 function missingUploadDirMessage(name: string, locale: Locale): string {
@@ -238,8 +258,9 @@ export async function buildPromptContentBlocks(options: {
   }
 
   const attachmentBlocks: ContentBlock[] = [];
-  for (const item of attachments) {
-    const route = routeAttachment(item, capabilities);
+  const routes = attachmentRoutes(attachments, capabilities);
+  for (const [index, item] of attachments.entries()) {
+    const route = routes[index]!;
     if (route === "resource_link") {
       attachmentBlocks.push({
         type: "resource_link",
@@ -255,13 +276,10 @@ export async function buildPromptContentBlocks(options: {
         if (!callUpload || !uploadDir) {
           throw new Error(missingUploadDirMessage(item.name, locale));
         }
-        const base64 = await item.readBase64();
-        const uploaded = await uploadAttachmentBase64({
-          dir: uploadDir,
-          name: item.name,
-          base64,
-          callUpload,
-        });
+        const options = { dir: uploadDir, name: item.name, callUpload };
+        const uploaded = item.readChunks
+          ? await uploadAttachmentChunks({ ...options, chunks: item.readChunks() })
+          : await uploadAttachmentBase64({ ...options, base64: await item.readBase64() });
         path = uploaded.path;
         uploadCache?.set(item.id, path);
       }

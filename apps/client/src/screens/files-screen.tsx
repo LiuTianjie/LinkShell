@@ -77,12 +77,12 @@ const Row = memo(function Row({
 }) {
   const menu = useRef<FloatingMenuHandle>(null);
   const { pick } = useLocale();
-  const top = position === "first" || position === "only";
   const bottom = position === "last" || position === "only";
   const glyph: Glyph = entry.file ? fileGlyph(entry.name) : { sf: "folder.fill", md: "folder" };
   return (
     <OwnedFloatingMenu
       handle={menu}
+      previewBackground={colors.plain}
       title={entry.name}
       actions={[
         { id: "rename", title: pick({ zh: "重命名", en: "Rename", ja: "名前を変更" }), image: "square.and.pencil" },
@@ -95,10 +95,7 @@ const Row = memo(function Row({
     >
       <PressableFeedback
         onPress={() => onPress(entry)}
-        onLongPress={() => {
-          haptics.selection();
-          menu.current?.open();
-        }}
+        onLongPress={() => menu.current?.open()}
         accessibilityRole="button"
         accessibilityState={{ selected }}
         accessibilityLabel={entry.file ? pick({ zh: `文件 ${entry.name}`, en: `File ${entry.name}`, ja: `ファイル ${entry.name}` }) : pick({ zh: `文件夹 ${entry.name}`, en: `Folder ${entry.name}`, ja: `フォルダ ${entry.name}` })}
@@ -114,13 +111,8 @@ const Row = memo(function Row({
           flexDirection: "row",
           alignItems: "center",
           gap: 12,
-          paddingLeft: 14,
-          backgroundColor: selected ? colors.accentSoft : colors.card,
-          borderTopLeftRadius: top ? radius.card : 0,
-          borderTopRightRadius: top ? radius.card : 0,
-          borderBottomLeftRadius: bottom ? radius.card : 0,
-          borderBottomRightRadius: bottom ? radius.card : 0,
-          borderCurve: "continuous",
+          paddingLeft: 4,
+          backgroundColor: selected ? colors.accentSoft : "transparent",
         }}
       >
         <View style={{ width: 24, alignItems: "center" }}>
@@ -134,7 +126,7 @@ const Row = memo(function Row({
             gap: 10,
             minHeight: 46,
             paddingVertical: 10,
-            paddingRight: 14,
+            paddingRight: 4,
             borderBottomWidth: bottom ? 0 : StyleSheet.hairlineWidth,
             borderBottomColor: colors.separator,
           }}

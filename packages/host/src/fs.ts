@@ -468,7 +468,7 @@ async function existingDirectory(path: string): Promise<string> {
   return dir;
 }
 
-const MAX_UPLOAD_FILE_BYTES = 512 * 1024 * 1024;
+// fs.upload bounds each RPC payload. Check offsets on every append without capping the full file.
 
 /** Writes an uploaded file into `dir`, never over an existing one; appends subsequent chunks at `offset`. */
 export async function uploadFile(input: {
@@ -508,9 +508,6 @@ export async function uploadFile(input: {
       if (offset !== info.size) {
         throw RpcError.app("invalid_params", `上传分片偏移量不匹配（期望 ${info.size}，收到 ${offset}）`);
       }
-      if (offset + bytes.length > MAX_UPLOAD_FILE_BYTES) {
-        throw RpcError.app("too_large", `上传文件超过上限（${megabytes(MAX_UPLOAD_FILE_BYTES)}）`);
-      }
       let written = 0;
       while (written < bytes.length) {
         const { bytesWritten } = await handle.write(bytes, written, bytes.length - written, offset + written);
@@ -525,9 +522,6 @@ export async function uploadFile(input: {
 
   if (input.offset !== undefined && input.offset !== 0) {
     throw RpcError.app("invalid_params", "首块上传偏移量必须为 0");
-  }
-  if (bytes.length > MAX_UPLOAD_FILE_BYTES) {
-    throw RpcError.app("too_large", `上传文件超过上限（${megabytes(MAX_UPLOAD_FILE_BYTES)}）`);
   }
   const name = safeName(input.name);
   const ext = extname(name);

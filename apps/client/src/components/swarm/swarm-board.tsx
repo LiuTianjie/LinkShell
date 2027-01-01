@@ -63,12 +63,11 @@ const PostCard = memo(function PostCard({
   return (
     <View
       style={{
-        backgroundColor: highlighted ? colors.accentSoft : colors.card,
-        borderRadius: radius.card,
-        borderCurve: "continuous",
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: colors.separator,
-        padding: 13,
+        backgroundColor: highlighted ? colors.accentSoft : "transparent",
+        borderBottomWidth: StyleSheet.hairlineWidth,
+        borderBottomColor: colors.fill,
+        paddingHorizontal: 4,
+        paddingVertical: 10,
         gap: 8,
       }}
     >

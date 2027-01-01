@@ -22,6 +22,7 @@ import { LinkDot } from "@/components/status";
 import { relativeTime } from "@/lib/format";
 import { ComputerArt } from "@/components/computer-art";
 import { ComputerMetrics } from "@/components/computer-metrics";
+import { SettingsDivider, SettingsRow, SettingsSection } from "@/components/settings-list";
 import { ComputerSheetHeading, ComputerAction, useComputerPresentation } from "@/components/computer-controls";
 import { useClient, useConnection, useConnectionFor } from "@/lib/client";
 import {
@@ -422,138 +423,18 @@ function DeviceRow({ device, own, onRemove }: { device: PairedDevice; own: boole
   );
 }
 
-function ComputerPanel({
-  title,
-  children,
-  expanded = true,
-  onToggle,
-  onAdd,
-  detail,
-}: {
+function ComputerPanel({ title, children, expanded, onToggle, detail, icon }: {
   title: string;
   children: ReactNode;
-  expanded?: boolean;
-  onToggle?: () => void;
-  onAdd?: () => void;
+  expanded: boolean;
+  onToggle: () => void;
   detail?: string;
+  icon: React.ComponentProps<typeof SettingsRow>["icon"];
 }) {
-  const control = (icon: ReactNode) => (
-    <View
-      style={{
-        width: 26,
-        height: 26,
-        borderRadius: 13,
-        backgroundColor: colors.fill,
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      {icon}
-    </View>
-  );
-
-  if (onToggle && !expanded) {
-    return (
-      <View
-        style={{
-          backgroundColor: colors.card,
-          borderRadius: radius.card,
-          borderCurve: "continuous",
-          overflow: "hidden",
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", minHeight: 48, paddingHorizontal: 16, gap: 10 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: false }}
-            onPress={onToggle}
-            style={({ pressed }) => ({
-              flex: 1,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 8,
-              paddingVertical: 12,
-              opacity: pressed ? 0.6 : 1,
-            })}
-          >
-            <Text
-              accessibilityRole="header"
-              style={[type.callout, { flex: 1, fontWeight: "500", color: colors.label }]}
-            >
-              {title}
-            </Text>
-            {/* Capped: a long gateway error here used to take the whole row and push the chevron out. */}
-            {detail ? (
-              <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, maxWidth: "55%", color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
-                {detail}
-              </Text>
-            ) : null}
-            <Icon sf="chevron.down" md="expand_more" size={12} color={colors.tertiaryLabel} weight="semibold" />
-          </Pressable>
-          {onAdd ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={onAdd}
-              hitSlop={8}
-              style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
-            >
-              {control(<Icon sf="plus" md="add" size={14} color={colors.accent} weight="semibold" />)}
-            </Pressable>
-          ) : null}
-        </View>
-      </View>
-    );
-  }
-
   return (
-    <View style={{ gap: 7 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12 }}>
-        <Pressable
-          accessibilityRole={onToggle ? "button" : "header"}
-          accessibilityState={onToggle ? { expanded } : undefined}
-          disabled={!onToggle}
-          onPress={onToggle}
-          hitSlop={6}
-          style={({ pressed }) => ({
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            opacity: onToggle && pressed ? 0.6 : 1,
-          })}
-        >
-          <Text style={[type.footnote, { flex: 1, fontWeight: "600", color: colors.secondaryLabel }]}>{title}</Text>
-          {detail ? (
-            <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, maxWidth: "55%", color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
-              {detail}
-            </Text>
-          ) : null}
-          {onToggle ? (
-            <Icon sf="chevron.up" md="expand_less" size={11} color={colors.tertiaryLabel} weight="semibold" />
-          ) : null}
-        </Pressable>
-        {onAdd ? (
-          <Pressable
-            accessibilityRole="button"
-            onPress={onAdd}
-            hitSlop={8}
-            style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
-          >
-            {control(<Icon sf="plus" md="add" size={14} color={colors.accent} weight="semibold" />)}
-          </Pressable>
-        ) : null}
-      </View>
-      <View
-        style={{
-          backgroundColor: colors.card,
-          borderRadius: radius.card,
-          borderCurve: "continuous",
-          paddingHorizontal: 16,
-          paddingVertical: 4,
-        }}
-      >
-        {children}
-      </View>
+    <View>
+      <SettingsRow icon={icon} title={title} value={detail} expanded={expanded} onPress={onToggle} />
+      {expanded ? <View style={{ paddingBottom: 8 }}>{children}</View> : null}
     </View>
   );
 }
@@ -633,6 +514,7 @@ function DevicesSection({ defaultExpanded }: { defaultExpanded: boolean }) {
 
   return (
     <ComputerPanel
+      icon={{ sf: "antenna.radiowaves.left.and.right", md: "devices" }}
       title={pick({ zh: "连接与配对设备", en: "Relay & Paired Devices", ja: "中継とペアリング端末" })}
       expanded={expanded}
       onToggle={() => {
@@ -693,7 +575,7 @@ function DevicesSection({ defaultExpanded }: { defaultExpanded: boolean }) {
   );
 }
 
-function RemoteUpgradeCard({
+function RemoteUpgradeStatus({
   entry,
   name,
   onStart,
@@ -843,10 +725,9 @@ function RemoteUpgradeCard({
   return (
     <View
       style={{
-        borderRadius: radius.card,
-        borderCurve: "continuous",
-        backgroundColor: colors.sheetCard,
-        padding: 14,
+        borderTopWidth: StyleSheet.hairlineWidth,
+        borderTopColor: colors.fillStrong,
+        paddingVertical: 12,
         gap: 10,
       }}
     >
@@ -1161,6 +1042,7 @@ function Details() {
   const uninstalledAgents = useMemo(() => agents.filter((agent) => !agent.installed), [agents]);
   const agentPanel = (
     <ComputerPanel
+      icon={{ sf: "terminal", md: "terminal" }}
       title="Agent"
       expanded={agentsExpanded}
       onToggle={() => {
@@ -1250,22 +1132,29 @@ function Details() {
         <>
           {/* Align with docs/design/visual-system.md: mobile resources use compact info rows directly with trend history collapsed by default. */}
           <ComputerMetrics data={data} />
-          {agentPanel}
-          <ComputerAction
-            label={t("nav.usage")}
-            icon={{ sf: "chart.bar", md: "bar_chart" }}
-            onPress={() => router.push("/usage")}
-          />
-          <DevicesSection defaultExpanded={false} />
+          <SettingsSection title={pick({ zh: "工作区", en: "Workspace", ja: "ワークスペース" })}>
+            {agentPanel}
+            <SettingsDivider inset={34} />
+            <ComputerAction
+              label={t("nav.usage")}
+              icon={{ sf: "chart.bar", md: "bar_chart" }}
+              onPress={() => router.push("/usage")}
+            />
+          </SettingsSection>
         </>
       ) : null}
-      <View style={{ borderRadius: radius.card, backgroundColor: colors.sheetCard, paddingHorizontal: 14 }}>
+      <SettingsSection title={pick({ zh: "电脑设置", en: "Computer settings", ja: "コンピュータ設定" })}>
+        {online && <>
+          <DevicesSection defaultExpanded={false} />
+          <SettingsDivider inset={34} />
+        </>}
         <ComputerAction
           label={pick({ zh: "连接方式", en: "Connection", ja: "接続方式" })}
           detail={transport}
           icon={{ sf: "network", md: "lan" }}
           onPress={() => router.push("/connect")}
         />
+        <SettingsDivider inset={34} />
         <ComputerAction
           label={pick({ zh: "电脑名称", en: "Computer name", ja: "コンピュータ名" })}
           detail={name}
@@ -1273,16 +1162,19 @@ function Details() {
           onPress={() => router.push({ pathname: "/rename-computer", params: { computer: computer.key } })}
         />
         {supportsRemoteUpgrade && !upgradeEntry ? (
-          <ComputerAction
-            label={pick({ zh: "远程检查更新", en: "Check & update host", ja: "リモート更新を確認" })}
-            detail={machine?.hostVersion ? `v${machine.hostVersion}` : undefined}
-            icon={{ sf: "arrow.triangle.2.circlepath", md: "system_update" }}
-            onPress={handleRemoteUpgradeCheck}
-          />
+          <>
+            <SettingsDivider inset={34} />
+            <ComputerAction
+              label={pick({ zh: "远程检查更新", en: "Check & update host", ja: "リモート更新を確認" })}
+              detail={machine?.hostVersion ? `v${machine.hostVersion}` : undefined}
+              icon={{ sf: "arrow.triangle.2.circlepath", md: "system_update" }}
+              onPress={handleRemoteUpgradeCheck}
+            />
+          </>
         ) : null}
-      </View>
+      </SettingsSection>
       {upgradeEntry ? (
-        <RemoteUpgradeCard
+        <RemoteUpgradeStatus
           entry={upgradeEntry}
           name={name}
           onStart={handleRemoteUpgradeStart}

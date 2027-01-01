@@ -262,8 +262,10 @@ export default function RootLayout() {
                     headerShown: false,
                   }}
                 />
-                <Stack.Screen name="dictation" options={{ title: pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" }), headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
-                <Stack.Screen name="account" options={{ title: t("nav.account"), headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
+                <Stack.Screen name="dictation/[section]" options={{ title: "", headerStyle: { backgroundColor: colors.plain as string }, headerShadowVisible: false }} />
+                <Stack.Screen name="dictation" options={{ headerStyle: { backgroundColor: colors.plain as string }, title: pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" }), headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
+                <Stack.Screen name="sign-in" options={{ title: pick({ zh: "登录", en: "Sign in", ja: "サインイン" }), headerStyle: { backgroundColor: colors.plain as string }, headerShadowVisible: false }} />
+                <Stack.Screen name="account" options={{ title: pick({ zh: "设置", en: "Settings", ja: "設定" }), headerStyle: { backgroundColor: colors.plain as string }, headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
                 <Stack.Screen
                   name="connect"
                   options={{

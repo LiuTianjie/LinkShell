@@ -87,7 +87,7 @@
   }
 
   .ls-btn[data-variant="primary"]:active:not(:disabled) {
-    background-color: color-mix(in oklab, var(--ls-primary-bg) 88%, var(--ls-fg-3));
+    background-color: color-mix(in oklab, var(--ls-primary-hover) 92%, black);
     box-shadow: var(--ls-elev-well);
   }
 

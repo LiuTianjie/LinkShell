@@ -45,7 +45,7 @@ function PageActionButton({ action }: { action: PageAction }) {
 }
 
 /** A search field in the page's own style (tab pages have no native search bar). */
-export function PageSearch({ value, onChangeText, placeholder, action, compact = false }: { value: string; onChangeText: (text: string) => void; placeholder: string; action?: PageAction; compact?: boolean }) {
+export function PageSearch({ value, onChangeText, placeholder, action, compact = false, autoFocus = false }: { value: string; onChangeText: (text: string) => void; placeholder: string; action?: PageAction; compact?: boolean; autoFocus?: boolean }) {
   const { fontScale } = useWindowDimensions();
   const minHeight = compact ? Math.max(36, Math.ceil(18 * fontScale) + 12) : Math.max(44, Math.ceil(20 * fontScale) + 14);
   return (
@@ -65,6 +65,7 @@ export function PageSearch({ value, onChangeText, placeholder, action, compact =
     >
       <Icon sf="magnifyingglass" md="search" size={15} color={colors.secondaryLabel} />
       <TextInput
+        autoFocus={autoFocus}
         value={value}
         onChangeText={onChangeText}
         placeholder={placeholder}

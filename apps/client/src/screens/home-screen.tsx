@@ -18,7 +18,7 @@ import { isHostLowBattery } from "@/components/computer-metrics";
 import { ConnectionBanner } from "@/components/connection-banner";
 import { NeedCard } from "@/components/need-card";
 import { SectionHeader } from "@/components/section-header";
-import { SessionAvatar, SessionRow, type RowPosition } from "@/components/session-row";
+import { SessionAvatar, SessionRow, SIDEBAR_ROW_HEIGHT, type RowPosition } from "@/components/session-row";
 import { TerminalRow } from "@/components/terminal-row";
 import { searchWords } from "@/lib/search";
 import { useMultiTerminals, useTerminals } from "@/lib/terminals";
@@ -77,6 +77,7 @@ import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import { useFloatingTabInset, useHideFloatingTabs } from "@/components/floating-tabs";
+import { PadSidebarNavigation } from "@/components/pad/pad-rail-tabs";
 import { PadPaneGlide, PadPaneResizer, PadSidebarHeader, usePadTerminalTabs, usePadToolWidth } from "@/components/pad";
 import { useContentWidth } from "@/lib/content-width";
 import { NEW_SESSION } from "@/components/new-session-action";
@@ -344,34 +345,32 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
     hasSelection: !!selected,
     laptopListOpen,
   });
-  const { threePane, showSidebar, sidebarWidth, toolWidth: defaultToolWidth } = splitMetrics;
-  const gap = split ? (folded ? layout.gap : 12) : 0;
+  const { threePane, showSidebar, sidebarWidth: defaultSidebarWidth, toolWidth: defaultToolWidth } = splitMetrics;
+  // A physical hinge fixes the divider. Flat windows can borrow space from the detail pane.
+  const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number | null>(null);
+  const minSidebarWidth = 240;
+  const maxSidebarWidth = Math.min(480, width - 300 - (showTools ? 320 : 0));
+  const resizeSidebar = split && axis === "row" && !folded && showSidebar && showDetail && maxSidebarWidth > minSidebarWidth;
+  const sidebarWidth = resizeSidebar
+    ? Math.max(minSidebarWidth, Math.min(preferredSidebarWidth ?? defaultSidebarWidth, maxSidebarWidth))
+    : defaultSidebarWidth;
+  const rowSplit = split && axis === "row";
   const allowToolResize = (padRail || duoLandscapeSplit) && split && axis === "row" && !folded;
   const padToolWidth = usePadToolWidth(allowToolResize);
-  const leftMargin = duoLandscapeSplit && !showSidebar ? 12 : 0;
-  const availableForSplit = Math.max(0, width - (showSidebar ? sidebarWidth + gap : leftMargin) - gap - 12);
+  const availableForSplit = Math.max(0, width - (showSidebar ? sidebarWidth : 0));
   const resolvedTool = padToolWidth.resolve(defaultToolWidth, width, availableForSplit);
   const toolWidth = resolvedTool.width;
   const navigationTop = Platform.OS === "ios" ? (padTabs ? insets.top : navigationLayout.contentTop) : 0;
-  const paneTop = split ? (padTabs ? Math.max(8, insets.top + 6) : Math.max(8, navigationTop, insets.top)) : navigationTop;
-  const bottom =
-    Platform.OS !== "ios"
-      ? split
-        ? Math.max(12, tabInset)
-        : 0
-      : laptop
-        ? Math.max(12, insets.bottom)
-        : padTabs
-          ? split
-            ? Math.max(10, insets.bottom)
-            : 0
-          : split
-            ? Math.max(12, chrome.bottomInset)
-            : 0;
+  const paneTop = laptop ? Math.max(8, navigationTop, insets.top) : split ? Math.max(navigationTop, insets.top) : navigationTop;
+  // The pane surface reaches the edges. Reserve system bars inside it, once.
+  const bottom = !split ? 0 : laptop
+    ? Math.max(12, Platform.OS === "ios" ? insets.bottom : tabInset)
+    : padTabs && !padRail ? 0 : Math.max(chrome.bottomInset, insets.bottom, systemInsets.bottom);
   const foldLayout = useMemo(() => (laptop ? { bottomReserved: bottom } : null), [laptop, bottom]);
   const sidebarTop = Platform.OS === "ios" ? (padTabs ? paneTop : navigationTop) : split ? insets.top : 0;
   const padEmpty = Platform.OS === "ios" && Platform.isPad && split && !folded && !showDetail;
   const activeSidebarWidth = padEmpty ? width : sidebarWidth;
+  const sideBySide = rowSplit && !padEmpty;
   const sidebar: PaneFrame =
     axis === "column"
       ? { left: 0, top: sidebarTop, width, height: showSidebar ? Math.max(0, layout.before - sidebarTop) : 0 }
@@ -381,8 +380,8 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
     folded && axis === "row" && !showSidebar && !showTools
       ? layout.before + layout.gap
       : showSidebar && split && axis === "row"
-        ? sidebarWidth + gap
-        : leftMargin;
+        ? sidebarWidth + (folded ? layout.gap : 0)
+        : 0;
   // In tabletop/laptop mode, keep the detail pane cleanly below the horizontal hinge
   // so chat messages and the composer never straddle the crease or sit under top overlays.
   const laptopDetailTop = Math.max(paneTop, layout.before + layout.gap);
@@ -390,18 +389,18 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
     ? { left: 0, top: laptopDetailTop, width, height: Math.max(0, height - laptopDetailTop - bottom) }
     : {
         left: detailLeft,
-        top: paneTop,
-        width: detailVisible ? Math.max(0, width - detailLeft - (showTools && split ? toolWidth + gap + 12 : split ? 12 : 0)) : 0,
-        height: Math.max(0, height - paneTop - bottom),
+        top: rowSplit ? 0 : paneTop,
+        width: detailVisible ? Math.max(0, width - detailLeft - (showTools && rowSplit ? toolWidth + (folded ? layout.gap : 0) : 0)) : 0,
+        height: rowSplit ? height : Math.max(0, height - paneTop - bottom),
       };
   const tools: PaneFrame =
     split && axis === "column"
       ? { left: 0, top: paneTop, width, height: showTools ? Math.max(0, layout.before - paneTop) : 0 }
       : {
-          left: showTools ? (split ? width - toolWidth - 12 : 0) : width,
-          top: split ? paneTop : Math.max(navigationTop, insets.top),
+          left: showTools ? (split ? width - toolWidth : 0) : width,
+          top: rowSplit ? 0 : Math.max(navigationTop, insets.top),
           width: showTools ? toolWidth : 0,
-          height: Math.max(0, height - (split ? paneTop : Math.max(navigationTop, insets.top)) - bottom),
+          height: rowSplit ? height : Math.max(0, height - Math.max(navigationTop, insets.top)),
         };
   const toggleSidebar = useCallback(() => {
     if (laptop) {
@@ -478,7 +477,16 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
     });
     return () => subscription.remove();
   }, [homeFocused, showTools, split, showDetail, laptop, laptopListOpen, closeTool]);
-  const detailTopInset = Math.max(0, insets.top - detail.top);
+  const detailTopInset = Math.max(0, insets.top - paneTop);
+  const paneStyle = rowSplit
+    ? { backgroundColor: colors.plain, paddingTop: paneTop, paddingBottom: bottom }
+    : {
+        backgroundColor: colors.plain,
+        borderRadius: laptop ? radius.panel : 0,
+        borderCurve: "continuous" as const,
+        borderWidth: laptop ? StyleSheet.hairlineWidth : 0,
+        borderColor: colors.fill,
+      };
   const safeTool: Panel = activeTool ?? "changes";
   const showUnifiedPaneHeader = (padTabs || compactLandscapeSplit) && (!folded || axis === "row");
   const showPaneHeader = Platform.OS === "ios" && !showUnifiedPaneHeader && split && (!folded || axis === "row");
@@ -551,11 +559,13 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
                   selectedId={showDetail ? selected?.id : undefined}
                   selectedComputerKey={showDetail ? computer.key : undefined}
                   compact={split}
+                  sidebar={sideBySide}
                   inlineControls={effectiveInlineControls}
                   allowEmbeddedTerminal={allowEmbeddedTerminal}
                   allScope={allScope}
                   computers={computers}
                 />
+                {padRail ? <PadSidebarNavigation /> : null}
               </PadPaneGlide>
             ) : (
               <HomeList
@@ -563,6 +573,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
                 selectedId={showDetail ? selected?.id : undefined}
                 selectedComputerKey={showDetail ? computer.key : undefined}
                 compact={split}
+                sidebar={sideBySide}
                 inlineControls={effectiveInlineControls}
                 allowEmbeddedTerminal={allowEmbeddedTerminal}
                 allScope={allScope}
@@ -576,14 +587,11 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
           visible={detailVisible}
           fixedWidth={detail.width > 0 ? detail.width : undefined}
           style={{
-            borderRadius: split ? radius.panel : 0,
-            borderCurve: "continuous",
-            backgroundColor: colors.plain,
-            borderWidth: split ? StyleSheet.hairlineWidth : 0,
-            borderColor: colors.separator,
+            ...paneStyle,
+            ...(rowSplit && !folded && showSidebar ? { borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.fill } : {}),
           }}
         >
-          <ConsumedTopInset height={detail.top}>
+          <ConsumedTopInset height={paneTop}>
           <SessionFoldLayoutContext value={foldLayout}>
             {selected && (showDetail || detailVisited) ? (
               <>
@@ -610,7 +618,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
                       alignItems: "center",
                       gap: 12,
                       borderBottomWidth: 0.5,
-                      borderBottomColor: colors.separator,
+                      borderBottomColor: colors.fill,
                     }}
                   >
                     {!split ? (
@@ -686,9 +694,23 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
           </SessionFoldLayoutContext>
           </ConsumedTopInset>
         </MountedMotionPane>
+        {resizeSidebar ? (
+          <PadPaneResizer
+            side="left"
+            left={sidebarWidth - 12}
+            top={sidebar.top}
+            height={sidebar.height}
+            toolWidth={sidebarWidth}
+            minToolWidth={minSidebarWidth}
+            maxToolWidth={maxSidebarWidth}
+            workspaceWidth={width}
+            onCommit={(next) => setPreferredSidebarWidth(next)}
+            onReset={() => setPreferredSidebarWidth(null)}
+          />
+        ) : null}
         {allowToolResize && showTools && detailVisible ? (
           <PadPaneResizer
-            left={tools.left - gap / 2 - 12}
+            left={tools.left - 12}
             top={tools.top}
             height={tools.height}
             toolWidth={toolWidth}
@@ -704,15 +726,12 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
           visible={showTools}
           fixedWidth={split && axis === "column" ? width : toolWidth}
           style={{
+            ...paneStyle,
             zIndex: laptop ? 2 : 0,
-            borderRadius: split ? radius.panel : 0,
-            borderCurve: "continuous",
-            backgroundColor: colors.plain,
-            borderWidth: split ? StyleSheet.hairlineWidth : 0,
-            borderColor: colors.separator,
+            ...(rowSplit && !folded && detailVisible ? { borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.fill } : {}),
           }}
         >
-          <ConsumedTopInset height={tools.top}>
+          <ConsumedTopInset height={rowSplit ? paneTop : tools.top}>
             {selected ? (
               padTabs ? (
                 <PadPaneGlide enabled={padRail} triggerKey={showTools ? 1 : 0} active={showTools} offsetX={28}>
@@ -797,7 +816,7 @@ function WorkspacePaneHeader({
         alignItems: "center",
         gap: onOpenTerminal ? 8 : 10,
         borderBottomWidth: StyleSheet.hairlineWidth,
-        borderBottomColor: colors.separator,
+        borderBottomColor: colors.fill,
       }}
     >
       <SessionAvatar session={session} size={onOpenTerminal ? 26 : 28} />
@@ -932,6 +951,7 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
   computerKey,
   computerName,
   position,
+  sidebar,
   showProject = true,
   now,
   onSelect,
@@ -943,6 +963,7 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
   computerKey?: string;
   computerName?: string;
   position: RowPosition;
+  sidebar: boolean;
   showProject?: boolean;
   now: number;
   onSelect: (id: string, computerKey?: string) => void;
@@ -1035,6 +1056,7 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
         computerKey={computerKey}
         computerName={computerName}
         position={position}
+        sidebar={sidebar}
         showProject={showProject}
         now={now}
         onPress={handlePress}
@@ -1051,6 +1073,7 @@ function HomeList({
   selectedId,
   selectedComputerKey,
   compact,
+  sidebar,
   inlineControls,
   allowEmbeddedTerminal,
   allScope,
@@ -1060,6 +1083,7 @@ function HomeList({
   selectedId?: string;
   selectedComputerKey?: string;
   compact: boolean;
+  sidebar: boolean;
   inlineControls: boolean;
   allowEmbeddedTerminal: boolean;
   allScope: boolean;
@@ -1101,6 +1125,9 @@ function HomeList({
   const [refreshing, setRefreshing] = useState(false);
   const loadingMoreRef = useRef(false);
   const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const windowWidth = useWindowDimensions().width;
+  const narrowHeader = compact || windowWidth < 380;
   const [filter, setFilter] = useState<HomeFilterMode>("all");
   const words = useMemo(() => searchWords(query), [query]);
   const searching = words.length > 0;
@@ -1366,7 +1393,7 @@ function HomeList({
     ({ item }: { item: HomeItem }) => {
       switch (item.type) {
         case "header":
-          return <SectionHeader title={item.title} count={item.count} tone={item.warn ? colors.danger : undefined} />;
+          return <SectionHeader compact={sidebar} title={item.title} count={item.count} tone={item.warn ? colors.danger : undefined} />;
         case "locked-banner":
           return (
             <Pressable
@@ -1417,7 +1444,7 @@ function HomeList({
                   ? pick({ zh: "离线 · 缓存", en: "Offline · Cached", ja: "オフライン" })
                   : pick({ zh: "离线", en: "Offline", ja: "オフライン" });
           return (
-            <View style={{ flexDirection: "row", alignItems: "center", paddingTop: 18, paddingBottom: 4, paddingHorizontal: 4, gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", paddingTop: sidebar ? 12 : 18, paddingBottom: 4, paddingHorizontal: 4, gap: 6 }}>
               <Pressable
                 onPress={() => {
                   haptics.selection();
@@ -1537,8 +1564,8 @@ function HomeList({
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                paddingTop: item.indented ? 10 : 16,
-                paddingBottom: 6,
+                paddingTop: item.indented ? 10 : sidebar ? 12 : 16,
+                paddingBottom: sidebar ? 4 : 6,
                 paddingLeft: item.indented ? 14 : 4,
                 paddingRight: 4,
                 gap: 6,
@@ -1619,8 +1646,21 @@ function HomeList({
             </View>
           );
         case "need":
+          if (sidebar) {
+            return (
+              <SessionRow
+                sidebar
+                session={item.session}
+                computerKey={allScope ? item.computerKey : undefined}
+                computerName={item.computerName}
+                now={now}
+                selected={selectedId === item.session.id && (!allScope || selectedComputerKey === item.computerKey)}
+                onPress={() => onSelect(item.session.id, allScope ? item.computerKey : undefined)}
+              />
+            );
+          }
           return (
-            <View style={compact && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
+            <View style={compact && !sidebar && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
               <NeedCard
                 session={item.session}
                 computerKey={allScope ? item.computerKey : undefined}
@@ -1633,8 +1673,9 @@ function HomeList({
           );
         case "row":
           return (
-            <View style={compact && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
+            <View style={compact && !sidebar && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
               <SwipeableSessionRow
+                sidebar={sidebar}
                 session={item.session}
                 computerKey={allScope ? item.computerKey : undefined}
                 computerName={item.computerName}
@@ -1650,8 +1691,9 @@ function HomeList({
           );
         case "terminal":
           return (
-            <View style={compact && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
+            <View style={compact && !sidebar && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
               <TerminalRow
+                sidebar={sidebar}
                 terminal={item.terminal}
                 computerKey={allScope ? item.computerKey : undefined}
                 computerName={item.computerName}
@@ -1663,7 +1705,7 @@ function HomeList({
           );
       }
     },
-    [now, compact, onSelect, selectedId, selectedComputerKey, pinnedSet, snoozedMap, pick, allScope],
+    [now, compact, sidebar, onSelect, selectedId, selectedComputerKey, pinnedSet, snoozedMap, pick, allScope],
   );
 
   const openHeroFromIsland = useCallback(() => {
@@ -1734,6 +1776,12 @@ function HomeList({
       ? results
       : items;
 
+  const showSearch = searchOpen || searching;
+  const toggleSearch = () => {
+    haptics.selection();
+    if (showSearch) setQuery("");
+    setSearchOpen(!showSearch);
+  };
   const summaryNode = (
     <Summary
       small={padRail || inlineControls}
@@ -1753,15 +1801,16 @@ function HomeList({
         keyExtractor={(item) => item.key}
         getItemType={(item) => item.type}
         renderItem={renderItem}
-        extraData={`${allScope ? "all" : "one"}:${selectedId ?? ""}:${selectedComputerKey ?? ""}:${now}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${Object.keys(foldedComputers).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}:${retained.version}:${Platform.OS === "android" ? (scheme ?? "") : ""}`}
-        estimatedItemSize={64}
+        extraData={`${sidebar}:${allScope ? "all" : "one"}:${selectedId ?? ""}:${selectedComputerKey ?? ""}:${now}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${Object.keys(foldedComputers).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}:${retained.version}:${Platform.OS === "android" ? (scheme ?? "") : ""}`}
+        estimatedItemSize={sidebar ? SIDEBAR_ROW_HEIGHT : 64}
+        showsVerticalScrollIndicator={!sidebar}
         recycleItems
         contentInsetAdjustmentBehavior="never"
         keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{
-          paddingHorizontal: compact ? 12 : 16,
-          paddingBottom: 24 + chrome.bottomInset,
+          paddingHorizontal: sidebar ? 8 : compact ? 12 : 16,
+          paddingBottom: padRail ? 12 : 24 + chrome.bottomInset,
           ...(padCenteredEmpty ? { maxWidth: 480, width: "100%", alignSelf: "center" } : {}),
         }}
         style={{ flex: 1, backgroundColor: colors.background }}
@@ -1778,6 +1827,8 @@ function HomeList({
                 query={query}
                 onChangeQuery={setQuery}
                 searching={searching}
+                searchOpen={showSearch}
+                onToggleSearch={toggleSearch}
                 filter={filter}
                 onChangeFilter={setFilter}
                 filterChips={filterChips}
@@ -1841,29 +1892,51 @@ function HomeList({
                         size={12}
                         color={colors.secondaryLabel}
                       />
-                      <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
-                        {sortMode === "project"
-                          ? pick({ zh: "按项目", en: "By Project", ja: "プロジェクト別" })
-                          : pick({ zh: "按活跃", en: "Recent", ja: "最近順" })}
-                      </Text>
-                      <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} />
+                      {!narrowHeader ? (
+                        <>
+                          <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                            {sortMode === "project"
+                              ? pick({ zh: "按项目", en: "By Project", ja: "プロジェクト別" })
+                              : pick({ zh: "按活跃", en: "Recent", ja: "最近順" })}
+                          </Text>
+                          <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} />
+                        </>
+                      ) : null}
                     </View>
                   </AppMenu>
                 ) : null}
-                {Platform.OS !== "ios" && !inlineControls ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("session.new")}
-                    onPress={NEW_SESSION.onPress}
-                    style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
-                  >
-                    <Icon sf="square.and.pencil" md="edit_square" size={22} color={colors.accent} />
-                  </Pressable>
-                ) : null}
+                <View style={{ flexDirection: "row", alignItems: "center" }}>
+                  {showSearch || (listLoaded && !empty) ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={showSearch ? t("common.cancel") : t("common.search")}
+                      accessibilityState={{ expanded: showSearch }}
+                      onPress={toggleSearch}
+                      style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+                    >
+                      <Icon sf={showSearch ? "xmark" : "magnifyingglass"} md={showSearch ? "close" : "search"} size={18} color={colors.label} />
+                    </Pressable>
+                  ) : null}
+                  {inlineControls || Platform.OS !== "ios" ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={NEW_SESSION.label}
+                      onPress={() => {
+                        haptics.selection();
+                        NEW_SESSION.onPress();
+                      }}
+                      style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+                    >
+                      <Icon {...NEW_SESSION.icon} size={21} color={colors.label} weight="medium" />
+                    </Pressable>
+                  ) : null}
+                </View>
               </View>
               {lowBatteryBanner}
-              {inlineControls || (listLoaded && !empty) ? (
+              {showSearch ? (
                 <PageSearch
+                  compact
+                  autoFocus
                   value={query}
                   onChangeText={setQuery}
                   placeholder={
@@ -1871,7 +1944,6 @@ function HomeList({
                       ? pick({ zh: "搜索所有电脑的会话…", en: "Search all computers…", ja: "すべての PC を検索…" })
                       : `${t("common.search")}…`
                   }
-                  action={inlineControls ? NEW_SESSION : undefined}
                 />
               ) : null}
               {!searching && filterChips.length > 1 ? (

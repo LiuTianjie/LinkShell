@@ -81,19 +81,11 @@ export const NeedCard = memo(function NeedCard({
     }
   };
 
-  const top = position === "first" || position === "only";
   const bottom = position === "last" || position === "only";
-  const corners = {
-    borderTopLeftRadius: top ? radius.card : 0,
-    borderTopRightRadius: top ? radius.card : 0,
-    borderBottomLeftRadius: bottom ? radius.card : 0,
-    borderBottomRightRadius: bottom ? radius.card : 0,
-    borderCurve: "continuous",
-  } as const;
   const project = baseName(session.worktree?.source ?? session.cwd);
 
   return (
-    <View style={{ backgroundColor: colors.card, ...corners, paddingLeft: 14 }}>
+    <View style={{ backgroundColor: colors.background, paddingLeft: 4 }}>
       <PressableFeedback
         onPress={open}
         accessibilityRole="button"
@@ -104,8 +96,8 @@ export const NeedCard = memo(function NeedCard({
         })}
       >
         {({ pressed }) => (
-          <View style={{ paddingTop: 11, paddingBottom: 8, paddingRight: 14, gap: 4 }}>
-            <PressedWash pressed={pressed} style={{ ...corners, left: -14 }} />
+          <View style={{ paddingTop: 11, paddingBottom: 8, paddingRight: 4, gap: 4 }}>
+            <PressedWash pressed={pressed} style={{ left: -4 }} />
             {/* Line 1: Avatar + Title + Extra badge + Time */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <SessionAvatar session={session} size={ICON} />
@@ -165,7 +157,7 @@ export const NeedCard = memo(function NeedCard({
           alignItems: "center",
           gap: 8,
           paddingLeft: ICON + 8,
-          paddingRight: 14,
+          paddingRight: 4,
           paddingBottom: 11,
         }}
       >
@@ -250,24 +242,21 @@ export const NeedCard = memo(function NeedCard({
       {error ? (
         <Text
           selectable
-          style={[type.caption, { color: colors.danger, paddingLeft: ICON + 8, paddingRight: 14, paddingBottom: 10 }]}
+          style={[type.caption, { color: colors.danger, paddingLeft: ICON + 8, paddingRight: 4, paddingBottom: 10 }]}
         >
           {error}
         </Text>
       ) : null}
 
       {bottom ? null : (
-        <View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: -1, height: 2, backgroundColor: colors.card }} />
-      )}
-      {bottom ? null : (
         <View
           style={{
             position: "absolute",
-            left: 14 + ICON + 8,
+            left: 4 + ICON + 8,
             right: 0,
             bottom: 0,
             height: StyleSheet.hairlineWidth,
-            backgroundColor: colors.separator,
+            backgroundColor: colors.fill,
           }}
         />
       )}

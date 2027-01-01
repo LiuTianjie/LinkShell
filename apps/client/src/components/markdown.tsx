@@ -3,7 +3,7 @@ import {
   replaceInlineMathWithUnicode,
   splitMarkdownDisplayMath,
   splitMarkdownImages,
-  splitMarkdownMermaid,
+  splitPreviewFences,
   unwrapMarkdownCarousels,
   type MarkdownSegment,
 } from "@linkshell/client-core";
@@ -14,14 +14,16 @@ import { Icon } from "@/components/icon";
 import { openSwarmBoard } from "@/components/swarm/swarm-banner";
 import { TimelineSession } from "@/components/timeline/context";
 import { ContentBoundary } from "./content-boundary";
+import { linkChatMarkdown } from "@/lib/chat-links";
 import { openLink, useLinkBase } from "@/lib/links";
 import { useLocale, type Locale } from "@/lib/locale";
 import { EnrichedMarkdownText, type MarkdownStyle, type TextContextMenuItem, type TextSelectionMenuConfig } from "react-native-enriched-markdown";
 import { colors as themeColors, palette, type Palette } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
+import { HtmlPreviewButton } from "./html-preview";
 import { MathBlock } from "./math-block";
 import { MermaidBlock } from "./mermaid-block";
-import { MarkdownImage } from "./timeline/attachments";
+import { LinkChip, MarkdownImage } from "./timeline/attachments";
 
 function markdownStyle(p: Palette, variant: "chat" | "thought", dark: boolean): MarkdownStyle {
   const body =
@@ -114,6 +116,7 @@ const STANDALONE_SWARM_LINK_RE =
 
 type RichMarkdownSegment =
   | MarkdownSegment
+  | { kind: "html"; raw: string; code: string }
   | { kind: "math"; tex: string }
   | { kind: "mermaid"; code: string }
   | { kind: "swarm-pill"; label: string; url: string };
@@ -146,10 +149,10 @@ function splitSwarmSidecarPills(markdown: string): RichMarkdownSegment[] {
 function parseRichMarkdownSegments(raw: string): RichMarkdownSegment[] {
   if (!raw) return [];
   const normalized = unwrapMarkdownCarousels(normalizeMarkdownForDisplay(raw));
-  const mermaidSegments = splitMarkdownMermaid(normalized);
+  const fences = splitPreviewFences(normalized);
   const out: RichMarkdownSegment[] = [];
-  for (const mSeg of mermaidSegments) {
-    if (mSeg.kind === "mermaid") {
+  for (const mSeg of fences) {
+    if (mSeg.kind !== "markdown") {
       out.push(mSeg);
       continue;
     }
@@ -159,7 +162,7 @@ function parseRichMarkdownSegments(raw: string): RichMarkdownSegment[] {
         out.push(seg);
       } else {
         for (const piece of splitMarkdownImages(replaceInlineMathWithUnicode(seg.text))) {
-          if (piece.kind === "markdown") out.push(...splitSwarmSidecarPills(piece.text));
+          if (piece.kind === "markdown") out.push(...splitSwarmSidecarPills(linkChatMarkdown(piece.text)));
           else out.push(piece);
         }
       }
@@ -311,7 +314,13 @@ const MarkdownSegmentItem = memo(function MarkdownSegmentItem({
   onLinkPress: (event: { url: string }) => void;
 }) {
   if (segment.kind === "image") {
-    return <MarkdownImage url={segment.url} alt={segment.alt} />;
+    const image = <MarkdownImage url={segment.url} alt={segment.alt} />;
+    return segment.href ? (
+      <View style={{ gap: 4 }}>
+        {image}
+        <LinkChip block={{ type: "resource_link", uri: segment.href, name: segment.alt || segment.href }} />
+      </View>
+    ) : image;
   }
   if (segment.kind === "swarm-pill") {
     return sessionId ? (
@@ -366,11 +375,11 @@ const MarkdownSegmentItem = memo(function MarkdownSegmentItem({
       </ContentBoundary>
     );
   }
-  return (
+  const rendered = (
     <EnrichedMarkdownText
       allowFontScaling={false}
       maxFontSizeMultiplier={1}
-      markdown={segment.text}
+      markdown={segment.kind === "html" ? segment.raw : segment.text}
       flavor="github"
       markdownStyle={style}
       streamingAnimation={streaming}
@@ -381,6 +390,12 @@ const MarkdownSegmentItem = memo(function MarkdownSegmentItem({
       selectionMenuConfig={SELECTION_MENU[locale]}
     />
   );
+  return segment.kind === "html" ? (
+    <View>
+      <HtmlPreviewButton source={segment.code} />
+      {rendered}
+    </View>
+  ) : rendered;
 });
 
 /** Agent markdown, rendered natively; the tail fades in while it streams. */

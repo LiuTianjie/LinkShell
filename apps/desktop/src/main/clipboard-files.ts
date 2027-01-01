@@ -1,4 +1,5 @@
-import { readFileSync, statSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { readFileSync, statSync, type Stats } from "node:fs";
 import { basename, extname, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { desktopError } from "./errors.js";
@@ -196,6 +197,34 @@ export class ClipboardFileRegistry {
       }
     }
     return files;
+  }
+
+  async readAuthorizedChunk(path: unknown, range: unknown) {
+    if (typeof path !== "string" || !this.authorized.has(path)) throw desktopError("untrusted", "来源不受信任");
+    if (!range || typeof range !== "object") throw desktopError("unsupported", "不支持的操作");
+    const { offset, length, size, revision } = range as Record<string, unknown>;
+    if (typeof offset !== "number" || typeof length !== "number" || typeof size !== "number" ||
+        !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1 ||
+        length > 3 * 1024 * 1024 || !Number.isSafeInteger(size) || offset + length > size) {
+      throw desktopError("requestTooLarge", "请求内容过长");
+    }
+    const handle = await open(path, "r").catch(() => { throw desktopError("pathGone", "这个位置已经不在了"); });
+    try {
+      const info = await handle.stat();
+      const revisionOf = (s: Stats) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+      const current = revisionOf(info);
+      if (!info.isFile() || info.size !== size || (offset !== 0 && revision !== current)) {
+        throw desktopError("attachmentChanged", "文件已变更，请重新选择");
+      }
+      const bytes = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(bytes, 0, length, offset);
+      if (bytesRead !== length || revisionOf(await handle.stat()) !== current) {
+        throw desktopError("attachmentChanged", "文件已变更，请重新选择");
+      }
+      return { name: basename(path), mimeType: inferMimeTypeFromPath(path), size, revision: current, base64: bytes.toString("base64") };
+    } finally {
+      await handle.close();
+    }
   }
 
   readAuthorizedBytes(

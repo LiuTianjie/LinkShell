@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import {
-  MAX_ATTACHMENT_BYTES,
+  UPLOAD_CHUNK_RAW_BYTES,
   MAX_INLINE_BYTES,
   UPLOAD_TIMEOUT_MS,
   attachmentsNeedUpload as coreAttachmentsNeedUpload,
@@ -35,7 +35,6 @@ import {
   toolLabelText,
   toolOutput,
   userMessageView,
-  validateAttachmentSize as coreValidateAttachmentSize,
   type ClientActions,
   type ClientState,
   type ComposerAttachmentInput,
@@ -66,7 +65,6 @@ import {
   fileToBase64,
   getDesktopLocale,
   reportDesktopError,
-  shrinkImage,
   useI18n,
   type Connection,
   type Locale,
@@ -839,9 +837,9 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     recheckUnlock: "重新检测",
     uploadingPromptLabel: "正在上传并发送",
     desktopDrivenBanner: "此会话当前在电脑终端中操作，接管后即可在此继续对话。",
-    dropFilesHint: "松开以添加附件（单文件上限 50 MB）",
+    dropFilesHint: "松开以添加附件",
     canvasDropFilesTitle: "释放以附加到对话",
-    canvasDropFilesSubtitle: "支持图片与文件（单文件上限 50 MB）",
+    canvasDropFilesSubtitle: "支持图片与文件",
     commandsHeading: "斜杠命令",
     filesHeading: "引用项目文件",
     noMatchingFiles: "未找到匹配文件",
@@ -1044,9 +1042,9 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     recheckUnlock: "Recheck",
     uploadingPromptLabel: "Uploading & sending",
     desktopDrivenBanner: "This session is currently controlled in the local terminal. Take over to reply here.",
-    dropFilesHint: "Drop files to attach (up to 50 MB each)",
+    dropFilesHint: "Drop files to attach",
     canvasDropFilesTitle: "Drop files to attach",
-    canvasDropFilesSubtitle: "Images and files up to 50 MB each",
+    canvasDropFilesSubtitle: "Images and files",
     commandsHeading: "Slash Commands",
     filesHeading: "Project Files",
     noMatchingFiles: "No matching files",
@@ -1249,9 +1247,9 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     recheckUnlock: "再確認",
     uploadingPromptLabel: "アップロードして送信中",
     desktopDrivenBanner: "現在ターミナル側で操作中です。引き継ぐとここから返信できます。",
-    dropFilesHint: "ドロップして添付（1ファイル上限 50 MB）",
+    dropFilesHint: "ドロップして添付",
     canvasDropFilesTitle: "ドロップして添付",
-    canvasDropFilesSubtitle: "画像・ファイル（1件あたり最大 50 MB）",
+    canvasDropFilesSubtitle: "画像・ファイル",
     commandsHeading: "スラッシュコマンド",
     filesHeading: "プロジェクトファイル",
     noMatchingFiles: "一致するファイルがありません",
@@ -1499,6 +1497,7 @@ const NATIVE_VISION_IMAGE = /^image\/(png|jpe?g|webp|gif)$/i;
  * .md or .py often has none and a .ts is "video/vnd.dlna.mpeg-tts", so the bytes decide instead.
  */
 export async function isUtf8Text(file: Blob): Promise<boolean> {
+  if (file.size > MAX_INLINE_BYTES) return false;
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     return isUtf8TextBytes(bytes);
@@ -1607,7 +1606,7 @@ export async function prepareComposerAttachment(
 
   // When the file already lives on this local host, non-vision files (and oversized images)
   // reference the real OS path directly via `resource_link` instead of duplicating into `session.cwd`.
-  if (localPath && (!isNativeImage || rawFile.size > MAX_ATTACHMENT_BYTES)) {
+  if (localPath && (!isNativeImage || rawFile.size > MAX_INLINE_BYTES)) {
     return {
       id: crypto.randomUUID(),
       file: rawFile,
@@ -1620,26 +1619,21 @@ export async function prepareComposerAttachment(
     };
   }
 
-  const processed = rawFile.size > MAX_ATTACHMENT_BYTES ? await shrinkImage(rawFile) : rawFile;
-  coreValidateAttachmentSize(processed, locale);
-  const mimeType = processed.type || "application/octet-stream";
+  const mimeType = rawMimeType;
   const isImage = /^image\//i.test(mimeType);
-  const isText = !isImage && (await isUtf8Text(processed));
+  const isText = !isImage && (await isUtf8Text(rawFile));
   const previewUrl =
     isImage && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
-      ? URL.createObjectURL(processed)
+      ? URL.createObjectURL(rawFile)
       : undefined;
   return {
     id: crypto.randomUUID(),
-    file: processed,
-    name: processed.name || "attachment",
+    file: rawFile,
+    name: rawFile.name || "attachment",
     mimeType,
-    size: processed.size,
+    size: rawFile.size,
     isImage,
     isText,
-    ...(localPath && isImage && processed.size > MAX_INLINE_BYTES
-      ? { uploadedPath: localPath }
-      : {}),
     previewUrl,
   };
 }
@@ -1666,7 +1660,7 @@ export async function prepareLocalPathAttachment(
   const isNativeImage = !entry.isDir && NATIVE_VISION_IMAGE.test(mimeType);
 
   if (options.isLocalHost) {
-    if (isNativeImage && entry.size <= MAX_ATTACHMENT_BYTES) {
+    if (isNativeImage && entry.size <= MAX_INLINE_BYTES) {
       try {
         const data = await readDesktopClipboardFileBytes(entry.path);
         const bytes = base64ToBytes(data.base64);
@@ -1696,7 +1690,18 @@ export async function prepareLocalPathAttachment(
   if (entry.isDir) {
     throw new Error(remoteFolderPasteUnsupportedMessage(displayName, locale));
   }
-  coreValidateAttachmentSize({ name: displayName, size: entry.size }, locale);
+  if (entry.size > MAX_INLINE_BYTES) {
+    return {
+      id: crypto.randomUUID(),
+      name: displayName,
+      file: new File([], displayName, { type: mimeType }),
+      clipboardPath: entry.path,
+      size: entry.size,
+      isImage: /^image\//i.test(mimeType),
+      mimeType,
+      isText: false,
+    };
+  }
   const data = await readDesktopClipboardFileBytes(entry.path);
   const bytes = base64ToBytes(data.base64);
   const file = new File([bytes], data.name || displayName, {
@@ -1782,6 +1787,21 @@ export function revokeAttachmentPreviews(attachments: readonly ComposerAttachmen
   }
 }
 
+async function* attachmentChunks(item: ComposerAttachment) {
+  let revision: string | undefined;
+  for (let offset = 0; offset < item.size; offset += UPLOAD_CHUNK_RAW_BYTES) {
+    const length = Math.min(UPLOAD_CHUNK_RAW_BYTES, item.size - offset);
+    if (item.clipboardPath) {
+      const chunk = await readDesktopClipboardFileBytes(item.clipboardPath, { offset, length, size: item.size, revision });
+      if (!chunk.revision || chunk.size !== item.size) throw new Error(item.name);
+      revision = chunk.revision;
+      yield chunk.base64;
+    } else {
+      yield await fileToBase64(item.file.slice(offset, offset + length));
+    }
+  }
+}
+
 type OptionalAgentCapabilities = AgentInfo["capabilities"] | undefined;
 
 export function attachmentsNeedUpload(
@@ -1833,6 +1853,8 @@ export async function buildPromptContentBlocks(options: {
     size: item.size,
     isText: item.isText,
     uploadedPath: item.uploadedPath,
+    readChunks: item.size > MAX_INLINE_BYTES && item.inlineBase64 === undefined && item.inlineText === undefined
+      ? () => attachmentChunks(item) : undefined,
     readBase64: () =>
       item.inlineBase64 !== undefined ? Promise.resolve(item.inlineBase64) : fileToBase64(item.file),
     readText: item.isText

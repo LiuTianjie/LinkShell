@@ -12,7 +12,6 @@ import { radius, type } from "@/theme/type";
 const compact = (n: number) =>
   n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : n.toLocaleString();
 const CHART = 132;
-const card = { padding: 16, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.card } as const;
 
 export function formatApiComputeValue(usd: number | undefined): string {
   const safe = typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? usd : 0;
@@ -21,7 +20,7 @@ export function formatApiComputeValue(usd: number | undefined): string {
 
 function Stat({ label, value, unit }: { label: string; value: string; unit?: string }) {
   return (
-    <View accessible accessibilityLabel={`${label} ${value} ${unit ?? ""}`} style={[card, { width: "47%", flexGrow: 1, gap: 6 }]}>
+    <View accessible accessibilityLabel={`${label} ${value} ${unit ?? ""}`} style={{ width: "47%", flexGrow: 1, gap: 4, paddingHorizontal: 4, paddingVertical: 6 }}>
       <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{label}</Text>
       <Text style={[type.title1, { color: colors.label, fontVariant: ["tabular-nums"] }]}>
         {value}
@@ -66,17 +65,7 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
 
   return (
     <>
-      {/* Usage ROI & Remote Value Summary */}
-      <View
-        style={[
-          card,
-          {
-            gap: 12,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: colors.separator,
-          },
-        ]}
-      >
+      <View style={{ paddingHorizontal: 4, gap: 10, paddingBottom: 14, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fill }}>
         {/* Amount above the counters, not beside them: side by side the 28pt amount broke inside the number on a narrow phone. */}
         <View style={{ gap: 2 }}>
           <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600" }]}>
@@ -88,7 +77,7 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
             minimumFontScale={0.6}
             style={[type.title1, { color: colors.label, fontVariant: ["tabular-nums"] }]}
           >
-            {formatApiComputeValue(estimatedUsd)}
+            {estimatedUsd == null ? "—" : formatApiComputeValue(estimatedUsd)}
           </Text>
         </View>
         <View style={{ flexDirection: "row", gap: 24 }}>
@@ -114,7 +103,7 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
       </View>
 
       {report.daily.length > 1 ? (
-        <View style={[card, { gap: 14 }]}>
+        <View style={{ gap: 14, paddingHorizontal: 4 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={[type.headline, { color: colors.label }]}>
@@ -189,7 +178,7 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
           <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", paddingHorizontal: 4 }]}>
             {pick({ zh: "按模型", en: "By Model", ja: "モデル別" })}
           </Text>
-          <View style={[card, { paddingVertical: 4, paddingHorizontal: 0 }]}>
+          <View style={{ paddingHorizontal: 4 }}>
             {models.map((entry, index) => (
               <View
                 key={`${entry.agent}:${entry.model}`}
@@ -198,10 +187,9 @@ export function UsageDashboard({ report }: { report: UsageReport }) {
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 12,
-                  paddingHorizontal: 16,
                   paddingVertical: 12,
                   borderTopWidth: index ? StyleSheet.hairlineWidth : 0,
-                  borderTopColor: colors.separator,
+                  borderTopColor: colors.fill,
                 }}
               >
                 <AgentTile agent={entry.agent} size={30} />

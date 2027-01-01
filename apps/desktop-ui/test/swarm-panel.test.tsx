@@ -448,7 +448,7 @@ describe("swarm-graph.ts pure derivation, geometry & SVG export", () => {
       totalCount: 2,
     });
 
-    // Idle waiting/stopped thread MUST be "pending" (never terracotta "active") at live head
+    // Idle waiting/stopped thread MUST be "pending" (never "active") at live head
     const otherThread = atHead.threads.find((t) => t.isOther);
     expect(otherThread?.status).toBe("pending");
     // Working thread (swarm-ui) is "active"

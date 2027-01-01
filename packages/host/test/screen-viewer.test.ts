@@ -644,7 +644,7 @@ describe("immersive screen area and safe controls", () => {
 });
 
 /** Drive the shipped UI controller with a deterministic animation clock and local pointer events. */
-function viewerControls() {
+function viewerControls(mobile = false) {
   const page = viewerPage(), start = page.indexOf("// Scalar springs drive controls");
   const source = page.slice(start, page.indexOf("\nfunction layout() {", start));
   const wake = /function wake\(\) \{[\s\S]*?\n\}/.exec(page)![0];
@@ -655,7 +655,7 @@ function viewerControls() {
     const setTimeout = (fn, delay) => { timers.set(++serial, { at: now + delay, fn }); return serial; }, clearTimeout = id => timers.delete(id);
     const reducedMotion = { matches: false, addEventListener: (_, fn) => reducedListeners.push(fn) };
     const document = { hidden: false, fullscreenElement: null, addEventListener: (_, fn) => documentListeners.push(fn) };
-    const app = true, chrome = { fullscreen: false, keyboard: false }, presentation = { active: false }, session = { active: () => !document.hidden };
+    const app = ${mobile}, chrome = { fullscreen: false, keyboard: false }, presentation = { active: false }, session = { active: () => !document.hidden };
     let keysOpen = false, sheetOpen = false, sheetTransition = null, composerOpen = false;
     const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
     function element(id, width = 44, height = 44) {
@@ -669,17 +669,19 @@ function viewerControls() {
       };
     }
     const bar = element('bar', 146, 52), controlShell = element('shell'), orb = element('orb'), menu = element('menu', 232, 168), connection = element('connection', 232, 100);
-    const mode = element('mode'), info = element('info'), $ = id => id === 'mode' ? mode : info;
+    const grip = element('grip'), mode = element('mode'), info = element('info'), $ = id => ({ grip, mode, info })[id];
+    function closeMenu() { return false; }
     let safe = { x: 0, y: 0, w: 880, h: 650 }; const viewport = () => safe; let anchor = { x: 718, y: 582, w: 146, h: 52 };
     function layout() { const preferred = controls.preferred ? { x: safe.x + controls.preferred.u * safe.w, y: safe.y + controls.preferred.v * safe.h } : null; layoutControls(interactionViewport(safe, chrome.insets || { top: 0, right: 0, bottom: 0, left: 0 }, chrome.divisions, preferred), anchor); for (const panel of [menu, connection]) if (!panel.classList.contains('gone')) drawPopover(panel); }
     ${source}
     ${wake}
     layout();
     return {
-      set(values) { if ('divisions' in values) chrome.divisions = values.divisions; if ('fullscreen' in values) chrome.fullscreen = values.fullscreen; if ('keyboard' in values) chrome.keyboard = values.keyboard; if ('sheet' in values) sheetOpen = values.sheet; if ('presenting' in values) presentation.active = values.presenting; layout(); armControlsIdle(); },
+      set(values) { if ('divisions' in values) chrome.divisions = values.divisions; if ('fullscreen' in values) document.fullscreenElement = values.fullscreen ? bar : null; if ('keyboard' in values) chrome.keyboard = values.keyboard; if ('sheet' in values) sheetOpen = values.sheet; if ('presenting' in values) presentation.active = values.presenting; layout(); armControlsIdle(); },
       advance(ms) { const end = now + ms; while (now < end) { now = Math.min(end, now + 16); for (const [id, timer] of [...timers]) if (timer.at <= now && timers.has(id)) { timers.delete(id); timer.fn(); } for (const [id, fn] of [...frames]) if (frames.has(id)) { frames.delete(id); fn(now); } } },
       popup(kind, open) { presentPopover(kind === 'mode' ? menu : connection, open); },
       press(down) { pressFeedback(mode, down); },
+      grip(name, x = 740, y = 610) { grip.emit(name, x, y); },
       orb(name, x = 780, y = 610) { orb.emit(name, x, y); },
       resize(next) { safe = next; layout(); },
       reduced(value) { reducedMotion.matches = value; reducedListeners.forEach(fn => fn()); },
@@ -690,6 +692,7 @@ function viewerControls() {
   `)() as {
     set(values: { divisions?: Array<{ x: number; y: number; width: number; height: number; active: boolean }>; fullscreen?: boolean; keyboard?: boolean; sheet?: boolean; presenting?: boolean }): void;
     advance(ms: number): void; popup(kind: "mode" | "info", open: boolean): void; press(down: boolean): void;
+    grip(name: string, x?: number, y?: number): void;
     orb(name: string, x?: number, y?: number): void; resize(safe: Rect): void; reduced(value: boolean): void; background(hidden: boolean): void; wake(): void;
     state(): { value: number; velocity: number; target: number; visibility: number; shell: Record<string, string>; barOpacity: number; drag: boolean; pressed: number; orb: Rect; orbOpacity: number; modeScale: string; menu: { hidden: boolean; target?: number; opacity: string; transform: string }; info: { hidden: boolean; opacity: string; transform: string }; springs: number };
   };
@@ -848,9 +851,14 @@ describe("one continuous glass control surface", () => {
     expect(viewerPage()).not.toContain('<div id="bar" class="glass">');
   });
 
-  it("keeps the current shell shape when collapse is rapidly reversed", () => {
-    const ui = viewerControls();
-    ui.set({ fullscreen: true }); ui.advance(3048);
+  it("moves the expanded mobile toolbar and reverses a manual collapse without a jump", () => {
+    const ui = viewerControls(true);
+    ui.set({ fullscreen: true }); ui.advance(4000);
+    const initial = ui.state().shell;
+    ui.grip("pointerdown"); ui.grip("pointermove", 440, 410); ui.grip("pointerup", 440, 410);
+    expect(parseFloat(ui.state().shell.left!)).toBeLessThan(parseFloat(initial.left!));
+    expect(ui.state().target).toBe(1);
+    ui.grip("pointerdown", 440, 410); ui.grip("pointerup", 440, 410); ui.advance(48);
     const midway = ui.state().shell;
     expect(parseFloat(midway.width!)).toBeGreaterThan(32);
     expect(parseFloat(midway.width!)).toBeLessThan(146);

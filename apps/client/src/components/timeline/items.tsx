@@ -19,6 +19,8 @@ import Animated, { useReducedMotion } from "react-native-reanimated";
 import { Text } from "@/components/fixed-text";
 import { OwnedFloatingMenu, type FloatingMenuHandle } from "@/components/app-menu";
 import { QuoteCard } from "@/components/quote-card";
+import { chatLinks } from "@/lib/chat-links";
+import { openLink, useLinkBase } from "@/lib/links";
 import { parseQuotedUserMessage } from "@/lib/composer-quotes";
 import { duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
@@ -74,6 +76,7 @@ export const UserMessage = memo(function UserMessage({
   const fork = useTimelineFork();
   // The way this message asked the agent to work its turn (Boost, Swarm, Teamwork…).
   const sessionId = useTimelineSession();
+  const base = useLinkBase();
   const reportedMode = useClient((state) => (sessionId ? state.views[sessionId]?.turnModes?.[item.id] : undefined));
   const turnMode = turnModeOf(reportedMode ? { turnModes: { [item.id]: reportedMode } } : undefined, item);
   // Key local toggle state by `item.id` so LegendList view recycling never leaks state across rows.
@@ -97,7 +100,9 @@ export const UserMessage = memo(function UserMessage({
   const images = item.blocks.filter((block) => block.type === "image" || block.type === "audio" || block.type === "resource" || isImageLink(block));
   const links = item.blocks.filter((block) => block.type === "resource_link" && !isImageLink(block));
   // A slash command or skill the user ran: `/review src`, `/pdf`.
-  const command = /^\/[\w:.-]+/.exec(bodyText);
+  const command = /^\/[\w:-]+(?=\s|$)/.exec(bodyText);
+  const message = command ? bodyText.slice(command[0].length) : bodyText;
+  const targets = useMemo(() => chatLinks(message), [message]);
   const long = bodyText.length > 900 || bodyText.split("\n").length > LONG_MESSAGE_LINES;
   const actionText = (bodyText || text).trim();
   const canShowActions = !item.failed && !item.pending && actionText.length > 0;
@@ -167,15 +172,8 @@ export const UserMessage = memo(function UserMessage({
           toggleActions();
         }
       }}
-      onLongPress={
-        menuActions.length > 0
-          ? () => {
-              haptics.medium();
-              menuRef.current?.open();
-            }
-          : undefined
-      }
-      style={{ flexDirection: "row", alignItems: "center", gap: 8, maxWidth: "86%" }}
+      onLongPress={menuActions.length ? () => menuRef.current?.open() : undefined}
+      style={{ flexDirection: "row", alignItems: "center", gap: 8, maxWidth: menuActions.length ? "100%" : "86%" }}
     >
       {item.failed ? <Icon sf="exclamationmark.circle.fill" md="error" size={20} color={colors.danger} /> : null}
       <View
@@ -226,7 +224,19 @@ export const UserMessage = memo(function UserMessage({
             {command ? (
               <Text style={{ fontWeight: "700" }}>{command[0]}</Text>
             ) : null}
-            {command ? bodyText.slice(command[0].length) : bodyText}
+            {targets.map(({ start, end, url }, index) => [
+              message.slice(targets[index - 1]?.end ?? 0, start),
+              <Text
+                key={start}
+                accessibilityRole="link"
+                style={{ color: colors.accent, textDecorationLine: "underline" }}
+                onPress={(event) => {
+                  event.stopPropagation();
+                  openLink(url, base, sessionId);
+                }}
+              >{message.slice(start, end)}</Text>,
+            ])}
+            {message.slice(targets.at(-1)?.end ?? 0)}
           </Text>
         ) : null}
         {long ? (
@@ -256,6 +266,7 @@ export const UserMessage = memo(function UserMessage({
         menuActions.length > 0 ? (
           <OwnedFloatingMenu
             handle={menuRef}
+            style={{ maxWidth: "86%" }}
             actions={menuActions}
             onPressAction={({ nativeEvent }) => {
               if (nativeEvent.event === "copy") handleCopy();

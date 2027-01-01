@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { ScrollView, StyleSheet, View } from "react-native";
 import { AppMenu } from "@/components/app-menu";
 import { Text } from "@/components/fixed-text";
@@ -10,7 +10,8 @@ import type { HomeSortMode } from "@/lib/home-sort";
 import { useLocale } from "@/lib/locale";
 import type { HomeFilterMode } from "@/lib/session-attention";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { type } from "@/theme/type";
+import { sidebarControls } from "./pad-sidebar-controls";
 import { PadSpringPressable } from "./pad-motion";
 
 interface SidebarFilterChip {
@@ -29,6 +30,8 @@ export function PadSidebarHeader({
   query,
   onChangeQuery,
   searching,
+  searchOpen,
+  onToggleSearch,
   filter,
   onChangeFilter,
   filterChips,
@@ -40,6 +43,8 @@ export function PadSidebarHeader({
   query: string;
   onChangeQuery: (text: string) => void;
   searching: boolean;
+  searchOpen: boolean;
+  onToggleSearch: () => void;
   filter: HomeFilterMode;
   onChangeFilter: (next: HomeFilterMode) => void;
   filterChips: SidebarFilterChip[];
@@ -47,14 +52,13 @@ export function PadSidebarHeader({
   onChangeSortMode: (next: HomeSortMode) => void;
 }) {
   const { t, pick } = useLocale();
-  const [searchOpen, setSearchOpen] = useState(false);
-  const expanded = searchOpen || searching || filter !== "all";
+  const expanded = searchOpen || filter !== "all";
 
   return (
     <View style={{ paddingBottom: expanded ? 8 : 2, gap: 8 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 46 }}>
         <View style={{ flex: 1, minWidth: 0 }}>{summary}</View>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <View style={sidebarControls.group}>
           <AppMenu
             title={pick({ zh: "会话排序方式", en: "Sort & group sessions", ja: "セッションの並び替え" })}
             shouldOpenOnLongPress={false}
@@ -83,15 +87,7 @@ export function PadSidebarHeader({
                   : pick({ zh: "按最近活跃时间", en: "Sort by Recent Activity", ja: "最近のアクティビティ順" })
               }
               hitSlop={4}
-              style={{
-                width: 32,
-                height: 32,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: sortMode === "project" ? colors.accentSoft : colors.fill,
-              }}
+              style={[sidebarControls.button, sortMode === "project" && sidebarControls.active]}
             >
               <Icon
                 sf={sortMode === "project" ? "folder" : "arrow.up.arrow.down"}
@@ -103,30 +99,13 @@ export function PadSidebarHeader({
           </AppMenu>
           <PadSpringPressable
             accessibilityRole="button"
-            accessibilityState={{ expanded }}
-            accessibilityLabel={t("common.search")}
-            onPress={() => {
-              haptics.selection();
-              if (expanded) {
-                if (query) onChangeQuery("");
-                if (filter !== "all") onChangeFilter("all");
-                setSearchOpen(false);
-              } else {
-                setSearchOpen(true);
-              }
-            }}
+            accessibilityState={{ expanded: searchOpen }}
+            accessibilityLabel={searchOpen ? t("common.cancel") : t("common.search")}
+            onPress={onToggleSearch}
             hitSlop={4}
-            style={{
-              width: 32,
-              height: 32,
-              borderRadius: radius.control,
-              borderCurve: "continuous",
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: expanded ? colors.accentSoft : colors.fill,
-            }}
+            style={[sidebarControls.button, searchOpen && sidebarControls.active]}
           >
-            <Icon sf="magnifyingglass" md="search" size={14} color={expanded ? colors.accent : colors.secondaryLabel} />
+            <Icon sf={searchOpen ? "xmark" : "magnifyingglass"} md={searchOpen ? "close" : "search"} size={14} color={searchOpen ? colors.accent : colors.secondaryLabel} />
           </PadSpringPressable>
           <PadSpringPressable
             accessibilityRole="button"
@@ -136,24 +115,16 @@ export function PadSidebarHeader({
               NEW_SESSION.onPress();
             }}
             hitSlop={4}
-            style={{
-              width: 32,
-              height: 32,
-              borderRadius: radius.control,
-              borderCurve: "continuous",
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: colors.fill,
-            }}
+            style={sidebarControls.button}
           >
-            <Icon sf="square.and.pencil" md="edit_square" size={15} color={colors.label} />
+            <Icon {...NEW_SESSION.icon} size={15} color={colors.label} />
           </PadSpringPressable>
         </View>
       </View>
       {lowBatteryBanner}
       {expanded ? (
         <View style={{ gap: 8 }}>
-          <PageSearch compact value={query} onChangeText={onChangeQuery} placeholder={`${t("common.search")}…`} />
+          {searchOpen ? <PageSearch compact autoFocus value={query} onChangeText={onChangeQuery} placeholder={`${t("common.search")}…`} /> : null}
           {!searching && filterChips.length > 1 ? (
             <ScrollView
               horizontal

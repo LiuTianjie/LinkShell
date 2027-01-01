@@ -129,8 +129,8 @@
     block-size: 15px;
     padding-inline: 4px;
     border-radius: 999px;
-    background-color: var(--ls-primary-bg, light-dark(#141518, #ededf0));
-    color: var(--ls-primary-fg, light-dark(#ffffff, #0b0c0e));
+    background-color: var(--ls-primary-bg);
+    color: var(--ls-primary-fg);
     font-size: var(--ls-text-xs);
     line-height: var(--ls-leading-xs);
     font-weight: 600;

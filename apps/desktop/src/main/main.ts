@@ -804,9 +804,9 @@ function showLoading() {
     :root{color-scheme:light dark;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
     body{margin:0;height:100vh;display:grid;place-items:center;background:light-dark(#ebe9e2,#10100f);color:light-dark(rgb(26 25 24/.62),rgb(242 240 234/.62));-webkit-app-region:drag;user-select:none}
     main{display:flex;align-items:center;gap:10px;letter-spacing:-.01em}
-    .spinner{width:14px;height:14px;border-radius:999px;border:1.5px solid light-dark(rgb(26 25 24/.16),rgb(242 240 234/.2));border-top-color:light-dark(#ac4a2d,#e38466);animation:spin 1s linear infinite}
+    .spinner{width:14px;height:14px;border-radius:999px;border:1.5px solid light-dark(rgb(26 25 24/.16),rgb(242 240 234/.2));border-top-color:light-dark(#4c5fd5,#8d9bff);animation:spin 1s linear infinite}
     @keyframes spin{to{transform:rotate(360deg)}}
-    @media (prefers-reduced-motion:reduce){.spinner{animation:none;border-color:light-dark(#ac4a2d,#e38466)}}
+    @media (prefers-reduced-motion:reduce){.spinner{animation:none;border-color:light-dark(#4c5fd5,#8d9bff)}}
   </style><main><span class="spinner" aria-hidden="true"></span><span>${escapeHtml(t("loading"))}</span></main>`;
   void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => undefined);
 }
@@ -818,8 +818,8 @@ function showProblem(message: string) {
     body{margin:0;height:100vh;display:grid;place-items:center;background:transparent;color:light-dark(#1a1918,#f2f0ea);-webkit-app-region:drag}
     main{max-width:420px;text-align:center;padding:24px}h1{font-size:16px;font-weight:600;margin:0 0 8px}
     p{margin:0 0 20px;color:light-dark(rgb(26 25 24/.7),rgb(242 240 234/.7));overflow-wrap:anywhere}
-    button{-webkit-app-region:no-drag;height:32px;padding:0 12px;border-radius:6px;border:0;font:inherit;font-size:13px;font-weight:500;background:light-dark(#ac4a2d,#b54f32);color:#fff}
-    button:hover{background:light-dark(#963e24,#c65a3b)}
+    button{-webkit-app-region:no-drag;height:32px;padding:0 12px;border-radius:6px;border:0;font:inherit;font-size:13px;font-weight:500;background:light-dark(#4c5fd5,#5263e8);color:#fff}
+    button:hover{background:light-dark(#4254c7,#4d5fe0)}
   </style><main><h1>${escapeHtml(t("problem.title"))}</h1><p></p><button>${escapeHtml(t("problem.retry"))}</button></main>
   <script>document.querySelector("p").textContent=${JSON.stringify(message).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029")};document.querySelector("button").onclick=()=>location.href="linkshell-retry:";</script>`;
   void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
@@ -1329,7 +1329,9 @@ const invokeHandlers: DesktopInvokeHandlers = {
   },
   copyImage: (params) => copyImageToClipboard(params),
   readClipboardFiles: () => readOsClipboardFiles(),
-  readLocalFileBytes: (params) => clipboardFiles.readAuthorizedBytes(params.path),
+  readLocalFileBytes: (params) => params.range
+    ? clipboardFiles.readAuthorizedChunk(params.path, params.range)
+    : clipboardFiles.readAuthorizedBytes(params.path),
   settings: () => settings.snapshot(),
   async setSetting(params) {
     const key = String(params.key ?? "");

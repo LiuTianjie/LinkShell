@@ -1132,8 +1132,9 @@ export async function readDesktopClipboardFiles(): Promise<DesktopClipboardFile[
 /** Reads bytes of a clipboard file authorized by `readDesktopClipboardFiles` (for uploading to remote hosts or image preview). */
 export function readDesktopClipboardFileBytes(
   path: string,
-): Promise<{ name: string; mimeType: string; size: number; base64: string }> {
-  return desktopInvoke("readLocalFileBytes", { path }, 30_000);
+  range?: DesktopInvokeParams<"readLocalFileBytes">["range"],
+): Promise<DesktopInvokeResult<"readLocalFileBytes">> {
+  return desktopInvoke("readLocalFileBytes", { path, range }, 30_000);
 }
 
 export async function setSystemShortcutCapture(enabled: boolean): Promise<boolean> {

@@ -16,7 +16,7 @@ import { useLocale } from "@/lib/locale";
 import { metricPercent, useMachineMetrics } from "@/lib/machine-metrics";
 import { AnimatedChevron, SmoothDisclosure } from "@/lib/motion";
 import { colors, palette } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { type } from "@/theme/type";
 import { Button } from "./button";
 import { Text } from "./fixed-text";
 import { Icon } from "./icon";
@@ -96,7 +96,7 @@ function ResourceRow({
         alignItems: "center",
         gap: 12,
         borderBottomWidth: StyleSheet.hairlineWidth,
-        borderBottomColor: colors.separator,
+        borderBottomColor: colors.fillStrong,
       }}
     >
       <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{label}</Text>
@@ -217,11 +217,7 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
             flexDirection: "row",
             alignItems: "center",
             gap: 10,
-            paddingHorizontal: 14,
-            paddingVertical: 11,
-            borderRadius: radius.card,
-            borderCurve: "continuous",
-            backgroundColor: colors.dangerSoft,
+            paddingVertical: 8,
           }}
         >
           <Icon sf="battery.25" md="battery_alert" size={18} color={colors.danger} />
@@ -232,10 +228,10 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
       ) : null}
 
       <View style={{ gap: 7 }}>
-        <Text accessibilityRole="header" style={[type.footnote, { fontWeight: "600", color: colors.secondaryLabel, paddingHorizontal: 12 }]}>
+        <Text accessibilityRole="header" style={[type.footnote, { fontWeight: "600", color: colors.secondaryLabel }]}>
           {pick({ zh: "资源与电源", en: "System & Power", ja: "システムと電源" })}
         </Text>
-        <View style={{ paddingHorizontal: 16, backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
+        <View>
           {metrics ? (
             <>
               <ResourceRow label="CPU" value={percent(metrics.cpu.usage)} />
@@ -269,7 +265,7 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                 />
               ) : null}
               {online && keepAwake ? (
-                <View style={{ borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
+                <View style={{ borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fillStrong }}>
                   <PressableFeedback
                     onPress={() => {
                       haptics.selection();
@@ -278,7 +274,7 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                     accessibilityRole="button"
                     accessibilityState={{ expanded: keepAwakeExpanded }}
                     accessibilityLabel={t("power.keepAwake")}
-                    style={{ marginHorizontal: -16, paddingHorizontal: 16, minHeight: 42, flexDirection: "row", alignItems: "center", gap: 10 }}
+                    style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10 }}
                   >
                     <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{t("power.keepAwake")}</Text>
                     <View style={{ flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
@@ -307,7 +303,7 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                               paddingVertical: 8,
                               paddingLeft: 8,
                               borderTopWidth: StyleSheet.hairlineWidth,
-                              borderTopColor: colors.separator,
+                              borderTopColor: colors.fillStrong,
                               opacity: pressed ? 0.6 : 1,
                             })}
                           >
@@ -333,7 +329,7 @@ export function ComputerMetrics({ data }: { data: ReturnType<typeof useMachineMe
                 accessibilityRole="button"
                 accessibilityState={{ expanded }}
                 accessibilityLabel={pick({ zh: "使用趋势与详情", en: "Trends & Details", ja: "推移と詳細" })}
-                style={{ marginHorizontal: -16, paddingHorizontal: 16, minHeight: 42, flexDirection: "row", alignItems: "center", gap: 8 }}
+                style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }}
               >
                 <Text style={[type.footnote, { flex: 1, color: colors.secondaryLabel }]}>
                   {pick({ zh: "使用趋势与详情", en: "Trends & Details", ja: "推移と詳細" })}

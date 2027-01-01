@@ -98,50 +98,19 @@ describe("automatic screen playback", () => {
     expect(standardQuery.get("audio")).toBe("1");
   });
 
-  it("injects an idempotent monotonic mobile WebView CSS guard suppressing duplicate adjusting/loading splashes", () => {
-    type FakeStyle = {
-      id: string;
-      textContent: string;
-      attrs: Record<string, string>;
-      getAttribute(name: string): string | null;
-      setAttribute(name: string, value: string): void;
+  it("keeps the same mobile loading guard across document start and load end", () => {
+    const styles = new Map<string, { id: string; textContent: string }>();
+    const doc = {
+      head: { appendChild: (el: { id: string; textContent: string }) => styles.set(el.id, el) },
+      createElement: () => ({ id: "", textContent: "" }),
+      getElementById: (id: string) => styles.get(id),
     };
-    const styles = new Map<string, FakeStyle>();
-    const fakeDocument = {
-      head: { appendChild: (el: FakeStyle) => { styles.set(el.id, el); } },
-      documentElement: { appendChild: (el: FakeStyle) => { styles.set(el.id, el); } },
-      createElement: (): FakeStyle => {
-        const attrs: Record<string, string> = {};
-        return {
-          id: "",
-          textContent: "",
-          attrs,
-          getAttribute: (name: string) => attrs[name] ?? null,
-          setAttribute: (name: string, value: string) => { attrs[name] = value; },
-        };
-      },
-      getElementById: (id: string) => styles.get(id) ?? null,
-    };
-
-    new Function("document", screenAppLoadingGuardScript(false))(fakeDocument);
-    expect(styles.size).toBe(1);
-    expect(styles.get("__ls_app_loading_guard")?.textContent).toBe(
-      '#note[data-state="adjusting"],#note[data-state="paused"]{display:none!important;}',
-    );
-
-    // Calling with strict=true upgrades the same style node in place without duplicating tags.
-    new Function("document", screenAppLoadingGuardScript(true))(fakeDocument);
-    expect(styles.size).toBe(1);
-    expect(styles.get("__ls_app_loading_guard")?.textContent).toBe(
-      '#note:not([data-state="error"]):not([data-state="blocked"]){display:none!important;}',
-    );
-
-    // Subsequent onLoadEnd calling strict=false in standard/relay mode never downgrades the strict guard.
-    new Function("document", screenAppLoadingGuardScript(false))(fakeDocument);
-    expect(styles.size).toBe(1);
-    expect(styles.get("__ls_app_loading_guard")?.textContent).toBe(
-      '#note:not([data-state="error"]):not([data-state="blocked"]){display:none!important;}',
-    );
+    const install = new Function("document", screenAppLoadingGuardScript());
+    install(doc);
+    const guard = styles.get("__ls_app_loading_guard");
+    install(doc);
+    expect(styles.get("__ls_app_loading_guard")).toBe(guard);
+    expect(guard?.textContent).toContain('#note[data-state]:not([data-state="error"]):not([data-state="blocked"])');
   });
 
   it("formats native LAN, direct WAN, TURN relay, WebRTC videoPath, and gateway fallback path labels accurately", () => {

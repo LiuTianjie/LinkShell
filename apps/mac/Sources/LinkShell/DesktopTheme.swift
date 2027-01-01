@@ -6,7 +6,7 @@ import SwiftUI
 ///
 /// The window is a warm neutral ground; panels sit on it one lightness step away with a hairline;
 /// inside a panel a well holds rows and settings. No gradients, glows or resting shadows.
-/// Colour says what can be done (terracotta clay) and state (terracotta running, amber waiting on
+/// Colour says what can be done (brand blue) and state (blue running, amber waiting on
 /// the user, red failed, green online or a success). The one filled control on a page uses accentFill.
 ///
 /// The hues are copies of apps/client/src/theme/brand-colors.json (Swift can't read it at build
@@ -53,11 +53,11 @@ enum DesktopStyle {
   static let tertiaryText = gray(0.38, 0.59)
 
   /// Text, icons and the chart's bars for what can be done or is running (`accent`, `running`).
-  static let accentColor = hue(rgb(0xac4a2d), rgb(0xe38466))
+  static let accentColor = hue(rgb(0x4c5fd5), rgb(0x8d9bff))
   /// The fill of the one primary control and of a switch that is on; white goes on it, which the
   /// paler dark `accent` would not carry.
-  static let accentFillColor = hue(rgb(0xac4a2d), rgb(0xb54f32))
-  static let accentHoverColor = hue(rgb(0x963e24), rgb(0xc65a3b))
+  static let accentFillColor = hue(rgb(0x4c5fd5), rgb(0x5263e8))
+  static let accentHoverColor = hue(rgb(0x4254c7), rgb(0x4d5fe0))
   static let onAccentColor = NSColor.white
   /// Connection health (online, the host service up) and a success (granted, paired); a session
   /// that runs is `running`, not this.
@@ -80,8 +80,8 @@ enum DesktopStyle {
   static let waiting = Color(nsColor: waitingColor)
   static let danger = Color(nsColor: dangerColor)
   // The light grounds under a state's own words. Drawn over a panel, never the window ground:
-  // there the amber and terracotta words fall under 4.5:1.
-  static let accentSoft = Color(nsColor: hue(rgb(0xac4a2d, 0.10), rgb(0xe38466, 0.16)))
+  // there the amber and blue words fall under 4.5:1.
+  static let accentSoft = Color(nsColor: hue(rgb(0x4c5fd5, 0.10), rgb(0x8d9bff, 0.16)))
   static let waitingSoft = Color(nsColor: hue(rgb(0x915900, 0.10), rgb(0xeab34d, 0.15)))
   static let dangerSoft = Color(nsColor: hue(rgb(0xc43038, 0.09), rgb(0xf2747b, 0.14)))
 
@@ -125,7 +125,7 @@ extension View {
   }
 }
 
-/// Buttons: `.primary` is the terracotta accent fill and appears once per page; `.secondary` has a
+/// Buttons: `.primary` is the blue accent fill and appears once per page; `.secondary` has a
 /// hairline; `.quiet` is text until hovered. Not capsules: the desktop's buttons are rounded rectangles.
 struct DesktopButtonStyle: ButtonStyle {
   enum Kind { case primary, secondary, quiet }

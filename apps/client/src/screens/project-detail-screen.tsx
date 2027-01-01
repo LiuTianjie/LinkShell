@@ -18,7 +18,7 @@ import { describeActionError, useLocale } from "@/lib/locale";
 import { currentLocale, pickLocaleText, type Locale } from "@/lib/locale-text";
 import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
-import { type, radius } from "@/theme/type";
+import { type } from "@/theme/type";
 import { useFloatingTabInset } from "@/components/floating-tabs";
 import { HeaderActions } from "@/components/header-actions";
 import { useContentWidth } from "@/lib/content-width";
@@ -143,7 +143,7 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
   return (
     <View style={{ gap: 6, marginTop: 4 }}>
       <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "未使用的 worktree", en: "Unused worktrees", ja: "未使用の worktree" })}</Text>
-      <View style={{ backgroundColor: colors.card, borderRadius: radius.card, borderCurve: "continuous", paddingLeft: 14 }}>
+      <View style={{ paddingLeft: 4 }}>
         {worktrees.map((entry, index) => {
           const presentation = worktreeEntryPresentation(entry, triStateSupported, locale);
           return (

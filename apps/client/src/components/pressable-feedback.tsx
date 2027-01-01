@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, View, type PressableProps, type StyleProp, type ViewStyle } from "react-native";
+import Animated, { useReducedMotion } from "react-native-reanimated";
+import { fadeEntering, fadeExiting, MOTION_FAST } from "@/lib/motion";
 import { colors } from "@/theme/colors";
 
 const CORNERS = [
@@ -18,17 +20,14 @@ const CORNERS = [
  * first inside the view that draws the background, with that view's corners.
  */
 export function PressedWash({ pressed, style }: { pressed: boolean; style?: StyleProp<ViewStyle> }) {
+  const reduced = useReducedMotion();
+  if (!pressed) return null;
   return (
-    <View
+    <Animated.View
+      entering={fadeEntering(reduced, 80)}
+      exiting={fadeExiting(reduced, MOTION_FAST)}
       pointerEvents="none"
-      style={[
-        StyleSheet.absoluteFill,
-        style,
-        {
-          backgroundColor: colors.fill,
-          opacity: pressed ? 1 : 0,
-        },
-      ]}
+      style={[StyleSheet.absoluteFill, style, { backgroundColor: colors.fill }]}
     />
   );
 }

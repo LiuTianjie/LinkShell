@@ -142,10 +142,10 @@ export function WorkflowPhaseSection({ group, sessionId }: { group: WorkflowGrou
         <Icon sf={open ? "chevron.down" : "chevron.right"} md={open ? "expand_more" : "chevron_right"} size={13} color={colors.secondaryLabel} />
       </Pressable>
       {open ? (
-        <View style={{ borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.card, overflow: "hidden" }}>
+        <View>
           {group.agents.length ? group.agents.slice(0, visibleCount).map((agent, index) => (
             <View key={agent.id}>
-              {index > 0 ? <View style={{ height: 0.5, marginLeft: 44, backgroundColor: colors.separator }} /> : null}
+              {index > 0 ? <View style={{ height: 0.5, marginLeft: 44, backgroundColor: colors.fill }} /> : null}
               <WorkflowAgentRow agent={agent} sessionId={sessionId} />
             </View>
           )) : <Text style={[type.footnote, { padding: 16, color: colors.tertiaryLabel }]}>{pick({ zh: "暂无 Agent", en: "No agents yet", ja: "サブエージェントはまだいません" })}</Text>}

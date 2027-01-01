@@ -1,4 +1,4 @@
-import { SCREEN_LOADING_STYLE, screenLoadingHtml } from "../screen-loading.js";
+import { BROWSER_PROGRESS_STYLE, SCREEN_LOADING_STYLE, screenLoadingHtml } from "../screen-loading.js";
 import { ICONS } from "./constants.js";
 import { VIEWER_STYLE } from "./css.js";
 import { escapeHtml, VIEWER_LANGS, type ViewerCopy } from "./lang.js";
@@ -23,10 +23,10 @@ export function renderViewerHtml(
 <html${htmlClass}><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>${t("title")}</title>
-<style>${VIEWER_STYLE}${SCREEN_LOADING_STYLE}</style></head>
+<style>${VIEWER_STYLE}${SCREEN_LOADING_STYLE}${options.appManagedLoading ? "" : BROWSER_PROGRESS_STYLE}</style></head>
 <body data-platform="${dataPlatform}"${locale !== "zh" ? ` data-lang="${locale}"` : ""}>
 <div id="stage"><div id="picture"><canvas id="screen"></canvas><canvas id="gpu" class="gone"></canvas><video id="video" class="gone" autoplay playsinline muted></video><div id="pointer"></div></div></div>
-${screenLoadingHtml(locale)}
+${screenLoadingHtml(locale, options.appManagedLoading)}
 <div id="toast" class="glass"></div>
 <div id="menu" class="glass gone">
   <div class="choice" role="button" aria-label="${t("viewAria")}" data-mode="view"><i></i><div><b>${t("viewTitle")}</b><span>${t("viewDesc")}</span></div></div>
@@ -91,6 +91,14 @@ ${screenLoadingHtml(locale)}
 </div>
 <div id="control-shell" class="glass" aria-hidden="true"></div>
 <div id="bar">
+  <div class="tool gone" id="grip" role="button" aria-label="${t("barGrip")}">
+    <svg viewBox="0 0 24 24" fill="currentColor" width="22" height="22">
+      <path d="M9 5h1m4 0h1M9 12h1m4 0h1M9 19h1m4 0h1" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+    </svg>
+  </div>
+  <div class="tool gone" id="moretools" role="button" aria-label="${t("barMore")}" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="currentColor" width="22" height="22"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+  </div>
   <div class="tool" id="mode" role="button" aria-label="${t("barMode")}"></div>
   <div class="tool" id="keyboard" role="button" aria-label="${t("barKeyboard")}">${ICONS.keyboard}</div>
   <div class="tool" id="quick" role="button" aria-label="${t("barQuick")}">${ICONS.quick}</div>

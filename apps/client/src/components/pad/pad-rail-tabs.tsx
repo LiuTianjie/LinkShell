@@ -12,6 +12,7 @@ import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import type { FloatingTab } from "../floating-tabs";
 import { Icon } from "../icon";
+import { sidebarControls } from "./pad-sidebar-controls";
 import { PAD_SPRING_SNAPPY, PadActiveBounce, PadSpringPressable } from "./pad-motion";
 
 /** Minimum window width where iPad uses the vertical left navigation rail instead of a bottom bar. */
@@ -21,11 +22,12 @@ const PAD_BOTTOM_BAR_HEIGHT = 54;
 
 interface PadTabsLayout {
   rail: boolean;
+  tabs: FloatingTab[];
 }
 
 const PadTabsContext = createContext<PadTabsLayout | null>(null);
 
-/** True when iPad's slim left navigation rail is active (no top or bottom tab bar). */
+/** Wide iPad navigation, integrated into the sidebar on Home. */
 export function usePadRail(): boolean {
   return use(PadTabsContext)?.rail === true;
 }
@@ -35,8 +37,8 @@ export function useHasPadTabs(): boolean {
   return use(PadTabsContext) !== null;
 }
 
-const RailTabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTab; rail: boolean }>(function RailTabButton(
-  { tab, rail, isFocused, onPress, onLongPress, style: _style, ...props },
+const RailTabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTab; rail: boolean; compact?: boolean }>(function RailTabButton(
+  { tab, rail, compact = false, isFocused, onPress, onLongPress, style: _style, ...props },
   ref,
 ) {
   const { pick } = useLocale();
@@ -63,49 +65,39 @@ const RailTabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTa
         accessibilityRole="tab"
         accessibilityState={{ selected: isFocused }}
         accessibilityLabel={a11yLabel}
-        style={{
+        hitSlop={compact ? 4 : undefined}
+        style={compact ? [sidebarControls.button, isFocused && sidebarControls.active] : {
           width: 44,
           height: 44,
           alignItems: "center",
           justifyContent: "center",
         }}
       >
-        <View
-          style={{
-            width: 40,
-            height: 40,
-            borderRadius: radius.control,
-            borderCurve: "continuous",
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <PadActiveBounce active={Boolean(isFocused)}>
-            <View>
-              <Icon {...icon} size={22} color={tint} weight={isFocused ? "semibold" : "regular"} />
-              {tab.badge ? (
-                <View
-                  style={{
-                    position: "absolute",
-                    top: -5,
-                    right: -9,
-                    minWidth: 16,
-                    height: 16,
-                    paddingHorizontal: 4,
-                    borderRadius: 8,
-                    backgroundColor: colors.waitingFill,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text style={[type.caption2, { color: colors.onAccent, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>
-                    {tab.badge > 99 ? "99+" : tab.badge}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          </PadActiveBounce>
-        </View>
+        <PadActiveBounce active={Boolean(isFocused)}>
+          <View>
+            <Icon {...icon} size={compact ? 15 : 22} color={tint} weight={isFocused && !compact ? "semibold" : "regular"} />
+            {tab.badge ? (
+              <View
+                style={{
+                  position: "absolute",
+                  top: compact ? -11 : -5,
+                  right: compact ? -10 : -9,
+                  minWidth: 16,
+                  height: 16,
+                  paddingHorizontal: 4,
+                  borderRadius: 8,
+                  backgroundColor: colors.waitingFill,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={[type.caption2, { color: colors.onAccent, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>
+                  {tab.badge > 99 ? "99+" : tab.badge}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        </PadActiveBounce>
       </PadSpringPressable>
     );
   }
@@ -170,6 +162,41 @@ const RailFocusReporter = forwardRef<
   return <RailTabButton ref={ref} {...props} />;
 });
 
+/** Reuse the registered tab actions so badges, focus and navigation history stay in sync. */
+export function PadSidebarNavigation() {
+  const layout = use(PadTabsContext);
+  const insets = useSafeAreaInsets();
+  const { t } = useLocale();
+  if (!layout?.rail) return null;
+  return (
+    <View style={{
+      flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+      paddingHorizontal: 8, paddingTop: 8, paddingBottom: Math.max(8, insets.bottom),
+      borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.fill,
+    }}>
+      <PadSpringPressable
+        accessibilityRole="button"
+        accessibilityLabel={t("nav.account")}
+        onPress={() => {
+          haptics.selection();
+          router.push("/account");
+        }}
+        hitSlop={4}
+        style={sidebarControls.button}
+      >
+        <Icon sf="person" md="person_outline" size={15} color={colors.secondaryLabel} />
+      </PadSpringPressable>
+      <View style={sidebarControls.group}>
+        {layout.tabs.map((tab) => (
+          <TabTrigger key={tab.name} name={tab.name} asChild>
+            <RailTabButton tab={tab} rail compact />
+          </TabTrigger>
+        ))}
+      </View>
+    </View>
+  );
+}
+
 const RAIL_SLOT_PITCH = 50;
 
 /**
@@ -183,9 +210,9 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
   const { t } = useLocale();
   const reduced = useReducedMotion();
   const rail = width >= PAD_RAIL_BREAKPOINT;
-  // `<TabList>` is always an in-flow flex sibling, never an overlay over `<TabSlot>`.
-  const layout = useMemo<PadTabsLayout>(() => ({ rail }), [rail]);
+  const layout = useMemo<PadTabsLayout>(() => ({ rail, tabs }), [rail, tabs]);
   const [focused, setFocused] = useState(0);
+  const integrated = rail && tabs[focused]?.name === "(home)";
   const pillY = useSharedValue(0);
   const railPaddingTop = Math.max(8, insets.top + 6);
 
@@ -206,6 +233,7 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
           style={
             rail
               ? {
+                  display: integrated ? "none" : "flex",
                   flexDirection: "column",
                   justifyContent: "flex-start",
                   alignItems: "center",

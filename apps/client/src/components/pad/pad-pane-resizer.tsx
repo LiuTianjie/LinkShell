@@ -81,11 +81,11 @@ export function usePadToolWidth(enabled: boolean) {
 }
 
 /**
- * Draggable vertical divider rendered exclusively between chat and the right tool pane
- * on iPad split view. Tracks a lightweight guide line during drag and commits once on
+ * Draggable divider on either side of the chat. Tracks a lightweight guide line during drag and commits once on
  * release so WebViews and long chat timelines never re-layout at 120fps.
  */
 export function PadPaneResizer({
+  side = "right",
   left,
   top,
   height,
@@ -96,6 +96,7 @@ export function PadPaneResizer({
   onCommit,
   onReset,
 }: {
+  side?: "left" | "right";
   left: number;
   top: number;
   height: number;
@@ -129,6 +130,7 @@ export function PadPaneResizer({
     }
   }, [workspaceWidth, guideOffset, dragProgress]);
 
+  const direction = side === "left" ? 1 : -1;
   const panResponder = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
@@ -144,10 +146,8 @@ export function PadPaneResizer({
       onPanResponderMove: (_event, gesture) => {
         if (!dragActiveRef.current) return;
         const { toolWidth: start, minToolWidth: min, maxToolWidth: max } = stateRef.current;
-        // Dragging left (dx < 0) widens the right tool pane.
-        const minDx = start - max;
-        const maxDx = start - min;
-        guideOffset.value = Math.min(maxDx, Math.max(minDx, gesture.dx));
+        const target = Math.min(max, Math.max(min, start + direction * gesture.dx));
+        guideOffset.value = direction * (target - start);
       },
       onPanResponderRelease: (_event, gesture) => {
         if (!dragActiveRef.current) return;
@@ -167,7 +167,7 @@ export function PadPaneResizer({
           }
           return;
         }
-        const nextWidth = Math.round(Math.min(max, Math.max(min, start - gesture.dx)));
+        const nextWidth = Math.round(Math.min(max, Math.max(min, start + direction * gesture.dx)));
         haptics.selection();
         commit(nextWidth, total);
       },
@@ -218,7 +218,11 @@ export function PadPaneResizer({
         {...panResponder.panHandlers}
         accessible
         accessibilityRole="adjustable"
-        accessibilityLabel={pick({
+        accessibilityLabel={side === "left" ? pick({
+          zh: "调整会话栏宽度，双击恢复默认",
+          en: "Resize sessions, double tap to reset",
+          ja: "セッション欄の幅を調整、ダブルタップでリセット",
+        }) : pick({
           zh: "调整右侧栏宽度，双击恢复默认",
           en: "Resize right pane, double tap to reset",
           ja: "右ペインの幅を調整、ダブルタップでリセット",
@@ -263,7 +267,7 @@ export function PadPaneResizer({
               borderRadius: 2,
               overflow: "hidden",
               borderWidth: dragging ? 0 : StyleSheet.hairlineWidth,
-              borderColor: dragging ? "transparent" : colors.separator,
+              borderColor: dragging ? "transparent" : colors.fill,
               backgroundColor: colors.fillStrong,
             },
             gripStyle,

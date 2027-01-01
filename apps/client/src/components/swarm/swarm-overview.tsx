@@ -68,12 +68,10 @@ function ThreadCard({
   return (
     <View
       style={{
-        backgroundColor: colors.card,
-        borderRadius: radius.card,
-        borderCurve: "continuous",
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: colors.separator,
-        padding: 14,
+        borderBottomWidth: StyleSheet.hairlineWidth,
+        borderBottomColor: colors.fill,
+        paddingHorizontal: 4,
+        paddingVertical: 10,
         gap: 10,
       }}
     >
@@ -378,15 +376,13 @@ export function SwarmOverviewTab({
         ...(wide ? { width: "100%", maxWidth: 960, alignSelf: "center" } : null),
       }}
     >
-      {/* Top Status & Goal Card */}
+      {/* Status and goal */}
       <View
         style={{
-          backgroundColor: colors.card,
-          borderRadius: radius.card,
-          borderCurve: "continuous",
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: colors.separator,
-          padding: 16,
+          borderBottomWidth: StyleSheet.hairlineWidth,
+          borderBottomColor: colors.fill,
+          paddingHorizontal: 4,
+          paddingVertical: 10,
           gap: 12,
         }}
       >
@@ -568,12 +564,10 @@ export function SwarmOverviewTab({
         {allScreenshots.length === 0 ? (
           <View
             style={{
-              backgroundColor: colors.card,
-              borderRadius: radius.card,
-              borderCurve: "continuous",
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: colors.separator,
-              padding: 16,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: colors.fill,
+              paddingHorizontal: 4,
+              paddingVertical: 10,
               flexDirection: "row",
               alignItems: "center",
               gap: 10,

@@ -22,6 +22,7 @@ const ALLOWED: ReadonlyArray<[file: string, pattern: RegExp]> = [
   ["components/connection-banner.tsx", /"连接已断开": DISCONNECTED|\/\^请求超时|连接已断开\|正在重新连接|重新配对\|没有权限连接/],
   ["components/timeline/tool-call.tsx", /ended === "成功"/],
   ["lib/client.tsx", /连接已断开\|电脑不在线/],
+  ["lib/screen-playback.ts", /text\.startsWith\("正在"\) && text !== "屏幕已暂停"/],
   ["lib/screen-session.tsx", /^(?:export )?const SCREEN_(?:TAKEN|IDLE) = /],
   // Kept so stored snippets and searches written in Chinese keep matching.
   ["lib/terminal-snippets.ts", /^const CLEAR_LABEL = /],

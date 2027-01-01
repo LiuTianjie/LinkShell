@@ -16,6 +16,7 @@ import { haptics } from "@/lib/haptics";
 import { deviceIdentity } from "@/lib/identity";
 import { useLocale } from "@/lib/locale";
 import { pickLocaleText, type Locale } from "@/lib/locale-text";
+import { Segmented } from "@/components/segmented";
 import { SheetHeader } from "@/components/sheet-header";
 import { colors } from "@/theme/colors";
 import { mono, type, radius } from "@/theme/type";
@@ -61,6 +62,7 @@ export function PairScreen() {
   // A form sheet can be much shorter than the physical screen after rotation.
   const cameraSize = Math.max(1, Math.min((viewport?.width ?? parentWidth) - 32, 320, Math.max(150, (viewport?.height ?? 500) * 0.45)));
   const [permission, requestPermission] = useCameraPermissions();
+  const [mode, setMode] = useState<"scan" | "code">("code");
   const [code, setCode] = useState("");
   const [gateway, setGateway] = useState(DEFAULT_GATEWAY);
   const [editingGateway, setEditingGateway] = useState(false);
@@ -142,150 +144,170 @@ export function PairScreen() {
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         style={{ flex: 1 }}
-        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: insets.bottom + 24, gap: 18 }}
+        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: insets.bottom + 24, gap: 14 }}
       >
         <Text style={[type.subhead, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>
-          {pick({ zh: "在电脑的终端里运行 ", en: "In a terminal on the computer, run ", ja: "コンピュータのターミナルで " })}<Text style={{ fontFamily: mono, color: colors.label }}>linkshell pair</Text>{pick({ zh: "，扫描出现的二维码。", en: ", then scan the QR code it shows.", ja: " を実行し、表示された QR コードをスキャンします。" })}
+          {pick({ zh: "在电脑终端运行 ", en: "In a terminal on your computer, run ", ja: "コンピュータのターミナルで " })}
+          <Text selectable style={{ fontFamily: mono, color: colors.label }}>linkshell pair</Text>
+          {pick({ zh: "，获取二维码和六位配对码。", en: " to get a QR code and a six-digit pairing code.", ja: " を実行し、QR コードと6桁のペアリングコードを取得します。" })}
         </Text>
-
-        {/* A live viewfinder when the camera is ours; otherwise a quiet card, not a black void. */}
-        <View
-          style={{
-            width: permission?.granted ? cameraSize : "100%",
-            height: permission?.granted ? cameraSize : undefined,
-            alignSelf: "center",
-            borderRadius: permission?.granted ? radius.panel : radius.card,
-            borderCurve: "continuous",
-            overflow: "hidden",
-            backgroundColor: permission?.granted ? "#000000" : colors.sheetCard,
-            alignItems: "center",
-            justifyContent: "center",
+        <Segmented
+          value={mode}
+          options={[
+            { value: "code", label: pick({ zh: "输入配对码", en: "Enter code", ja: "コード入力" }) },
+            { value: "scan", label: pick({ zh: "扫码", en: "Scan QR code", ja: "QR スキャン" }) },
+          ]}
+          onChange={(next) => {
+            if (busy) return;
+            setMode(next);
+            notPairing.current = null;
+            setError(null);
           }}
-        >
-          {permission?.granted ? (
-            <>
-              <CameraView
-                style={{ position: "absolute", inset: 0 }}
-                facing="back"
-                barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
-                onBarcodeScanned={
-                  busy
-                    ? undefined
-                    : ({ data }) => {
-                        if (data === refused.current || data === notPairing.current) return;
-                        const link = decodePairingLink(data);
-                        if (link) void runLink(link, data);
-                        else {
-                          notPairing.current = data;
-                          haptics.error();
-                          setError(pick({ zh: "这不是 LinkShell 的配对二维码，请扫描电脑上 linkshell pair 显示的二维码", en: "That's not a LinkShell pairing code. Scan the QR code linkshell pair shows on the computer.", ja: "LinkShell のペアリング QR コードではありません。コンピュータで linkshell pair が表示する QR コードをスキャンしてください" }));
+        />
+        {mode === "scan" ? (
+          <View
+            style={{
+              width: permission?.granted ? cameraSize : "100%",
+              height: permission?.granted ? cameraSize : undefined,
+              alignSelf: "center",
+              borderRadius: permission?.granted ? radius.panel : radius.card,
+              borderCurve: "continuous",
+              overflow: "hidden",
+              backgroundColor: permission?.granted ? "#000000" : "transparent",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            {permission?.granted ? (
+              <>
+                <CameraView
+                  style={{ position: "absolute", inset: 0 }}
+                  facing="back"
+                  barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+                  onBarcodeScanned={
+                    busy
+                      ? undefined
+                      : ({ data }) => {
+                          if (data === refused.current || data === notPairing.current) return;
+                          const link = decodePairingLink(data);
+                          if (link) void runLink(link, data);
+                          else {
+                            notPairing.current = data;
+                            haptics.error();
+                            setError(pick({ zh: "这不是 LinkShell 的配对二维码，请扫描电脑上 linkshell pair 显示的二维码", en: "That's not a LinkShell pairing code. Scan the QR code linkshell pair shows on the computer.", ja: "LinkShell のペアリング QR コードではありません。コンピュータで linkshell pair が表示する QR コードをスキャンしてください" }));
+                          }
                         }
-                      }
-                }
-              />
-              {/* Viewfinder corners */}
-              <View pointerEvents="none" style={{ width: "62%", aspectRatio: 1 }}>
-                {(["tl", "tr", "bl", "br"] as const).map((corner) => (
-                  <View
-                    key={corner}
-                    style={{
-                      position: "absolute",
-                      width: 34,
-                      height: 34,
-                      borderColor: "#ffffff",
-                      borderTopWidth: corner[0] === "t" ? 4 : 0,
-                      borderBottomWidth: corner[0] === "b" ? 4 : 0,
-                      borderLeftWidth: corner[1] === "l" ? 4 : 0,
-                      borderRightWidth: corner[1] === "r" ? 4 : 0,
-                      borderTopLeftRadius: corner === "tl" ? radius.control : 0,
-                      borderTopRightRadius: corner === "tr" ? radius.control : 0,
-                      borderBottomLeftRadius: corner === "bl" ? radius.control : 0,
-                      borderBottomRightRadius: corner === "br" ? radius.control : 0,
-                      top: corner[0] === "t" ? 0 : undefined,
-                      bottom: corner[0] === "b" ? 0 : undefined,
-                      left: corner[1] === "l" ? 0 : undefined,
-                      right: corner[1] === "r" ? 0 : undefined,
-                    }}
-                  />
-                ))}
+                  }
+                />
+                {/* Viewfinder corners */}
+                <View pointerEvents="none" style={{ width: "62%", aspectRatio: 1 }}>
+                  {(["tl", "tr", "bl", "br"] as const).map((corner) => (
+                    <View
+                      key={corner}
+                      style={{
+                        position: "absolute",
+                        width: 34,
+                        height: 34,
+                        borderColor: "#ffffff",
+                        borderTopWidth: corner[0] === "t" ? 4 : 0,
+                        borderBottomWidth: corner[0] === "b" ? 4 : 0,
+                        borderLeftWidth: corner[1] === "l" ? 4 : 0,
+                        borderRightWidth: corner[1] === "r" ? 4 : 0,
+                        borderTopLeftRadius: corner === "tl" ? radius.control : 0,
+                        borderTopRightRadius: corner === "tr" ? radius.control : 0,
+                        borderBottomLeftRadius: corner === "bl" ? radius.control : 0,
+                        borderBottomRightRadius: corner === "br" ? radius.control : 0,
+                        top: corner[0] === "t" ? 0 : undefined,
+                        bottom: corner[0] === "b" ? 0 : undefined,
+                        left: corner[1] === "l" ? 0 : undefined,
+                        right: corner[1] === "r" ? 0 : undefined,
+                      }}
+                    />
+                  ))}
+                </View>
+              </>
+            ) : (
+              <View style={{ alignItems: "center", gap: 12, paddingHorizontal: 24, paddingVertical: 14 }}>
+                <Icon sf="qrcode.viewfinder" md="qr_code_scanner" size={36} color={colors.accent} />
+                <Text style={[type.subhead, { color: colors.secondaryLabel, textAlign: "center" }]}>
+                  {permission && !permission.canAskAgain ? pick({ zh: "相机权限被关闭了，请在系统设置里打开", en: "Camera access is off. Turn it on in Settings.", ja: "カメラへのアクセスがオフです。設定でオンにしてください" }) : pick({ zh: "扫码需要使用相机", en: "Scanning needs the camera", ja: "スキャンにはカメラが必要です" })}
+                </Text>
+                {permission?.canAskAgain !== false ? (
+                  <Button title={pick({ zh: "允许使用相机", en: "Allow Camera", ja: "カメラを許可" })} variant="primary" onPress={() => void requestPermission()} />
+                ) : (
+                  <Button title={pick({ zh: "打开设置", en: "Open Settings", ja: "設定を開く" })} variant="tonal" onPress={() => void Linking.openSettings()} />
+                )}
               </View>
-            </>
-          ) : (
-            <View style={{ alignItems: "center", gap: 12, paddingHorizontal: 24, paddingVertical: 28 }}>
-              <Icon sf="qrcode.viewfinder" md="qr_code_scanner" size={36} color={colors.accent} />
-              <Text style={[type.subhead, { color: colors.secondaryLabel, textAlign: "center" }]}>
-                {permission && !permission.canAskAgain ? pick({ zh: "相机权限被关闭了，请在系统设置里打开", en: "Camera access is off. Turn it on in Settings.", ja: "カメラへのアクセスがオフです。設定でオンにしてください" }) : pick({ zh: "扫码需要使用相机", en: "Scanning needs the camera", ja: "スキャンにはカメラが必要です" })}
-              </Text>
-              {permission?.canAskAgain !== false ? (
-                <Button title={pick({ zh: "允许使用相机", en: "Allow Camera", ja: "カメラを許可" })} variant="primary" onPress={() => void requestPermission()} />
-              ) : (
-                <Button title={pick({ zh: "打开设置", en: "Open Settings", ja: "設定を開く" })} variant="tonal" onPress={() => void Linking.openSettings()} />
-              )}
-            </View>
-          )}
-          {busy ? (
-            <View style={{ position: "absolute", inset: 0, backgroundColor: "rgba(0,0,0,0.55)", alignItems: "center", justifyContent: "center", gap: 12 }}>
-              <ActivityIndicator color="#ffffff" />
-              <Text style={[type.subhead, { color: "#ffffff" }]}>{busy}</Text>
-            </View>
-          ) : null}
-        </View>
-
+            )}
+          </View>
+        ) : (
+          <View style={{ gap: 8 }}>
+            <TextInput
+              accessibilityLabel={pick({ zh: "六位配对码", en: "Six-digit pairing code", ja: "6桁のペアリングコード" })}
+              value={code}
+              onChangeText={(text) => {
+                const digits = text.replace(/\D/g, "").slice(0, 6);
+                setCode(digits);
+                setError(null);
+                if (digits.length === 6) void runCode(digits);
+              }}
+              keyboardType="number-pad"
+              textContentType="oneTimeCode"
+              autoComplete="one-time-code"
+              maxLength={7}
+              placeholder="000 000"
+              placeholderTextColor={colors.placeholder as string}
+              editable={!busy}
+              style={{
+                fontFamily: mono,
+                fontSize: 28,
+                letterSpacing: 10,
+                textAlign: "center",
+                color: colors.label,
+                backgroundColor: colors.sheetCard,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                paddingVertical: 14,
+              }}
+            />
+            {editingGateway ? (
+              <TextInput
+                value={gateway}
+                accessibilityLabel={pick({ zh: "配对网关", en: "Pairing gateway", ja: "ペアリングゲートウェイ" })}
+                editable={!busy}
+                onChangeText={setGateway}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+                placeholder="wss://gateway.example.com"
+                placeholderTextColor={colors.placeholder as string}
+                style={[type.subhead, { fontFamily: mono, color: colors.label, backgroundColor: colors.sheetCard, borderRadius: radius.control, paddingHorizontal: 12, paddingVertical: 10 }]}
+              />
+            ) : (
+              <Pressable onPress={() => setEditingGateway(true)} accessibilityRole="button" accessibilityLabel={pick({ zh: "更改配对网关", en: "Change pairing gateway", ja: "ペアリング用ゲートウェイを変更" })} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", minHeight: 44, gap: 6, paddingHorizontal: 4, paddingVertical: 10 }}>
+                <Text style={[type.footnote, { flexShrink: 1, color: colors.tertiaryLabel }]}>{pick({ zh: `网关 ${hostOf(gateway)}`, en: `Gateway ${hostOf(gateway)}`, ja: `ゲートウェイ ${hostOf(gateway)}` })}</Text>
+                <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{pick({ zh: "更改", en: "Change", ja: "変更" })}</Text>
+              </Pressable>
+            )}
+            {code.length === 6 && !busy ? (
+              <Button title={pick({ zh: "重新配对", en: "Pair again", ja: "再試行" })} variant="tonal" onPress={() => void runCode(code)} />
+            ) : null}
+          </View>
+        )}
+        {busy ? (
+          <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <ActivityIndicator color={colors.secondaryLabel} />
+            <Text style={[type.subhead, { flex: 1, color: colors.secondaryLabel }]}>{busy}</Text>
+          </View>
+        ) : null}
         {error ? (
-          <View style={{ flexDirection: "row", gap: 8, padding: 12, borderRadius: radius.control, backgroundColor: colors.dangerSoft }}>
+          <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", gap: 8, padding: 12, borderRadius: radius.control, backgroundColor: colors.dangerSoft }}>
             <Icon sf="exclamationmark.triangle.fill" md="warning" size={15} color={colors.danger} />
             <Text style={[type.subhead, { flex: 1, color: colors.label }]}>{error}</Text>
           </View>
         ) : null}
-
-        <View style={{ gap: 10 }}>
-          <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", paddingHorizontal: 4 }]}>{pick({ zh: "或输入配对码", en: "Or enter the pairing code", ja: "またはペアリングコードを入力" })}</Text>
-          <TextInput
-            value={code}
-            onChangeText={(text) => {
-              const digits = text.replace(/\D/g, "").slice(0, 6);
-              setCode(digits);
-              if (digits.length === 6) void runCode(digits);
-            }}
-            keyboardType="number-pad"
-            textContentType="oneTimeCode"
-            autoComplete="one-time-code"
-            maxLength={7}
-            placeholder="000 000"
-            placeholderTextColor={colors.placeholder as string}
-            editable={!busy}
-            style={{
-              fontFamily: mono,
-              fontSize: 28,
-              letterSpacing: 10,
-              textAlign: "center",
-              color: colors.label,
-              backgroundColor: colors.sheetCard,
-              borderRadius: radius.card,
-              borderCurve: "continuous",
-              paddingVertical: 14,
-            }}
-          />
-          {editingGateway ? (
-            <TextInput
-              value={gateway}
-              onChangeText={setGateway}
-              autoCapitalize="none"
-              autoCorrect={false}
-              keyboardType="url"
-              placeholder="wss://gateway.example.com"
-              placeholderTextColor={colors.placeholder as string}
-              style={[type.subhead, { fontFamily: mono, color: colors.label, backgroundColor: colors.sheetCard, borderRadius: radius.control, paddingHorizontal: 12, paddingVertical: 10 }]}
-            />
-          ) : (
-            <Pressable onPress={() => setEditingGateway(true)} accessibilityRole="button" accessibilityLabel={pick({ zh: "更改配对网关", en: "Change pairing gateway", ja: "ペアリング用ゲートウェイを変更" })} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", minHeight: 44, gap: 6, paddingHorizontal: 4, paddingVertical: 10 }}>
-              <Text style={[type.footnote, { flexShrink: 1, color: colors.tertiaryLabel }]}>{pick({ zh: `网关 ${hostOf(gateway)}`, en: `Gateway ${hostOf(gateway)}`, ja: `ゲートウェイ ${hostOf(gateway)}` })}</Text>
-              <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{pick({ zh: "更改", en: "Change", ja: "変更" })}</Text>
-            </Pressable>
-          )}
-        </View>
-
         <Pressable
+          disabled={Boolean(busy)}
           onPress={() => router.push("/connect")}
           accessibilityRole="button"
           accessibilityLabel={pick({ zh: "通过局域网直接连接电脑", en: "Connect directly over LAN", ja: "LAN で直接接続" })}

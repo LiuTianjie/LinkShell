@@ -1,4 +1,4 @@
-import { WebView } from "react-native-webview";
+import { HtmlPreview } from "@/components/html-preview";
 import {
   appendFileChunk,
   countTextLines,
@@ -6,7 +6,6 @@ import {
   isHtmlPath,
   isMermaidPath,
   parentDirectory,
-  staticHtmlPreview,
   type FileReadResult,
 } from "@linkshell/client-core";
 import { fromBase64 } from "@linkshell/wire";
@@ -247,13 +246,14 @@ const WRAPS = /\.(log|txt|out|err|csv|tsv|rst|adoc|org)$|^[^.]+$/i;
 
 /** A file on the computer, opened from a link in a message or from the project's files. */
 export function FileScreen() {
-  const { path, line, endLine } = useLocalSearchParams<{ path: string; line?: string; endLine?: string }>();
-  return <FileContent key={path} path={path} line={line} endLine={endLine} />;
+  const { path, line, endLine, cwd } = useLocalSearchParams<{ path: string; cwd?: string; line?: string; endLine?: string }>();
+  return <FileContent key={path} path={path} cwd={cwd} line={line} endLine={endLine} />;
 }
 
 /** A pane keeps the same reader mounted while the directory column is hidden. */
 export function FileContent({
   path,
+  cwd,
   line,
   endLine,
   embedded = false,
@@ -266,6 +266,7 @@ export function FileContent({
   onDeleted,
 }: {
   path: string;
+  cwd?: string;
   line?: string;
   endLine?: string;
   embedded?: boolean;
@@ -305,13 +306,7 @@ export function FileContent({
   const showHtmlPreview =
     isHtmlPath(currentPath) &&
     (previewOverride?.path === currentPath ? previewOverride.mode === "preview" : !target);
-  const html = useMemo(
-    () =>
-      showHtmlPreview && file?.path === currentPath && file.kind === "text"
-        ? { html: staticHtmlPreview(file.text ?? "", scheme === "dark" ? "dark" : "light") }
-        : undefined,
-    [file, currentPath, showHtmlPreview, scheme],
-  );
+  const html = showHtmlPreview && file?.path === currentPath && file.kind === "text";
   const [wrap, setWrap] = useState(() => WRAPS.test(baseName(path)));
   const [editing, setEditing] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -727,7 +722,7 @@ export function FileContent({
           <EmptyState icon={{ sf: "doc", md: "description" }} title={pick({ zh: "这个文件没法预览", en: "Can't preview this file", ja: "このファイルはプレビューできません" })} message={`${fileSize(file.size)} · ${pick({ zh: "可以保存到手机后用别的 App 打开。", en: "Save it to the phone and open it in another app.", ja: "端末に保存して別のアプリで開けます。" })}`} action={saving.busy ? undefined : { title: pick({ zh: "保存到文件", en: "Save to Files", ja: "ファイルに保存" }), onPress: saving.save }} />
         </ScrollableState>
       ) : html ? (
-        <><WebView source={html} originWhitelist={["*"]} javaScriptEnabled={false} domStorageEnabled={false} allowFileAccess={false} allowUniversalAccessFromFileURLs={false} style={{ flex: 1, backgroundColor: "transparent" }} containerStyle={{ flex: 1, backgroundColor: colors.plain }} onShouldStartLoadWithRequest={request => request.url === "about:blank" || request.url.startsWith("data:text/html")} />{footer}</>
+        <HtmlPreview key={attempt} file={file} cwd={cwd} />
       ) : mermaidPreview ? (
         <ScrollView contentContainerStyle={{ paddingVertical: 18, paddingBottom: insets.bottom + 32 }}>
           <View style={{ paddingHorizontal: 18 }}>

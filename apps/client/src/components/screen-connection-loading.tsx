@@ -3,6 +3,7 @@ import { ActivityIndicator, ScrollView, View } from "react-native";
 import Animated, { Easing, ReduceMotion, useAnimatedStyle, useReducedMotion, useSharedValue, withTiming } from "react-native-reanimated";
 import { Text } from "./fixed-text";
 import { Button } from "./button";
+import type { ScreenConnectStage } from "@/lib/screen-connect-state";
 import { useLocale } from "@/lib/locale";
 import brandColors from "@/theme/brand-colors.json";
 import { radius, type } from "@/theme/type";
@@ -14,9 +15,8 @@ const TERTIARY = brandColors.tertiaryLabel[1];
 const LOADING_BG = "#08090e";
 const FADE_OUT_MS = 220;
 
-function ScreenConnectionLoading({ preparing = false, stage, onRetry, onCancel, top, bottom }: {
-  preparing?: boolean;
-  stage?: "connecting" | "receiving";
+function ScreenConnectionLoading({ stage, onRetry, onCancel, top, bottom }: {
+  stage: ScreenConnectStage;
   onRetry: () => void;
   onCancel?: () => void;
   top: number;
@@ -28,7 +28,7 @@ function ScreenConnectionLoading({ preparing = false, stage, onRetry, onCancel, 
     const timer = setTimeout(() => setSlow(true), 12000);
     return () => clearTimeout(timer);
   }, []);
-  const receiving = (stage ?? (preparing ? "receiving" : "connecting")) === "receiving";
+  const receiving = stage !== "connecting";
   return (
     <ScrollView contentInsetAdjustmentBehavior="never" contentContainerStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: 28, paddingTop: top + 28, paddingBottom: bottom + 48 }}>
       <View style={{ width: "100%", maxWidth: 340, alignItems: "center" }}>
@@ -54,9 +54,9 @@ function ScreenConnectionLoading({ preparing = false, stage, onRetry, onCancel, 
         <View accessible={false} style={{ alignSelf: "stretch", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 10, marginTop: 24 }}>
           <Text style={[type.caption, { flexShrink: 1, textAlign: "center", color: receiving ? SECONDARY : ACCENT }]}>{pick({ zh: "连接电脑", en: "Connect", ja: "接続" })}</Text>
           <View style={{ width: 24, height: 1, flexShrink: 0, backgroundColor: "rgba(255,255,255,0.12)" }} />
-          <Text style={[type.caption, { flexShrink: 1, textAlign: "center", color: receiving ? ACCENT : TERTIARY }]}>{pick({ zh: "接收画面", en: "Receive", ja: "受信" })}</Text>
+          <Text style={[type.caption, { flexShrink: 1, textAlign: "center", color: stage === "live" ? SECONDARY : receiving ? ACCENT : TERTIARY }]}>{pick({ zh: "接收画面", en: "Receive", ja: "受信" })}</Text>
           <View style={{ width: 24, height: 1, flexShrink: 0, backgroundColor: "rgba(255,255,255,0.12)" }} />
-          <Text style={[type.caption, { flexShrink: 1, textAlign: "center", color: TERTIARY }]}>{pick({ zh: "显示桌面", en: "Display", ja: "表示" })}</Text>
+          <Text style={[type.caption, { flexShrink: 1, textAlign: "center", color: stage === "live" ? ACCENT : TERTIARY }]}>{pick({ zh: "显示桌面", en: "Display", ja: "表示" })}</Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginTop: 24 }}>
           {slow ? <Button title={t("connection.reconnect")} variant="tonal" size="small" onPress={onRetry} /> : null}
@@ -84,7 +84,7 @@ export function ScreenConnectionLoadingOverlay({
   active: boolean;
   fadeOut: boolean;
   attempt: number;
-  stage: "connecting" | "receiving";
+  stage: ScreenConnectStage;
   onRetry: () => void;
   onCancel?: () => void;
   top: number;

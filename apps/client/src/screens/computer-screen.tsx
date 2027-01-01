@@ -380,12 +380,9 @@ function ComputerWorkspace() {
                 ...(wide
                   ? {
                       flex: 1,
-                      borderRadius: radius.panel,
-                      borderCurve: "continuous",
-                      borderWidth: StyleSheet.hairlineWidth,
-                      borderColor: colors.separator,
-                      backgroundColor: colors.card,
-                      padding: 24,
+                      borderRightWidth: StyleSheet.hairlineWidth,
+                      borderRightColor: colors.separator,
+                      padding: 16,
                       gap: 16,
                     }
                   : { paddingHorizontal: padding, paddingTop: 12, paddingBottom: 24 }),
@@ -464,7 +461,7 @@ function ComputerWorkspace() {
                     />
                     <Button
                       title={pick({ zh: "新会话", en: "New session", ja: "新規セッション" })}
-                      icon={{ sf: "square.and.pencil", md: "edit" }}
+                      icon={{ sf: "plus", md: "add" }}
                       onPress={() => router.push("/new")}
                     />
                     {liveSupported ? (
@@ -496,12 +493,7 @@ function ComputerWorkspace() {
                 <View
                   style={{
                     flexGrow: 1,
-                    borderRadius: radius.panel,
-                    borderCurve: "continuous",
-                    borderWidth: StyleSheet.hairlineWidth,
-                    borderColor: colors.separator,
-                    backgroundColor: colors.card,
-                    padding: 22,
+                    padding: 16,
                   }}
                 >
                   {online ? (
@@ -528,11 +520,9 @@ function ComputerWorkspace() {
                     gap: 12,
                     paddingHorizontal: 20,
                     paddingVertical: 15,
-                    borderRadius: radius.card,
-                    borderCurve: "continuous",
-                    borderWidth: StyleSheet.hairlineWidth,
-                    borderColor: colors.separator,
-                    backgroundColor: pressed ? colors.fill : colors.card,
+                    borderTopWidth: StyleSheet.hairlineWidth,
+                    borderTopColor: colors.separator,
+                    backgroundColor: pressed ? colors.fill : "transparent",
                   })}
                 >
                   <View
@@ -567,13 +557,11 @@ function ComputerWorkspace() {
               <View
                 style={{
                   flexGrow: 1,
-                  borderTopLeftRadius: radius.panel,
-                  borderTopRightRadius: radius.panel,
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: colors.separator,
                   paddingHorizontal: padding,
                   paddingTop: 12,
                   paddingBottom: bottom,
-                  borderCurve: "continuous",
-                  backgroundColor: colors.card,
                 }}
               >
                 {online ? <DetailsGrabber /> : null}

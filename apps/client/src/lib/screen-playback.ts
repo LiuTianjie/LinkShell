@@ -183,15 +183,43 @@ export function isScreenAudioAvailable(playback: ScreenPlaybackMode, nativeAudio
   return playback === "native" ? nativeAudioAvailable !== false : true;
 }
 
-/**
- * Defensive CSS injected into the mobile app's WebView so even older hosts never flash
- * `#note[data-state="adjusting"]` or `#note[data-state="paused"]` over the live screen,
- * and never re-show non-error WebView loading screens once RN owns loading.
- */
-export function screenAppLoadingGuardScript(suppressAllNonError: boolean): string {
-  const css = suppressAllNonError
-    ? '#note:not([data-state="error"]):not([data-state="blocked"]){display:none!important;}'
-    : '#note[data-state="adjusting"],#note[data-state="paused"]{display:none!important;}';
-  const strict = suppressAllNonError ? "true" : "false";
-  return `(function(){if(typeof document==="undefined")return;var id="__ls_app_loading_guard";var strict=${strict};var el=document.getElementById(id);if(!el){el=document.createElement("style");el.id=id;(document.head||document.documentElement).appendChild(el);}if(!strict&&el.getAttribute("data-strict")==="1")return;if(strict)el.setAttribute("data-strict","1");el.textContent=${JSON.stringify(css)};})();true;`;
+/** Older hosts embed a second progress card, even in the playback-permission prompt. */
+export function screenAppLoadingGuardScript(): string {
+  return `(function(){
+    var id = "__ls_app_loading_guard";
+    var parent = document.head || document.documentElement;
+    if (!parent || document.getElementById(id)) return;
+    var style = document.createElement("style");
+    style.id = id;
+    style.textContent = '#note[data-state]:not([data-state="error"]):not([data-state="blocked"]),#note .screen-loading-art,#note .screen-loading-steps{display:none!important;}';
+    parent.appendChild(style);
+  })();true;`;
+}
+
+/** Before pictureReady existed, the viewer dismissed #note when it painted the first frame. */
+export function legacyScreenProgressScript(): string {
+  return `(function(){
+    var note = document.getElementById("note");
+    if (!note || note.__linkshellWatching) return;
+    note.__linkshellWatching = true;
+    var previous;
+    function sync() {
+      var phase = note.dataset.state;
+      if (!phase) {
+        // The earliest viewers used plain text for both progress and actionable messages.
+        var text = note.textContent.trim();
+        if (note.classList.contains("gone")) phase = "ready";
+        else if (text && !text.startsWith("正在") && text !== "屏幕已暂停") phase = "blocked";
+      }
+      if (phase === previous) return;
+      previous = phase;
+      if (phase === "ready" || phase === "blocked" || phase === "error") {
+        window.ReactNativeWebView.postMessage(JSON.stringify({type:"screenLoading", phase:phase}));
+      }
+      if (phase === "ready") observer.disconnect();
+    }
+    var observer = new MutationObserver(sync);
+    observer.observe(note, {attributeFilter:["data-state","class"], childList:true});
+    sync();
+  })();true;`;
 }

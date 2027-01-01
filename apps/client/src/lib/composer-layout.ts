@@ -5,6 +5,8 @@
  */
 export const JUMP_TO_LATEST_HEIGHT = 42;
 
+export const COMPOSER_BUTTON_SIZE = 34;
+
 /** Within this distance of the end the list counts as at the end. */
 export const AT_END_ENTER = 120;
 /** It has to scroll this far back before the button appears; the gap stops it flickering on the boundary. */
@@ -58,7 +60,8 @@ export function shouldStackComposerMetaRow(
   options: { hasConfig: boolean; hasUsage: boolean; turnActive: boolean; hasContent: boolean },
 ): boolean {
   if (!options.hasConfig || composerWidth <= 0) return false;
-  const fixedButtons = 44 + 44 + 44 + (options.turnActive && options.hasContent ? 44 + 36 : 0);
+  // The native attachment menu keeps its full-width touch target.
+  const fixedButtons = 44 + 2 * COMPOSER_BUTTON_SIZE + (options.turnActive && options.hasContent ? COMPOSER_BUTTON_SIZE + 36 : 0);
   const usageWidth = options.hasUsage ? 58 : 0;
   const gapsAndPadding = 18 + (options.hasUsage ? 24 : 18) + (options.turnActive && options.hasContent ? 6 : 0);
   const minConfigChipWidth = 120;

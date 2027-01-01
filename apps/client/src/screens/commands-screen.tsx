@@ -52,7 +52,7 @@ export function CommandsScreen() {
           if (delivery === "failed") Alert.alert(text({ zh: "刷新失败", en: "Refresh failed", ja: "更新に失敗しました" }), text({ zh: "请在会话中查看原因后重试", en: "Check the session for the reason, then try again.", ja: "セッションで原因を確認してから再試行してください。" }));
         }).finally(() => setRefreshing(false));
       } }] : []} />
-      <View style={{ paddingHorizontal: 16, paddingTop: 12 }}>
+      {commands.length > 0 || query ? <View style={{ paddingHorizontal: 16, paddingTop: 12 }}>
         <View
           style={{
             flexDirection: "row",
@@ -79,7 +79,7 @@ export function CommandsScreen() {
             style={[type.callout, { flex: 1, color: colors.label, minHeight: 44, paddingVertical: 8 }]}
           />
         </View>
-      </View>
+      </View> : null}
       {/* Wrapped: a sheet stretches a scroll view that's a direct child of the screen over the whole sheet. */}
       <View style={{ flex: 1, overflow: "hidden" }}>
         <ScrollView
@@ -97,7 +97,7 @@ export function CommandsScreen() {
                 : text({ zh: `没有找到「${query.trim()}」`, en: `Nothing found for “${query.trim()}”`, ja: `「${query.trim()}」は見つかりません` })}
             </Text>
           ) : (
-            <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden" }}>
+            <View>
               {shown.map((command, index) => {
                 const detail = commandDetail(command, locale);
                 return (
@@ -110,11 +110,11 @@ export function CommandsScreen() {
                       minHeight: 46,
                       justifyContent: "center",
                       gap: 1,
-                      paddingHorizontal: 14,
+                      paddingHorizontal: 4,
                       paddingVertical: 9,
                       backgroundColor: pressed ? colors.fill : undefined,
                       borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth,
-                      borderTopColor: colors.separator,
+                      borderTopColor: colors.fill,
                     })}
                   >
                     <Text numberOfLines={1} style={{ fontFamily: mono, fontSize: 15, lineHeight: 20, color: colors.label, fontWeight: "600" }}>

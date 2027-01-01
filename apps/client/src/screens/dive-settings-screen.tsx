@@ -1,6 +1,6 @@
 import { router } from "expo-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Alert, Platform, Pressable, StyleSheet, TextInput, View } from "react-native";
+import { ActivityIndicator, Alert, Platform, Pressable, StyleSheet, TextInput, View } from "react-native";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { isLiveSessionActive, type LiveProfileConfig, type LiveProfileView } from "@linkshell/client-core";
 import { usePageInsets } from "@/components/adaptive-page";
@@ -201,7 +201,7 @@ export function DiveSettingsScreen() {
         <SheetHeader title={pick({ zh: "Dive 设置", en: "Dive Settings", ja: "Dive 設定" })} />
 
         {diveAccess.status === "pro_required" ? (
-          <View style={[styles.card, { backgroundColor: colors.sheetCard, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.separator }]}>
+          <View style={{ paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fillStrong }}>
             <View style={[styles.paddedRow, { gap: 4 }]}>
               <Text style={[type.callout, { fontWeight: "600", color: colors.waiting }]}>
                 {pick({
@@ -220,7 +220,7 @@ export function DiveSettingsScreen() {
             </View>
           </View>
         ) : diveAccess.status === "sign_in_required" ? (
-          <View style={[styles.card, { backgroundColor: colors.sheetCard }]}>
+          <View>
             <View style={[styles.paddedRow, { gap: 10 }]}>
               <Text style={[type.subhead, { color: colors.secondaryLabel }]}>
                 {pick({
@@ -240,7 +240,7 @@ export function DiveSettingsScreen() {
         ) : null}
 
         {!online ? (
-          <View style={[styles.card, { backgroundColor: colors.sheetCard }]}>
+          <View>
             <View style={styles.paddedRow}>
               <Text style={[type.callout, { color: colors.secondaryLabel }]}>
                 {pick({
@@ -269,7 +269,7 @@ export function DiveSettingsScreen() {
           <Text style={[styles.sectionHeader, { color: colors.secondaryLabel }]}>
             {pick({ zh: "语音与操作模型", en: "Model", ja: "モデル" })}
           </Text>
-          <View style={[styles.card, { backgroundColor: colors.sheetCard }]}>
+          <View>
             {profiles.length > 0 ? (
               profiles.map((profile, index) => {
                 const selected = profile.id === activeProfileId;
@@ -284,7 +284,7 @@ export function DiveSettingsScreen() {
                     onPress={() => void selectProfile(profile)}
                     style={({ pressed }) => [
                       styles.modelRow,
-                      index > 0 && [styles.rowDivider, { borderTopColor: colors.separator }],
+                      index > 0 && [styles.rowDivider, { borderTopColor: colors.fill }],
                       pressed && { backgroundColor: colors.fill },
                     ]}
                   >
@@ -292,30 +292,15 @@ export function DiveSettingsScreen() {
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <Text
                           numberOfLines={1}
-                          style={[type.callout, { fontWeight: "600", color: colors.label, flexShrink: 1 }]}
+                          style={[type.callout, { color: colors.label, flexShrink: 1 }]}
                         >
                           {title}
                         </Text>
-                        <View
-                          style={[
-                            styles.badge,
-                            { backgroundColor: profile.configured ? colors.okSoft : colors.waitingSoft },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              type.caption,
-                              {
-                                fontWeight: "600",
-                                color: profile.configured ? colors.ok : colors.waiting,
-                              },
-                            ]}
-                          >
-                            {profile.configured
-                              ? pick({ zh: "可用", en: "Ready", ja: "利用可" })
-                              : pick({ zh: "缺 Key", en: "No key", ja: "未設定" })}
+                        {!profile.configured && (
+                          <Text style={[type.footnote, { color: colors.waiting }]}>
+                            {pick({ zh: "未设置密钥", en: "No key", ja: "未設定" })}
                           </Text>
-                        </View>
+                        )}
                       </View>
                       {subtitle ? (
                         <Text numberOfLines={2} style={[type.footnote, { color: colors.secondaryLabel }]}>
@@ -327,12 +312,8 @@ export function DiveSettingsScreen() {
                       </Text>
                     </View>
                     <View style={{ width: 24, alignItems: "center", justifyContent: "center" }}>
-                      <Icon
-                        sf={selected ? "checkmark.circle.fill" : "circle"}
-                        md={selected ? "check_circle" : "radio_button_unchecked"}
-                        size={22}
-                        color={selected ? colors.accent : busy ? colors.secondaryLabel : colors.tertiaryLabel}
-                      />
+                      {busy ? <ActivityIndicator size="small" color={colors.accent} />
+                        : selected ? <Icon sf="checkmark" md="check" size={18} weight="semibold" color={colors.accent} /> : null}
                     </View>
                   </Pressable>
                 );
@@ -358,7 +339,7 @@ export function DiveSettingsScreen() {
             title={
               restarting
                 ? pick({ zh: "正在切换…", en: "Switching…", ja: "切り替え中…" })
-                : pick({ zh: "立即重启 Dive 应用新模型", en: "Restart Dive with New Model", ja: "Dive を再起動して適用" })
+                : pick({ zh: "重启 Dive 并应用新模型", en: "Restart Dive with New Model", ja: "Dive を再起動して適用" })
             }
             icon={{ sf: "arrow.clockwise", md: "refresh" }}
             variant="primary"
@@ -373,7 +354,7 @@ export function DiveSettingsScreen() {
             <Text style={[styles.sectionHeader, { color: colors.secondaryLabel }]}>
               {pick({ zh: "Gemini API 密钥（BYOK · 全档位共享）", en: "Gemini API Key (Shared)", ja: "Gemini API キー（共通）" })}
             </Text>
-            <View style={[styles.card, { backgroundColor: colors.sheetCard }]}>
+            <View>
               <View style={[styles.paddedRow, { gap: 10 }]}>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <Text style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>
@@ -396,7 +377,7 @@ export function DiveSettingsScreen() {
                     value={apiKeyDraft}
                     onChangeText={setApiKeyDraft}
                     placeholder={pick({
-                      zh: "粘贴您的 Gemini API Key（一次填写，4 档通用）",
+                      zh: "粘贴 Gemini API Key",
                       en: "Paste your Gemini API key (shared across all models)",
                       ja: "Gemini API キーを入力（全モデル共通）",
                     })}
@@ -430,7 +411,7 @@ export function DiveSettingsScreen() {
 
         <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4, lineHeight: 19 }]}>
           {pick({
-            zh: "模型选择会同步保存到电脑端配置，默认立即用于下一次开启的 Dive 会话；远程屏幕内无需退出桌面，直接点击工具栏 Dive 图标即可开关。",
+            zh: "所选模型会保存到电脑，下次开启 Dive 时生效。",
             en: "Model selection syncs directly to your computer and applies on your next Dive session.",
             ja: "選択したモデルはコンピュータに保存され、次回の Dive セッションから適用されます。",
           })}
@@ -446,31 +427,20 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     paddingHorizontal: 4,
   },
-  card: {
-    borderRadius: radius.card,
-    borderCurve: "continuous",
-    overflow: "hidden",
-  },
   paddedRow: {
-    paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingHorizontal: 4,
+    paddingVertical: 6,
   },
   modelRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 13,
-    minHeight: 64,
+    paddingHorizontal: 4,
+    paddingVertical: 10,
+    minHeight: 52,
   },
   rowDivider: {
     borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  badge: {
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: radius.chip,
-    borderCurve: "continuous",
   },
   monoMeta: {
     fontFamily: mono,

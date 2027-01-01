@@ -84,18 +84,22 @@ function ToolbarButton({ icon, label, disabled, onPress }: { icon: Pick<IconProp
  * through the encrypted channel as if it ran on the phone.
  */
 export function PreviewScreen() {
-  const params = useLocalSearchParams<{ port: string; title?: string; sessionId?: string }>();
-  return <PreviewContent key={params.port} port={Number(params.port)} initialTitle={params.title} sessionId={params.sessionId} />;
+  const params = useLocalSearchParams<{ port: string; title?: string; sessionId?: string; target?: string; secure?: string }>();
+  return <PreviewContent key={params.port} port={Number(params.port)} initialTitle={params.title} sessionId={params.sessionId} target={params.target} secure={params.secure === "1"} />;
 }
 
 export function PreviewContent({
   port,
   initialTitle,
+  target = "/",
+  secure = false,
   sessionId,
   embedded = false,
 }: {
   port: number;
   initialTitle?: string;
+  target?: string;
+  secure?: boolean;
   sessionId?: string;
   embedded?: boolean;
 }) {
@@ -143,6 +147,10 @@ export function PreviewContent({
       active?.stop();
     };
   }, [streams, port, connectionAttempt]);
+
+  // Only the path belongs to the message. Always pin the origin to the local forward.
+  const path = target.startsWith("/") ? target : `/${target}`;
+  const sourceUrl = forward && `${secure ? "https://localhost" : "http://127.0.0.1"}:${forward.localPort}${path}`;
 
   const shown = (url: string | undefined) => {
     if (!url || !forward) return `localhost:${port}`;
@@ -292,11 +300,11 @@ export function PreviewContent({
 
       {!embedded && Platform.OS === "ios" && !fullscreen && !keyboardOpen ? <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, paddingHorizontal: 16, paddingBottom: 8 }]}>{shown(nav?.url)}</Text> : null}
       <KeyboardAvoidingView behavior="padding" automaticOffset style={{ flex: 1 }}>
-        {forward && !failure ? (
+        {sourceUrl && !failure ? (
           <WebView
             key={`${generation}-${desktop}`}
             ref={web}
-            source={{ uri: forward.url }}
+            source={{ uri: sourceUrl }}
             userAgent={desktop ? DESKTOP_AGENT : undefined}
             injectedJavaScriptBeforeContentLoaded={RUNTIME_ERROR_BRIDGE_JS}
             onMessage={onWebViewMessage}

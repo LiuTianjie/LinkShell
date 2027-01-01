@@ -111,6 +111,8 @@ describe("screen connection feedback", () => {
   it("SSRs html.app-managed-loading when mobile passes nativeLoading=1 so WebView never flashes a second loading UI", () => {
     const mobileHtml = viewerPage("darwin", "zh", { appManagedLoading: true });
     expect(mobileHtml).toContain('<html class="app-managed-loading">');
+    expect(mobileHtml).not.toContain("screen-scan");
+    expect(mobileHtml).not.toContain('id="screen-step-connect"');
     expect(mobileHtml).toContain("if (!appManagedLoading && loading.phase !== \"error\")");
 
     const browserHtml = viewerPage("darwin", "zh");

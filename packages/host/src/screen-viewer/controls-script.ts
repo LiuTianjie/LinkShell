@@ -238,7 +238,7 @@ function pressFeedback(element, down) {
   if (down) {
     pressedControls.add(element);
     const v = viewport(), rect = element.getBoundingClientRect();
-    controls.preferred = { u: (rect.left + rect.width / 2 - v.x) / Math.max(1, v.w), v: (rect.top + rect.height / 2 - v.y) / Math.max(1, v.h) };
+    if (!app || !controls.point) controls.preferred = { u: (rect.left + rect.width / 2 - v.x) / Math.max(1, v.w), v: (rect.top + rect.height / 2 - v.y) / Math.max(1, v.h) };
   } else pressedControls.delete(element);
   const pending = controlSprings.get(element);
   // Even a tap released before the first animation frame gets a visible press, without delaying its action.
@@ -252,7 +252,7 @@ function popoverOpen(panel) {
 function drawPopover(panel) {
   const motion = popoverMotions.get(panel);
   if (!motion) return;
-  const trigger = $(panel === menu ? "mode" : "info").getBoundingClientRect();
+  const trigger = $(panel === menu ? "mode" : app ? "clipbar" : "info").getBoundingClientRect();
   const x = parseFloat(panel.style.left) || 0, y = parseFloat(panel.style.top) || 0;
   const width = panel.offsetWidth, height = panel.offsetHeight;
   const ax = trigger.left + trigger.width / 2, ay = trigger.top + trigger.height / 2;
@@ -280,7 +280,7 @@ function presentPopover(panel, open) {
     armControlsIdle();
   });
 }
-function immersiveControls() { return app ? chrome.fullscreen : !!document.fullscreenElement; }
+function immersiveControls() { return !!app || !!document.fullscreenElement; }
 function controlsMayCollapse() {
   if (document.hidden) return false;
   return controlCanCollapse({ fullscreen: immersiveControls(), menu: !menu.classList.contains("gone") || !connection.classList.contains("gone"), sheet: sheetOpen || !!sheetTransition || composerOpen, keyboard: keysOpen || chrome.keyboard === true, pressed: pressedControls.size > 0 || !!controls.drag, presenting: presentation.active });
@@ -317,15 +317,15 @@ function expandControls(open) {
 }
 function armControlsIdle() {
   clearTimeout(controls.timer);
-  if (!session.active() || !controlsMayCollapse() || controls.target === 0) return;
+  if (app || !session.active() || !controlsMayCollapse() || controls.target === 0) return;
   controls.timer = setTimeout(() => { if (controlsMayCollapse()) expandControls(false); }, 3000);
 }
 function layoutControls(safe, anchor) {
   if (controls.drag && controls.safe && ["x", "y", "w", "h"].some((key) => controls.safe[key] !== safe[key])) {
-    const id = controls.drag.id;
+    const { id, handle } = controls.drag;
     controls.drag = null;
-    pressFeedback(orb, false);
-    try { orb.releasePointerCapture(id); } catch {}
+    pressFeedback(handle, false);
+    try { handle.releasePointerCapture(id); } catch {}
   }
   controls.safe = safe;
   const fullscreen = immersiveControls();
@@ -341,7 +341,7 @@ function layoutControls(safe, anchor) {
     controls.visibilityTarget = visibility;
     controlSpring(controlsVisibility, visibility, controls.visibility, (value) => { controls.visibility = value; renderControls(controls.value); });
   }
-  if (!fullscreen || keysOpen || sheetOpen || composerOpen || !menu.classList.contains("gone") || !connection.classList.contains("gone")) expandControls(true);
+  if (!app && (!fullscreen || keysOpen || sheetOpen || composerOpen || !menu.classList.contains("gone") || !connection.classList.contains("gone"))) expandControls(true);
   renderControls(controls.value);
   return anchor;
 }
@@ -355,59 +355,74 @@ reducedMotion.addEventListener("change", () => {
   cancelAnimationFrame(controlFrame);
   controlFrame = 0;
 });
-orb.addEventListener("pointerdown", (event) => {
-  event.preventDefault(); event.stopPropagation();
-  if (!session.active() || !controls.orb) return;
-  try { orb.setPointerCapture(event.pointerId); } catch {}
-  clearTimeout(controls.timer);
-  controls.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, origin: { ...controls.orb }, moved: false };
-  pressFeedback(orb, true);
-  renderControls(controls.value);
-});
-orb.addEventListener("pointermove", (event) => {
-  event.preventDefault(); event.stopPropagation();
-  const drag = controls.drag;
-  if (!drag || drag.id !== event.pointerId || !controls.safe) return;
-  const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
-  if (Math.hypot(dx, dy) > 6) drag.moved = true;
-  if (!drag.moved) return;
-  const v = viewport();
-  const preferred = { x: drag.origin.x + dx + 22, y: drag.origin.y + dy + 22 };
-  const safe = interactionViewport(v, chrome.insets || { top: 0, right: 0, bottom: 0, left: 0 }, chrome.divisions, preferred);
-  const point = containedBox(safe, 44, 44, preferred.x - 22, preferred.y - 22);
-  controls.point = { u: (point.x - safe.x - 8) / Math.max(1, safe.w - 60), v: (point.y - safe.y - 8) / Math.max(1, safe.h - 60) };
-  controls.preferred = { u: (point.x + 22 - v.x) / Math.max(1, v.w), v: (point.y + 22 - v.y) / Math.max(1, v.h) };
-  controls.safe = safe;
-  controls.orb = point;
-  renderControls(controls.value);
-});
-function releaseOrb(event, cancelled) {
-  event.preventDefault(); event.stopPropagation();
-  const drag = controls.drag;
-  if (!drag || drag.id !== event.pointerId) return;
-  controls.drag = null;
-  try { orb.releasePointerCapture(event.pointerId); } catch {}
-  pressFeedback(orb, false);
-  layout();
-  if (!cancelled && !drag.moved) wake();
-  else renderControls(controls.value);
+// Keep the same capture target from press to release, even when crossing a fold.
+for (const handle of app ? [orb, $("grip")] : [orb]) {
+  handle.addEventListener("pointerdown", (event) => {
+    event.preventDefault(); event.stopPropagation();
+    if (!session.active() || !controls.orb || controls.drag) return;
+    try { handle.setPointerCapture(event.pointerId); } catch {}
+    clearTimeout(controls.timer);
+    const origin = handle === orb ? controls.orb : controls.anchor;
+    controls.drag = { handle, id: event.pointerId, x: event.clientX, y: event.clientY, origin: { ...origin }, moved: false };
+    pressFeedback(handle, true);
+    renderControls(controls.value);
+  });
+  handle.addEventListener("pointermove", (event) => {
+    event.preventDefault(); event.stopPropagation();
+    const drag = controls.drag;
+    if (!drag || drag.id !== event.pointerId || !controls.safe) return;
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (Math.hypot(dx, dy) > 6) drag.moved = true;
+    if (!drag.moved) return;
+    if (handle !== orb) closeMenu();
+    const v = viewport();
+    const preferred = { x: drag.origin.x + dx + drag.origin.w / 2, y: drag.origin.y + dy + drag.origin.h / 2 };
+    const safe = interactionViewport(v, chrome.insets || { top: 0, right: 0, bottom: 0, left: 0 }, chrome.divisions, preferred);
+    const point = containedBox(safe, 44, 44, preferred.x - 22, preferred.y - 22);
+    controls.point = { u: (point.x - safe.x - 8) / Math.max(1, safe.w - 60), v: (point.y - safe.y - 8) / Math.max(1, safe.h - 60) };
+    controls.preferred = { u: (point.x + 22 - v.x) / Math.max(1, v.w), v: (point.y + 22 - v.y) / Math.max(1, v.h) };
+    controls.safe = safe;
+    controls.orb = point;
+    if (handle !== orb) {
+      // Moving the controls alone must not resize the native video surface on each pointer event.
+      if (safe.w < drag.origin.w + 16 || safe.h < drag.origin.h + 16 || controls.anchor.w !== drag.origin.w || controls.anchor.h !== drag.origin.h) return layout();
+      const anchor = containedBox(safe, drag.origin.w, drag.origin.h, drag.origin.x + dx, drag.origin.y + dy);
+      controls.anchor = anchor;
+      bar.style.left = anchor.x + "px";
+      bar.style.top = anchor.y + "px";
+    }
+    renderControls(controls.value);
+  });
+  function releaseHandle(event, cancelled) {
+    event.preventDefault(); event.stopPropagation();
+    const drag = controls.drag;
+    if (!drag || drag.id !== event.pointerId) return;
+    controls.drag = null;
+    try { handle.releasePointerCapture(event.pointerId); } catch {}
+    pressFeedback(handle, false);
+    layout();
+    if (!cancelled && !drag.moved) {
+      if (handle === orb) wake();
+      else { closeMenu(); expandControls(false); }
+    } else renderControls(controls.value);
+  }
+  handle.addEventListener("pointerup", (event) => releaseHandle(event, false));
+  handle.addEventListener("pointercancel", (event) => releaseHandle(event, true));
+  handle.addEventListener("lostpointercapture", (event) => releaseHandle(event, true));
+  for (const name of ["touchstart", "touchend", "mousedown", "click"]) handle.addEventListener(name, (event) => { event.preventDefault(); event.stopPropagation(); }, { passive: false });
 }
-orb.addEventListener("pointerup", (event) => releaseOrb(event, false));
-orb.addEventListener("pointercancel", (event) => releaseOrb(event, true));
-orb.addEventListener("lostpointercapture", (event) => releaseOrb(event, true));
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     layout();
     armControlsIdle();
     return;
   }
-  const captured = controls.drag?.id;
+  const captured = controls.drag;
   controls.drag = null;
-  if (captured !== undefined) { try { orb.releasePointerCapture(captured); } catch {} }
+  if (captured) { try { captured.handle.releasePointerCapture(captured.id); } catch {} }
   for (const element of [...pressedControls]) pressFeedback(element, false);
   clearTimeout(controls.timer);
 });
-for (const name of ["touchstart", "touchend", "mousedown", "click"]) orb.addEventListener(name, (event) => { event.preventDefault(); event.stopPropagation(); }, { passive: false });
 
 function layout() {
   const v = viewport(), inset = chrome.insets, screenSafe = usableViewport(v, inset);
@@ -528,7 +543,7 @@ function layout() {
   bar.style.height = "";
   bar.style.maxWidth = barMaxW + "px";
   bar.style.maxHeight = barMaxH + "px";
-  const visibleToolCount = typeof bar.querySelectorAll === "function" ? bar.querySelectorAll(".tool:not(.gone)").length : 0;
+  const visibleToolCount = !bar.classList.contains("mobile") && typeof bar.querySelectorAll === "function" ? bar.querySelectorAll(".tool:not(.gone)").length : 0;
   const naturalSpan = visibleToolCount > 0 ? Math.max(52, visibleToolCount * 44 + Math.max(0, visibleToolCount - 1) * 2 + 8) : 0;
   const size = beside
     ? { w: bar.offsetWidth, h: naturalSpan > 0 ? Math.min(Math.max(bar.offsetHeight, naturalSpan), barMaxH) : bar.offsetHeight }
@@ -749,7 +764,7 @@ function releaseInput() {
   disarm();
   pointer.classList.remove("pressed", "on");
   toast.classList.remove("on");
-  if (controls.drag) { try { orb.releasePointerCapture(controls.drag.id); } catch {} }
+  if (controls.drag) { try { controls.drag.handle.releasePointerCapture(controls.drag.id); } catch {} }
   controls.drag = null;
   for (const element of pressedControls) element.style.scale = "";
   pressedControls.clear();
