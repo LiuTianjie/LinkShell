@@ -94,20 +94,7 @@
                     softwareKeyboard.tapCandidateArmed = false
                     let duration = touch.timestamp - softwareKeyboard.tapCandidateTimestamp
                     if duration <= Self.tapCandidateMaxDuration {
-                        TerminalDebugLog.log(
-                            .input,
-                            "tap toggles keyboard visible=\(softwareKeyboard.isVisible) duration=\(String(format: "%.3f", duration))",
-                        )
-                        // The tap is a click first and a keyboard toggle
-                        // second, in both directions: a TUI tracking the
-                        // mouse gets its press before the resize the
-                        // keyboard causes, and the shell sees the
-                        // click-to-move at its prompt either way.
-                        sendTapClick(at: touch.location(in: self))
-                        // Overridable: a host keyboard lock overrides
-                        // `toggleSoftwareKeyboard()` to swallow the toggle;
-                        // the click above still lands either way.
-                        toggleSoftwareKeyboard()
+                        handleTerminalTap(at: touch.location(in: self))
                     }
                 }
             #endif
@@ -181,6 +168,39 @@
                 setupTouchSelectionGestures()
             }
 
+            func handleTerminalTap(at point: CGPoint) {
+                guard let surface else { return }
+                // Both hit testing and the click must use the grid before keyboard resize.
+                let captured = surface.isMouseCaptured
+                let showKeyboard = captured && !softwareKeyboard.isVisible && (promptBounds()?.contains(point.y) == true)
+                sendTapClick(at: point)
+                if !captured || showKeyboard { toggleSoftwareKeyboard() }
+            }
+
+            func promptBounds() -> Range<CGFloat>? {
+                guard let surface, let grid = touchSelectionGrid() else { return nil }
+                let cursor = surface.imePoint()
+                let caret = Int(floor((cursor.y - cursor.height / 2 - grid.origin.y) / grid.cellSize.height))
+                guard cursor.height > 0, (0 ..< grid.rows).contains(caret) else { return nil }
+
+                // A restored transcript can contain many old ❯ lines. Only accept the
+                // ruled composer containing the live caret, including wrapped rows.
+                // The top rule can contain status text, so inspect just its prefix.
+                func prefix(_ line: Int) -> String {
+                    let start = line * grid.columns
+                    let end = start + min(4, grid.columns) - 1
+                    return surface.readCells(start ... end, columns: grid.columns, viewport: true)?.text ?? ""
+                }
+                guard let top = (0 ... caret).reversed().first(where: { prefix($0).hasPrefix("───") }),
+                      top < caret else { return nil }
+                let marker = prefix(top + 1).first
+                guard marker == "❯" || marker == "!" else { return nil }
+                guard let bottom = ((caret + 1) ..< grid.rows).first(where: { prefix($0).hasPrefix("───") }) else { return nil }
+                let lower = grid.origin.y + CGFloat(top + 1) * grid.cellSize.height
+                let upper = grid.origin.y + CGFloat(bottom) * grid.cellSize.height
+                return lower ..< upper
+            }
+
             /// One left click at `point`, the way a finger tap reaches the
             /// terminal: a press and a release with no drag between them.
             /// Any pointer-drag selection is over by definition — ghostty
@@ -239,6 +259,12 @@
             if let overlay = touchSelection.overlay, touch.view?.isDescendant(of: overlay) == true {
                 return false
             }
+            // A captured tap belongs to the program. Do not hold it for the
+            // local double/triple-tap timeout. Long press still selects locally.
+            if usesInlineTextSelection, let tap = gestureRecognizer as? UITapGestureRecognizer,
+               tap.numberOfTapsRequired > 1, touchSelection.tapRecognizers.contains(tap), isMouseCaptured {
+                return false
+            }
             if usesInlineTextSelection, gestureRecognizer === touchSelection.tapRecognizers.first {
                 touchSelection.tapBeganWithMenu = isTouchMenuVisible
                 touchSelection.tapStopsMomentum = isScrollbackDecelerating
@@ -278,7 +304,7 @@
                         if pan.numberOfTouches == 1, pan.location(in: self).x < 24, dx > abs(dy) {
                             return false
                         }
-                        if surface?.isMouseCaptured != true, abs(dx) > abs(dy) * 1.25 {
+                        if abs(dx) > abs(dy) * 1.25 {
                             return false
                         }
                     }

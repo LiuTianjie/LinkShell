@@ -6,26 +6,22 @@ export interface TerminalSnippet {
   id: string;
   label: string;
   command: string;
-  /** When true, appends `\r` so the shell executes the command immediately. */
-  autoEnter: boolean;
 }
 
 // Stored with the snippets, so it stays the source-language word; the hook shows it translated.
 const CLEAR_LABEL = "清屏 ^L";
 
 export const DEFAULT_TERMINAL_SNIPPETS: TerminalSnippet[] = [
-  { id: "git-status", label: "git status", command: "git status", autoEnter: true },
-  { id: "git-diff", label: "git diff", command: "git diff", autoEnter: true },
-  { id: "tmux", label: "tmux", command: "tmux attach || tmux", autoEnter: true },
-  { id: "pnpm-test", label: "pnpm test", command: "pnpm test", autoEnter: true },
-  { id: "yes", label: "y ↵", command: "y", autoEnter: true },
-  { id: "clear", label: CLEAR_LABEL, command: "\x0c", autoEnter: false },
-  { id: "eof", label: "^D", command: "\x04", autoEnter: false },
-  { id: "suspend", label: "^Z", command: "\x1a", autoEnter: false },
+  { id: "git-status", label: "git status", command: "git status" },
+  { id: "git-diff", label: "git diff", command: "git diff" },
+  { id: "tmux", label: "tmux", command: "tmux attach || tmux" },
+  { id: "pnpm-test", label: "pnpm test", command: "pnpm test" },
+  { id: "clear", label: CLEAR_LABEL, command: "\x0c" },
+  { id: "eof", label: "^D", command: "\x04" },
+  { id: "suspend", label: "^Z", command: "\x1a" },
 ];
 
 const SNIPPETS_KEY = "terminal.snippets.v1";
-const SNIPPETS_OPEN_KEY = "terminal.snippets-open.v1";
 const listeners = new Set<() => void>();
 
 function notify() {
@@ -50,22 +46,21 @@ function parseSnippets(raw: string | null): TerminalSnippet[] {
         typeof item === "object" &&
         typeof item.id === "string" &&
         typeof item.label === "string" &&
-        typeof item.command === "string" &&
-        typeof item.autoEnter === "boolean",
+        typeof item.command === "string",
     );
-    return valid.length > 0 ? valid : DEFAULT_TERMINAL_SNIPPETS;
+    // A saved v1 list may include a one-tap approval, or labels that imply
+    // Return. Text snippets now insert only, even on upgraded installations.
+    const entries = valid.filter((item) => item.id !== "yes").map(({ id, label, command }) => ({ id, label, command }));
+    return entries.length ? entries : DEFAULT_TERMINAL_SNIPPETS;
   } catch {
     return DEFAULT_TERMINAL_SNIPPETS;
   }
 }
 
 let currentSnippets: TerminalSnippet[] = DEFAULT_TERMINAL_SNIPPETS;
-let currentOpen = true;
 
 try {
   currentSnippets = parseSnippets(Storage.getItemSync(SNIPPETS_KEY));
-  const storedOpen = Storage.getItemSync(SNIPPETS_OPEN_KEY);
-  if (storedOpen !== null) currentOpen = storedOpen === "1";
 } catch {
   // Missing storage must never block opening a terminal.
 }
@@ -80,16 +75,15 @@ function persistSnippets(next: TerminalSnippet[]) {
   notify();
 }
 
-export function addTerminalSnippet(input: { label?: string; command: string; autoEnter?: boolean }): TerminalSnippet {
+export function addTerminalSnippet(input: { label?: string; command: string }): TerminalSnippet {
   const command = input.command.trim();
   const label = (input.label?.trim() || command).slice(0, 24);
   const entry: TerminalSnippet = {
     id: `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     label,
     command,
-    autoEnter: input.autoEnter ?? true,
   };
-  persistSnippets([...currentSnippets, entry]);
+  persistSnippets([entry, ...currentSnippets]);
   return entry;
 }
 
@@ -102,29 +96,7 @@ export function resetTerminalSnippets(): void {
   persistSnippets(DEFAULT_TERMINAL_SNIPPETS);
 }
 
-function setTerminalSnippetsOpen(open: boolean): void {
-  if (currentOpen === open) return;
-  currentOpen = open;
-  try {
-    Storage.setItemSync(SNIPPETS_OPEN_KEY, open ? "1" : "0");
-  } catch {
-    // Keep in memory for this run.
-  }
-  notify();
-}
-
-export function toggleTerminalSnippetsOpen(): void {
-  setTerminalSnippetsOpen(!currentOpen);
-}
-
-/** Step count for a swipe gesture delta along an axis (1 key per `stepPx`). */
-export function swipeKeySteps(deltaPx: number, stepPx = 18): number {
-  if (!Number.isFinite(deltaPx) || stepPx <= 0) return 0;
-  return Math.trunc(deltaPx / stepPx);
-}
-
 const getSnippetsSnapshot = () => currentSnippets;
-const getOpenSnapshot = () => currentOpen;
 
 function localizedSnippets(snippets: TerminalSnippet[], locale: Locale): TerminalSnippet[] {
   if (locale === "zh" || !snippets.some((item) => item.id === "clear" && item.label === CLEAR_LABEL)) return snippets;
@@ -137,8 +109,4 @@ export function useTerminalSnippets(): TerminalSnippet[] {
   // Read, not subscribed: the bar that shows the snippets re-renders through its own useLocale.
   const locale = currentLocale();
   return useMemo(() => localizedSnippets(snippets, locale), [snippets, locale]);
-}
-
-export function useTerminalSnippetsOpen(): boolean {
-  return useSyncExternalStore(subscribe, getOpenSnapshot, getOpenSnapshot);
 }

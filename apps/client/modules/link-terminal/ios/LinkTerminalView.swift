@@ -11,6 +11,7 @@ final class LinkTerminalView: ExpoView {
   let onError = EventDispatcher()
   let onModifiers = EventDispatcher()
   private let terminal = TerminalView(frame: .zero)
+  private let jumpButton = UIButton(type: .system)
   private let controller = TerminalController()
   private var session: InMemoryTerminalSession!
   private let replayLock = NSLock()
@@ -74,6 +75,16 @@ final class LinkTerminalView: ExpoView {
       self.onModifiers(["ctrl": self.terminal.stickyActivation(for: .ctrl) != .inactive])
     }
     addSubview(terminal)
+    var config = UIButton.Configuration.filled()
+    config.image = UIImage(systemName: "arrow.down")
+    config.cornerStyle = .capsule
+    config.baseBackgroundColor = .secondarySystemBackground
+    config.baseForegroundColor = .label
+    jumpButton.configuration = config
+    jumpButton.accessibilityLabel = "回到最新输出"
+    jumpButton.isHidden = true
+    jumpButton.addAction(UIAction { [weak self] _ in self?.terminal.returnToLiveOutput() }, for: .touchUpInside)
+    addSubview(jumpButton)
     applyTheme()
   }
 
@@ -87,6 +98,7 @@ final class LinkTerminalView: ExpoView {
   override func layoutSubviews() {
     super.layoutSubviews()
     terminal.frame = bounds.insetBy(dx: 8, dy: 0)
+    jumpButton.frame = CGRect(x: bounds.maxX - 54, y: bounds.maxY - 52, width: 44, height: 44)
     finalizeDeferredEndReplayIfNeeded()
   }
 
@@ -367,6 +379,12 @@ private extension UIColor {
   convenience init?(hex: String) {
     guard let value = UInt32(hex.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) else { return nil }
     self.init(red: CGFloat(value >> 16 & 255) / 255, green: CGFloat(value >> 8 & 255) / 255, blue: CGFloat(value & 255) / 255, alpha: 1)
+  }
+}
+
+extension LinkTerminalView: TerminalSurfaceScrollbarDelegate {
+  func terminalDidUpdateScrollbar(_ scrollbar: TerminalScrollbar) {
+    jumpButton.isHidden = scrollbar.offset + scrollbar.len >= scrollbar.total
   }
 }
 

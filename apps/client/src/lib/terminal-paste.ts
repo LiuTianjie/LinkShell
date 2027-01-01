@@ -26,6 +26,7 @@ export function chunkRawTerminalData(
   const limit = Math.max(16, maxChunkLength);
   if (data.length <= limit) return [data];
   const chunks: string[] = [];
+  const bracketEnd = data.lastIndexOf("\x1b[201~");
   let offset = 0;
   while (offset < data.length) {
     let end = Math.min(data.length, offset + limit);
@@ -33,7 +34,6 @@ export function chunkRawTerminalData(
       end -= 1;
     }
     // Keep a trailing bracketed-paste end sequence (`\x1b[201~`) intact in a single chunk.
-    const bracketEnd = data.lastIndexOf("\x1b[201~");
     if (bracketEnd > offset && bracketEnd < end && end < bracketEnd + 6) {
       end = bracketEnd;
     }
@@ -65,7 +65,7 @@ export function cleanTerminalOutputForAgent(raw: string, maxLines = 80): string 
     // eslint-disable-next-line no-control-regex
     .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, "")
     // eslint-disable-next-line no-control-regex
-    .replace(/\x1bP[\s\S]*?\x1b\\/g, "")
+    .replace(/\x1b[P_^X][\s\S]*?\x1b\\/g, "")
     // eslint-disable-next-line no-control-regex
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
     // eslint-disable-next-line no-control-regex
@@ -88,11 +88,9 @@ export function cleanTerminalOutputForAgent(raw: string, maxLines = 80): string 
   while (logicalLines.length > 0 && logicalLines[logicalLines.length - 1] === "") {
     logicalLines.pop();
   }
-  while (logicalLines.length > 0 && logicalLines[0] === "") {
-    logicalLines.shift();
-  }
-
-  return logicalLines.slice(-maxLines).join("\n");
+  let first = 0;
+  while (logicalLines[first] === "") first++;
+  return logicalLines.slice(Math.max(first, logicalLines.length - maxLines)).join("\n");
 }
 
 const VT_INPUT_TO_KEY_NAME: Record<string, string> = {

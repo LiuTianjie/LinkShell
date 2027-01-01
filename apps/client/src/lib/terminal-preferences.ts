@@ -25,3 +25,28 @@ export function setTerminalFontSize(value: number): void {
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
 const snapshot = () => current;
 export function useTerminalFontSize(): number { return useSyncExternalStore(subscribe, snapshot, snapshot); }
+
+// A phone launches a persistent shell. Giving it host-side session ownership
+// would delete its recording on exit. Remember only explicit origins locally.
+const ORIGINS_KEY = "terminal.origins.v1";
+const origins = new Map<string, string>();
+try {
+  const saved: unknown = JSON.parse(Storage.getItemSync(ORIGINS_KEY) ?? "[]");
+  if (Array.isArray(saved)) {
+    for (const pair of saved.slice(-128)) {
+      if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") origins.set(pair[0], pair[1]);
+    }
+  }
+} catch { /* Older installations have no origin index. */ }
+
+export function terminalOrigin(computer: string, terminal: string) {
+  return origins.get(JSON.stringify([computer, terminal]));
+}
+
+export function rememberTerminalOrigin(computer: string, terminal: string, session: string | undefined) {
+  const key = JSON.stringify([computer, terminal]);
+  if (session) origins.set(key, session);
+  else if (!origins.delete(key)) return;
+  if (origins.size > 128) origins.delete(origins.keys().next().value!);
+  try { Storage.setItemSync(ORIGINS_KEY, JSON.stringify([...origins])); } catch { /* Retain for this run. */ }
+}

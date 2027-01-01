@@ -9,6 +9,40 @@ import android.graphics.RectF
 import android.graphics.RenderNode
 import android.os.Build
 import android.util.LruCache
+import java.nio.ByteBuffer
+
+/** Cache only the current viewport. A row number alone is insufficient when
+ * output is streaming, history is evicted, or a TUI edits in place. */
+internal class RecordedRow(width: Int, height: Int) {
+  val background = TerminalRowLayer(width, height)
+  val text = TerminalRowLayer(width, height)
+  private var previous = ByteArray(0)
+  private var incoming = ByteArray(0)
+
+  fun invalidate() {
+    if (previous.isNotEmpty()) previous = ByteArray(0)
+  }
+
+  fun clear() {
+    background.record {}
+    text.record {}
+  }
+
+  fun matches(buf: ByteBuffer, size: Int, selected: Boolean): Boolean {
+    // Selection colors and wide handle bounds are computed during recording.
+    if (selected) {
+      invalidate()
+      return false
+    }
+    if (incoming.size != size) incoming = ByteArray(size)
+    buf.get(incoming)
+    if (previous.contentEquals(incoming)) return true
+    val spare = previous
+    previous = incoming
+    incoming = spare
+    return false
+  }
+}
 
 /** Dirty rows record draw commands; the system RenderThread rasterizes glyphs on the GPU. */
 internal class TerminalRowLayer(private val width: Int, private val height: Int) {
@@ -40,7 +74,12 @@ internal class TerminalGraphics {
   }
   private var placements = emptyList<LongArray>()
   fun update(handle: Long) {
-    placements = (GhosttyVt.nativeImages(handle) ?: LongArray(0)).asList().chunked(15)
+    val images = GhosttyVt.nativeImages(handle)
+    if (images == null || images.isEmpty()) {
+      if (placements.isNotEmpty()) clear()
+      return
+    }
+    placements = images.asList().chunked(15)
       .filter { it.size == 15 }.map { it.toLongArray() }.sortedWith(compareBy<LongArray> { it[12] }.thenBy { it[0] })
     val live = placements.map { it[1] }.toSet()
     cache.snapshot().keys.filter { it !in live }.forEach { cache.remove(it) }

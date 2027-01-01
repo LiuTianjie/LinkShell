@@ -46,7 +46,6 @@ const {
   DEFAULT_TERMINAL_SNIPPETS,
   removeTerminalSnippet,
   resetTerminalSnippets,
-  swipeKeySteps,
 } = await import("../src/lib/terminal-snippets");
 const {
   chunkTerminalPasteText,
@@ -98,13 +97,7 @@ describe("voice input helpers", () => {
   });
 });
 
-describe("terminal snippets, paste chunking, output cleaning, and touchpad gestures", () => {
-  it("calculates discrete cursor/history steps from touch delta", () => {
-    expect(swipeKeySteps(5, 16)).toBe(0);
-    expect(swipeKeySteps(35, 16)).toBe(2);
-    expect(swipeKeySteps(-35, 16)).toBe(-2);
-  });
-
+describe("terminal snippets, paste chunking, and output cleaning", () => {
   it("persists custom terminal snippets and restores defaults", () => {
     resetTerminalSnippets();
     const added = addTerminalSnippet({ command: "git log -n 5", label: "git log" });

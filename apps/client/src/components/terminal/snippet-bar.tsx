@@ -14,17 +14,19 @@ import {
 } from "@/lib/terminal-snippets";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
+import { TerminalPress } from "./terminal-press";
 import { Button } from "../button";
 import { Icon } from "../icon";
 
+const controlKeys = new Map([["\x0c", "l"], ["\x04", "d"], ["\x1a", "z"]]);
+
 interface SnippetBarProps {
-  onSendInput: (data: string) => void;
   onPaste: (text: string) => void;
   onKey: (name: string, modifiers?: TerminalKeyModifiers) => void;
   onCaptureOutput?: () => void;
 }
 
-export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBarProps) {
+export function SnippetBar({ onKey, onPaste, onCaptureOutput }: SnippetBarProps) {
   const snippets = useTerminalSnippets();
   const { pick, t } = useLocale();
   const [adding, setAdding] = useState(false);
@@ -33,24 +35,15 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
 
   const runSnippet = (snippet: TerminalSnippet) => {
     haptics.selection();
-    if (snippet.autoEnter !== false) {
-      onSendInput(`${snippet.command}\r`);
-    } else {
-      onPaste(snippet.command);
-    }
+    // The built-in control keys must never pass through paste sanitization.
+    const ctrl = controlKeys.get(snippet.command);
+    if (ctrl) onKey(ctrl, { ctrl: true });
+    else onPaste(snippet.command);
   };
 
   const openSnippetOptions = (snippet: TerminalSnippet) => {
     haptics.medium();
-    Alert.alert(snippet.label, snippet.command, [
-      {
-        text: pick({ zh: "仅粘贴到命令行（不回车）", en: "Paste only (no Return)", ja: "貼り付けのみ（Enter なし）" }),
-        onPress: () => onPaste(snippet.command),
-      },
-      {
-        text: pick({ zh: "立即执行", en: "Run now", ja: "今すぐ実行" }),
-        onPress: () => onSendInput(`${snippet.command}\r`),
-      },
+    Alert.alert(snippet.label, snippet.command.length === 1 ? undefined : snippet.command, [
       {
         text: pick({ zh: "删除此快捷指令", en: "Delete snippet", ja: "スニペットを削除" }),
         style: "destructive",
@@ -74,99 +67,49 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
     addTerminalSnippet({
       label: draftLabel.trim() || command.slice(0, 18),
       command,
-      autoEnter: true,
     });
     setAdding(false);
   };
 
   return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        paddingTop: 6,
-        paddingBottom: 5,
-        borderBottomWidth: StyleSheet.hairlineWidth,
-        borderBottomColor: colors.separator,
-      }}
-    >
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        keyboardShouldPersistTaps="always"
-        contentContainerStyle={{ gap: 6, paddingHorizontal: 8, alignItems: "center" }}
-        style={{ flex: 1 }}
-      >
-        {onCaptureOutput ? (
-          <Pressable
-            onPress={() => {
-              haptics.selection();
-              onCaptureOutput();
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={pick({ zh: "抓取终端输出发给 AI", en: "Send terminal output to AI", ja: "ターミナル出力を AI に送る" })}
-            style={({ pressed }) => ({
-              height: 28,
-              paddingHorizontal: 10,
-              borderRadius: 14,
-              borderCurve: "continuous",
-              backgroundColor: colors.accentSoft,
-              opacity: pressed ? 0.6 : 1,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-            })}
-          >
-            <Icon sf="sparkles" md="auto_awesome" size={11} color={colors.accent} />
-            <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>{pick({ zh: "发给 AI", en: "To AI", ja: "AI へ" })}</Text>
-          </Pressable>
-        ) : null}
-
-        {snippets.map((snippet) => (
-          <Pressable
-            key={snippet.id}
-            onPress={() => runSnippet(snippet)}
-            onLongPress={() => openSnippetOptions(snippet)}
-            accessibilityRole="button"
-            accessibilityLabel={pick({ zh: `快捷指令 ${snippet.label}`, en: `Snippet ${snippet.label}`, ja: `スニペット ${snippet.label}` })}
-            accessibilityHint={pick({ zh: "点击发送，长按管理或仅粘贴", en: "Tap to send. Long press to manage or paste only", ja: "タップで送信、長押しで管理・貼り付けのみ" })}
-            style={({ pressed }) => ({
-              height: 28,
-              paddingHorizontal: 10,
-              borderRadius: 14,
-              borderCurve: "continuous",
-              backgroundColor: colors.fill,
-              opacity: pressed ? 0.6 : 1,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-            })}
-          >
-            <Text style={{ fontFamily: mono, fontSize: 12, fontWeight: "500", color: colors.label }}>
-              {snippet.label}
-            </Text>
-          </Pressable>
-        ))}
-
+    <View style={{ flexDirection: "row", gap: 6, height: 85 }}>
+      <View style={{ gap: 5 }}>
         <Pressable
           onPress={promptAddSnippet}
           accessibilityRole="button"
           accessibilityLabel={pick({ zh: "添加快捷指令", en: "Add snippet", ja: "スニペットを追加" })}
-          style={({ pressed }) => ({
-            width: 28,
-            height: 28,
-            borderRadius: 14,
-            borderCurve: "continuous",
-            backgroundColor: colors.fill,
-            opacity: pressed ? 0.6 : 1,
-            alignItems: "center",
-            justifyContent: "center",
-          })}
+          style={({ pressed }) => [styles.action, { opacity: pressed ? 0.6 : 1 }]}
         >
-          <Icon sf="plus" md="add" size={12} color={colors.secondaryLabel} weight="bold" />
+          <Icon sf="plus" md="add" size={17} color={colors.accent} />
         </Pressable>
+        <Pressable
+          onPress={onCaptureOutput}
+          accessibilityRole="button"
+          accessibilityLabel={pick({ zh: "抓取终端输出发给 AI", en: "Send output to AI", ja: "出力を AI に送る" })}
+          style={({ pressed }) => [styles.action, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{pick({ zh: "发给 AI", en: "To AI", ja: "AI へ" })}</Text>
+        </Pressable>
+      </View>
+      <ScrollView
+        keyboardShouldPersistTaps="always"
+        contentContainerStyle={{ flexDirection: "row", flexWrap: "wrap", rowGap: 5, justifyContent: "space-between" }}
+        style={{ flex: 1 }}
+      >
+        {snippets.map((snippet) => (
+          <TerminalPress
+            key={snippet.id}
+            onPress={() => runSnippet(snippet)}
+            onLongPress={() => openSnippetOptions(snippet)}
+            accessibilityRole="button"
+            accessibilityLabel={snippet.label}
+            accessibilityHint={pick({ zh: "长按管理指令", en: "Hold to manage", ja: "長押しで管理" })}
+            style={({ pressed }) => [styles.action, { width: "49%", backgroundColor: colors.fill, opacity: pressed ? 0.6 : 1 }]}
+          >
+            <Text numberOfLines={1} style={{ fontFamily: mono, fontSize: 12, color: colors.label }}>{snippet.label}</Text>
+          </TerminalPress>
+        ))}
       </ScrollView>
-
       <Modal
         visible={adding}
         transparent
@@ -254,7 +197,7 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
               }}
             />
             <Text style={[type.caption, { color: colors.tertiaryLabel }]}>
-              {pick({ zh: "点击按钮直接执行；长按任意按钮可选择仅粘贴或删除。", en: "Tap a button to run it; long press any button to paste only or delete it.", ja: "タップで実行、長押しで貼り付けのみ・削除を選べます。" })}
+              {pick({ zh: "轻点插入命令，按回车执行。长按可删除。", en: "Tap to insert, then press Enter to run. Hold to delete.", ja: "タップで挿入、Enter で実行。長押しで削除。" })}
             </Text>
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
               <Button title={t("common.cancel")} variant="tonal" size="small" onPress={() => setAdding(false)} />
@@ -266,3 +209,7 @@ export function SnippetBar({ onSendInput, onPaste, onCaptureOutput }: SnippetBar
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  action: { height: 40, borderRadius: radius.control, paddingHorizontal: 10, alignItems: "center", justifyContent: "center", backgroundColor: colors.accentSoft },
+});

@@ -80,6 +80,8 @@ internal object GhosttyVt {
   external fun nativeScrollToRow(handle: Long, row: Long)
 
   external fun nativeMouseCaptured(handle: Long): Boolean
+  external fun nativeHitsPrompt(handle: Long, row: Int): Boolean
+  external fun nativeMouseTap(handle: Long, x: Float, y: Float): ByteArray?
 
   /** True when mouse tracking is active OR alternate-screen scroll (mode 1007) owns vertical swipe steps. */
   external fun nativeProgramHandlesScroll(handle: Long): Boolean

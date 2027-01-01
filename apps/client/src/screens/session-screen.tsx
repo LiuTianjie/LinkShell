@@ -25,6 +25,7 @@ import { Icon } from "@/components/icon";
 import { StatusDot } from "@/components/status";
 import { ScrollableState } from "@/components/scrollable-state";
 import { EmptyState, LoadingState, LockedComputer, WaitingForComputer } from "@/components/state-views";
+import { rememberTerminalOrigin } from "@/lib/terminal-preferences";
 import { TimelineSkeleton } from "@/components/timeline/skeleton";
 import { Timeline, type TimelineRef } from "@/components/timeline/timeline";
 import { TimelineComposerActions, TimelineFork, TimelineQuestions, TimelineSession, TimelineSide, TimelineWaiting, TimelineWrapUp } from "@/components/timeline/context";
@@ -800,7 +801,8 @@ export function SessionContent({
           void link
             .call("terminals.create", { cwd: summaryCwd })
             .then(({ terminal: created }) => {
-              router.push({ pathname: "/terminal/[id]", params: { id: created.id } });
+              rememberTerminalOrigin(computer.key, created.id, id);
+              router.push({ pathname: "/terminal/[id]", params: { id: created.id, computerKey: computer.key } });
             })
             .catch((error: unknown) => {
               Alert.alert(
@@ -927,6 +929,7 @@ export function SessionContent({
     openChanges,
     openScreen,
     paneOpenTerminal,
+    computer.key,
     link,
     paneOpenFiles,
     showMcpEntry,

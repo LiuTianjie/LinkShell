@@ -30,6 +30,7 @@
         ) -> Bool {
             guard let surface else { return false }
             if event.action == GHOSTTY_ACTION_PRESS {
+                if isScrollbackDecelerating { stopMomentumScrolling() }
                 hardwareKeyboard.touchCopyKeycodes.remove(event.keycode)
             } else if hardwareKeyboard.touchCopyKeycodes.contains(event.keycode) {
                 if event.action == GHOSTTY_ACTION_RELEASE {

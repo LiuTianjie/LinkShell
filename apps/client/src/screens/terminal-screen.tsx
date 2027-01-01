@@ -1,14 +1,14 @@
-import { useTerminalFontSize, setTerminalFontSize, TERMINAL_FONT_MIN, TERMINAL_FONT_MAX, TERMINAL_FONT_DEFAULT } from "@/lib/terminal-preferences";
+import { terminalOrigin, rememberTerminalOrigin, useTerminalFontSize, setTerminalFontSize, TERMINAL_FONT_MIN, TERMINAL_FONT_MAX, TERMINAL_FONT_DEFAULT } from "@/lib/terminal-preferences";
 import { describeActionError, useLocale } from "@/lib/locale";
 import { localText } from "@/lib/locale-text";
 import * as Clipboard from "expo-clipboard";
 import { File } from "expo-file-system";
-import { restoreTerminalRecording, restoreTerminalState } from "@/lib/terminal-replay";
-import { router, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { readTerminalWindow, restoreTerminalRecording, restoreTerminalState } from "@/lib/terminal-replay";
+import { router, Stack, useLocalSearchParams } from "expo-router";
 import { useIsFocused } from "expo-router/react-navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Keyboard, Platform, Pressable, StyleSheet, useColorScheme, View } from "react-native";
-import { Text, TextInput } from "@/components/fixed-text";
+import { Text } from "@/components/fixed-text";
 import { useKeyboardState, useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
 import Animated, { useAnimatedStyle } from "react-native-reanimated";
 import { usePageInsets } from "@/components/adaptive-page";
@@ -18,10 +18,9 @@ import { ConnectionBanner } from "@/components/connection-banner";
 import { Glass } from "@/components/glass";
 import { HeaderActions, type HeaderAction } from "@/components/header-actions";
 import { Icon } from "@/components/icon";
-import { KeyBar } from "@/components/terminal/key-bar";
-import { SnippetBar } from "@/components/terminal/snippet-bar";
+import { TerminalHistory } from "@/components/terminal/terminal-history";
+import { TerminalControls } from "@/components/terminal/terminal-controls";
 import { darkTerminal, lightTerminal } from "@/components/terminal/themes";
-import { VoiceInputBar } from "@/components/voice-input-bar";
 import { NativeTerminal, type NativeTerminalHandle, type TerminalKeyModifiers } from "../../modules/link-terminal/src";
 import { useIPadKeyboard } from "@/lib/use-ipad-keyboard";
 import { useContentWidth } from "@/lib/content-width";
@@ -31,24 +30,20 @@ import { LoadingState } from "@/components/state-views";
 import { sessionTitle } from "@/lib/describe";
 import { shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
-import { SmoothDisclosure } from "@/lib/motion";
 import {
   chunkRawTerminalData,
-  chunkTerminalPasteText,
   cleanTerminalOutputForAgent,
   encodeTerminalKeySequence,
   sanitizeTerminalPasteText,
   terminalKeyNameFromInput,
 } from "@/lib/terminal-paste";
-import { toggleTerminalSnippetsOpen, useTerminalSnippetsOpen } from "@/lib/terminal-snippets";
-import { useVoiceInput } from "@/lib/voice-input";
 import { branchOf, useGitInfo } from "@/lib/worktree";
 import { holdTerminal } from "@/lib/terminal-attach";
 import { createTrailingResize, RecentOutput } from "@/lib/terminal-stream";
 import { terminalState, useTerminals } from "@/lib/terminals";
 import { pickFile, pickPhoto, shellQuote, upload, type Picked } from "@/lib/upload";
 import { colors } from "@/theme/colors";
-import { mono, type, radius } from "@/theme/type";
+import { type, radius } from "@/theme/type";
 
 const MAX_RECENT_OUTPUT_CHARS = 65_536;
 
@@ -100,12 +95,13 @@ export function TerminalContent({
   onReplaceTerminal?: (terminalId: string) => void;
   onClosed?: () => void;
 }) {
-  const { link } = useConnection();
-  const { pick, t, speechLocale } = useLocale();
+  const { link, computer } = useConnection();
+  const { pick, t } = useLocale();
   const connection = useOptionalConnection();
   const { send: sendSessionPrompt } = useActions();
   // Sessions are read when output is sent, not subscribed: any session's update anywhere
   // would otherwise re-render the whole terminal screen.
+  const online = useClient((state) => state.status === "online");
   const hostPlatform = useClient((state) => state.machine?.platform);
   const { terminals, loaded } = useTerminals();
   const info = terminals.find((terminal) => terminal.id === id);
@@ -117,7 +113,7 @@ export function TerminalContent({
   const resizer = useMemo(
     () =>
       createTrailingResize((size) => {
-        if (attaching.current || terminalSize.current?.id !== id) return;
+        if (attaching.current || terminalSize.current?.id !== id || link.status !== "online") return;
         void link.call("terminals.resize", { terminalId: id, cols: size.cols, rows: size.rows }).catch(() => {
           terminalSize.current = null;
         });
@@ -125,6 +121,7 @@ export function TerminalContent({
     [id, link],
   );
   useEffect(() => () => resizer.cancel(), [resizer]);
+  const [shortViewport, setShortViewport] = useState(false);
   const keyboardOpen = useKeyboardState((state) => state.isVisible);
   const [embeddedFocused, setEmbeddedFocused] = useState(false);
   useEffect(() => {
@@ -137,18 +134,18 @@ export function TerminalContent({
     return () => sub.remove();
   }, [embedded]);
   const ipadKeyboard = useIPadKeyboard(embedded && active && embeddedFocused, embedded);
-  // Follow the keyboard frame by frame on standalone mobile screens; embedded iPad
-  // panes use `useIPadKeyboard` so floating keyboards work and Yoga doesn't trigger
-  // per-frame `terminals.resize` RPC storms.
+  // Resize Ghostty once to the keyboard's target grid. Only the transform
+  // follows the frame-by-frame animation, so Metal/Canvas doesn't reflow the
+  // entire scrollback for every intermediate row count.
+  const keyboardInset = useKeyboardState((state) => state.isVisible ? state.height : 0);
   const { height: keyboardHeight } = useReanimatedKeyboardAnimation();
   const lift = useAnimatedStyle(() => ({
-    paddingBottom: embedded ? 0 : Math.max(-keyboardHeight.value, 0),
-  }), [embedded]);
+    transform: [{ translateY: keyboardInset + keyboardHeight.value }],
+  }), [keyboardInset]);
   const theme = useColorScheme() === "dark" ? darkTerminal : lightTerminal;
   const view = useRef<NativeTerminalHandle>(null);
   const fontSize = useTerminalFontSize();
   const fontDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const snippetsOpen = useTerminalSnippetsOpen();
   const [ctrl, setCtrl] = useState(false);
   const [alt, setAlt] = useState(false);
   const [cmd, setCmd] = useState(false);
@@ -162,13 +159,23 @@ export function TerminalContent({
     cmdRef.current = next;
     setCmd(next);
   }, []);
-  const [voiceDraft, setVoiceDraft] = useState("");
   const [restoring, setRestoring] = useState(true);
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const attaching = useRef(true);
+  const inputGeneration = useRef(0);
+  const pasteBarrier = useRef<Promise<void> | null>(null);
   const [recentOutput] = useState(() => new RecentOutput(MAX_RECENT_OUTPUT_CHARS));
   const lastFrameRef = useRef<number | undefined>(undefined);
+
+  const linkedSession = info?.sessionId ?? terminalOrigin(computer.key, id);
+  const [history, setHistory] = useState<{ throughFrame: number; recent: string } | null>(null);
+  const closeHistory = useCallback(() => setHistory(null), []);
+  const openHistory = useCallback(() => {
+    Keyboard.dismiss();
+    void view.current?.blur().catch(() => {});
+    setHistory({ throughFrame: lastFrameRef.current ?? 0, recent: recentOutput.text() });
+  }, [recentOutput]);
 
   const appendRecentOutput = useCallback((chunk: string) => recentOutput.append(chunk), [recentOutput]);
 
@@ -202,18 +209,53 @@ export function TerminalContent({
     setRestoring(true);
     setRestoreError(null);
 
-    const write = async (chunk: { seq: number; data: string; frame?: number }) => {
-      if (!active || (seq !== undefined && chunk.seq <= seq)) return;
-      const native = view.current;
-      if (!native) throw new Error(localText({ zh: "终端尚未就绪", en: "The terminal isn't ready yet", ja: "ターミナルの準備ができていません" }));
-      appendRecentOutput(chunk.data);
-      await native.write(chunk.data);
-      seq = chunk.seq;
-      frame = chunk.frame;
-      if (chunk.frame !== undefined) lastFrameRef.current = chunk.frame;
+    // The host flushes as often as every 8 ms. While the native surface is
+    // busy, combine pending output into bounded writes. An idle terminal still
+    // echoes immediately, and reconnect resumes from the last completed write.
+    let draining = false;
+    const drain = async (attempt: number) => {
+      // Take a finite cut. A busy process may never give us an empty
+      // queue, but the reader should be able to scroll after replay.
+      if (!active || attempt !== generation || overflowed) return;
+      const pending = held;
+      held = [];
+      heldBytes = 0;
+      for (let i = 0; i < pending.length;) {
+        if (!active || attempt !== generation) return;
+        const native = view.current;
+        if (!native) throw new Error(localText({ zh: "终端尚未就绪", en: "The terminal isn't ready yet", ja: "ターミナルの準備ができていません" }));
+        let last = pending[i++]!;
+        if (seq !== undefined && last.seq <= seq) continue;
+        if (seq !== undefined && last.seq !== seq + 1 && !last.data.startsWith("\x1bc")) {
+          overflowed = true;
+          return;
+        }
+        let data = last.data;
+        while (i < pending.length && data.length + pending[i]!.data.length <= 65_536) {
+          const next = pending[i]!;
+          if (next.seq > last.seq + 1 || next.data.startsWith("\x1bc")) break;
+          i++;
+          if (next.seq <= last.seq) continue;
+          data += next.data;
+          last = next;
+        }
+        await native.write(data);
+        if (!active) return;
+        if (data.startsWith("\x1bc")) recentOutput.clear();
+        appendRecentOutput(data);
+        seq = last.seq;
+        frame = last.frame;
+        if (frame !== undefined) lastFrameRef.current = frame;
+      }
     };
-    const attach = () => {
+    const attach = (): void => {
       const attempt = ++generation;
+      held = [];
+      heldBytes = 0;
+      overflowed = false;
+      draining = false;
+      inputGeneration.current += 1;
+      pasteBarrier.current = null;
       attaching.current = true;
       setRestoring(true);
       setRestoreError(null);
@@ -230,14 +272,21 @@ export function TerminalContent({
             fromFrame: frame,
             snapshot: true,
           });
-          await native.endReplay();
-          const canReplayFrames = native.supportsReplay();
-          const result = canReplayFrames
-            ? await attachPromise
-            : await attachPromise.then(
-                (res) => (res.state || res.recording ? link.call("terminals.attach", { terminalId: id, fromSeq: seq }) : res),
-              );
+          const [attached] = await Promise.all([attachPromise, native.endReplay()]);
           if (!active || attempt !== generation) return;
+          const canReplayFrames = native.supportsReplay();
+          const result = !canReplayFrames && (attached.state || attached.recording)
+            ? await link.call("terminals.attach", { terminalId: id, fromSeq: seq })
+            : attached;
+          if (!active || attempt !== generation) return;
+          // A reconnect may interrupt replay between two pages. Until the
+          // last page commits, a partially rebuilt grid is not a resume point.
+          seq = undefined;
+          frame = undefined;
+          if (result.reset) {
+            lastFrameRef.current = undefined;
+            recentOutput.clear();
+          }
           if (canReplayFrames && result.state) {
             const state = result.state;
             await restoreTerminalState(
@@ -249,16 +298,20 @@ export function TerminalContent({
             frame = state.frame;
             lastFrameRef.current = state.frame;
           } else if (canReplayFrames && result.recording) {
-            await restoreTerminalRecording(
-              native,
-              result.recording,
-              async (afterFrame, throughFrame) => {
-                const page = await link.call("terminals.replay", { terminalId: id, afterFrame, throughFrame });
-                for (const f of page.frames) appendRecentOutput(f.data);
-                return page;
-              },
-              () => active && attempt === generation,
-            );
+            if (result.recording.afterFrame !== result.recording.throughFrame || result.reset) {
+              await restoreTerminalRecording(
+                native,
+                result.recording,
+                async (afterFrame, throughFrame) => {
+                  const page = await link.call("terminals.replay", { terminalId: id, afterFrame, throughFrame });
+                  if (active && attempt === generation) {
+                    for (const f of page.frames) appendRecentOutput(f.data);
+                  }
+                  return page;
+                },
+                () => active && attempt === generation,
+              );
+            }
             frame = result.recording.throughFrame;
             lastFrameRef.current = result.recording.throughFrame;
           } else {
@@ -271,53 +324,60 @@ export function TerminalContent({
             }
             frame = undefined;
           }
+          if (!active || attempt !== generation) return;
           seq = result.seq;
+          await drain(attempt);
+          if (!active || attempt !== generation) return;
           if (overflowed) {
-            overflowed = false;
-            held = [];
-            heldBytes = 0;
             attach();
             return;
           }
-          heldBytes = 0;
-          while (held.length && active && attempt === generation) await write(held.shift()!);
-          if (!active || attempt !== generation) return;
           attaching.current = false;
+          if (held.length) scheduleDrain();
           setRestoring(false);
           const size = terminalSize.current;
           resizer.cancel();
           if (size?.id === id) void link.call("terminals.resize", { terminalId: id, cols: size.cols, rows: size.rows }).catch(() => {});
         } catch (error) {
-          seq = undefined;
-          frame = undefined;
-          held = [];
           if (active && attempt === generation) {
+            seq = undefined;
+            frame = undefined;
+            held = [];
             setRestoring(false);
             setRestoreError(error instanceof Error ? error.message : localText({ zh: "终端恢复失败", en: "Couldn't restore the terminal", ja: "ターミナルを復元できませんでした" }));
           }
         }
       });
     };
-    const offOutput = link.on("terminal.output", (chunk) => {
-      if (chunk.terminalId !== id) return;
-      if (attaching.current) {
-        if (!overflowed) {
-          heldBytes += chunk.data.length;
-          if (heldBytes > 4 * 1024 * 1024) {
-            held = [];
-            overflowed = true;
-          } else held.push(chunk);
-        }
-        return;
-      }
-      chain = chain.then(() => write(chunk)).catch(() => {
-        if (active) attach();
+    const scheduleDrain = (): void => {
+      if (attaching.current || draining || !active) return;
+      const attempt = generation;
+      draining = true;
+      chain = chain.then(() => drain(attempt)).then(() => {
+        if (!active || attempt !== generation) return;
+        draining = false;
+        if (overflowed) attach();
+        else if (held.length) scheduleDrain();
+      }).catch(() => {
+        if (active && attempt === generation) attach();
       });
+    };
+    const offOutput = link.on("terminal.output", (chunk) => {
+      if (chunk.terminalId !== id || overflowed) return;
+      heldBytes += chunk.data.length;
+      if (heldBytes > 4 * 1024 * 1024) {
+        held = [];
+        overflowed = true;
+      } else held.push(chunk);
+      scheduleDrain();
     });
     attach();
     const offOnline = link.onOnline(attach);
     return () => {
       active = false;
+      inputGeneration.current += 1;
+      pasteBarrier.current = null;
+      attaching.current = true;
       generation++;
       offOutput();
       offOnline();
@@ -325,11 +385,28 @@ export function TerminalContent({
     };
   }, [appendRecentOutput, id, link, recentOutput, resizer, retry]);
 
+  // One large paste can span multiple RPCs. Keep later keystrokes behind
+  // its closing bracket without making ordinary typing wait for an RTT.
   const writeRawToPty = useCallback(
     async (data: string) => {
+      const generation = inputGeneration.current;
       const chunks = chunkRawTerminalData(data);
-      for (const chunk of chunks) {
-        await link.call("terminals.input", { terminalId: id, data: chunk });
+      const previous = pasteBarrier.current;
+      const write = async () => {
+        if (previous) await previous;
+        for (const chunk of chunks) {
+          if (attaching.current || generation !== inputGeneration.current || link.status !== "online") {
+            throw new Error(localText({ zh: "终端连接已中断", en: "Terminal disconnected", ja: "ターミナルが切断されました" }));
+          }
+          await link.call("terminals.input", { terminalId: id, data: chunk });
+        }
+      };
+      const pending = write();
+      if (chunks.length > 1) pasteBarrier.current = pending;
+      try {
+        await pending;
+      } finally {
+        if (pasteBarrier.current === pending) pasteBarrier.current = null;
       }
     },
     [id, link],
@@ -337,7 +414,7 @@ export function TerminalContent({
 
   const send = useCallback(
     (data: string) => {
-      if (attaching.current) return;
+      if (attaching.current || link.status !== "online") return;
       const armedAlt = altRef.current;
       const armedCmd = cmdRef.current;
       if (armedAlt || armedCmd) {
@@ -359,35 +436,25 @@ export function TerminalContent({
       }
       void writeRawToPty(data).catch(() => {});
     },
-    [ctrl, setAltArmed, setCmdArmed, writeRawToPty],
+    [ctrl, link, setAltArmed, setCmdArmed, writeRawToPty],
   );
 
-  const pasteSafeChunked = useCallback(
-    async (rawText: string) => {
-      if (attaching.current) return;
-      const sanitized = sanitizeTerminalPasteText(rawText);
-      if (!sanitized) return;
-      // Route text pastes through native Ghostty so bracketed paste (`\x1b[200~...\x1b[201~`) is honored.
-      if (view.current) {
-        await view.current.paste(sanitized);
-        return;
-      }
-      const chunks = chunkTerminalPasteText(sanitized);
-      for (const chunk of chunks) {
-        await link.call("terminals.input", { terminalId: id, data: chunk });
-      }
-    },
-    [id, link],
-  );
+  // Ghostty alone knows whether bracketed paste is currently enabled.
+  const pasteTerminalText = useCallback(async (rawText: string) => {
+    if (attaching.current || link.status !== "online" || !view.current) {
+      throw new Error(localText({ zh: "终端尚未连接", en: "Terminal not connected", ja: "ターミナルが未接続です" }));
+    }
+    const text = sanitizeTerminalPasteText(rawText);
+    if (text) await view.current.paste(text);
+  }, [link]);
 
   const handlePasteClipboard = useCallback(async () => {
-    if (attaching.current) return;
+    if (attaching.current || link.status !== "online") return;
     // Prefer native Ghostty clipboard paste so bracketed paste mode, multiline safety dialogs,
     // and image clipboard imports all work natively without bypassing Ghostty.
     if (view.current) {
       try {
         await view.current.pasteClipboard();
-        haptics.selection();
         return;
       } catch {
         // Fall through to JS clipboard fallback only if native paste fails.
@@ -396,18 +463,17 @@ export function TerminalContent({
     try {
       const clip = await Clipboard.getStringAsync();
       if (!clip) return;
-      await pasteSafeChunked(clip);
-      haptics.selection();
+      await pasteTerminalText(clip);
     } catch (reason) {
       // Part of it may already be in the terminal: pasting it all again would type that part twice.
       haptics.error();
       Alert.alert(localText({ zh: "粘贴没有完成", en: "Paste didn't finish", ja: "貼り付けが完了しませんでした" }), describeActionError(reason));
     }
-  }, [pasteSafeChunked]);
+  }, [link, pasteTerminalText]);
 
   const handleKey = useCallback(
     (name: string, modifiers?: TerminalKeyModifiers) => {
-      if (attaching.current) return;
+      if (attaching.current || link.status !== "online") return;
       const armedAlt = altRef.current;
       const armedCmd = cmdRef.current;
       if (armedCmd) {
@@ -432,7 +498,7 @@ export function TerminalContent({
       }
       void view.current?.key(name, modifiers).catch(() => {});
     },
-    [ctrl, setAltArmed, setCmdArmed, writeRawToPty],
+    [ctrl, link, setAltArmed, setCmdArmed, writeRawToPty],
   );
 
   const captureOutputToAgent = useCallback(async () => {
@@ -440,12 +506,13 @@ export function TerminalContent({
     if (!raw.trim() && lastFrameRef.current && lastFrameRef.current > 0) {
       try {
         const throughFrame = lastFrameRef.current;
-        const afterFrame = Math.max(0, throughFrame - 64);
-        const page = await link.call("terminals.replay", { terminalId: id, afterFrame, throughFrame });
-        raw = page.frames.map((f) => f.data).join("");
-        appendRecentOutput(raw);
-      } catch {
-        // ignore replay fetch error
+        const generation = inputGeneration.current;
+        const page = await readTerminalWindow(link, id, throughFrame, () => generation === inputGeneration.current);
+        if (generation !== inputGeneration.current) return;
+        raw = page.data;
+      } catch (reason) {
+        if (!attaching.current) Alert.alert(t("common.retry"), describeActionError(reason));
+        return;
       }
     }
     const cleaned = cleanTerminalOutputForAgent(raw, 60);
@@ -459,11 +526,12 @@ export function TerminalContent({
     const liveSessions = Object.values(connection?.store.getState().sessions ?? {})
       .filter((s) => !s.archived)
       .sort((a, b) => {
+        if (a.id === linkedSession || b.id === linkedSession) return Number(b.id === linkedSession) - Number(a.id === linkedSession);
         const sameCwdA = info?.cwd && a.cwd === info.cwd ? 1 : 0;
         const sameCwdB = info?.cwd && b.cwd === info.cwd ? 1 : 0;
         return sameCwdB - sameCwdA || b.updatedAt - a.updatedAt;
       })
-      .slice(0, 3);
+      .slice(0, Platform.OS === "android" ? 1 : 3);
 
     Alert.alert(
       localText({ zh: "发送终端输出给 AI", en: "Send terminal output to AI", ja: "ターミナル出力を AI に送信" }),
@@ -487,28 +555,7 @@ export function TerminalContent({
         { text: localText({ zh: "取消", en: "Cancel", ja: "キャンセル" }), style: "cancel" as const },
       ],
     );
-  }, [appendRecentOutput, connection, id, info?.cwd, info?.title, link, recentOutput, sendSessionPrompt]);
-
-  const terminalVoice = useVoiceInput({
-    currentText: voiceDraft,
-    localeId: speechLocale,
-    draftId: id,
-    terminal: true,
-    context: [info?.cwd ?? ""],
-    onChangeText: setVoiceDraft,
-    onSendAfterStop: (finalText) => {
-      if (attaching.current || !finalText.trim() || /[\r\n]/.test(finalText)) return;
-      void writeRawToPty(sanitizeTerminalPasteText(finalText.trim()) + "\r").then(() => {
-        setVoiceDraft((current) => current === finalText ? "" : current);
-      }).catch((error) => Alert.alert(pick({ zh: "发送失败", en: "Send failed", ja: "送信失敗" }), describeActionError(error)));
-    },
-    onError: (msg) => Alert.alert(pick({ zh: "语音输入", en: "Voice input", ja: "音声入力" }), msg),
-  });
-  const cancelTerminalVoice = terminalVoice.cancel;
-  useFocusEffect(useCallback(() => {
-    if (!id) return;
-    return () => { void cancelTerminalVoice(); };
-  }, [cancelTerminalVoice, id]));
+  }, [connection, id, info?.cwd, info?.title, link, linkedSession, recentOutput, sendSessionPrompt, t]);
 
   const state = info ? terminalState(info) : undefined;
   const ended = state?.ended ?? false;
@@ -522,6 +569,7 @@ export function TerminalContent({
         onPress: async () => {
           try {
             await link.call("terminals.close", { terminalId: id });
+            rememberTerminalOrigin(computer.key, id, undefined);
             if (embedded && onClosed) onClosed();
             else router.dismissTo("/");
           } catch (reason) {
@@ -565,7 +613,7 @@ export function TerminalContent({
         const path = await upload(link, file, cwd);
         if (uploadContext.current !== id || view.current !== destination) return;
         if (attaching.current) throw new Error(pick({ zh: "终端正在恢复，请恢复后再粘贴文件路径", en: "The terminal is still restoring. Paste the file path once it's done.", ja: "ターミナルを復元中です。完了してからファイルパスを貼り付けてください" }));
-        await pasteSafeChunked(`${shellQuote(path)} `);
+        await pasteTerminalText(`${shellQuote(path)} `);
         haptics.success();
       } catch (reason) {
         if (uploadContext.current === id) {
@@ -596,8 +644,9 @@ export function TerminalContent({
         rows: info.rows,
       })
       .then(({ terminal }) => {
-      if (embedded && onReplaceTerminal) onReplaceTerminal(terminal.id);
-      else router.replace({ pathname: "/terminal/[id]", params: { id: terminal.id } });
+        if (linkedSession && !terminal.sessionId) rememberTerminalOrigin(computer.key, terminal.id, linkedSession);
+        if (embedded && onReplaceTerminal) onReplaceTerminal(terminal.id);
+        else router.replace({ pathname: "/terminal/[id]", params: { id: terminal.id, computerKey: computer.key } });
     }).catch((reason: unknown) => {
       // The computer's limit on terminals, a folder that is gone: say it, or the tap did nothing.
       haptics.error();
@@ -608,7 +657,7 @@ export function TerminalContent({
   const showCmd = !hostPlatform || hostPlatform === "darwin";
 
   // The header is set from these, so they change only when what it shows does: the screen also
-  // re-renders on every voice level and output chunk, and a fresh header each time resets it.
+  // re-renders on transcript and output changes, and a fresh header each time resets it.
   const headerHandlers = useRef({ captureOutputToAgent, sendFile, close, rerun });
   headerHandlers.current = { captureOutputToAgent, sendFile, close, rerun };
   const headerTitle = state?.title ?? pick({ zh: "终端", en: "Terminal", ja: "ターミナル" });
@@ -649,6 +698,13 @@ export function TerminalContent({
   const headerActions = useMemo((): HeaderAction[] => {
     const grid = gridCols !== undefined && gridRows !== undefined ? { cols: gridCols, rows: gridRows } : undefined;
     return [
+      {
+        kind: "button",
+        key: "history",
+        icon: { sf: "clock.arrow.circlepath", md: "history" },
+        label: pick({ zh: "查看历史", en: "History", ja: "履歴" }),
+        onPress: history ? closeHistory : openHistory,
+      },
       {
         kind: "menu",
         key: "more",
@@ -707,11 +763,12 @@ export function TerminalContent({
         ],
       },
     ];
-  }, [pick, fontSize, hasInfo, ended, cwd, gridCols, gridRows]);
+  }, [pick, fontSize, hasInfo, ended, cwd, gridCols, gridRows, openHistory, history, closeHistory]);
 
+  const controlsDisabled = !!history || gone || (!ended && (!online || restoring || !!restoreError));
   const bodyContent = (
     <>
-        <View style={{ flex: 1 }}>
+        <View style={{ flex: 1 }} pointerEvents={history ? "none" : "auto"} accessibilityElementsHidden={!!history} importantForAccessibility={history ? "no-hide-descendants" : "auto"}>
           <NativeTerminal
             ref={view}
             theme={theme}
@@ -727,7 +784,7 @@ export function TerminalContent({
             onResize={(cols, rows) => {
               if (cols < 2 || rows < 1 || (terminalSize.current?.id === id && terminalSize.current?.cols === cols && terminalSize.current?.rows === rows)) return;
               terminalSize.current = { id, cols: Math.max(10, cols), rows: Math.max(4, rows) };
-              if (attaching.current) return;
+              if (attaching.current || link.status !== "online") return;
               resizer.request({ cols: Math.max(10, cols), rows: Math.max(4, rows) });
             }}
             style={{ flex: 1, backgroundColor: theme.background }}
@@ -755,7 +812,10 @@ export function TerminalContent({
             </View>
           ) : null}
         </View>
-        <View style={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: embedded ? (ipadKeyboard.overlap > 0 ? 6 : 8) : keyboardOpen ? 6 : insets.bottom + 8, width: "100%", maxWidth: 820, alignSelf: "center" }}>
+        <View
+          pointerEvents={controlsDisabled ? "none" : "auto"}
+          importantForAccessibility={history ? "no-hide-descendants" : "auto"} accessibilityElementsHidden={!!history}
+          style={{ opacity: controlsDisabled ? 0.45 : 1, paddingHorizontal: 6, paddingTop: 4, paddingBottom: embedded ? (ipadKeyboard.overlap > 0 ? 6 : 8) : keyboardOpen ? 6 : insets.bottom + 8, width: "100%", maxWidth: 820, alignSelf: "center" }}>
           <Glass style={{ borderRadius: radius.panel, overflow: "hidden" }}>
             {ended ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 10 }}>
@@ -772,103 +832,47 @@ export function TerminalContent({
                 <Button title={pick({ zh: "重新运行", en: "Rerun", ja: "再実行" })} variant="primary" size="small" onPress={rerun} />
               </View>
             ) : (
-              <>
-                {terminalVoice.recording ? (
-                  <View style={{ paddingHorizontal: 8, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
-                    {voiceDraft ? (
-                      <Text numberOfLines={2} style={{ fontFamily: mono, fontSize: 13, color: colors.label, paddingHorizontal: 8, paddingBottom: 4 }}>
-                        {voiceDraft}
-                      </Text>
-                    ) : null}
-                    <VoiceInputBar
-                      elapsedSeconds={terminalVoice.elapsedSeconds}
-                      levels={terminalVoice.levels}
-                      canceling={terminalVoice.canceling}
-                      processing={terminalVoice.processing}
-                      finishing={terminalVoice.finishing}
-                      hasText={!!terminalVoice.partialText.trim()}
-                      onCancel={() => {
-                        void terminalVoice.cancel();
-                      }}
-                      onFinish={() => void terminalVoice.stop(false)}
-                      onSendNow={/[\r\n]/.test(voiceDraft) ? undefined : () => void terminalVoice.stop(true)}
-                      onInjectPhrase={(phrase) => setVoiceDraft(phrase)}
-                    />
-                  </View>
-                ) : null}
-                {!terminalVoice.recording && voiceDraft ? (
-                  <View style={{ padding: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
-                    <TextInput
-                      accessibilityLabel={pick({ zh: "语音识别草稿", en: "Voice draft", ja: "音声入力の下書き" })}
-                      value={voiceDraft}
-                      onChangeText={(next) => { terminalVoice.editDraft(next); setVoiceDraft(next); }}
-                      multiline
-                      autoCorrect={false}
-                      style={[type.callout, { color: colors.label, maxHeight: 100, minHeight: 44 }]}
-                    />
-                    <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-                      <Button title={pick({ zh: "清除", en: "Clear", ja: "クリア" })} variant="tonal" size="small" onPress={() => setVoiceDraft("")} />
-                      <Button title={pick({ zh: "插入终端", en: "Insert", ja: "挿入" })} variant="primary" size="small" onPress={() => {
-                        if (attaching.current) return;
-                        const insert = () => {
-                          if (attaching.current) return;
-                          const remember = terminalVoice.prepareEdit(voiceDraft);
-                          void pasteSafeChunked(voiceDraft.trim()).then(() => {
-                            remember?.();
-                            setVoiceDraft((current) => current === voiceDraft ? "" : current);
-                          }).catch((error) => Alert.alert(pick({ zh: "插入失败", en: "Could not insert", ja: "挿入できませんでした" }), describeActionError(error)));
-                        };
-                        if (!/[\r\n]/.test(voiceDraft)) return insert();
-                        Alert.alert(
-                          pick({ zh: "插入多行文本？", en: "Insert multiple lines?", ja: "複数行を挿入しますか？" }),
-                          pick({ zh: "部分程序会将换行当作回车，可能立即执行命令。", en: "Some programs treat newlines as Enter and may run commands immediately.", ja: "改行を Enter として扱うプログラムでは、コマンドがすぐに実行される場合があります。" }),
-                          [{ text: t("common.cancel"), style: "cancel" }, { text: pick({ zh: "插入", en: "Insert", ja: "挿入" }), onPress: insert }],
-                        );
-                      }} />
-                    </View>
-                  </View>
-                ) : null}
-                <SmoothDisclosure open={snippetsOpen}>
-                  <SnippetBar
-                    onSendInput={send}
-                    onPaste={(text) => {
-                      if (!attaching.current) void pasteSafeChunked(text).catch(() => {});
-                    }}
-                    onKey={handleKey}
-                    onCaptureOutput={() => void captureOutputToAgent()}
-                  />
-                </SmoothDisclosure>
-                <KeyBar
-                  ctrl={ctrl}
-                  alt={alt}
-                  cmd={cmd}
-                  showCmd={showCmd}
-                  keyboardOpen={keyboardOpen}
-                  snippetsOpen={snippetsOpen}
-                  onToggleSnippets={toggleTerminalSnippetsOpen}
-                  onVoice={() => {
-                    void terminalVoice.start();
-                  }}
-                  onToggleCtrl={() => {
-                    if (!attaching.current) void view.current?.toggleCtrl().catch(() => {});
-                  }}
-                  onToggleAlt={() => setAltArmed(!altRef.current)}
-                  onToggleCmd={() => setCmdArmed(!cmdRef.current)}
-                  onKey={handleKey}
-                  onImage={() => {
-                    if (!attaching.current) void sendFile(pickPhoto);
-                  }}
-                  onPaste={() => void handlePasteClipboard()}
-                  onHideKeyboard={() => {
-                    haptics.selection();
-                    if (embedded) setEmbeddedFocused(false);
-                    void view.current?.blur().catch(() => {});
-                  }}
-                />
-              </>
+              <TerminalControls
+                terminalId={id}
+                cwd={cwd}
+                ctrl={ctrl}
+                alt={alt}
+                cmd={cmd}
+                showCmd={showCmd}
+                keyboardOpen={keyboardOpen}
+                compact={shortViewport && keyboardOpen}
+                onToggleCtrl={() => {
+                  if (!attaching.current) void view.current?.toggleCtrl().catch(() => {});
+                }}
+                onToggleAlt={() => setAltArmed(!altRef.current)}
+                onToggleCmd={() => setCmdArmed(!cmdRef.current)}
+                onKey={handleKey}
+                onImage={() => void sendFile(pickPhoto)}
+                onFile={() => void sendFile(pickFile)}
+                onPaste={() => void handlePasteClipboard()}
+                onInsert={pasteTerminalText}
+                onSendVoice={async (text) => {
+                  await writeRawToPty(sanitizeTerminalPasteText(text) + "\r");
+                }}
+                onCaptureOutput={() => void captureOutputToAgent()}
+                onHistory={openHistory}
+                onResume={() => void view.current?.focus().catch(() => {})}
+                onKeyboard={() => {
+                  if (embedded) setEmbeddedFocused(!keyboardOpen);
+                  if (keyboardOpen) void view.current?.blur().catch(() => {});
+                  else void view.current?.focus().catch(() => {});
+                }}
+              />
             )}
           </Glass>
         </View>
+        {history && active && (
+          <View style={[StyleSheet.absoluteFill, { backgroundColor: colors.background, paddingBottom: embedded ? 0 : insets.bottom }]}>
+            <View style={{ flex: 1 }}>
+              <TerminalHistory {...history} terminalId={id} sessionId={linkedSession} onClose={closeHistory} />
+            </View>
+          </View>
+        )}
     </>
   );
 
@@ -929,9 +933,16 @@ export function TerminalContent({
         </>
       )}
       {embedded ? (
-        <View style={{ flex: 1 }}>{bodyContent}</View>
+        <View style={{ flex: 1 }} onLayout={({ nativeEvent }) => setShortViewport(nativeEvent.layout.height < 250)}>{bodyContent}</View>
       ) : (
-        <Animated.View style={[{ flex: 1 }, lift]}>{bodyContent}</Animated.View>
+        <View style={{ flex: 1, overflow: "hidden", paddingBottom: keyboardInset }}>
+          <Animated.View
+            style={[{ flex: 1 }, lift]}
+            onLayout={({ nativeEvent }) => setShortViewport(nativeEvent.layout.height < 250)}
+          >
+            {bodyContent}
+          </Animated.View>
+        </View>
       )}
     </View>
   );

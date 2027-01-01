@@ -378,6 +378,32 @@ bool appendOverscanRow(Session* session, uint8_t* base, size_t cap, size_t& offs
   return true;
 }
 
+void prepareMouse(Session* session, jfloat x, jfloat y) {
+  uint16_t cols = 0, rows = 0;
+  ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+  ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+  GhosttyMouseEncoderSize size{};
+  size.size = sizeof(size);
+  size.cell_width = session->cellWidth;
+  size.cell_height = session->cellHeight;
+  size.screen_width = cols * size.cell_width;
+  size.screen_height = rows * size.cell_height;
+  ghostty_mouse_encoder_setopt_from_terminal(session->mouseEncoder, session->term);
+  ghostty_mouse_encoder_setopt(session->mouseEncoder, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size);
+  ghostty_mouse_event_set_position(session->mouseEvent, {x, y});
+}
+
+uint32_t viewportCodepoint(Session* session, int col, int row) {
+  GhosttyGridRef ref{};
+  ref.size = sizeof(ref);
+  GhosttyCell cell{};
+  uint32_t cp = 0;
+  if (viewportGridRef(session, col, row, &ref) && ghostty_grid_ref_cell(&ref, &cell) == GHOSTTY_SUCCESS) {
+    ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CODEPOINT, &cp);
+  }
+  return cp;
+}
+
 }  // namespace
 
 extern "C" {
@@ -619,6 +645,55 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeProgramHandlesScroll(
   return altScroll ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_expo_modules_linkterminal_GhosttyVt_nativeHitsPrompt(
+    JNIEnv*, jobject, jlong handle, jint row) {
+  auto* session = fromHandle(handle);
+  if (!session) return JNI_FALSE;
+  uint16_t caret = 0, rows = 0;
+  ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+  ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &caret);
+  if (row == -1) row = caret;  // Probe once at the start of a vertical swipe.
+  if (row < 0 || row >= rows || caret >= rows) return JNI_FALSE;
+  // As on iOS, require both the tap and live caret inside the same ruled
+  // composer. A jump button, footer or an old prompt must never open the IME.
+  auto rule = [session](int line) {
+    return viewportCodepoint(session, 0, line) == U'─' &&
+           viewportCodepoint(session, 1, line) == U'─' &&
+           viewportCodepoint(session, 2, line) == U'─';
+  };
+  int top = caret;
+  while (top >= 0 && !rule(top)) --top;
+  if (top < 0 || top >= caret || top >= row) return JNI_FALSE;
+  const auto marker = viewportCodepoint(session, 0, top + 1);
+  if (marker != U'❯' && marker != U'!') return JNI_FALSE;
+  int bottom = caret + 1;
+  while (bottom < rows && !rule(bottom)) ++bottom;
+  return bottom < rows && row < bottom;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_expo_modules_linkterminal_GhosttyVt_nativeMouseTap(
+    JNIEnv* env, jobject, jlong handle, jfloat x, jfloat y) {
+  auto* session = fromHandle(handle);
+  if (!session) return nullptr;
+  prepareMouse(session, x, y);
+  ghostty_mouse_event_set_button(session->mouseEvent, GHOSTTY_MOUSE_BUTTON_LEFT);
+  char encoded[256];
+  size_t used = 0;
+  for (auto action : {GHOSTTY_MOUSE_ACTION_PRESS, GHOSTTY_MOUSE_ACTION_RELEASE}) {
+    ghostty_mouse_event_set_action(session->mouseEvent, action);
+    size_t len = 0;
+    if (ghostty_mouse_encoder_encode(session->mouseEncoder, session->mouseEvent,
+        encoded + used, sizeof(encoded) - used, &len) != GHOSTTY_SUCCESS) return nullptr;
+    used += len;
+  }
+  if (!used) return nullptr;
+  auto result = env->NewByteArray(static_cast<jsize>(used));
+  if (result) env->SetByteArrayRegion(result, 0, used, reinterpret_cast<const jbyte*>(encoded));
+  return result;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_expo_modules_linkterminal_GhosttyVt_nativeMouseScroll(
     JNIEnv* env, jobject, jlong handle, jint deltaRows, jfloat x, jfloat y) {
@@ -645,21 +720,10 @@ Java_expo_modules_linkterminal_GhosttyVt_nativeMouseScroll(
     if (result) env->SetByteArrayRegion(result, 0, output.size(), reinterpret_cast<const jbyte*>(output.data()));
     return result;
   }
-  uint16_t cols = 0, rows = 0;
-  ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_COLS, &cols);
-  ghostty_terminal_get(session->term, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
-  GhosttyMouseEncoderSize size{};
-  size.size = sizeof(size);
-  size.cell_width = session->cellWidth;
-  size.cell_height = session->cellHeight;
-  size.screen_width = cols * size.cell_width;
-  size.screen_height = rows * size.cell_height;
-  ghostty_mouse_encoder_setopt_from_terminal(session->mouseEncoder, session->term);
-  ghostty_mouse_encoder_setopt(session->mouseEncoder, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size);
+  prepareMouse(session, x, y);
   ghostty_mouse_event_set_action(session->mouseEvent, GHOSTTY_MOUSE_ACTION_PRESS);
   // Buttons four/five are the terminal protocol's wheel up/down events.
   ghostty_mouse_event_set_button(session->mouseEvent, deltaRows < 0 ? GHOSTTY_MOUSE_BUTTON_FOUR : GHOSTTY_MOUSE_BUTTON_FIVE);
-  ghostty_mouse_event_set_position(session->mouseEvent, {x, y});
   char encoded[128];
   size_t length = 0;
   if (ghostty_mouse_encoder_encode(session->mouseEncoder, session->mouseEvent, encoded, sizeof(encoded), &length) != GHOSTTY_SUCCESS || length == 0) return nullptr;

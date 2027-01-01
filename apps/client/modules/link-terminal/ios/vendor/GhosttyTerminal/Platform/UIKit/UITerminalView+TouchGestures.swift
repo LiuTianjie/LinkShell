@@ -55,10 +55,7 @@
                             UIMenuController.shared.hideMenu()
                         }
                     } else {
-                        // Report the click before the keyboard changes the grid,
-                        // including while a TUI owns mouse input.
-                        sendTapClick(at: point)
-                        toggleSoftwareKeyboard()
+                        handleTerminalTap(at: point)
                     }
                 }
             }
