@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { Pressable, StyleSheet, View, type ColorValue } from "react-native";
 import { colors } from "@/theme/colors";
-import { type } from "@/theme/type";
+import { groupTitle, listLayout, type } from "@/theme/type";
 import { AppMenu } from "./app-menu";
 import { Text } from "./fixed-text";
 import { Icon, type IconProps } from "./icon";
@@ -11,7 +11,7 @@ type SymbolPair = Pick<IconProps, "sf" | "md">;
 export function SettingsSection({ title, footer, children }: { title?: string; footer?: string; children: ReactNode }) {
   return (
     <View>
-      {title ? <Text accessibilityRole="header" style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600", marginBottom: 5 }]}>{title}</Text> : null}
+      {title ? <Text accessibilityRole="header" style={[groupTitle, { color: colors.label, marginBottom: 4 }]}>{title}</Text> : null}
       {children}
       {footer ? <Text style={[type.footnote, { color: colors.secondaryLabel, marginTop: 6 }]}>{footer}</Text> : null}
     </View>
@@ -34,7 +34,7 @@ interface LineProps {
 function Line({ icon, title, value, detail, accessory, tint }: LineProps) {
   return (
     <View style={styles.line}>
-      {icon && <View style={styles.icon}><Icon {...icon} size={19} color={tint ?? colors.label} /></View>}
+      {icon && <View style={styles.icon}><Icon {...icon} size={19} color={tint ?? colors.secondaryLabel} /></View>}
       <View style={styles.copy}>
         <Text style={[type.callout, { color: tint ?? colors.label }]}>{title}</Text>
         {detail ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{detail}</Text> : null}
@@ -81,8 +81,8 @@ export function SettingsMenu<T extends string>({ title, icon, options, selected,
 }
 
 const styles = StyleSheet.create({
-  line: { minHeight: 52, paddingVertical: 10, gap: 12, flexDirection: "row", alignItems: "center" },
-  icon: { width: 22, alignItems: "center" },
+  line: { minHeight: 52, paddingVertical: 10, gap: listLayout.gap, flexDirection: "row", alignItems: "center" },
+  icon: { width: listLayout.icon, alignItems: "center" },
   copy: { flex: 1, minWidth: 0, gap: 3 },
   value: { maxWidth: "48%", textAlign: "right", fontVariant: ["tabular-nums"] },
 });

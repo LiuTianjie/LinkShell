@@ -21,6 +21,15 @@ function load(): ComputerNames {
 
 export const useComputerNames = create<{ names: ComputerNames }>(() => ({ names: load() }));
 
+/** Show the endpoint for similarly named direct computers without URL credentials or query parameters. */
+export function computerAddress(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
+}
+
 export function computerDisplayName(computer: Computer, names: ComputerNames): string {
   const shared = computer.kind === "relay" && computer.machine.namingConfigured ? computer.machine.name : names[sharedKey(computer.key)];
   return shared || names[computer.key] || (computer.kind === "relay" ? computer.machine.name : computer.name).replace(/\.local$/, "") || localText({ zh: "电脑", en: "Computer", ja: "コンピュータ" });

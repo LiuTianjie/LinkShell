@@ -1,15 +1,12 @@
 import { useRef, type ReactNode } from "react";
-import { Alert, Pressable, type ColorValue } from "react-native";
+import { Alert, type ColorValue } from "react-native";
 import ReanimatedSwipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
-import Animated from "react-native-reanimated";
-import { Text } from "@/components/fixed-text";
-import { Icon } from "@/components/icon";
+import { ListSwipeAction } from "@/components/list-swipe-action";
 import { GatewayUnreachable, useComputers, type Computer } from "@/lib/computers";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { localText } from "@/lib/locale-text";
 import { colors } from "@/theme/colors";
-import { type } from "@/theme/type";
 
 /** Whether this computer can be taken off the list: one online and signed in to the account would only come straight back. */
 export function computerRemovable(computer: Computer, online: boolean | undefined): boolean {
@@ -82,21 +79,17 @@ export function ComputerSwipe({ computer, name, enabled, background, children }:
       rightThreshold={40}
       overshootRight={false}
       dragOffsetFromRightEdge={12}
-      containerStyle={{ backgroundColor: colors.danger }}
       childrenContainerStyle={{ backgroundColor: background }}
       renderRightActions={() => (
-        <Animated.View style={{ width: 84 }}>
-          <Pressable
-            onPress={remove}
-            accessibilityRole="button"
-            accessibilityLabel={pick({ zh: `移除 ${name}`, en: `Remove ${name}`, ja: `${name} を削除` })}
-            style={({ pressed }) => ({ flex: 1, alignItems: "center", justifyContent: "center", gap: 4, opacity: pressed ? 0.6 : 1 })}
-          >
-            {/* `plain` is white on the light red and black on the lighter dark-mode red: readable on both. */}
-            <Icon sf="trash" md="delete" size={17} color={colors.plain} />
-            <Text style={[type.caption, { color: colors.plain, fontWeight: "600" }]}>{pick({ zh: "移除", en: "Remove", ja: "削除" })}</Text>
-          </Pressable>
-        </Animated.View>
+        <ListSwipeAction
+          onPress={remove}
+          sf="trash"
+          md="delete"
+          label={pick({ zh: "移除", en: "Remove", ja: "削除" })}
+          accessibilityLabel={pick({ zh: `移除 ${name}`, en: `Remove ${name}`, ja: `${name} を削除` })}
+          backgroundColor={colors.danger}
+          color={colors.plain}
+        />
       )}
     >
       {children(remove)}

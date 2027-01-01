@@ -57,7 +57,7 @@ import { SessionWorkspace, useSessionWorkspace, type Panel } from "@/components/
 import { AdaptivePage, usePageInsets } from "@/components/adaptive-page";
 import { useSessionFoldLayout } from "@/lib/session-fold-layout";
 import { useIPadKeyboard } from "@/lib/use-ipad-keyboard";
-import { JUMP_TO_LATEST_HEIGHT, nextAtEnd } from "@/lib/composer-layout";
+import { COMPOSER_BOTTOM_GAP, COMPOSER_BOTTOM_PADDING, JUMP_TO_LATEST_HEIGHT, nextAtEnd } from "@/lib/composer-layout";
 import { ContentHeight } from "@/lib/content-height";
 import { addComposerQuote, requestComposerFocus, setComposerDraftText, transferComposerDraft, useHasComposerDraft } from "@/lib/use-composer-draft";
 import { useSessionCommands } from "@/lib/use-session-commands";
@@ -320,7 +320,13 @@ export function SessionContent({
   const ipadKeyboard = useIPadKeyboard(focused);
   const keyboardHeight = useKeyboardState((state) => state.height);
   const reservedBottom = folded?.bottomReserved ?? consumedBottomInset;
-  const bottomInset = ipadKeyboard.enabled && ipadKeyboard.overlap > 0 ? 0 : Math.max(0, Math.max(insets.bottom, systemInsets.bottom) - reservedBottom);
+  // On iPhone the glass can extend into the home indicator area. Only lift
+  // the controls by the space their inner padding and keyboard gap don't cover.
+  const controlClearance = Platform.OS === "ios" && !Platform.isPad ? COMPOSER_BOTTOM_GAP + COMPOSER_BOTTOM_PADDING : 0;
+  const safeBottom = Math.max(insets.bottom, systemInsets.bottom);
+  const bottomInset = ipadKeyboard.enabled && ipadKeyboard.overlap > 0
+    ? 0
+    : Math.max(0, safeBottom - reservedBottom - controlClearance);
   const keyboardOffset = ipadKeyboard.enabled ? keyboardHeight : reservedBottom + bottomInset;
   const [contentHeight, setContentHeight] = useState<number | null>(null);
   const { height: keyboardTranslation, progress: keyboardProgress } = useReanimatedKeyboardAnimation();
@@ -404,8 +410,8 @@ export function SessionContent({
 
   const hasEarlier = (view?.startSeq ?? 0) > 0;
   const earlier = useMemo(
-    () => (hasEarlier ? { loading: loadingEarlier, load: () => actions.loadEarlier(id) } : undefined),
-    [hasEarlier, loadingEarlier, actions, id],
+    () => (hasEarlier ? { loading: loadingEarlier, paused: !focused || !ready || !online, load: () => actions.loadEarlier(id) } : undefined),
+    [hasEarlier, loadingEarlier, focused, ready, online, actions, id],
   );
   const [cachedAtOpen] = useState(() => items.length > 0);
   const wasReady = useRef(ready);
@@ -1299,7 +1305,7 @@ export function SessionContent({
                             turnDurations={view?.turnDurations}
                             planId={view?.planId}
                             turnActive={turnActive}
-                            activity={activity}
+                            activity={awaiting ? undefined : activity}
                             composerInset={composerInset}
                             keyboardOffset={keyboardOffset}
                             onFailedMessage={onFailedMessage}

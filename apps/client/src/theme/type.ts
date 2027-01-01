@@ -2,7 +2,7 @@ import { Platform, type TextStyle } from "react-native";
 
 // Fixed point sizes shared by the app's text styles.
 export const type = {
-  /** A tab page's own title, where the system's large title isn't drawn (iOS Large Title / Title 1). */
+  /** Large standalone titles. Main tabs use title1. */
   largeTitle: { fontSize: 34, lineHeight: 41, fontWeight: "700" },
   title1: { fontSize: 28, lineHeight: 34, fontWeight: "700" },
   title: { fontSize: 22, lineHeight: 28, fontWeight: "700" },
@@ -26,3 +26,8 @@ export const mono = Platform.select({ ios: "Menlo", android: "monospace", defaul
  * capsules (half their height), dots and avatars circles.
  */
 export const radius = { chip: 8, control: 12, card: 16, panel: 24 } as const;
+
+// Full-width mobile lists use the same reading edge and icon column.
+// Split panes have their own compact layout.
+export const listLayout = { inset: 20, icon: 22, gap: 12, sectionGap: 24 } as const;
+export const groupTitle = { ...type.subhead, fontWeight: "600" } as const;

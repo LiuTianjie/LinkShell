@@ -1,14 +1,14 @@
-import { useMemo, useState } from "react";
-import { router } from "expo-router";
+import { useMemo, useState, type ReactNode } from "react";
+import { router, useIsFocused } from "expo-router";
 import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
 import { PressableFeedback } from "./pressable-feedback";
 import { ComputerArt } from "./computer-art";
 import { ComputerSwipe, computerRemovable } from "./computer-swipe";
 import { Text } from "./fixed-text";
 import { Icon } from "./icon";
-import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
+import { computerAddress, computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { computerDescription, computerProfile } from "@/lib/computer-profile";
-import { useClient, useConnection, usePooledComputerStatuses } from "@/lib/client";
+import { useClient, useConnection, usePooledComputerStatuses, useRetainedComputers } from "@/lib/client";
 import { listComputers, useComputers } from "@/lib/computers";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
@@ -20,7 +20,11 @@ export function ComputerList({
   showAllOption = false,
   allSelected = false,
   onSelectAll,
+  currentActions,
+  emptyState,
 }: {
+  currentActions?: ReactNode;
+  emptyState?: ReactNode;
   onSelect: (key: string) => void;
   showAllOption?: boolean;
   allSelected?: boolean;
@@ -33,6 +37,10 @@ export function ComputerList({
   const lanHosts = useComputers((s) => s.lanHosts);
   const relayStatus = useComputers((s) => s.relayStatus);
   const computers = useMemo(() => listComputers({ saved, live, lanHosts }), [saved, live, lanHosts]);
+  const inTab = currentActions !== undefined;
+  const focused = useIsFocused();
+  useRetainedComputers(computers, inTab && focused);
+  const surface = inTab ? colors.background : colors.sheet;
   const current = useConnection().computer.key;
   const status = useClient((s) => s.status);
   const machine = useClient((s) => s.machine);
@@ -43,20 +51,25 @@ export function ComputerList({
     () =>
       computers.filter((computer) => {
         const pooled = pooledStatuses[computer.key];
-        if (pooled) return pooled.status === "online";
         if (computer.key === current) return status === "online";
+        if (pooled) return pooled.status === "online";
         if (computer.kind === "relay") return relayStatus[computer.gateway] === "online" && computer.machine.online;
-        return Boolean(computer.lanReachable);
+        return false;
       }).length,
     [computers, pooledStatuses, current, status, relayStatus],
   );
+  if (computers.length === 0 && emptyState) return emptyState;
   return (
     <View>
       <View
-        style={{ paddingHorizontal: 8, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+        style={{ paddingHorizontal: inTab ? 0 : 8, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
       >
         <Text style={[type.footnote, { flex: 1, color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
-          {pick({
+          {inTab ? pick({
+            zh: `共 ${computers.length} 台 · ${onlineCount} 台在线`,
+            en: `${onlineCount} of ${computers.length} online`,
+            ja: `${computers.length} 台中 ${onlineCount} 台オンライン`,
+          }) : pick({
             zh: `可访问的电脑 · ${computers.length} 台`,
             en: `Your computers · ${computers.length}`,
             ja: `コンピュータ · ${computers.length} 台`,
@@ -66,7 +79,7 @@ export function ComputerList({
           <Pressable
             accessibilityRole="button"
             onPress={() => setEditing(!editing)}
-            style={{ minHeight: 44, minWidth: 44, justifyContent: "center", alignItems: "flex-end" }}
+            style={({ pressed }) => ({ minHeight: 44, minWidth: 44, justifyContent: "center", alignItems: "flex-end", opacity: pressed ? 0.6 : 1 })}
           >
             <Text style={[type.footnote, { color: colors.accent }]}>
               {editing ? pick({ zh: "完成", en: "Done", ja: "完了" }) : pick({ zh: "编辑", en: "Edit", ja: "編集" })}
@@ -157,8 +170,8 @@ export function ComputerList({
         const isCurrent = current === computer.key;
         const selected = !allSelected && isCurrent;
         const pooled = pooledStatuses[computer.key];
-        const liveStatus = pooled?.status ?? (isCurrent ? status : undefined);
-        const liveMachine = pooled?.machine ?? (isCurrent ? machine : undefined);
+        const liveStatus = isCurrent ? status : pooled?.status;
+        const liveMachine = isCurrent ? machine : pooled?.machine;
         const name = computerDisplayName(computer, names);
         const gateway = computer.kind === "relay" ? relayStatus[computer.gateway] : undefined;
         const online =
@@ -177,30 +190,38 @@ export function ComputerList({
               ? t("connection.online")
               : pick({ zh: "在线", en: "Online", ja: "オンライン" })
             : connecting
-              ? t("connection.connecting")
+              ? t(liveStatus === "reconnecting" ? "connection.reconnecting" : "connection.connecting")
               : computer.lanReachable
                 ? pick({ zh: "局域网可达", en: "On LAN", ja: "LAN で検出" })
                 : liveStatus === undefined && (computer.kind === "direct" || gateway !== "online")
                   ? pick({ zh: "待确认", en: "Unconfirmed", ja: "未確認" })
                   : t("connection.offline");
         const profile = computerProfile(computer, saved.profiles?.[computer.key], liveMachine);
-        const subtitle = computerDescription(profile, locale);
+        const description = computerDescription(profile, locale);
+        const subtitle = inTab && computer.kind === "direct"
+          ? [t("connection.lanDirect"), computerAddress(computer.url)].filter(Boolean).join(" · ")
+          : description || (inTab ? t("connection.gatewayRelay") : "");
         const rename = () => router.push({ pathname: "/rename-computer", params: { computer: computer.key } });
         return (
           <View key={computer.key}>
-            {index > 0 && !selected && (allSelected || computers[index - 1]?.key !== current) ? (
-              <View style={{ marginLeft: 64, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
+            {index > 0 && (inTab || (!selected && (allSelected || computers[index - 1]?.key !== current))) ? (
+              <View style={{ marginLeft: inTab ? 56 : 64, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
             ) : null}
             <ComputerSwipe
               computer={computer}
               name={name}
-              enabled={!isCurrent && computerRemovable(computer, online)}
-              background={colors.sheet}
+              enabled={(inTab || !isCurrent) && computerRemovable(computer, online)}
+              background={surface}
             >
               {(remove) => (
                 <PressableFeedback
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
+                  accessibilityHint={editing ? renameCopy : inTab
+                    ? selected
+                      ? pick({ zh: "查看主机详情", en: "View computer details", ja: "コンピュータの詳細を表示" })
+                      : pick({ zh: "切换到这台电脑并显示操作", en: "Switch to this computer and show its actions", ja: "この PC に切り替えて操作を表示" })
+                    : undefined}
                   accessibilityLabel={[
                     name,
                     subtitle,
@@ -227,25 +248,27 @@ export function ComputerList({
                     onSelect(computer.key);
                   }}
                   style={{
-                    minHeight: 62,
-                    paddingHorizontal: 8,
+                    minHeight: inTab ? 72 : 62,
+                    paddingHorizontal: inTab ? 0 : 8,
                     paddingVertical: 10,
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 10,
-                    backgroundColor: selected ? colors.accentSoft : colors.sheet,
-                    borderRadius: radius.control,
+                    backgroundColor: selected && !inTab ? colors.accentSoft : surface,
+                    borderRadius: inTab ? 0 : radius.control,
                     borderCurve: "continuous",
                   }}
                 >
                   <ComputerArt profile={profile} width={46} height={38} />
                   <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                    {/* One line, cut in the middle: names without spaces would otherwise break mid-word. */}
-                    <Text numberOfLines={1} ellipsizeMode="middle" style={[type.headline, { color: colors.label }]}>
-                      {name}
-                    </Text>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Text numberOfLines={1} ellipsizeMode="middle" style={[type.headline, { flexShrink: 1, color: colors.label }]}>
+                        {name}
+                      </Text>
+                      {inTab && selected && !editing ? <Icon sf="checkmark.circle.fill" md="check_circle" size={15} color={colors.accent} /> : null}
+                    </View>
                     {subtitle ? (
-                      <Text numberOfLines={2} style={[type.footnote, { color: colors.secondaryLabel }]}>
+                      <Text numberOfLines={inTab ? 1 : 2} ellipsizeMode="middle" style={[type.footnote, { color: colors.secondaryLabel }]}>
                         {subtitle}
                       </Text>
                     ) : null}
@@ -256,8 +279,8 @@ export function ComputerList({
                     ) : locked ? (
                       <Icon sf="lock.fill" md="lock" size={13} color={colors.waiting} />
                     ) : connecting ? (
-                      <ActivityIndicator size="small" color={colors.secondaryLabel} />
-                    ) : selected ? (
+                      <ActivityIndicator size="small" color={colors.secondaryLabel} style={{ width: 14, transform: [{ scale: 0.65 }] }} />
+                    ) : selected && !inTab ? (
                       <>
                         {online ? <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: colors.ok }} /> : null}
                         <Icon sf="checkmark" md="check" size={15} color={colors.accent} />
@@ -269,7 +292,7 @@ export function ComputerList({
                       numberOfLines={2}
                       style={[
                         type.footnote,
-                        { flexShrink: 1, color: locked ? colors.waiting : selected ? colors.accent : colors.secondaryLabel },
+                        { flexShrink: 1, color: locked ? colors.waiting : selected && !inTab ? colors.accent : colors.secondaryLabel },
                       ]}
                     >
                       {editing ? renameCopy : label}
@@ -278,6 +301,7 @@ export function ComputerList({
                 </PressableFeedback>
               )}
             </ComputerSwipe>
+            {selected && !editing ? currentActions : null}
           </View>
         );
       })}

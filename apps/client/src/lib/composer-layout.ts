@@ -6,6 +6,8 @@
 export const JUMP_TO_LATEST_HEIGHT = 42;
 
 export const COMPOSER_BUTTON_SIZE = 34;
+export const COMPOSER_BOTTOM_GAP = 8;
+export const COMPOSER_BOTTOM_PADDING = 8;
 
 /** Within this distance of the end the list counts as at the end. */
 export const AT_END_ENTER = 120;
@@ -33,7 +35,7 @@ export function composerCardsHeight(available: number, inputHeight: number, bott
 
 /** Sticky positioning already cancels safe-bottom padding; only the pinned input and its gaps occlude cards. */
 export function composerCardsKeyboardOffset(inputHeight: number) {
-  return inputHeight + 8 + 8 + 12;
+  return inputHeight + COMPOSER_BOTTOM_GAP + 8 + 12;
 }
 
 /** Use the pane's actual window position, including floating and undocked keyboards. */

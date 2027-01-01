@@ -26,7 +26,7 @@ import { ActivityIndicator, Alert, Pressable, ScrollView, View, type LayoutChang
 import { Text, TextInput } from "@/components/fixed-text";
 import { KeyboardAwareScrollView, useKeyboardState, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
 import { useContentHeight } from "@/lib/content-height";
-import { COMPOSER_BUTTON_SIZE, composerCardsHeight, composerCardsKeyboardOffset, composerViewport, shouldStackComposerMetaRow } from "@/lib/composer-layout";
+import { COMPOSER_BOTTOM_GAP, COMPOSER_BOTTOM_PADDING, COMPOSER_BUTTON_SIZE, composerCardsHeight, composerCardsKeyboardOffset, composerViewport, shouldStackComposerMetaRow } from "@/lib/composer-layout";
 import Animated, { useReducedMotion } from "react-native-reanimated";
 import { subscribeComposerFocus, useComposerDraft, useComposerQuotes } from "@/lib/use-composer-draft";
 import { composeTextWithQuotes } from "@/lib/composer-quotes";
@@ -639,7 +639,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const hasCards = !!(slashQuery !== undefined || showAtAutocomplete || props.leadingContent || permission || props.queue?.length || hasInputExtras);
 
   return (
-    <View onLayout={props.onLayout} style={{ paddingHorizontal: 10, paddingBottom: bottomInset + 8, paddingTop: 6, gap: hasCards && cardsHeight > 0 ? 8 : 0 }}>
+    <View onLayout={props.onLayout} style={{ paddingHorizontal: 10, paddingBottom: bottomInset + COMPOSER_BOTTOM_GAP, paddingTop: 6, gap: hasCards && cardsHeight > 0 ? 8 : 0 }}>
       {hasCards ? (
         <KeyboardAwareScrollView
           ref={cardsScroll}
@@ -965,7 +965,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             </ScrollView>
           </View>
         ) : (
-          <Glass style={{ borderRadius: radius.panel, paddingTop: quotes.length > 0 ? 8 : 4, paddingBottom: 8, paddingHorizontal: 8 }}>
+          <Glass style={{ borderRadius: radius.panel, paddingTop: quotes.length > 0 ? 8 : 4, paddingBottom: COMPOSER_BOTTOM_PADDING, paddingHorizontal: 8 }}>
             {quotes.length > 0 ? (
               <View style={{ gap: 6, paddingHorizontal: 4, paddingBottom: 4 }}>
                 {quotes.map((entry) => (

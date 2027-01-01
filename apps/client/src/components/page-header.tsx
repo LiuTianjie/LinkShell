@@ -1,5 +1,6 @@
 import { Platform, Pressable, useColorScheme, View } from "react-native";
-import { TextInput } from "@/components/fixed-text";
+import type { ReactNode } from "react";
+import { Text, TextInput } from "@/components/fixed-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { haptics } from "@/lib/haptics";
 import { colors } from "@/theme/colors";
@@ -14,6 +15,53 @@ export interface PageAction {
   icon: Pick<IconProps, "sf" | "md">;
   label: string;
   onPress: () => void;
+}
+
+/** Main tabs share the title baseline and action targets. Scope controls sit below. */
+export function TabHeading({ title, count, search, children }: {
+  title: string;
+  count?: number;
+  search?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", marginRight: -6 }}>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        {search ?? (
+          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+            <Text accessibilityRole="header" numberOfLines={1} style={[type.title1, { flexShrink: 1, color: colors.label }]}>{title}</Text>
+            {count !== undefined ? <Text style={[type.subhead, { fontVariant: ["tabular-nums"], color: colors.secondaryLabel }]}>{count}</Text> : null}
+          </View>
+        )}
+      </View>
+      {children}
+    </View>
+  );
+}
+
+export function TabActionIcon({ icon, primary }: Pick<PageAction, "icon"> & { primary: boolean }) {
+  return (
+    <View style={primary ? { width: 32, height: 32, alignItems: "center", justifyContent: "center", borderRadius: 16, backgroundColor: colors.accentFill } : undefined}>
+      <Icon {...icon} size={20} weight={primary ? "semibold" : "medium"} color={primary ? colors.onAccent : colors.label} />
+    </View>
+  );
+}
+
+export function TabAction({ icon, label, onPress, expanded, primary = false }: Pick<PageAction, "icon" | "label" | "onPress"> & {
+  expanded?: boolean;
+  primary?: boolean;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={expanded === undefined ? undefined : { expanded }}
+      onPress={() => { haptics.selection(); onPress(); }}
+      style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+    >
+      <TabActionIcon primary={primary} icon={icon} />
+    </Pressable>
+  );
 }
 
 function PageActionButton({ action }: { action: PageAction }) {

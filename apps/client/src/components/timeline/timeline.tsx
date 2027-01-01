@@ -3,7 +3,7 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, useColorScheme, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { ActivityIndicator, AppState, Platform, Pressable, useColorScheme, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "@/components/fixed-text";
 import type { SharedValue } from "react-native-reanimated";
 import { buildRowsCached, visible, type Row, type RowBuildCache } from "@/lib/timeline-rows";
@@ -38,8 +38,10 @@ const MemoTurnActivity = memo(
     prev.activity.startedAt === next.activity.startedAt,
 );
 
-/** How near the top (in screens) the page of history before it is asked for. */
-const EARLIER_SCREENS = 2;
+// A page of tool updates can fold into a single row. Aim for visible screens,
+// but cap the extra pages on opening and per gesture even if none add height.
+const EARLIER_SCREENS = 6;
+const EARLIER_PAGES = 3;
 
 /** History before what's shown, loaded a page at a time. */
 interface EarlierHistory {
@@ -137,8 +139,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const dragging = useRef(false);
   const momentum = useRef(false);
   const gesture = useRef(0);
-  /** The last offset the scroll view reported, and when. */
-  const reported = useRef({ y: 0, at: 0 });
+  const reported = useRef({ y: 0, height: 0 });
   const restored = useRef(0);
 
   // A page of earlier history goes in above the rows on screen, which must
@@ -336,15 +337,14 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
     return () => cancelAnimationFrame(frame);
   }, [tailSignature, turnActive, toEnd]);
 
-  // Earlier history loads a page at a time as the user nears the top: early
-  // enough that a page is usually in before they get there, and the next one
-  // only once this one has landed and the top is still that close.
+  // Each request needs the cursor from the previous page. Check the actual
+  // distance again after that page has been folded and anchored.
   const earlierRef = useRef(earlier);
   earlierRef.current = earlier;
   const fetching = useRef(false);
   const prefetchScreens = useRef(EARLIER_SCREENS);
   const readingEarlier = useRef(false);
-  const skippedFold = useRef(false);
+  const pagesLeft = useRef(EARLIER_PAGES);
   const mountedRef = useRef(true);
   const loadEarlierTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -358,77 +358,65 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       fetching.current = false;
     };
   }, []);
-  // A page that didn't come: leave it to the row (or to scrolling away and back), not to a retry loop.
-  const stalled = useRef(false);
   const nearStart = useCallback((screens: number) => {
     const state = list.current?.getState();
-    return !!state && state.scroll < state.scrollLength * screens;
+    return !!state && state.scrollLength > 0 && state.scroll < state.scrollLength * screens;
   }, []);
   const loadEarlier = useCallback(
     (asked = false) => {
       const current = earlierRef.current;
       if (!mountedRef.current || !current || current.paused || current.loading || waitingRef.current) return;
-      if (asked && loadEarlierTimerRef.current) {
-        clearTimeout(loadEarlierTimerRef.current);
-        loadEarlierTimerRef.current = null;
-        fetching.current = false;
+      if (AppState.currentState !== "active") return;
+      if (asked) {
+        pagesLeft.current = EARLIER_PAGES;
+        readingEarlier.current = true;
+        if (loadEarlierTimerRef.current) {
+          clearTimeout(loadEarlierTimerRef.current);
+          loadEarlierTimerRef.current = null;
+          fetching.current = false;
+        }
       }
-      if (fetching.current || (!asked && (!settled.current || stalled.current))) return;
+      if (fetching.current || !pagesLeft.current || (!asked && !settled.current)) return;
+      pagesLeft.current--;
       fetching.current = true;
-      if (asked) skippedFold.current = false;
-      const rowCount = rowsRef.current.length;
       const started = Date.now();
-      void current
-        .load()
-        .then(
-          (landed) => {
-            if (!mountedRef.current) return;
-            stalled.current = !landed;
-            // Leave more runway after a slow page, but only fetch in the
-            // direction the reader is actually moving.
-            if (landed) prefetchScreens.current = Math.min(5, EARLIER_SCREENS + Math.floor((Date.now() - started) / 500));
-            const after = () => {
-              if (!mountedRef.current) return;
-              loadEarlierTimerRef.current = null;
-              // Still waiting out a bounce: look again once it's in.
-              if (waitingRef.current) {
-                loadEarlierTimerRef.current = setTimeout(after, 300);
-                return;
-              }
-              fetching.current = false;
-              if (!landed) return;
-              // A page can contain only updates to existing tool calls.
-              // Cross one such page at rest without draining a long transcript.
-              if (rowsRef.current.length <= rowCount && !skippedFold.current && nearStart(1)) {
-                skippedFold.current = true;
-                loadEarlier();
-              } else if (readingEarlier.current && (dragging.current || momentum.current) && nearStart(prefetchScreens.current)) {
-                loadEarlier();
-              }
-            };
-            if (loadEarlierTimerRef.current) clearTimeout(loadEarlierTimerRef.current);
-            loadEarlierTimerRef.current = setTimeout(after, 400);
-          },
-          () => {
-            if (!mountedRef.current) return;
-            stalled.current = true;
-            fetching.current = false;
-          },
-        );
+      void current.load().catch(() => false).then((landed) => {
+        if (!mountedRef.current) return;
+        if (!landed) {
+          // A new drag or an explicit tap can retry a failed page.
+          pagesLeft.current = 0;
+          fetching.current = false;
+          return;
+        }
+        prefetchScreens.current = Math.min(10, EARLIER_SCREENS + Math.floor((Date.now() - started) / 500));
+        const after = () => {
+          if (!mountedRef.current) return;
+          loadEarlierTimerRef.current = null;
+          // Still waiting out a bounce: look again once it's in.
+          if (waitingRef.current && earlierRef.current && !earlierRef.current.paused && AppState.currentState === "active") {
+            loadEarlierTimerRef.current = setTimeout(after, 100);
+            return;
+          }
+          fetching.current = false;
+          if (readingEarlier.current && nearStart(prefetchScreens.current)) loadEarlier();
+        };
+        loadEarlierTimerRef.current = setTimeout(after, 100);
+      });
     },
     [nearStart],
   );
-  // What the session opens with can be shorter than the screen (a run of tool
-  // calls folds into one line): once it has settled at the end, look once.
-  const hasEarlier = !!earlier;
+  // Let the initial jumps to the tail finish before measuring. Once the
+  // reader has taken control, their gestures alone drive further requests.
+  const canLoadEarlier = !!earlier && !earlier.paused;
   useEffect(() => {
-    if (!hasEarlier) return;
+    if (!canLoadEarlier || gesture.current) return;
     const timer = setTimeout(() => {
-      const state = list.current?.getState();
-      if (state && state.scrollLength > 0 && state.contentLength <= state.scrollLength + 1) loadEarlier();
+      if (gesture.current || !pinned.current || !nearStart(EARLIER_SCREENS)) return;
+      readingEarlier.current = true;
+      loadEarlier();
     }, 1600);
     return () => clearTimeout(timer);
-  }, [hasEarlier, loadEarlier]);
+  }, [canLoadEarlier, loadEarlier, nearStart]);
 
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -453,7 +441,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
         void list.current?.scrollToOffset({ offset: before.y, animated: false });
         return;
       }
-      reported.current = { y: contentOffset.y, at: Date.now() };
+      reported.current = { y: contentOffset.y, height: contentSize.height };
       if (dragging.current || momentum.current || (settled.current && fromEnd < 12)) {
         const next = fromEnd < 12;
         if (next !== pinned.current) {
@@ -463,9 +451,13 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       }
       // Only as the user scrolls there: a page can't be held in place while the system animates to the top.
       if (dragging.current || momentum.current) {
-        if (Math.abs(contentOffset.y - before.y) > 1) readingEarlier.current = contentOffset.y < before.y;
-        if (contentOffset.y >= layoutMeasurement.height * prefetchScreens.current) stalled.current = false;
-        else if (readingEarlier.current) loadEarlier();
+        // Ignore anchor corrections on prepend and the return from overscroll.
+        const dy = contentOffset.y - before.y;
+        if (dy < -1) readingEarlier.current = true;
+        else if (dy > 1 && dragging.current && before.y >= -(contentInset?.top ?? 0) && contentSize.height <= before.height + 1) {
+          readingEarlier.current = false;
+        }
+        if (readingEarlier.current && contentOffset.y < layoutMeasurement.height * prefetchScreens.current) loadEarlier();
       }
       onScroll?.(event);
     },
@@ -475,7 +467,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const onRest = useCallback(() => {
     setFollow(pinned.current);
     if (waitingRef.current) redraw((count) => count + 1);
-    if (readingEarlier.current && nearStart(1)) loadEarlier();
+    if (readingEarlier.current && nearStart(prefetchScreens.current)) loadEarlier();
   }, [loadEarlier, nearStart]);
 
   const renderItem = useCallback(
@@ -628,7 +620,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       onScroll={handleScroll}
       onScrollBeginDrag={() => {
         gesture.current++;
-        skippedFold.current = false;
+        pagesLeft.current = EARLIER_PAGES;
         readingEarlier.current = false;
         dragging.current = true;
         momentum.current = false;
@@ -653,7 +645,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
         onRest();
       }}
       // iOS, after a tap on the status bar has brought the list to its top.
-      onScrollToTop={() => loadEarlier()}
+      onScrollToTop={() => loadEarlier(true)}
       scrollEventThrottle={32}
       style={{ flex: 1 }}
     />

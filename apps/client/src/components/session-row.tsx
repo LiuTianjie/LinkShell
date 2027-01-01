@@ -8,7 +8,7 @@ import { baseName, relativeTime } from "@/lib/format";
 import { BranchTag } from "./branch-tag";
 import { agentLook } from "@/theme/agents";
 import { colors } from "@/theme/colors";
-import { mono, radius, type } from "@/theme/type";
+import { listLayout, mono, radius, type } from "@/theme/type";
 import { AgentTile } from "./agent-tile";
 import { Icon } from "./icon";
 import { PressableFeedback, PressedWash } from "./pressable-feedback";
@@ -104,7 +104,6 @@ function DriverGlyph({ session }: { session: SessionSummary }) {
  * A session in a grouped list, in two lines: what it is and when, then where
  * it lives and what it last said (or is doing now). The tile says which agent.
  */
-/** One row of a grouped list: icon and title, time, then project and detail. Shared by sessions and terminals. */
 export function ListRow({
   leading,
   title,
@@ -117,6 +116,7 @@ export function ListRow({
   detail,
   detailColor = colors.secondaryLabel,
   trailingDetail,
+  trailingColor = colors.secondaryLabel,
   warn = false,
   position,
   onPress,
@@ -124,6 +124,7 @@ export function ListRow({
   menu,
   selected = false,
   sidebar = false,
+  swiping = false,
 }: {
   leading: React.ReactNode;
   title: string;
@@ -139,6 +140,7 @@ export function ListRow({
   detailColor?: ColorValue;
   /** Subtle right-aligned metadata on line 2 (e.g. computer name in All-Computers view). */
   trailingDetail?: string;
+  trailingColor?: ColorValue;
   warn?: boolean;
   position: RowPosition;
   onPress: () => void;
@@ -147,12 +149,14 @@ export function ListRow({
   menu?: RowMenuItem[];
   selected?: boolean;
   sidebar?: boolean;
+  swiping?: boolean;
 }) {
   const floating = useRef<FloatingMenuHandle>(null);
   // The app's own long-press menu everywhere. The system context menu on a
   // Link took the whole row out of the accessibility tree: VoiceOver skipped it.
   const floatingMenu = !!menu?.length;
   const bottom = position === "last" || position === "only";
+  const highlightRadius = swiping ? 0 : radius.control;
   const row = (
     <PressableFeedback
       onPress={onPress}
@@ -164,10 +168,10 @@ export function ListRow({
       {({ pressed }) => sidebar ? (
         <View style={{
           flexDirection: "row", alignItems: "center", minHeight: SIDEBAR_ROW_HEIGHT, gap: 8, paddingHorizontal: 8,
-          borderRadius: radius.control, borderCurve: "continuous",
+          borderRadius: highlightRadius, borderCurve: "continuous",
           backgroundColor: selected ? colors.accentSoft : "transparent",
         }}>
-          <PressedWash pressed={pressed} style={{ borderRadius: radius.control }} />
+          <PressedWash pressed={pressed} style={{ borderRadius: highlightRadius }} />
           {leading}
           <Text numberOfLines={1} style={[type.subhead, { flex: 1, minWidth: 0, fontWeight: selected ? "600" : "400", color: colors.label }]}>
             {title.replace(/\s+/g, " ")}
@@ -180,11 +184,11 @@ export function ListRow({
           ) : null}
         </View>
       ) : (
-      <View style={{ backgroundColor: selected ? colors.accentSoft : colors.background, paddingLeft: 4 }}>
+      <View style={{ backgroundColor: selected ? colors.accentSoft : colors.background }}>
         <PressedWash pressed={pressed} />
-        <View style={{ paddingVertical: 11, paddingRight: 4, gap: 3 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            {leading}
+        <View style={{ paddingVertical: 12, gap: 4 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: listLayout.gap }}>
+            <View style={{ width: listLayout.icon, alignItems: "center" }}>{leading}</View>
             <Text
               numberOfLines={1}
               style={[
@@ -196,23 +200,23 @@ export function ListRow({
             </Text>
             {titleTag ? <View style={{ flexShrink: 1, flexDirection: "row", minWidth: 0, maxWidth: "35%" }}>{titleTag}</View> : null}
             {accessory}
-            {time ? <Text numberOfLines={1} style={[type.footnote, { maxWidth: "30%", color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{time}</Text> : null}
+            {time ? <Text numberOfLines={1} style={[type.caption, { maxWidth: "30%", color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>{time}</Text> : null}
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: ICON + 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: listLayout.icon + listLayout.gap }}>
             <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
               {warn ? <Icon sf="exclamationmark.triangle.fill" md="warning" size={12} color={colors.danger} /> : null}
               {branch ? (
                 // Project, then the branch as a chip: on the line the project already has.
                 <>
-                  {project ? <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, maxWidth: "40%", color: colors.secondaryLabel, fontWeight: "500" }]}>{project}</Text> : null}
+                  {project ? <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, maxWidth: "40%", color: colors.secondaryLabel, fontWeight: "500" }]}>{project}</Text> : null}
                   <BranchTag branch={branch} own />
-                  <Text numberOfLines={1} style={[type.subhead, { flex: 1, minWidth: 0, color: detailColor }]}>
+                  <Text numberOfLines={1} style={[type.footnote, { flex: 1, minWidth: 0, color: detailColor }]}>
                     {detail ? <Text style={{ color: colors.tertiaryLabel }}>{"· "}</Text> : null}
                     {detail}
                   </Text>
                 </>
               ) : (
-                <Text numberOfLines={1} style={[type.subhead, { flex: 1, minWidth: 0, color: detailColor }]}>
+                <Text numberOfLines={1} style={[type.footnote, { flex: 1, minWidth: 0, color: detailColor }]}>
                   {project ? <Text style={{ color: colors.secondaryLabel, fontWeight: "500" }}>{project}</Text> : null}
                   {project && detail ? <Text style={{ color: colors.tertiaryLabel }}>{" · "}</Text> : null}
                   {detail}
@@ -223,7 +227,7 @@ export function ListRow({
               <Text
                 numberOfLines={1}
                 ellipsizeMode="middle"
-                style={[type.caption, { flexShrink: 0, maxWidth: "34%", color: colors.tertiaryLabel }]}
+                style={[type.caption, { flexShrink: 0, maxWidth: "34%", color: trailingColor }]}
               >
                 {trailingDetail}
               </Text>
@@ -232,7 +236,7 @@ export function ListRow({
         </View>
         {bottom ? null : (
           <View
-            style={{ position: "absolute", left: 4 + ICON + 8, right: 0, bottom: 0, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }}
+            style={{ position: "absolute", left: listLayout.icon + listLayout.gap, right: 0, bottom: 0, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }}
           />
         )}
       </View>
@@ -269,6 +273,7 @@ export const SessionRow = memo(function SessionRow({
   onPress,
   selected = false,
   sidebar = false,
+  swiping = false,
   pinned: pinnedProp,
   snoozed: snoozedProp,
 }: {
@@ -281,6 +286,7 @@ export const SessionRow = memo(function SessionRow({
   onPress?: () => void;
   selected?: boolean;
   sidebar?: boolean;
+  swiping?: boolean;
   pinned?: boolean;
   snoozed?: boolean;
 }) {
@@ -364,6 +370,7 @@ export const SessionRow = memo(function SessionRow({
     <ListRow
       selected={selected}
       sidebar={sidebar}
+      swiping={swiping}
       leading={<SessionAvatar session={session} size={sidebar ? 16 : ICON} />}
       title={title}
       time={relativeTime(session.updatedAt, now)}

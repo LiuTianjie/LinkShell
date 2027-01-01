@@ -14,24 +14,18 @@ import { SIGN_UP_URL, useAccount, type OAuthProvider } from "@/lib/account";
 import { checkForAndroidAppUpdate, currentAppVersion, openAndroidUpdateUrl } from "@/lib/app-update";
 import { useContentWidth } from "@/lib/content-width";
 import { useConnection } from "@/lib/client";
+import { computerAddress, computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { listComputers, useComputers, type Computer } from "@/lib/computers";
 import { ComputerSwipe, computerRemovable } from "@/components/computer-swipe";
 import { LinkDot } from "@/components/status";
 import { haptics } from "@/lib/haptics";
 import { MOBILE_LOCALE_OPTIONS, useLocale, type Locale } from "@/lib/locale";
+import { useThemePreference } from "@/lib/theme-preference";
 import { colors, palette } from "@/theme/colors";
-import { type } from "@/theme/type";
+import { groupTitle, listLayout, type } from "@/theme/type";
 
 // Account, preferences, and computers on one clean grouped page:
-// who you are signed in as, membership state, UI language, and every computer this phone can reach.
-
-function hostOf(url: string): string {
-  try {
-    return new URL(url.replace(/^ws/, "http")).host;
-  } catch {
-    return url;
-  }
-}
+// who you are signed in as, membership state, preferences, and every computer this phone can reach.
 
 function localizedSignUpUrl(locale: Locale): string {
   return locale === "zh" ? SIGN_UP_URL : SIGN_UP_URL.replace("/zh/register", "/en/register");
@@ -41,7 +35,7 @@ function Row({
   icon,
   iconTint = colors.secondaryLabel,
   title,
-  badge,
+  selected,
   detail,
   detailLines = 1,
   tint = colors.label,
@@ -54,7 +48,7 @@ function Row({
   icon?: Pick<IconProps, "sf" | "md">;
   iconTint?: IconProps["color"];
   title: string;
-  badge?: string;
+  selected?: boolean;
   detail?: string;
   detailLines?: number;
   tint?: IconProps["color"];
@@ -70,6 +64,7 @@ function Row({
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
+      accessibilityState={{ selected }}
       accessibilityActions={onRemove ? [{ name: "remove", label: removeLabel ?? pick({ zh: "移除", en: "Remove", ja: "削除" }) }] : undefined}
       onAccessibilityAction={
         onRemove
@@ -82,20 +77,17 @@ function Row({
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
-        gap: 12,
-        minHeight: compact ? 48 : 52,
+        gap: listLayout.gap,
+        minHeight: 52,
         paddingVertical: compact ? 8 : 10,
         backgroundColor: pressed ? colors.fill : undefined,
       })}
     >
-      {icon ? <View style={{ width: 22, alignItems: "center" }}><Icon {...icon} size={19} color={iconTint} /></View> : null}
+      {icon ? <View style={{ width: listLayout.icon, alignItems: "center" }}><Icon {...icon} size={19} color={iconTint} /></View> : null}
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <Text numberOfLines={1} style={[type.callout, { flexShrink: 1, color: tint, fontWeight: badge ? "600" : "400" }]}>
-            {title}
-          </Text>
-          {badge ? <Text style={[type.footnote, { color: colors.accent }]}>{badge}</Text> : null}
-        </View>
+        <Text numberOfLines={1} style={[type.callout, { color: tint, fontWeight: selected ? "600" : "400" }]}>
+          {title}
+        </Text>
         {detail ? (
           <Text numberOfLines={detailLines} style={[type.footnote, { color: colors.secondaryLabel }]}>
             {detail}
@@ -103,6 +95,7 @@ function Row({
         ) : null}
       </View>
       {accessory}
+      {selected ? <Icon sf="checkmark" md="check" size={16} color={colors.accent} weight="semibold" /> : null}
     </Pressable>
   );
 }
@@ -179,10 +172,10 @@ function ProviderButton({ provider, busy, disabled, onPress }: { provider: OAuth
 
 function PreferencesSection() {
   const { locale, preference, setPreference, t, pick } = useLocale();
+  const { theme, setTheme } = useThemePreference();
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateStatusText, setUpdateStatusText] = useState<string | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
-
 
   const checkAndroidUpdate = async () => {
     if (Platform.OS !== "android" || updateBusy) return;
@@ -221,6 +214,15 @@ function PreferencesSection() {
       <SettingsMenu icon={{ sf: "globe", md: "language" }} title={t("locale.label")} selected={preference}
         options={MOBILE_LOCALE_OPTIONS.map(({ value, label }) => ({ value, label: label(locale) }))}
         onChange={setPreference} />
+      <Separator inset={34} />
+      <SettingsMenu icon={{ sf: "circle.lefthalf.filled", md: "contrast" }}
+        title={pick({ zh: "主题", en: "Theme", ja: "テーマ" })} selected={theme}
+        options={[
+          { value: "system", label: t("locale.system") },
+          { value: "light", label: pick({ zh: "浅色", en: "Light", ja: "ライト" }) },
+          { value: "dark", label: pick({ zh: "深色", en: "Dark", ja: "ダーク" }) },
+        ]}
+        onChange={setTheme} />
       <Separator inset={34} />
       <SettingsRow icon={{ sf: "mic", md: "mic" }}
         title={pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" })}
@@ -555,7 +557,8 @@ function AddComputerActions() {
 function ComputerRow({ computer, current, grouped = false }: { computer: Computer; current: boolean; grouped?: boolean }) {
   const { t, pick } = useLocale();
   const relayStatus = useComputers((state) => (computer.kind === "relay" ? state.relayStatus[computer.gateway] : undefined));
-  const name = computer.kind === "relay" ? computer.machine.name : computer.name;
+  const names = useComputerNames((state) => state.names);
+  const name = computerDisplayName(computer, names);
   const online = computer.kind === "relay" ? computer.machine.online && relayStatus === "online" : undefined;
   const connecting = computer.kind === "relay" && !online && relayStatus === "connecting";
   const viaLabel =
@@ -565,7 +568,7 @@ function ComputerRow({ computer, current, grouped = false }: { computer: Compute
         : pick({ zh: "已配对", en: "Paired", ja: "ペアリング済み" })
       : "";
   const stateLabel = online ? t("connection.online") : connecting ? t("connection.connecting") : t("connection.offline");
-  const gatewayHost = computer.kind === "relay" ? hostOf(computer.gateway) : "";
+  const gatewayHost = computer.kind === "relay" ? computerAddress(computer.gateway) : "";
   const customGateway = gatewayHost && gatewayHost !== "gateway.itool.tech" ? ` · ${gatewayHost}` : "";
   const lanBadge = computer.kind === "relay" && computer.lanUrl ? " · LAN" : "";
   const detail =
@@ -573,9 +576,7 @@ function ComputerRow({ computer, current, grouped = false }: { computer: Compute
       ? grouped
         ? `${connecting ? `${t("connection.connecting")} · ` : ""}${viaLabel}${lanBadge}${customGateway}`
         : `${stateLabel} · ${viaLabel}${lanBadge}${customGateway}`
-      : grouped
-        ? computer.url.replace(/^wss?:\/\//, "")
-        : `${t("connection.lanDirect")} · ${computer.url.replace(/^wss?:\/\//, "")}`;
+      : [grouped ? undefined : t("connection.lanDirect"), computerAddress(computer.url)].filter(Boolean).join(" · ");
 
   return (
     <ComputerSwipe computer={computer} name={name} enabled={computerRemovable(computer, online)} background={colors.plain}>
@@ -584,7 +585,7 @@ function ComputerRow({ computer, current, grouped = false }: { computer: Compute
           icon={computer.kind === "relay" ? { sf: "laptopcomputer", md: "laptop_mac" } : { sf: "wifi", md: "wifi" }}
           iconTint={current ? colors.accent : online === false && !connecting ? colors.tertiaryLabel : colors.secondaryLabel}
           title={name}
-          badge={current ? pick({ zh: "当前", en: "Current", ja: "選択中" }) : undefined}
+          selected={current}
           detail={detail}
           compact={grouped}
           removeLabel={pick({ zh: "移除", en: "Remove", ja: "削除" })}
@@ -604,6 +605,7 @@ function ComputerRow({ computer, current, grouped = false }: { computer: Compute
 }
 
 export function AccountScreen() {
+  useColorScheme();
   const { t, pick } = useLocale();
   const insets = usePageInsets();
   const parentWidth = useContentWidth();
@@ -644,7 +646,7 @@ export function AccountScreen() {
   const currentIsOffline = grouped.offline.some((item) => item.key === current.key);
   const showOffline = offlineExpanded ?? (currentIsOffline || (grouped.online.length === 0 && grouped.connecting.length === 0 && grouped.direct.length === 0));
   const columns = width >= Math.max(760, 720 * fontScale);
-  const leftColumnWidth = columns ? Math.min(352, Math.max(300, Math.round((width - 72) * 0.36))) : Math.min(640, width - 40);
+  const leftColumnWidth = columns ? Math.min(352, Math.max(300, Math.round((width - 72) * 0.36))) : Math.min(640, width - 2 * listLayout.inset);
 
   const computersFooter = pick({
     zh: `${computers.length ? "向左滑动可移除电脑 · " : ""}所有账号、配对与局域网隧道通信均端到端加密。`,
@@ -665,14 +667,14 @@ export function AccountScreen() {
       style={{ flex: 1, backgroundColor: colors.plain }}
       contentContainerStyle={{
         flexGrow: 1,
-        paddingHorizontal: columns ? 24 : 20,
+        paddingHorizontal: columns ? 24 : listLayout.inset,
         paddingTop: 16,
         paddingBottom: Math.max(insets.bottom, 24) + 32,
       }}
     >
       <Stack.Screen
         options={{
-          title: pick({ zh: "设置", en: "Settings", ja: "設定" }),
+          title: t("nav.settings"),
           headerStyle: { backgroundColor: colors.plain as string },
           headerShadowVisible: false,
         }}
@@ -682,12 +684,12 @@ export function AccountScreen() {
           flexDirection: columns ? "row" : "column",
           alignItems: columns ? "flex-start" : "center",
           justifyContent: "center",
-          gap: columns ? 36 : 28,
+          gap: columns ? 36 : listLayout.sectionGap,
           width: "100%",
           ...(columns ? { maxWidth: 980, alignSelf: "center" } : null),
         }}
       >
-        <View style={{ width: leftColumnWidth, minWidth: 0, gap: 24 }}>
+        <View style={{ width: leftColumnWidth, minWidth: 0, gap: listLayout.sectionGap }}>
           {account ? (
             <AccountProfile
               userId={account.userId}
@@ -709,7 +711,7 @@ export function AccountScreen() {
           {columns && account ? <SignOutSection /> : null}
         </View>
 
-        <View style={columns ? { flex: 1, minWidth: 0, gap: 24, paddingLeft: 32, borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.fillStrong } : { width: leftColumnWidth, minWidth: 0, gap: 26 }}>
+        <View style={columns ? { flex: 1, minWidth: 0, gap: listLayout.sectionGap, paddingLeft: 32, borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.fillStrong } : { width: leftColumnWidth, minWidth: 0, gap: listLayout.sectionGap }}>
           {!account ? (computers.length ? (
             <Section title={t("nav.computers")}>
               {computers.map((computer, index) => (
@@ -722,7 +724,7 @@ export function AccountScreen() {
           ) : null) : <>
             {computers.length === 0 ? (
               <Section title={t("nav.computers")} footer={computersFooter}>
-                <View style={{ paddingHorizontal: 16, paddingVertical: 18, gap: 4 }}>
+                <View style={{ paddingVertical: 12, gap: 4 }}>
                   <Text style={[type.callout, { color: colors.label, fontWeight: "500" }]}>
                     {pick({ zh: "暂无已连接的电脑", en: "No computers yet", ja: "PC がまだありません" })}
                   </Text>
@@ -781,11 +783,10 @@ export function AccountScreen() {
                         alignItems: "center",
                         justifyContent: "space-between",
                         minHeight: 44,
-                        paddingHorizontal: 16,
                         backgroundColor: pressed ? colors.fill : undefined,
                       })}
                     >
-                      <Text style={[type.subhead, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                      <Text style={[groupTitle, { color: colors.label }]}>
                         {`${pick({ zh: "离线", en: "Offline", ja: "オフライン" })} (${grouped.offline.length})`}
                       </Text>
                       <Icon
@@ -797,16 +798,16 @@ export function AccountScreen() {
                       />
                     </Pressable>
                     {showOffline
-                      ? grouped.offline.map((computer) => (
+                      ? grouped.offline.map((computer, index) => (
                           <View key={computer.key}>
-                            <Separator inset={0} />
+                            {index > 0 ? <Separator inset={34} /> : null}
                             <ComputerRow computer={computer} current={computer.key === current.key} grouped />
                           </View>
                         ))
                       : null}
                   </Section>
                 ) : (
-                  <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingHorizontal: 14 }]}>
+                  <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
                     {computersFooter}
                   </Text>
                 )}

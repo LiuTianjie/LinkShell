@@ -243,7 +243,7 @@ export function PreviewContent({
       <Stack.Screen
         options={{
           headerShown: !fullscreen,
-          ...(nativeStatusBar ? { statusBarHidden: fullscreen, statusBarStyle: "auto", statusBarAnimation: "fade" } as const : {}),
+          ...(nativeStatusBar ? { statusBarHidden: fullscreen, statusBarAnimation: "fade" } as const : {}),
           title,
           headerTitle: Platform.OS === "ios" ? undefined : () => (
             <View style={{ alignItems: Platform.OS === "ios" ? "center" : "flex-start", maxWidth: Math.min(240, headerTitleWidth) }}>

@@ -147,6 +147,14 @@ public final class TerminalSurface {
         ghostty_surface_mouse_scroll(s, x, y, mods)
     }
 
+    /// A remainder from local scrollback or a trackpad must not cancel a
+    /// touch step in the opposite direction. Ghostty still encodes the event.
+    func sendCapturedWheelStep(pixels: CGFloat) {
+        guard isMouseCaptured else { return }
+        let delta = pixels - scrollAccumulator.pending
+        sendMouseScroll(x: 0, y: Double(delta))
+    }
+
     /// Macterm's sub-row scroller adapter, expressed in backing pixels for UIKit.
     func applySubRowScrollOffset(pixelsBelowRow pixels: CGFloat) {
         guard let s = surface, !isMouseCaptured else { return }

@@ -7,7 +7,6 @@ import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, useColorScheme, View } from "react-native";
 import ReanimatedSwipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
-import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Text } from "@/components/fixed-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
@@ -16,6 +15,7 @@ import { AppMenu } from "@/components/app-menu";
 import { AttentionIsland } from "@/components/attention-island";
 import { isHostLowBattery } from "@/components/computer-metrics";
 import { ConnectionBanner } from "@/components/connection-banner";
+import { ListSwipeAction } from "@/components/list-swipe-action";
 import { NeedCard } from "@/components/need-card";
 import { SectionHeader } from "@/components/section-header";
 import { SessionAvatar, SessionRow, SIDEBAR_ROW_HEIGHT, type RowPosition } from "@/components/session-row";
@@ -75,13 +75,13 @@ import {
 } from "@/lib/session-attention";
 import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { listLayout, radius, type } from "@/theme/type";
 import { useFloatingTabInset, useHideFloatingTabs } from "@/components/floating-tabs";
 import { PadSidebarNavigation } from "@/components/pad/pad-rail-tabs";
 import { PadPaneGlide, PadPaneResizer, PadSidebarHeader, usePadTerminalTabs, usePadToolWidth } from "@/components/pad";
 import { useContentWidth } from "@/lib/content-width";
 import { NEW_SESSION } from "@/components/new-session-action";
-import { PageSearch, StatusBarFade } from "@/components/page-header";
+import { PageSearch, StatusBarFade, TabAction, TabHeading } from "@/components/page-header";
 import { SessionContent } from "./session-screen";
 import { MountedMotionPane, type PaneFrame } from "@/components/mounted-motion-pane";
 import { useLayoutGeometry } from "@/lib/use-layout-geometry";
@@ -194,17 +194,17 @@ function Summary({
         alignItems: "center",
         alignSelf: "flex-start",
         gap: 6,
-        minHeight: small ? 24 : 28,
-        paddingHorizontal: 8,
+        minHeight: small ? 24 : 36,
+        paddingHorizontal: small ? 8 : 0,
         paddingVertical: 3,
-        marginTop: 2,
         borderRadius: radius.control,
         borderCurve: "continuous",
-        backgroundColor: pressed ? colors.fillStrong : colors.fill,
+        backgroundColor: small ? (pressed ? colors.fillStrong : colors.fill) : "transparent",
+        opacity: pressed ? 0.6 : 1,
       })}
     >
       <LinkDot health={health} />
-      <Text numberOfLines={1} style={[small ? type.footnote : type.subhead, { color: colors.secondaryLabel, flexShrink: 1 }]}>
+      <Text numberOfLines={1} style={[small ? type.footnote : type.subhead, { color: colors.label, fontWeight: "500", flexShrink: 1 }]}>
         {label}
       </Text>
       {allScope ? (
@@ -212,7 +212,7 @@ function Summary({
           numberOfLines={1}
           style={[
             type.caption,
-            { flexShrink: 0, color: colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: "500" },
+            { flexShrink: 0, color: colors.secondaryLabel, fontVariant: ["tabular-nums"], fontWeight: "500" },
           ]}
         >
           {onlineCount}/{totalCount}
@@ -972,29 +972,19 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
   snoozed: boolean;
 }) {
   const swipeRef = useRef<SwipeableMethods>(null);
+  const [swiping, setSwiping] = useState(false);
+  const startSwipe = useCallback(() => setSwiping(true), []);
+  const endSwipe = useCallback(() => setSwiping(false), []);
   const actions = useActionsFor(computerKey);
   const { pick } = useLocale();
 
   useEffect(() => {
     swipeRef.current?.close();
-  }, [session.id, computerKey]);
+  }, [session.id, computerKey, sidebar]);
 
   const handlePress = useCallback(() => {
     onSelect(session.id, computerKey);
   }, [onSelect, session.id, computerKey]);
-
-  const top = position === "first" || position === "only";
-  const bottom = position === "last" || position === "only";
-  const leftCorners = {
-    borderTopLeftRadius: top ? radius.card : 0,
-    borderBottomLeftRadius: bottom ? radius.card : 0,
-    borderCurve: "continuous",
-  } as const;
-  const rightCorners = {
-    borderTopRightRadius: top ? radius.card : 0,
-    borderBottomRightRadius: bottom ? radius.card : 0,
-    borderCurve: "continuous",
-  } as const;
 
   const handlePin = () => {
     haptics.selection();
@@ -1024,31 +1014,34 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
       overshootRight={false}
       dragOffsetFromLeftEdge={16}
       dragOffsetFromRightEdge={16}
+      onSwipeableOpenStartDrag={startSwipe}
+      onSwipeableWillOpen={startSwipe}
+      onSwipeableClose={endSwipe}
+      // The sidebar highlight is translucent. Cover the unrevealed part of both actions as the row slides.
+      childrenContainerStyle={{ backgroundColor: colors.background }}
       renderLeftActions={() => (
-        <Animated.View style={{ width: 84, backgroundColor: colors.accentFill, ...leftCorners }}>
-          <Pressable
-            onPress={handlePin}
-            accessibilityRole="button"
-            accessibilityLabel={pinned ? pick({ zh: "取消置顶", en: "Unpin", ja: "ピン解除" }) : pick({ zh: "置顶会话", en: "Pin session", ja: "セッションをピン留め" })}
-            style={({ pressed }) => ({ flex: 1, alignItems: "center", justifyContent: "center", gap: 4, opacity: pressed ? 0.6 : 1 })}
-          >
-            <Icon sf={pinned ? "pin.slash" : "pin.fill"} md="push_pin" size={17} color={colors.onAccent} />
-            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8} style={[type.caption, { color: colors.onAccent, fontWeight: "600", paddingHorizontal: 4 }]}>{pinned ? pick({ zh: "取消置顶", en: "Unpin", ja: "ピン解除" }) : pick({ zh: "置顶", en: "Pin", ja: "ピン留め" })}</Text>
-          </Pressable>
-        </Animated.View>
+        <ListSwipeAction
+          compact={sidebar}
+          onPress={handlePin}
+          sf={pinned ? "pin.slash" : "pin.fill"}
+          md="push_pin"
+          label={pinned ? pick({ zh: "取消置顶", en: "Unpin", ja: "ピン解除" }) : pick({ zh: "置顶", en: "Pin", ja: "ピン留め" })}
+          accessibilityLabel={pinned ? pick({ zh: "取消置顶", en: "Unpin", ja: "ピン解除" }) : pick({ zh: "置顶会话", en: "Pin session", ja: "セッションをピン留め" })}
+          backgroundColor={colors.accentFill}
+          color={colors.onAccent}
+        />
       )}
       renderRightActions={() => (
-        <Animated.View style={{ width: 84, backgroundColor: colors.fillStrong, ...rightCorners }}>
-          <Pressable
-            onPress={handleArchive}
-            accessibilityRole="button"
-            accessibilityLabel={session.archived ? pick({ zh: "取消归档", en: "Unarchive", ja: "アーカイブ解除" }) : pick({ zh: "归档", en: "Archive", ja: "アーカイブ" })}
-            style={({ pressed }) => ({ flex: 1, alignItems: "center", justifyContent: "center", gap: 4, opacity: pressed ? 0.6 : 1 })}
-          >
-            <Icon sf={session.archived ? "tray.and.arrow.up" : "archivebox"} md={session.archived ? "unarchive" : "archive"} size={17} color={colors.label} />
-            <Text style={[type.caption, { color: colors.label, fontWeight: "600" }]}>{session.archived ? pick({ zh: "取消归档", en: "Unarchive", ja: "元に戻す" }) : pick({ zh: "归档", en: "Archive", ja: "アーカイブ" })}</Text>
-          </Pressable>
-        </Animated.View>
+        <ListSwipeAction
+          compact={sidebar}
+          onPress={handleArchive}
+          sf={session.archived ? "tray.and.arrow.up" : "archivebox"}
+          md={session.archived ? "unarchive" : "archive"}
+          label={session.archived ? pick({ zh: "取消归档", en: "Unarchive", ja: "元に戻す" }) : pick({ zh: "归档", en: "Archive", ja: "アーカイブ" })}
+          accessibilityLabel={session.archived ? pick({ zh: "取消归档", en: "Unarchive", ja: "アーカイブ解除" }) : undefined}
+          backgroundColor={colors.fillStrong}
+          color={colors.label}
+        />
       )}
     >
       <SessionRow
@@ -1057,6 +1050,7 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
         computerName={computerName}
         position={position}
         sidebar={sidebar}
+        swiping={swiping}
         showProject={showProject}
         now={now}
         onPress={handlePress}
@@ -1126,8 +1120,6 @@ function HomeList({
   const loadingMoreRef = useRef(false);
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
-  const windowWidth = useWindowDimensions().width;
-  const narrowHeader = compact || windowWidth < 380;
   const [filter, setFilter] = useState<HomeFilterMode>("all");
   const words = useMemo(() => searchWords(query), [query]);
   const searching = words.length > 0;
@@ -1779,13 +1771,30 @@ function HomeList({
 
   const showSearch = searchOpen || searching;
   const toggleSearch = () => {
-    haptics.selection();
     if (showSearch) setQuery("");
     setSearchOpen(!showSearch);
   };
+  const searchField = showSearch ? (
+    <PageSearch compact autoFocus value={query} onChangeText={setQuery}
+      placeholder={allScope
+        ? pick({ zh: "搜索所有电脑的会话…", en: "Search all computers…", ja: "すべての PC を検索…" })
+        : `${t("common.search")}…`} />
+  ) : null;
+  const actions = (
+    <>
+      {showSearch || (listLoaded && !empty) ? (
+        <TabAction label={showSearch ? t("common.cancel") : t("common.search")} expanded={showSearch}
+          icon={showSearch ? { sf: "xmark", md: "close" } : { sf: "magnifyingglass", md: "search" }}
+          onPress={toggleSearch} />
+      ) : null}
+      {inlineControls || Platform.OS !== "ios" ? (
+        <TabAction primary={!compact} icon={NEW_SESSION.icon} label={NEW_SESSION.label} onPress={NEW_SESSION.onPress} />
+      ) : null}
+    </>
+  );
   const summaryNode = (
     <Summary
-      small={padRail || inlineControls}
+      small={padRail || compact}
       batteryPercent={!allScope && power?.onBattery ? power.percent : null}
       lowBattery={!allScope && lowBattery}
       allScope={allScope}
@@ -1802,14 +1811,14 @@ function HomeList({
     void listRef.current?.scrollToOffset({ offset: 0, animated: false });
   }, [listScope, filter, sortMode, query]);
 
-  const listLayout = {
-    paddingHorizontal: sidebar ? 8 : compact ? 12 : 16,
+  const listInsets = {
+    paddingHorizontal: sidebar ? 8 : compact ? 12 : listLayout.inset,
     ...(padCenteredEmpty ? { maxWidth: 480, width: "100%", alignSelf: "center" } as const : {}),
   };
 
   return (
     <>
-      <View style={listLayout}>
+      <View style={listInsets}>
         {padRail ? (
           <PadSidebarHeader
             summary={summaryNode}
@@ -1817,7 +1826,7 @@ function HomeList({
             onChangeQuery={setQuery}
             searching={searching}
             searchOpen={showSearch}
-            onToggleSearch={toggleSearch}
+            onToggleSearch={() => { haptics.selection(); toggleSearch(); }}
             filter={filter}
             onChangeFilter={setFilter}
             filterChips={filterChips}
@@ -1829,9 +1838,12 @@ function HomeList({
             style={{
               paddingTop: (inlineControls ? 8 : 16) + (Platform.OS === "ios" ? 0 : insets.top),
               paddingBottom: 8,
-              gap: inlineControls ? 8 : 12,
+              gap: compact ? 6 : 4,
             }}
           >
+            {!compact ? (
+              <TabHeading title={t("nav.sessions")} search={searchField}>{actions}</TabHeading>
+            ) : null}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <View style={{ flex: 1, minWidth: 0 }}>
                 {summaryNode}
@@ -1868,11 +1880,11 @@ function HomeList({
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 5,
-                      minHeight: inlineControls ? 28 : 30,
-                      paddingHorizontal: 9,
+                      minHeight: compact ? 32 : 36,
+                      paddingHorizontal: compact ? 9 : 0,
                       borderRadius: radius.control,
                       borderCurve: "continuous",
-                      backgroundColor: colors.fill,
+                      backgroundColor: compact ? colors.fill : "transparent",
                     }}
                   >
                     <Icon
@@ -1881,9 +1893,9 @@ function HomeList({
                       size={12}
                       color={colors.secondaryLabel}
                     />
-                    {!narrowHeader ? (
+                    {!compact ? (
                       <>
-                        <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                        <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "500" }]}>
                           {sortMode === "project"
                             ? pick({ zh: "按项目", en: "By Project", ja: "プロジェクト別" })
                             : pick({ zh: "按活跃", en: "Recent", ja: "最近順" })}
@@ -1894,46 +1906,9 @@ function HomeList({
                   </View>
                 </AppMenu>
               ) : null}
-              <View style={{ flexDirection: "row", alignItems: "center" }}>
-                {showSearch || (listLoaded && !empty) ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={showSearch ? t("common.cancel") : t("common.search")}
-                    accessibilityState={{ expanded: showSearch }}
-                    onPress={toggleSearch}
-                    style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-                  >
-                    <Icon sf={showSearch ? "xmark" : "magnifyingglass"} md={showSearch ? "close" : "search"} size={18} color={colors.label} />
-                  </Pressable>
-                ) : null}
-                {inlineControls || Platform.OS !== "ios" ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={NEW_SESSION.label}
-                    onPress={() => {
-                      haptics.selection();
-                      NEW_SESSION.onPress();
-                    }}
-                    style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-                  >
-                    <Icon {...NEW_SESSION.icon} size={21} color={colors.label} weight="medium" />
-                  </Pressable>
-                ) : null}
-              </View>
+              {compact ? actions : null}
             </View>
-            {showSearch ? (
-              <PageSearch
-                compact
-                autoFocus
-                value={query}
-                onChangeText={setQuery}
-                placeholder={
-                  allScope
-                    ? pick({ zh: "搜索所有电脑的会话…", en: "Search all computers…", ja: "すべての PC を検索…" })
-                    : `${t("common.search")}…`
-                }
-              />
-            ) : null}
+            {compact ? searchField : null}
             {!searching && filterChips.length > 1 ? (
               <ScrollView
                 horizontal
@@ -2000,14 +1975,14 @@ function HomeList({
         getItemType={(item) => item.type}
         renderItem={renderItem}
         extraData={`${sidebar}:${allScope ? "all" : "one"}:${selectedId ?? ""}:${selectedComputerKey ?? ""}:${now}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${Object.keys(foldedComputers).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}:${retained.version}:${Platform.OS === "android" ? (scheme ?? "") : ""}`}
-        estimatedItemSize={sidebar ? SIDEBAR_ROW_HEIGHT : 64}
+        estimatedItemSize={sidebar ? SIDEBAR_ROW_HEIGHT : 68}
         showsVerticalScrollIndicator={!sidebar}
         recycleItems
         contentInsetAdjustmentBehavior="never"
         keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{
-          ...listLayout,
+          ...listInsets,
           paddingBottom: padRail ? 12 : 24 + chrome.bottomInset,
         }}
         style={{ flex: 1, backgroundColor: colors.background }}

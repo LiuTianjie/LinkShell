@@ -31,6 +31,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.hypot
@@ -166,8 +167,16 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   private var stoppedFling = false
   private var dragProgram = false
   private var dragMouse = false
-  private var dragPrompt = false
-  private var promptStepped = false
+  private var lastWheelTime = 0L
+  private var wheelPosted = false
+  private val wheelFrame = Runnable {
+    wheelPosted = false
+    if (handle == 0L || !dragMouse || !GhosttyVt.nativeMouseCaptured(handle) || verticalDrag != true) {
+      stopCapturedWheel()
+    } else {
+      drainCapturedWheel()
+    }
+  }
   private var touchDisallowedIntercept = false
   private var scrollingProgram = false
 
@@ -181,12 +190,43 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   // ── Scrollback state ──
   private val scroller = OverScroller(context)
   private var flingLastY = 0
+  private fun stopCapturedWheel() {
+    if (wheelPosted) removeCallbacks(wheelFrame)
+    wheelPosted = false
+    lastWheelTime = 0L
+    mouseScrollAccum = 0f
+  }
+
+  // Match UIKit: report the first half-row immediately, then require
+  // three quarters of a row to reverse. Keep coalesced steps bounded and
+  // spread them across frames instead of accelerating the remote program.
+  private fun drainCapturedWheel() {
+    if (restoring || finished || cellHeight <= 0) {
+      stopCapturedWheel()
+      return
+    }
+    val travel = mouseScrollAccum
+    if (abs(travel) < cellHeight * (if (lastWheelTime == 0L) 0.5f else 0.75f)) return
+    val now = android.os.SystemClock.uptimeMillis()
+    // The animation callback can land in the same frame as the MOVE.
+    if (now - lastWheelTime >= 6L) {
+      lastWheelTime = now
+      val step = if (travel > 0) 1 else -1
+      mouseScrollAccum = (travel - step * cellHeight).coerceIn(-6f * cellHeight, 6f * cellHeight)
+      GhosttyVt.nativeMouseScroll(handle, step, scrollX, scrollY)?.let { onInputBytes?.invoke(it) }
+    }
+    if (abs(mouseScrollAccum) >= cellHeight * 0.75f && dragMouse && verticalDrag == true) {
+      wheelPosted = true
+      postOnAnimation(wheelFrame)
+    }
+  }
+
   internal fun scrollByPixels(delta: Float, immediateRender: Boolean = false): Boolean {
     if (handle == 0L) return false
     val captured = GhosttyVt.nativeProgramHandlesScroll(handle)
     if (captured != scrollingProgram) {
       scrollAccum = 0f
-      mouseScrollAccum = 0f
+      stopCapturedWheel()
       scrollingProgram = captured
       if (!scroller.isFinished) {
         scroller.abortAnimation()
@@ -194,22 +234,18 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
       }
     }
     if (captured) {
-      // TUI / alternate-screen history belongs to the application. Retain fractional motion,
-      // but never translate its fixed header/prompt as local scrollback.
-      mouseScrollAccum += delta
-      // Claude accelerates rapid wheel input. Match iOS: respond at half
-      // a cell and never send a backlog from one coalesced motion sample.
-      val rows = mouseScrollAccum / cellHeight
-      val whole = if (dragPrompt) {
-        // Hysteresis keeps jitter at the row boundary from reversing a step.
-        val bias = if (promptStepped) 0.25f else 0.5f
-        (rows + if (rows > 0) bias else -bias).toInt()
-      } else rows.toInt()
-      mouseScrollAccum -= whole * cellHeight
-      if (whole != 0 && !restoring) {
-        if (dragPrompt) promptStepped = true
-        val steps = if (dragPrompt) whole.coerceIn(-1, 1) else whole
-        GhosttyVt.nativeMouseScroll(handle, steps, scrollX, scrollY)?.let { onInputBytes?.invoke(it) }
+      if (GhosttyVt.nativeMouseCaptured(handle)) {
+        if (wheelPosted && delta * mouseScrollAccum < 0f) stopCapturedWheel()
+        mouseScrollAccum += delta
+        if (!wheelPosted) drainCapturedWheel()
+      } else {
+        // Alternate scroll maps to cursor keys. Only send complete rows.
+        mouseScrollAccum += delta
+        val whole = (mouseScrollAccum / cellHeight).toInt()
+        mouseScrollAccum -= whole * cellHeight
+        if (whole != 0 && !restoring && !finished) {
+          GhosttyVt.nativeMouseScroll(handle, whole, scrollX, scrollY)?.let { onInputBytes?.invoke(it) }
+        }
       }
       return true
     }
@@ -259,8 +295,7 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   private val flingRunnable = object : Runnable {
     override fun run() {
       if (handle == 0L ||
-        GhosttyVt.nativeProgramHandlesScroll(handle) != scrollingProgram ||
-        (scrollingProgram && !GhosttyVt.nativeMouseCaptured(handle)) ||
+        GhosttyVt.nativeProgramHandlesScroll(handle) ||
         !scroller.computeScrollOffset()
       ) {
         scroller.abortAnimation()
@@ -339,15 +374,16 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
         if (handle == 0L || scaleDetector.isInProgress) return false
         if (verticalDrag == null) {
           verticalDrag = kotlin.math.abs(distanceY) >= kotlin.math.abs(distanceX)
-          if (verticalDrag == true) {
-            disallowParentIntercept()
-            dragPrompt = dragMouse && GhosttyVt.nativeHitsPrompt(handle, -1)
-          }
+          if (verticalDrag == true) disallowParentIntercept()
         }
         // Hold the original pane and input mode throughout the gesture.
         // A horizontal back swipe or a TUI exiting must never type arrows.
         if (verticalDrag != true || GhosttyVt.nativeProgramHandlesScroll(handle) != dragProgram ||
-          GhosttyVt.nativeMouseCaptured(handle) != dragMouse) return false
+          GhosttyVt.nativeMouseCaptured(handle) != dragMouse) {
+          stopCapturedWheel()
+          verticalDrag = false
+          return false
+        }
         // Coalesce high-frequency MOVE snapshots with output at vsync.
         scrollByPixels(distanceY)
         return true
@@ -360,24 +396,18 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
         velocityY: Float
       ): Boolean {
         if (handle == 0L || scaleDetector.isInProgress) return false
-        if (verticalDrag != true || dragPrompt) return false
-        val programScroll = GhosttyVt.nativeProgramHandlesScroll(handle)
-        // Alternate screen wheel fallback synthesizes arrows. Stop on
-        // release instead of walking through a menu or command history.
-        if (programScroll != dragProgram ||
-          (programScroll && (!dragMouse || !GhosttyVt.nativeMouseCaptured(handle)))) return false
-        if (!programScroll) {
-          val bar = GhosttyVt.nativeScrollbar(handle) ?: return false
-          if (bar[0] <= bar[2]) return false
-        }
-        scrollingProgram = programScroll
+        // Inertia is local only. A remote fling can keep scrolling a TUI
+        // after release, or become arrow keys when its mouse mode changes.
+        if (verticalDrag != true || dragProgram || GhosttyVt.nativeProgramHandlesScroll(handle)) return false
+        val bar = GhosttyVt.nativeScrollbar(handle) ?: return false
+        if (bar[0] <= bar[2]) return false
+        scrollingProgram = false
         // Cancel any prior fling runnable before posting a new one so two loops never stack.
         scroller.abortAnimation()
         removeCallbacks(flingRunnable)
         // Finger up (negative velocity) scrolls content down: invert.
         flingLastY = 0
-        val travel = if (programScroll) minOf(height / 3, (140 * lastDensity).toInt()) else Int.MAX_VALUE
-        scroller.fling(0, 0, 0, -velocityY.toInt(), 0, 0, -travel, travel)
+        scroller.fling(0, 0, 0, -velocityY.toInt(), 0, 0, -Int.MAX_VALUE, Int.MAX_VALUE)
         postOnAnimation(flingRunnable)
         return true
       }
@@ -533,6 +563,7 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   }
 
   fun destroy() {
+    stopCapturedWheel()
     removeCallbacks(synchronizedFrame)
     graphics.clear()
     if (framePending) {
@@ -1045,6 +1076,7 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
   }
 
   override fun onDetachedFromWindow() {
+    stopCapturedWheel()
     if (framePending) { Choreographer.getInstance().removeFrameCallback(frameCallback); framePending = false }
     removeCallbacks(scrollbarFadeRunnable)
     resetScrollRate()
@@ -1058,6 +1090,7 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     syncBlinkTimer()
     if (visibility == VISIBLE) scheduleFrame()
     else {
+      stopCapturedWheel()
       if (framePending) { Choreographer.getInstance().removeFrameCallback(frameCallback); framePending = false }
       removeCallbacks(scrollbarFadeRunnable)
       resetScrollRate()
@@ -1291,18 +1324,17 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     if (event.actionMasked == MotionEvent.ACTION_DOWN) {
       stoppedFling = !scroller.isFinished
       verticalDrag = null
-      dragPrompt = false
-      promptStepped = false
+      stopCapturedWheel()
       dragProgram = handle != 0L && GhosttyVt.nativeProgramHandlesScroll(handle)
       dragMouse = handle != 0L && GhosttyVt.nativeMouseCaptured(handle)
       scroller.abortAnimation()
       removeCallbacks(flingRunnable)
-      mouseScrollAccum = 0f
       scrollX = event.x
       scrollY = event.y
       touchDisallowedIntercept = false
     }
     if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+      stopCapturedWheel()
       touchDisallowedIntercept = false
     }
     if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
@@ -1311,6 +1343,7 @@ internal class GhosttyTerminalView(context: Context) : View(context) {
     }
     scaleDetector.onTouchEvent(event)
     if (scaleDetector.isInProgress) {
+      stopCapturedWheel()
       verticalDrag = false
       disallowParentIntercept()
       if (draggingHandle != HANDLE_NONE) {

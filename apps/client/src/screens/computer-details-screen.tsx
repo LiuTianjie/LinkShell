@@ -8,13 +8,17 @@ import {
   remoteUpgradeSteps,
   type RemoteUpgradeEntry,
 } from "@linkshell/client-core";
-import type { AgentInfo, GatewayStatus } from "@linkshell/wire";
+import type { AgentInfo, GatewayStatus, SessionSummary } from "@linkshell/wire";
 import * as Clipboard from "expo-clipboard";
 import { router } from "expo-router";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { usePageInsets } from "@/components/adaptive-page";
 import { Text } from "@/components/fixed-text";
+import { needsAttention, sessionTitle } from "@/lib/describe";
+import { openSession } from "@/components/session-row";
+import { openPreview } from "@/components/port-row";
+import { usePorts } from "@/lib/ports";
 import { AgentTile } from "@/components/agent-tile";
 import { Icon } from "@/components/icon";
 import { Button } from "@/components/button";
@@ -989,6 +993,46 @@ function RemoteUpgradeStatus({
   );
 }
 
+function priority(s: SessionSummary) {
+  return needsAttention(s) ? 2 : s.state === "running" ? 1 : 0;
+}
+function featured(sessions: Record<string, SessionSummary>) {
+  let best: SessionSummary | undefined;
+  for (const s of Object.values(sessions)) {
+    if (s.archived) continue;
+    if (!best || priority(s) > priority(best) || (priority(s) === priority(best) && s.updatedAt > best.updatedAt))
+      best = s;
+  }
+  return best;
+}
+
+function RecentWork() {
+  const { pick, t } = useLocale();
+  const sessions = useClient((s) => s.sessions);
+  const session = useMemo(() => featured(sessions), [sessions]);
+  const { ports } = usePorts();
+  return (
+    <>
+      {session ? (
+        <>
+          <ComputerAction label={sessionTitle(session)} icon={{ sf: "bubble.left", md: "chat" }}
+            detail={pick({ zh: "会话", en: "Session", ja: "セッション" })} onPress={() => openSession(session.id)} />
+          <SettingsDivider inset={34} />
+        </>
+      ) : null}
+      {ports?.slice(0, 2).map((port) => (
+        <View key={port.port}>
+          <ComputerAction label={port.title || "localhost"} icon={{ sf: "globe", md: "language" }}
+            detail={`:${port.port}`} onPress={() => openPreview(port.port, port.title)} />
+          <SettingsDivider inset={34} />
+        </View>
+      ))}
+      <ComputerAction label={t("nav.ports")} icon={{ sf: "network", md: "lan" }}
+        detail={ports ? String(ports.length) : undefined} onPress={() => router.push("/ports")} />
+    </>
+  );
+}
+
 export function ComputerDetailsScreen() {
   const { computer } = useConnection();
   return <Details key={computer.key} />;
@@ -1133,6 +1177,15 @@ function Details() {
           {/* Align with docs/design/visual-system.md: mobile resources use compact info rows directly with trend history collapsed by default. */}
           <ComputerMetrics data={data} />
           <SettingsSection title={pick({ zh: "工作区", en: "Workspace", ja: "ワークスペース" })}>
+            <RecentWork />
+            <SettingsDivider inset={34} />
+            {hasHostFeature(machine, "live") ? (
+              <>
+                <ComputerAction label={pick({ zh: "Dive 设置", en: "Dive settings", ja: "Dive 設定" })}
+                  icon={{ sf: "waveform", md: "graphic_eq" }} onPress={() => router.push("/dive-settings")} />
+                <SettingsDivider inset={34} />
+              </>
+            ) : null}
             {agentPanel}
             <SettingsDivider inset={34} />
             <ComputerAction

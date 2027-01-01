@@ -1,4 +1,5 @@
 import "@/lib/crypto-polyfill";
+import "@/lib/theme-preference";
 import { DarkTheme, DefaultTheme, ThemeProvider } from "expo-router/react-navigation";
 import { Stack } from "expo-router/stack";
 import { StatusBar } from "expo-status-bar";
@@ -55,7 +56,8 @@ export default function RootLayout() {
   const stackScreenOptions = useMemo(
     () => ({
       headerBackButtonDisplayMode: "minimal" as const,
-      ...(nativeStatusBar ? ({ statusBarStyle: "auto", statusBarHidden: false } as const) : {}),
+      // Native "auto" can read the device style even when the app overrides it.
+      ...(nativeStatusBar ? ({ statusBarStyle: isDark ? "light" : "dark", statusBarHidden: false } as const) : {}),
       headerStyle: { backgroundColor: colors.background as string },
       ...(Platform.OS === "android"
         ? {
@@ -69,7 +71,6 @@ export default function RootLayout() {
           }
         : {}),
     }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `colors.*` getters track Android scheme changes.
     [isDark],
   );
   return (

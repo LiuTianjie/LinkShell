@@ -176,7 +176,7 @@ export function PadSidebarNavigation() {
     }}>
       <PadSpringPressable
         accessibilityRole="button"
-        accessibilityLabel={t("nav.account")}
+        accessibilityLabel={t("nav.settings")}
         onPress={() => {
           haptics.selection();
           router.push("/account");
@@ -184,7 +184,7 @@ export function PadSidebarNavigation() {
         hitSlop={4}
         style={sidebarControls.button}
       >
-        <Icon sf="person" md="person_outline" size={15} color={colors.secondaryLabel} />
+        <Icon sf="gearshape" md="settings" size={15} color={colors.secondaryLabel} />
       </PadSpringPressable>
       <View style={sidebarControls.group}>
         {layout.tabs.map((tab) => (
@@ -286,7 +286,7 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
           {rail ? (
             <PadSpringPressable
               accessibilityRole="button"
-              accessibilityLabel={t("nav.account")}
+              accessibilityLabel={t("nav.settings")}
               onPress={() => {
                 haptics.selection();
                 router.push("/account");
@@ -310,7 +310,7 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
                   justifyContent: "center",
                 }}
               >
-                <Icon sf="person" md="person_outline" size={16} color={colors.secondaryLabel} />
+                <Icon sf="gearshape" md="settings" size={16} color={colors.secondaryLabel} />
               </View>
             </PadSpringPressable>
           ) : null}

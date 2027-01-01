@@ -655,10 +655,10 @@
 +                @compileError("a frame's region animations must fit in what it publishes");
 +        }
 +
-+        /// How long a region scroll takes to close 63% of its remaining
-+        /// distance. A half-page jump lands in about a quarter second,
-+        /// most of it in the first hundred milliseconds.
-+        const region_anim_tau_s: f64 = 0.045;
++        /// Alternate-screen updates already crossed the network. Keep the
++        /// interpolation short so successive scrolls don't accumulate a
++        /// second, visible lag behind the program's actual viewport.
++        const region_anim_tau_s: f64 = 0.016;
  
          /// The cadence of continuous (draw-only) animation wakes,
          /// i.e. 120fps, and the floor for any animation wake delay.
@@ -847,9 +847,9 @@
 +        fn tickRegionAnims(self: *Self) void {
 +            if (self.region_anims.items.len == 0) return;
 +            const now: std.Io.Timestamp = .now(global.io(), .awake);
-+            const last = self.region_anim_tick orelse now;
++            // Show motion on the first frame too, even after a long idle.
++            const dt_ns: f64 = if (self.region_anim_tick) |last| @floatFromInt(@max(last.durationTo(now).nanoseconds, 0)) else @as(f64, std.time.ns_per_s) / 120;
 +            self.region_anim_tick = now;
-+            const dt_ns: f64 = @floatFromInt(@max(last.durationTo(now).nanoseconds, 0));
 +            const factor = @exp(-(dt_ns / std.time.ns_per_s) / region_anim_tau_s);
 +
 +            var i: usize = 0;

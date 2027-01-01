@@ -259,6 +259,9 @@
             if let overlay = touchSelection.overlay, touch.view?.isDescendant(of: overlay) == true {
                 return false
             }
+            if gestureRecognizer === touchSelection.scrollGesture, gestureRecognizer.numberOfTouches == 0 {
+                momentumScroll.touchOrigin = touch.location(in: self)
+            }
             // A captured tap belongs to the program. Do not hold it for the
             // local double/triple-tap timeout. Long press still selects locally.
             if usesInlineTextSelection, let tap = gestureRecognizer as? UITapGestureRecognizer,

@@ -35,10 +35,10 @@
         var scrollsLocally = false
         var localRow: CGFloat = 0
         var beganCaptured = false
-        var promptCellHeight: CGFloat = 0
-        var promptTravel: CGFloat = 0
-        var promptStepped = false
-        var remainingTravel: CGFloat = 0
+        var touchOrigin: CGPoint?
+        var wheelTravel: CGFloat = 0
+        var lastWheelTime: CFTimeInterval = 0
+        var wheelLink: CADisplayLink?
     }
 
     extension UITerminalView {
@@ -109,39 +109,33 @@
                 }
                 stopMomentumScrolling()
                 momentumScroll.beganCaptured = isMouseCaptured
-                momentumScroll.promptCellHeight = 0
-                momentumScroll.promptTravel = 0
-                momentumScroll.promptStepped = false
-                // A swipe over a split TUI belongs to the pane under the initial
-                // touch. Moving the pointer on every sample also floods DEC 1003.
+                // UIKit can reset translation when the pan wins recognition.
+                // Preserve both the original pane and that first movement.
                 if !momentumScroll.scrollsLocally, isMouseCaptured {
-                    #if !targetEnvironment(macCatalyst)
-                        if promptBounds() != nil, let metrics = surface?.size() {
-                            momentumScroll.promptCellHeight = CGFloat(metrics.cellHeightPixels) / resolvedDisplayScale()
-                        }
-                    #endif
                     let point = gesture.location(in: self)
                     let delta = gesture.translation(in: self)
-                    sendPointerPosition(at: CGPoint(x: point.x - delta.x, y: point.y - delta.y))
+                    let origin = momentumScroll.touchOrigin ?? CGPoint(x: point.x - delta.x, y: point.y - delta.y)
+                    sendPointerPosition(at: origin)
+                    gesture.setTranslation(CGPoint(x: 0, y: point.y - origin.y), in: self)
                 }
                 fallthrough
             case .changed, .ended:
                 guard pointer.session.reported == nil,
                       momentumScroll.scrollsLocally || momentumScroll.beganCaptured == isMouseCaptured
-                else { return }
+                else {
+                    stopCapturedWheel()
+                    return
+                }
                 let dy = gesture.translation(in: self).y
                 gesture.setTranslation(.zero, in: self)
                 if dy != 0 {
                     scrollTouchContent(by: CGPoint(x: 0, y: dy), momentum: .none)
                 }
                 if gesture.state == .ended {
-                    // Claude accelerates repeated wheel events itself. A second
-                    // fling queues more remote redraws and swallows the next tap.
-                    guard momentumScroll.promptCellHeight == 0 else { return }
-                    // In an alternate screen without mouse tracking, Ghostty
-                    // translates wheel motion to arrows. Never fling through
-                    // a menu or command history after the finger is lifted.
-                    guard momentumScroll.scrollsLocally || isMouseCaptured || !usesSystemScrollback else { return }
+                    // The program may accelerate wheel input itself. Never
+                    // leave a remote fling or synthetic arrows behind a tap.
+                    stopCapturedWheel()
+                    guard momentumScroll.scrollsLocally || (!isMouseCaptured && !usesSystemScrollback) else { return }
                     startMomentumScrolling(velocity: CGPoint(x: 0, y: gesture.velocity(in: self).y))
                 }
 
@@ -167,37 +161,59 @@
                 core.requestImmediateTick()
                 return
             }
-            if momentumScroll.promptCellHeight > 0 {
-                // Start at half a cell, keep sub-row movement, and never turn a
-                // single coalesced touch into a burst of accelerated reports.
-                let height = momentumScroll.promptCellHeight
-                momentumScroll.promptTravel += delta.y
-                // Leave a dead band after the first step so a slight reversal
-                // at a row boundary cannot issue alternating up/down reports.
-                let travel = momentumScroll.promptTravel / height
-                let bias: CGFloat = momentumScroll.promptStepped ? 0.25 : 0.5
-                let rows = (travel + (travel > 0 ? bias : -bias)).rounded(.towardZero)
-                guard rows != 0 else { return }
-                momentumScroll.promptStepped = true
-                momentumScroll.promptTravel -= rows * height
-                let pixels = (height * resolvedDisplayScale()).rounded()
-                surface?.sendMouseScroll(x: 0, y: rows > 0 ? pixels : -pixels)
+            if momentumScroll.beganCaptured {
+                guard delta.y != 0, isMouseCaptured else { return }
+                let distance = delta.y * resolvedDisplayScale()
+                if distance * momentumScroll.wheelTravel < 0, momentumScroll.wheelLink != nil {
+                    // Don't finish the old direction after the finger reverses.
+                    stopCapturedWheel()
+                }
+                momentumScroll.wheelTravel += distance
+                if momentumScroll.wheelLink == nil { drainCapturedWheel() }
                 return
             }
-            // Match the finger's distance in a mouse-tracking TUI, as the
-            // system scrollback driver does for the ordinary shell.
-            //
-            // `delta` is in view points, but ghostty's precision scroll reads
-            // the offset in backing pixels (it accumulates against
-            // `cell_height_px`). The scrollback driver converts with
-            // `resolvedDisplayScale()` for the same reason (see
-            // `applySubRowScrollOffset`); do the same here so one point of
-            // finger travel is one point of content on every display scale,
-            // instead of the 1/scale it shrank to when a hard-coded multiplier
-            // of 1 stood in for the scale on a captured surface.
             let multiplier = resolvedDisplayScale()
             let mods = TerminalScrollModifiers(precision: true, momentum: momentum)
             surface?.sendMouseScroll(x: Double(delta.x * multiplier), y: Double(delta.y * multiplier), mods: mods.rawValue)
+        }
+
+        // Report the first half-row immediately. Coalesced samples can cross
+        // several rows: consume only the row actually sent and pace the rest
+        // over at most six more frames while the finger is still down.
+        @objc private func drainCapturedWheel(_: CADisplayLink? = nil) {
+            guard let surface, surface.isMouseCaptured, let metrics = surface.size(), window != nil,
+                  pointer.session.reported == nil else {
+                stopCapturedWheel()
+                return
+            }
+            let cell = CGFloat(metrics.cellHeightPixels)
+            guard cell > 0 else { stopCapturedWheel(); return }
+            let travel = momentumScroll.wheelTravel
+            let threshold = cell * (momentumScroll.lastWheelTime == 0 ? 0.5 : 0.75)
+            // A display link can fire in the same run loop as the pan.
+            // Never turn one sample into two nearly simultaneous reports.
+            let now = CACurrentMediaTime()
+            if abs(travel) >= threshold, now - momentumScroll.lastWheelTime >= 0.006 {
+                momentumScroll.lastWheelTime = now
+                let step = travel > 0 ? cell : -cell
+                momentumScroll.wheelTravel = min(6 * cell, max(-6 * cell, travel - step))
+                surface.sendCapturedWheelStep(pixels: step)
+            }
+            if abs(momentumScroll.wheelTravel) < cell * 0.75 {
+                momentumScroll.wheelLink?.invalidate()
+                momentumScroll.wheelLink = nil
+            } else if momentumScroll.wheelLink == nil {
+                let link = CADisplayLink(target: self, selector: #selector(drainCapturedWheel(_:)))
+                link.add(to: .main, forMode: .common)
+                momentumScroll.wheelLink = link
+            }
+        }
+
+        private func stopCapturedWheel() {
+            momentumScroll.wheelLink?.invalidate()
+            momentumScroll.wheelLink = nil
+            momentumScroll.wheelTravel = 0
+            momentumScroll.lastWheelTime = 0
         }
 
         func startMomentumScrolling(velocity: CGPoint) {
@@ -208,10 +224,6 @@
             momentumScroll.displayLink = nil
 
             momentumScroll.velocity = velocity
-            // Local history has no network cost. Remote wheel events travel
-            // through the encrypted RPC stream and can outlive the gesture.
-            let remote = !momentumScroll.scrollsLocally && isMouseCaptured
-            momentumScroll.remainingTravel = remote ? min(bounds.height / 3, 140) : .infinity
             TerminalDebugLog.log(
                 .input,
                 "momentum start velocity=\(String(format: "%.2f", velocity.x))x\(String(format: "%.2f", velocity.y))",
@@ -238,23 +250,16 @@
             let dt = min(max(rawDt, 1.0 / 240.0), 1.0 / 20.0)
             // Use the same deceleration as the ordinary shell's UIScrollView,
             // independently of whether the display runs at 60 or 120 Hz.
-            let remote = momentumScroll.remainingTravel.isFinite
-            if remote && !isMouseCaptured {
-                stopMomentumScrolling(sendTerminalEndEvent: false)
-                return
-            }
-            let rate: UIScrollView.DecelerationRate = remote ? .fast : .normal
+            let rate = UIScrollView.DecelerationRate.normal
             let decay = pow(rate.rawValue, CGFloat(dt * 1000))
 
             momentumScroll.velocity.x *= decay
             momentumScroll.velocity.y *= decay
 
             let deltaX = momentumScroll.velocity.x * dt
-            let remaining = momentumScroll.remainingTravel
-            let deltaY = min(remaining, max(-remaining, momentumScroll.velocity.y * dt))
-            momentumScroll.remainingTravel -= abs(deltaY)
+            let deltaY = momentumScroll.velocity.y * dt
 
-            if remaining <= 0 || abs(momentumScroll.velocity.y) < 50 {
+            if abs(momentumScroll.velocity.y) < 50 {
                 stopMomentumScrolling()
                 return
             }
@@ -268,6 +273,7 @@
         }
 
         func stopMomentumScrolling(sendTerminalEndEvent: Bool = true) {
+            stopCapturedWheel()
             systemScrollback?.stop()
             guard momentumScroll.displayLink != nil else { return }
             TerminalDebugLog.log(.input, "momentum stop")

@@ -12,7 +12,7 @@
       "communityRepo": "https://github.com/thdxg/ghostty",
       "communityCommit": "f1a7901a3a2c1fbede8a433dc815bf0e77681ad8",
       "patch": "patches/ios-macterm-smooth-scroll.patch",
-      "patchSha256": "160eefb9ab8c9f00980b1a8ef7f9a0c792fc97604577ae3c4cc2d2a63383b0db",
+      "patchSha256": "4be7bef22d2b7083bd2e94163cdbf19727ef4417cda96e8c28eb2d353d19970a",
       "zig": {
         "version": "0.16.0",
         "url": "https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz",
