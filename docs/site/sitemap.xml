@@ -5,10 +5,8 @@
     <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
-    <image:image><image:loc>https://linkshell.itool.tech/assets/showcase/desktop.webp</image:loc></image:image>
-    <image:image><image:loc>https://linkshell.itool.tech/assets/showcase/browser.webp</image:loc></image:image>
-    <image:image><image:loc>https://linkshell.itool.tech/assets/showcase/fusion.webp</image:loc></image:image>
-    <image:image><image:loc>https://linkshell.itool.tech/assets/showcase/mobile-watch.webp</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-zh.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-en.svg</image:loc></image:image>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://linkshell.itool.tech/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://linkshell.itool.tech/en/" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://linkshell.itool.tech/" />
@@ -18,10 +16,8 @@
     <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og-en.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
-    <image:image><image:loc>https://linkshell.itool.tech/assets/showcase/desktop.webp</image:loc></image:image>
-    <image:image><image:loc>https://linkshell.itool.tech/assets/showcase/browser.webp</image:loc></image:image>
-    <image:image><image:loc>https://linkshell.itool.tech/assets/showcase/fusion.webp</image:loc></image:image>
-    <image:image><image:loc>https://linkshell.itool.tech/assets/showcase/mobile-watch.webp</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-zh.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-en.svg</image:loc></image:image>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://linkshell.itool.tech/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://linkshell.itool.tech/en/" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://linkshell.itool.tech/" />
@@ -46,7 +42,7 @@
   </url>
   <url>
     <loc>https://linkshell.itool.tech/pricing/</loc>
-    <lastmod>2026-12-31</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://linkshell.itool.tech/pricing/" />
@@ -55,7 +51,7 @@
   </url>
   <url>
     <loc>https://linkshell.itool.tech/en/pricing/</loc>
-    <lastmod>2026-12-31</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og-en.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://linkshell.itool.tech/pricing/" />
@@ -67,6 +63,9 @@
     <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-zh.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-en.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-ja.svg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/clip-follow.jpg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/lock-screen.jpg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/watch-approval.jpg</image:loc></image:image>
@@ -82,6 +81,9 @@
     <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og-en.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-zh.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-en.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-ja.svg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/clip-follow.jpg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/lock-screen.jpg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/watch-approval.jpg</image:loc></image:image>
@@ -97,6 +99,9 @@
     <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og-en.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-zh.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-en.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-ja.svg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/clip-follow.jpg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/lock-screen.jpg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/watch-approval.jpg</image:loc></image:image>
@@ -112,6 +117,9 @@
     <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-zh.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-en.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-ja.svg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/computer-use.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/lock-screen.jpg</image:loc></image:image>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://linkshell.itool.tech/codex/" />
@@ -124,6 +132,9 @@
     <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og-en.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-zh.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-en.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-ja.svg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/computer-use.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/lock-screen.jpg</image:loc></image:image>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://linkshell.itool.tech/codex/" />
@@ -136,6 +147,9 @@
     <lastmod>2027-01-01</lastmod>
     <image:image><image:loc>https://linkshell.itool.tech/assets/og-en.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/adaptive-icon.png</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-zh.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-en.svg</image:loc></image:image>
+    <image:image><image:loc>https://linkshell.itool.tech/assets/badges/app-store-ja.svg</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/computer-use.png</image:loc></image:image>
     <image:image><image:loc>https://linkshell.itool.tech/assets/promo/lock-screen.jpg</image:loc></image:image>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://linkshell.itool.tech/codex/" />

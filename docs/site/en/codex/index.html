@@ -127,7 +127,7 @@
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "macOS, Windows, Web Browser, iOS, Android, watchOS, Linux",
       "featureList": [
-        "Native Mac (Apple Silicon & Intel) and Windows (x64 & ARM64) Desktop Workspace",
+        "Native Mac (Apple silicon & Intel) and Windows (x64 & ARM64) Desktop Workspace",
         "Zero-install end-to-end encrypted Browser Workspace (https://gateway.itool.tech/)",
         "20+ built-in coding agents including Claude Code, Codex, Gemini CLI, Antigravity, GitHub Copilot, Cursor, Grok, OpenCode, Cline, Kilo Code, Qwen Code, Kimi Code, TRAE, DeepSeek and GLM",
         "Cross-OS Fusion Mode for standalone remote app windows in Dock/Taskbar with shared clipboard",
@@ -319,9 +319,9 @@
       --text: #f4f4f5;
       --text-sec: #a1a1aa;
       --text-muted: #71717a;
-      --accent: #e38466;
-      --accent-fill: #b54f32;
-      --accent-hover: #c65a3b;
+      --accent: #8d9bff;
+      --accent-fill: #5263e8;
+      --accent-hover: #4d5fe0;
       --accent-ink: #ffffff;
       --ink: #fafafa;
       --ink-fg: #09090b;
@@ -361,9 +361,9 @@
       --text: #09090b;
       --text-sec: #52525b;
       --text-muted: #71717a;
-      --accent: #ac4a2d;
-      --accent-fill: #ac4a2d;
-      --accent-hover: #963e24;
+      --accent: #4c5fd5;
+      --accent-fill: #4c5fd5;
+      --accent-hover: #4254c7;
       --accent-ink: #ffffff;
       --ink: #09090b;
       --ink-fg: #fafafa;
@@ -619,8 +619,8 @@
     }
     .btn:hover { text-decoration: none; }
     .btn:active { transform: translateY(1px); }
-    .btn-p { background: var(--ink); color: var(--ink-fg); box-shadow: var(--shadow-sm); }
-    .btn-p:hover { opacity: .9; }
+    .btn-p { background: var(--accent-fill); color: var(--accent-ink); box-shadow: var(--shadow-sm); }
+    .btn-p:hover { background: var(--accent-hover); }
     .btn-accent { background: var(--accent-fill); color: var(--accent-ink); }
     .btn-accent:hover { background: var(--accent-hover); }
     .btn-s { background: var(--surface); border-color: var(--border-strong); color: var(--text); font-weight: 500; box-shadow: var(--shadow-sm); }
@@ -641,7 +641,7 @@
       overflow-x: auto;
     }
     pre .cm { color: #71717a; }
-    pre .pr { color: #e38466; user-select: none; }
+    pre .pr { color: #8d9bff; user-select: none; }
     .code { position: relative; }
     .code pre { padding-right: 54px; }
     .copy {
@@ -729,10 +729,10 @@
     .ask-actions { display: flex; gap: 8px; margin-top: 12px; }
     .ask-actions button { flex: 1; height: 36px; border: 1px solid rgba(255, 255, 255, .1); border-radius: 10px; background: #18181b; color: #e4e4e7; font-size: 13px; font-weight: 600; cursor: pointer; transition: background-color .15s; }
     .ask-actions button:hover { background: #27272a; }
-    .ask-actions .allow { background: #b54f32; border-color: transparent; color: #fff; }
-    .ask-actions .allow:hover { background: #c65a3b; }
+    .ask-actions .allow { background: #5263e8; border-color: transparent; color: #fff; }
+    .ask-actions .allow:hover { background: #4d5fe0; }
     .ask-result { display: none; align-items: center; gap: 10px; margin-top: 12px; min-height: 36px; color: #fafafa; }
-    .ask-result .spin { width: 14px; height: 14px; border: 2px solid #e38466; border-top-color: transparent; border-radius: 50%; animation: ask-spin .8s linear infinite; }
+    .ask-result .spin { width: 14px; height: 14px; border: 2px solid #8d9bff; border-top-color: transparent; border-radius: 50%; animation: ask-spin .8s linear infinite; }
     .ask-result .tick { color: #54c48c; font-weight: 600; }
     .ask-result button { margin-left: auto; border: 0; background: none; color: #a1a1aa; font-size: 12.5px; cursor: pointer; }
     .ask-result button:hover { color: #fafafa; }
@@ -855,10 +855,13 @@
       overflow: hidden;
     }
     .vc-footer-inner {
-      max-width: 1280px;
+      max-width: 1216px;
       margin: 0 auto;
       padding: 44px clamp(20px, 3vw, 32px) 0;
       border-top: 1px solid var(--border);
+    }
+    main.visible[data-page="home"] ~ footer.vc-footer .vc-footer-inner {
+      max-width: 1080px;
     }
     .vc-footer-grid {
       display: grid;
@@ -904,9 +907,98 @@
       footer.vc-footer { margin-top: 72px; }
     }
 
-    /* Subtle entrance motion */
-    .js .rise { opacity: 0; transform: translateY(16px); transition: opacity .5s var(--ease), transform .6s var(--ease); transition-delay: var(--d, 0ms); }
+    /* Subtle Apple-style entrance motion */
+    .js .rise {
+      opacity: 0;
+      transform: translateY(24px) scale(.992);
+      transition: opacity .78s var(--ease), transform .84s var(--ease);
+      transition-delay: var(--d, 0ms);
+      will-change: opacity, transform;
+    }
     .js .rise.in { opacity: 1; transform: none; }
+
+    /* LinkShell download controls */
+    .apple-dl-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 44px;
+      padding: 0 22px;
+      border-radius: 980px;
+      border: 0;
+      background: var(--accent-fill);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 500;
+      letter-spacing: -.01em;
+      white-space: nowrap;
+      text-decoration: none;
+      transition: background-color .2s var(--ease), transform .16s var(--ease), box-shadow .2s var(--ease);
+    }
+    .apple-dl-primary:hover { background: var(--accent-hover); text-decoration: none; color: #ffffff; }
+    .apple-dl-primary:active { transform: scale(.98); background: color-mix(in srgb, var(--accent-hover) 92%, black); }
+    .apple-dl-secondary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 44px;
+      padding: 0 20px;
+      border-radius: 980px;
+      border: 1px solid color-mix(in srgb, var(--accent) 65%, transparent);
+      background: transparent;
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 500;
+      letter-spacing: -.01em;
+      white-space: nowrap;
+      text-decoration: none;
+      transition: background-color .2s var(--ease), border-color .2s var(--ease), color .2s var(--ease), transform .16s var(--ease);
+    }
+    .apple-dl-secondary:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: var(--accent); color: var(--accent); text-decoration: none; }
+    .apple-dl-secondary:active { transform: scale(.98); }
+    .apple-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      min-height: 44px;
+      padding: 0 8px;
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 500;
+      letter-spacing: -.01em;
+      white-space: nowrap;
+      text-decoration: none;
+      transition: color .18s var(--ease);
+    }
+    .apple-link:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+    .apple-link .chev { display: inline-block; font-size: 16px; line-height: 1; transition: transform .22s var(--ease); }
+    .apple-link:hover .chev { transform: translateX(3px); }
+    /* Official Apple Media Services SVG Badge — strictly static (no animation), >=40px height, >=1/4 height clear space */
+    .apple-store-badge {
+      display: inline-flex;
+      align-items: center;
+      flex: none;
+      margin: 11px;
+      line-height: 0;
+      border-radius: 7px;
+      text-decoration: none;
+    }
+    .apple-store-badge:hover { text-decoration: none; }
+    .apple-store-badge img {
+      display: block;
+      height: 44px;
+      width: auto;
+      max-width: none;
+    }
+    .vc-footer-legal {
+      margin-top: 8px;
+      font-size: 11.5px;
+      line-height: 1.6;
+      color: var(--text-muted);
+    }
+
     @media (prefers-reduced-motion: reduce) {
       html { scroll-behavior: auto; }
       .js .rise { opacity: 1; transform: none; transition: none; }
@@ -963,10 +1055,11 @@
               Codex keeps running on your computer, with the terminal and the phone live together. Follow its progress, approve requests and steer the running turn from iPhone, Android or Apple Watch.
               
             </p>
-            <div class="btns">
-              <a class="btn btn-p" href="https://apps.apple.com/us/app/linkshell/id6761547516">
-                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.62c-.02-2.3 1.88-3.4 1.96-3.46-1.07-1.56-2.73-1.78-3.32-1.8-1.41-.14-2.76.83-3.47.83-.72 0-1.82-.81-3-.79-1.54.02-2.96.9-3.76 2.28-1.6 2.78-.41 6.9 1.15 9.16.76 1.1 1.67 2.34 2.86 2.3 1.15-.05 1.58-.74 2.97-.74 1.38 0 1.77.74 2.98.72 1.23-.02 2.01-1.12 2.76-2.23.87-1.28 1.23-2.52 1.25-2.58-.03-.01-2.4-.92-2.38-3.69ZM14.1 5.86c.63-.77 1.06-1.83.94-2.89-.91.04-2.01.61-2.66 1.37-.58.67-1.09 1.75-.96 2.79 1.02.08 2.05-.51 2.68-1.27Z"/></svg>
-                iPhone · U.S. App Store
+            <div class="btns" style="align-items:center">
+              <a class="apple-store-badge" href="https://apps.apple.com/us/app/linkshell/id6761547516" aria-label="Download on the App Store">
+                <img lang="zh" src="assets/badges/app-store-zh.svg" alt="下载 App，请前往 App Store" height="44" />
+                <img lang="en" src="assets/badges/app-store-en.svg" alt="Download on the App Store" height="44" />
+                <img lang="ja" src="assets/badges/app-store-ja.svg" alt="App Store からダウンロード" height="44" />
               </a>
               <a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/v2.4.20/LinkShell-2.4.20.apk">
                 <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.6 9.48l1.84-3.18a.38.38 0 0 0-.65-.38l-1.87 3.23a11.4 11.4 0 0 0-9.84 0L5.2 5.92a.38.38 0 0 0-.65.38L6.4 9.48A10.8 10.8 0 0 0 1 18h22a10.8 10.8 0 0 0-5.4-8.52ZM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Z"/></svg>
@@ -1172,6 +1265,11 @@
           <p class="vc-footer-meta">
             
             MIT Open-Source Core · End-to-End Encrypted · © 2026 LinkShell
+            
+          </p>
+          <p class="vc-footer-legal">
+            
+            Mac, macOS, iPhone, Apple&#160;Watch, and Apple silicon are trademarks of Apple Inc.
             
           </p>
           <div class="vc-footer-links-inline">
@@ -1510,11 +1608,13 @@
       }
     })();
 
-    // ── Hero OS-aware desktop download CTA ──
+    // ── Hero OS-aware Apple-standard download CTA ──
     (() => {
       const btn = document.getElementById('hero-dl');
       if (!btn) return;
       const label = btn.querySelector('.hero-dl-label');
+      const intelAlt = document.getElementById('hero-intel-alt');
+      const intelSep = document.getElementById('hero-intel-sep');
       const ua = navigator.userAgent || '';
       const zh = currentLang === 'zh';
       if (/Windows/i.test(ua)) {
@@ -1522,41 +1622,127 @@
         btn.href = arm ? btn.dataset.winArm : btn.dataset.winX64;
         if (label) label.textContent = zh ? (arm ? '下载 Windows ARM64 版' : '下载 Windows 桌面版') : (arm ? 'Download Windows ARM64' : 'Download for Windows');
       } else if (/Macintosh|Mac OS X/i.test(ua)) {
+        btn.dataset.os = 'mac';
         btn.href = btn.dataset.macArm;
-        if (label) label.textContent = zh ? '下载 Mac 桌面版' : 'Download for Mac';
+        if (label) label.textContent = zh ? '下载 Mac 版（Apple 芯片）' : 'Download for Mac (Apple silicon)';
+        if (intelAlt) intelAlt.classList.add('show');
+        if (intelSep) intelSep.style.display = '';
       }
     })();
 
-    // ── Single Unified All-Screen Showcase Switcher (#platforms) ──
+    // ── Apple-style Sliding Capsule Indicator Helper ──
+    function attachSlidingPill(container, selector) {
+      if (!container) return () => {};
+      const pill = document.createElement('span');
+      pill.className = 'seg-indicator';
+      pill.setAttribute('aria-hidden', 'true');
+      container.prepend(pill);
+      let first = true;
+      function sync() {
+        const active = container.querySelector(`${selector}[aria-pressed="true"]`);
+        if (!active) return;
+        const cRect = container.getBoundingClientRect();
+        const bRect = active.getBoundingClientRect();
+        if (!bRect.width) return;
+        const prevTrans = pill.style.transition;
+        if (first) { pill.style.transition = 'none'; }
+        pill.style.width = `${bRect.width}px`;
+        pill.style.transform = `translate3d(${bRect.left - cRect.left - container.clientLeft}px, 0, 0)`;
+        pill.classList.add('ready');
+        if (first) {
+          void pill.offsetWidth;
+          pill.style.transition = prevTrans;
+          first = false;
+        }
+      }
+      requestAnimationFrame(sync);
+      window.addEventListener('resize', sync, { passive: true });
+      if (document.fonts && document.fonts.ready) document.fonts.ready.then(sync);
+      return sync;
+    }
+
+    // ── Single Unified All-Screen Showcase Switcher (#platforms) with Apple Sheen & Sliding Pill ──
     (() => {
+      const bar = document.getElementById('sc-tabs');
       const tabs = [...document.querySelectorAll('#sc-tabs [data-sc]')];
       const imgs = [...document.querySelectorAll('#sc-stage [data-sc-img]')];
       const panels = [...document.querySelectorAll('#sc-stage [data-sc-panel]')];
+      const sheen = document.getElementById('sc-sheen');
       if (!tabs.length) return;
-      function activate(key) {
+      const syncPill = attachSlidingPill(bar, '[data-sc]');
+      function activate(key, withSheen = true) {
         tabs.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.sc === key)));
         imgs.forEach((img) => img.classList.toggle('on', img.dataset.scImg === key));
         panels.forEach((p) => p.classList.toggle('on', p.dataset.scPanel === key));
+        syncPill();
+        if (withSheen && sheen) {
+          sheen.classList.remove('sweep');
+          void sheen.offsetWidth;
+          sheen.classList.add('sweep');
+        }
       }
-      tabs.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.sc)));
+      tabs.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.sc, true)));
       document.addEventListener('click', (event) => {
         const jump = event.target.closest && event.target.closest('[data-jump-tab]');
         if (!jump) return;
-        activate(jump.dataset.jumpTab);
+        activate(jump.dataset.jumpTab, true);
       });
     })();
 
-    // ── VibeCheck-style Interactive Install Box (#vc-install) ──
+    // ── Unified Download Stage (#install) with Sliding Pill & Jump Support ──
     (() => {
-      const box = document.getElementById('vc-install');
-      if (!box) return;
-      const btns = [...box.querySelectorAll('[data-inst]')];
-      const panes = [...box.querySelectorAll('[data-inst-pane]')];
-      btns.forEach((btn) => btn.addEventListener('click', () => {
-        const key = btn.dataset.inst;
-        btns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      const seg = document.getElementById('vc-inst-tabs');
+      const stage = document.getElementById('vc-install');
+      if (!seg || !stage) return;
+      const btns = [...seg.querySelectorAll('[data-inst]')];
+      const panes = [...stage.querySelectorAll('[data-inst-pane]')];
+      const syncPill = attachSlidingPill(seg, '[data-inst]');
+      function activate(key) {
+        btns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.inst === key)));
         panes.forEach((p) => p.classList.toggle('on', p.dataset.instPane === key));
-      }));
+        syncPill();
+      }
+      btns.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.inst)));
+      document.addEventListener('click', (event) => {
+        const jump = event.target.closest && event.target.closest('[data-jump-inst]');
+        if (!jump) return;
+        activate(jump.dataset.jumpInst);
+      });
+    })();
+
+    // ── Apple Product-Page Scroll Choreography (Hero Depth + Hardware Stage Lift) ──
+    (() => {
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      const hero = document.getElementById('cinema-hero');
+      const stage = document.getElementById('sc-stage');
+      if (!hero && !stage) return;
+      let ticking = false;
+      function updateScroll() {
+        ticking = false;
+        const vh = window.innerHeight || 800;
+        if (hero) {
+          const hRect = hero.getBoundingClientRect();
+          const span = Math.max(hRect.height * 0.72, 420);
+          const p = Math.min(1, Math.max(0, -hRect.top / span));
+          hero.style.setProperty('--hero-p', p.toFixed(4));
+        }
+        if (stage) {
+          const sRect = stage.getBoundingClientRect();
+          const raw = (vh - sRect.top) / (vh * 0.56);
+          const clamped = Math.min(1, Math.max(0, raw));
+          const eased = 1 - Math.pow(1 - clamped, 3);
+          stage.style.setProperty('--stage-p', eased.toFixed(4));
+          stage.classList.toggle('settled', eased >= 0.995);
+        }
+      }
+      function onScroll() {
+        if (ticking) return;
+        ticking = true;
+        requestAnimationFrame(updateScroll);
+      }
+      updateScroll();
+      window.addEventListener('scroll', onScroll, { passive: true });
+      window.addEventListener('resize', onScroll, { passive: true });
     })();
 
     // ── Interactive Approval Card (#ask on Claude Code / Codex subpages) ──

@@ -22,7 +22,7 @@
 
 ## All 6 Client Surfaces & 3 Host OSes
 
-- **Mac Desktop App** (macOS 13+, Apple Silicon & Intel): unified multi-machine workbench, native hardware-accelerated remote desktop with audio and system shortcuts, full Fusion Mode (remote apps in Dock & Command-Tab), 24/7 background service mode, built-in runtime (no Node required).
+- **Mac Desktop App** (macOS 13+, Apple silicon & Intel): unified multi-machine workbench, native hardware-accelerated remote desktop with audio and system shortcuts, full Fusion Mode (remote apps in Dock & Command-Tab), 24/7 background service mode, built-in runtime (no Node required).
 - **Windows Desktop App** (Windows 10/11, x64 & ARM64, Installer & Portable ZIP): unified multi-machine workbench, hardware-accelerated remote desktop with stereo audio, bundled virtual display driver (headless/closed-lid & resolution matching), optional system control service (lock screen, UAC & admin windows), and Fusion Mode (preview).
 - **Browser Workspace** (`https://gateway.itool.tech/` or self-hosted gateway `/`): zero-install full desktop workspace inside Chrome, Safari, Edge, or Firefox with full in-browser end-to-end encryption, remote desktop with audio, drag-and-drop file upload, code diffs, file editing, real terminals, and local web previews.
 - **iPhone, iPhone Duo, Android & Apple Watch**: Lock Screen Live Activities, Dynamic Island & standalone/companion Apple Watch approvals, mid-turn steering queue, foldable dual-pane layout, native pocket remote desktop, and Codex Computer Use live preview.

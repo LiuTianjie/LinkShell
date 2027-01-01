@@ -136,7 +136,7 @@ APP_DESCRIPTION = {
 }
 FEATURE_LIST = {
     "zh": [
-        "Mac（Apple Silicon / Intel）与 Windows（x64 / ARM64）原生桌面工作台",
+        "Mac（Apple 芯片 / Intel）与 Windows（x64 / ARM64）原生桌面工作台",
         "免安装端到端加密浏览器工作台（https://gateway.itool.tech/）",
         "内置 20+ 主流编程 AI（Claude Code、Codex、Gemini CLI、Antigravity、Copilot、Cursor、Grok、Qwen Code、Kimi Code、TRAE、DeepSeek 等）",
         "跨电脑融合模式（Mac ↔ Mac 与 Mac ↔ Windows 独立应用窗口与跨机剪贴板）",
@@ -144,7 +144,7 @@ FEATURE_LIST = {
         "iPhone、iPhone Duo 折叠双栏、Android 与 Apple Watch 锁屏与腕上审批",
     ],
     "en": [
-        "Native Mac (Apple Silicon & Intel) and Windows (x64 & ARM64) Desktop Workspace",
+        "Native Mac (Apple silicon & Intel) and Windows (x64 & ARM64) Desktop Workspace",
         "Zero-install end-to-end encrypted Browser Workspace (https://gateway.itool.tech/)",
         "20+ built-in coding agents including Claude Code, Codex, Gemini CLI, Antigravity, GitHub Copilot, Cursor, Grok, OpenCode, Cline, Kilo Code, Qwen Code, Kimi Code, TRAE, DeepSeek and GLM",
         "Cross-OS Fusion Mode for standalone remote app windows in Dock/Taskbar with shared clipboard",

@@ -73,9 +73,9 @@
       --text: #f4f4f5;
       --text-sec: #a1a1aa;
       --text-muted: #71717a;
-      --accent: #e38466;
-      --accent-fill: #b54f32;
-      --accent-hover: #c65a3b;
+      --accent: #8d9bff;
+      --accent-fill: #5263e8;
+      --accent-hover: #4d5fe0;
       --accent-ink: #ffffff;
       --ink: #fafafa;
       --ink-fg: #09090b;
@@ -115,9 +115,9 @@
       --text: #09090b;
       --text-sec: #52525b;
       --text-muted: #71717a;
-      --accent: #ac4a2d;
-      --accent-fill: #ac4a2d;
-      --accent-hover: #963e24;
+      --accent: #4c5fd5;
+      --accent-fill: #4c5fd5;
+      --accent-hover: #4254c7;
       --accent-ink: #ffffff;
       --ink: #09090b;
       --ink-fg: #fafafa;
@@ -373,8 +373,8 @@
     }
     .btn:hover { text-decoration: none; }
     .btn:active { transform: translateY(1px); }
-    .btn-p { background: var(--ink); color: var(--ink-fg); box-shadow: var(--shadow-sm); }
-    .btn-p:hover { opacity: .9; }
+    .btn-p { background: var(--accent-fill); color: var(--accent-ink); box-shadow: var(--shadow-sm); }
+    .btn-p:hover { background: var(--accent-hover); }
     .btn-accent { background: var(--accent-fill); color: var(--accent-ink); }
     .btn-accent:hover { background: var(--accent-hover); }
     .btn-s { background: var(--surface); border-color: var(--border-strong); color: var(--text); font-weight: 500; box-shadow: var(--shadow-sm); }
@@ -395,7 +395,7 @@
       overflow-x: auto;
     }
     pre .cm { color: #71717a; }
-    pre .pr { color: #e38466; user-select: none; }
+    pre .pr { color: #8d9bff; user-select: none; }
     .code { position: relative; }
     .code pre { padding-right: 54px; }
     .copy {
@@ -483,10 +483,10 @@
     .ask-actions { display: flex; gap: 8px; margin-top: 12px; }
     .ask-actions button { flex: 1; height: 36px; border: 1px solid rgba(255, 255, 255, .1); border-radius: 10px; background: #18181b; color: #e4e4e7; font-size: 13px; font-weight: 600; cursor: pointer; transition: background-color .15s; }
     .ask-actions button:hover { background: #27272a; }
-    .ask-actions .allow { background: #b54f32; border-color: transparent; color: #fff; }
-    .ask-actions .allow:hover { background: #c65a3b; }
+    .ask-actions .allow { background: #5263e8; border-color: transparent; color: #fff; }
+    .ask-actions .allow:hover { background: #4d5fe0; }
     .ask-result { display: none; align-items: center; gap: 10px; margin-top: 12px; min-height: 36px; color: #fafafa; }
-    .ask-result .spin { width: 14px; height: 14px; border: 2px solid #e38466; border-top-color: transparent; border-radius: 50%; animation: ask-spin .8s linear infinite; }
+    .ask-result .spin { width: 14px; height: 14px; border: 2px solid #8d9bff; border-top-color: transparent; border-radius: 50%; animation: ask-spin .8s linear infinite; }
     .ask-result .tick { color: #54c48c; font-weight: 600; }
     .ask-result button { margin-left: auto; border: 0; background: none; color: #a1a1aa; font-size: 12.5px; cursor: pointer; }
     .ask-result button:hover { color: #fafafa; }
@@ -609,10 +609,13 @@
       overflow: hidden;
     }
     .vc-footer-inner {
-      max-width: 1280px;
+      max-width: 1216px;
       margin: 0 auto;
       padding: 44px clamp(20px, 3vw, 32px) 0;
       border-top: 1px solid var(--border);
+    }
+    main.visible[data-page="home"] ~ footer.vc-footer .vc-footer-inner {
+      max-width: 1080px;
     }
     .vc-footer-grid {
       display: grid;
@@ -658,9 +661,98 @@
       footer.vc-footer { margin-top: 72px; }
     }
 
-    /* Subtle entrance motion */
-    .js .rise { opacity: 0; transform: translateY(16px); transition: opacity .5s var(--ease), transform .6s var(--ease); transition-delay: var(--d, 0ms); }
+    /* Subtle Apple-style entrance motion */
+    .js .rise {
+      opacity: 0;
+      transform: translateY(24px) scale(.992);
+      transition: opacity .78s var(--ease), transform .84s var(--ease);
+      transition-delay: var(--d, 0ms);
+      will-change: opacity, transform;
+    }
     .js .rise.in { opacity: 1; transform: none; }
+
+    /* LinkShell download controls */
+    .apple-dl-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 44px;
+      padding: 0 22px;
+      border-radius: 980px;
+      border: 0;
+      background: var(--accent-fill);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 500;
+      letter-spacing: -.01em;
+      white-space: nowrap;
+      text-decoration: none;
+      transition: background-color .2s var(--ease), transform .16s var(--ease), box-shadow .2s var(--ease);
+    }
+    .apple-dl-primary:hover { background: var(--accent-hover); text-decoration: none; color: #ffffff; }
+    .apple-dl-primary:active { transform: scale(.98); background: color-mix(in srgb, var(--accent-hover) 92%, black); }
+    .apple-dl-secondary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 44px;
+      padding: 0 20px;
+      border-radius: 980px;
+      border: 1px solid color-mix(in srgb, var(--accent) 65%, transparent);
+      background: transparent;
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 500;
+      letter-spacing: -.01em;
+      white-space: nowrap;
+      text-decoration: none;
+      transition: background-color .2s var(--ease), border-color .2s var(--ease), color .2s var(--ease), transform .16s var(--ease);
+    }
+    .apple-dl-secondary:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: var(--accent); color: var(--accent); text-decoration: none; }
+    .apple-dl-secondary:active { transform: scale(.98); }
+    .apple-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      min-height: 44px;
+      padding: 0 8px;
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 500;
+      letter-spacing: -.01em;
+      white-space: nowrap;
+      text-decoration: none;
+      transition: color .18s var(--ease);
+    }
+    .apple-link:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+    .apple-link .chev { display: inline-block; font-size: 16px; line-height: 1; transition: transform .22s var(--ease); }
+    .apple-link:hover .chev { transform: translateX(3px); }
+    /* Official Apple Media Services SVG Badge — strictly static (no animation), >=40px height, >=1/4 height clear space */
+    .apple-store-badge {
+      display: inline-flex;
+      align-items: center;
+      flex: none;
+      margin: 11px;
+      line-height: 0;
+      border-radius: 7px;
+      text-decoration: none;
+    }
+    .apple-store-badge:hover { text-decoration: none; }
+    .apple-store-badge img {
+      display: block;
+      height: 44px;
+      width: auto;
+      max-width: none;
+    }
+    .vc-footer-legal {
+      margin-top: 8px;
+      font-size: 11.5px;
+      line-height: 1.6;
+      color: var(--text-muted);
+    }
+
     @media (prefers-reduced-motion: reduce) {
       html { scroll-behavior: auto; }
       .js .rise { opacity: 1; transform: none; transition: none; }
@@ -776,16 +868,16 @@
     .cw-code { padding: 6px 8px; border-radius: 6px; background: rgba(0, 0, 0, .35); border: 1px solid rgba(255, 255, 255, .05); font: 10px/1.45 var(--mono); color: #d4d4d8; }
     :root[data-theme="light"] .cw-code { background: #f4f4f5; border-color: rgba(15, 23, 42, .07); color: #27272a; }
     .cw-code .ok { color: #54c48c; }
-    .cw-code .acc { color: #e38466; }
+    .cw-code .acc { color: #8d9bff; }
     .cw-code .del { color: #f2747b; }
     :root[data-theme="light"] .cw-code .ok { color: #1d7849; }
-    :root[data-theme="light"] .cw-code .acc { color: #ac4a2d; }
+    :root[data-theme="light"] .cw-code .acc { color: #4c5fd5; }
     :root[data-theme="light"] .cw-code .del { color: #c43038; }
     .cw-pill { padding: 2px 6px; border-radius: 999px; font: 500 9.5px/1.3 var(--mono); background: rgba(255, 255, 255, .07); color: #e4e4e7; }
-    .cw-pill.acc { background: #b54f32; color: #fff; }
+    .cw-pill.acc { background: #5263e8; color: #fff; }
     .cw-pill.ok { background: rgba(84, 196, 140, .14); color: #54c48c; }
     :root[data-theme="light"] .cw-pill { background: #f4f4f5; color: #27272a; }
-    :root[data-theme="light"] .cw-pill.acc { background: #ac4a2d; color: #fff; }
+    :root[data-theme="light"] .cw-pill.acc { background: #4c5fd5; color: #fff; }
     :root[data-theme="light"] .cw-pill.ok { background: rgba(29, 120, 73, .12); color: #1d7849; }
     .cw-split { display: grid; grid-template-columns: 70px 1fr; gap: 6px; height: 100%; }
     .cw-side { display: flex; flex-direction: column; gap: 4px; padding-right: 6px; border-right: 1px solid rgba(255, 255, 255, .06); font-size: 9.5px; }
@@ -814,7 +906,12 @@
       background: linear-gradient(180deg, rgba(250, 250, 250, .74) 0%, transparent 18%, transparent 78%, var(--bg) 100%);
     }
 
-    /* Hero Foreground */
+    /* Hero Foreground + Apple Keynote Entrance & Scroll Depth */
+    .cinema-hero { --hero-p: 0; }
+    .cinema-wall-grid {
+      transform: scale(calc(1 + var(--hero-p, 0) * .045));
+      will-change: transform;
+    }
     .cinema-fg {
       position: relative;
       z-index: 2;
@@ -829,7 +926,19 @@
       flex-direction: column;
       align-items: center;
       text-align: center;
+      transform: translate3d(0, calc(var(--hero-p, 0) * -28px), 0) scale(calc(1 - var(--hero-p, 0) * .038));
+      opacity: calc(1 - var(--hero-p, 0) * .58);
+      will-change: transform, opacity;
     }
+    @keyframes apple-hero-in {
+      from { opacity: 0; transform: translate3d(0, 20px, 0); }
+      to { opacity: 1; transform: translate3d(0, 0, 0); }
+    }
+    .js .home-title { animation: apple-hero-in .82s var(--ease) both; }
+    .js .home-subtitle { animation: apple-hero-in .82s var(--ease) .09s both; }
+    .js .hero-dock { animation: apple-hero-in .82s var(--ease) .17s both; }
+    .js .cinema-hero-assist { animation: apple-hero-in .82s var(--ease) .24s both; }
+
     .home-title {
       font-size: clamp(2.6rem, 5.4vw, 4.4rem);
       font-weight: 600;
@@ -861,7 +970,7 @@
       text-wrap: balance;
     }
 
-    /* Clean Direct Hero Actions (no outer nested box) */
+    /* Clean Apple-Spec Pill Hero Actions (no outer nested box, no raw ASCII arrows) */
     .hero-dock {
       pointer-events: auto;
       margin-top: 32px;
@@ -869,7 +978,7 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: center;
-      gap: 10px;
+      gap: 12px;
     }
     .dock-main {
       display: inline-flex;
@@ -877,38 +986,44 @@
       justify-content: center;
       gap: 8px;
       height: 46px;
-      padding: 0 24px;
-      border-radius: 12px;
-      background: var(--ink);
-      color: var(--ink-fg);
+      padding: 0 26px;
+      border-radius: 980px;
+      background: var(--accent-fill);
+      color: var(--accent-ink);
       font-size: 14.5px;
-      font-weight: 600;
+      font-weight: 500;
+      letter-spacing: -.01em;
       white-space: nowrap;
       box-shadow: 0 10px 30px -10px rgba(0, 0, 0, .55);
-      transition: opacity .15s, transform .12s;
+      transition: background-color .2s var(--ease), opacity .18s var(--ease), transform .16s var(--ease);
     }
-    .dock-main:hover { opacity: .9; text-decoration: none; }
-    .dock-main:active { transform: translateY(1px); }
+    .dock-main:hover { background: var(--accent-hover); text-decoration: none; }
+    .dock-main:active { transform: scale(.98); }
     .dock-sec {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 7px;
+      gap: 6px;
       height: 46px;
-      padding: 0 20px;
-      border-radius: 12px;
+      padding: 0 22px;
+      border-radius: 980px;
       border: 1px solid var(--border-strong);
-      background: rgba(17, 17, 19, .86);
+      background: rgba(17, 17, 19, .82);
       backdrop-filter: blur(14px);
       -webkit-backdrop-filter: blur(14px);
       color: var(--text);
       font-size: 14.5px;
       font-weight: 500;
+      letter-spacing: -.01em;
       white-space: nowrap;
-      transition: background-color .15s, border-color .15s;
+      transition: background-color .2s var(--ease), border-color .2s var(--ease), transform .16s var(--ease);
     }
     :root[data-theme="light"] .dock-sec { background: rgba(255, 255, 255, .92); }
     .dock-sec:hover { background: var(--surface-2); border-color: var(--text-muted); text-decoration: none; }
+    .dock-sec:active { transform: scale(.98); }
+    .hero-intel-alt { display: none; }
+    .hero-intel-alt.show { display: inline-flex; align-items: center; gap: 2px; color: var(--accent); text-decoration: none; }
+    .hero-intel-alt.show:hover { color: var(--accent); text-decoration: underline; }
     @media (max-width: 560px) {
       .hero-dock { width: 100%; max-width: 340px; flex-direction: column; align-items: stretch; gap: 10px; }
       .dock-main, .dock-sec { width: 100%; }
@@ -964,78 +1079,107 @@
     .cinema-hero[data-wall-paused="false"] .ico-play,
     .cinema-hero[data-wall-paused="true"] .ico-pause { display: none; }
 
-    /* ── Shared VibeCheck Homepage Section Shell (1280px, hairline border-t) ── */
+    /* ── Unified Apple Product Page Section Rhythm (1080px Stage, 100% Centered Section Headers) ── */
     .vc-sec {
-      max-width: 1280px;
+      max-width: 1080px;
       width: 100%;
-      margin: 88px auto 0;
+      margin: clamp(92px, 10vw, 136px) auto 0;
       padding-inline: clamp(20px, 3vw, 32px);
       scroll-margin-top: 84px;
     }
-    .vc-sec:first-of-type { margin-top: 40px; }
-    .vc-divider { border-top: 1px solid var(--border); padding-top: 56px; }
-    .vc-head-row {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: flex-end;
-      justify-content: space-between;
-      gap: 20px;
+    .vc-sec:first-of-type { margin-top: 48px; }
+    .vc-divider { border-top: 1px solid var(--border); padding-top: clamp(56px, 6vw, 84px); }
+    .ap-head {
+      max-width: 720px;
+      margin: 0 auto;
+      text-align: center;
     }
-    .vc-h2 { font-size: clamp(26px, 3.1vw, 38px); font-weight: 600; letter-spacing: -.035em; line-height: 1.15; color: var(--text); }
-    html[lang^="zh"] .vc-h2 { letter-spacing: -.022em; line-height: 1.2; }
-    .vc-desc { margin-top: 12px; max-width: 60ch; font-size: 14.5px; line-height: 1.72; color: var(--text-sec); }
-    .vc-head-center { max-width: 44rem; margin: 0 auto; text-align: center; }
-    .vc-head-center .vc-desc { margin-inline: auto; max-width: 54ch; }
+    .vc-h2 {
+      font-size: clamp(30px, 4vw, 48px);
+      font-weight: 600;
+      letter-spacing: -.036em;
+      line-height: 1.12;
+      color: var(--text);
+      text-wrap: balance;
+    }
+    html[lang^="zh"] .vc-h2 { letter-spacing: -.022em; line-height: 1.18; }
+    .vc-desc {
+      margin: 16px auto 0;
+      max-width: 58ch;
+      font-size: clamp(15px, 1.45vw, 17px);
+      line-height: 1.68;
+      color: var(--text-sec);
+      text-wrap: balance;
+    }
 
-    /* ── 2. Single Unified All-Screen Showcase (#platforms) ── */
+    /* ── 2. Full-Width Apple Keynote Showcase Stage (#platforms) ── */
+    .ap-tabs-wrap {
+      margin-top: 30px;
+      display: flex;
+      justify-content: center;
+    }
     .seg-bar {
+      position: relative;
       display: inline-flex;
       flex-wrap: wrap;
+      justify-content: center;
       gap: 4px;
       padding: 4px;
-      border-radius: 12px;
+      border-radius: 980px;
       border: 1px solid var(--border);
       background: var(--surface);
     }
+    .seg-indicator {
+      position: absolute;
+      top: 4px;
+      left: 0;
+      height: calc(100% - 8px);
+      border-radius: 980px;
+      background: var(--ink);
+      pointer-events: none;
+      opacity: 0;
+      transition: transform .42s cubic-bezier(.22, 1, .36, 1), width .42s cubic-bezier(.22, 1, .36, 1), opacity .2s ease;
+      will-change: transform, width;
+    }
+    .seg-indicator.ready { opacity: 1; }
     .seg-btn {
-      height: 32px;
-      padding: 0 13px;
+      position: relative;
+      z-index: 1;
+      height: 36px;
+      padding: 0 18px;
       border: 0;
-      border-radius: 8px;
+      border-radius: 980px;
       background: transparent;
       color: var(--text-sec);
-      font-size: 13px;
+      font-size: 13.5px;
       font-weight: 500;
       cursor: pointer;
-      transition: background-color .15s, color .15s;
+      transition: color .24s var(--ease);
     }
     .seg-btn:hover { color: var(--text); }
-    .seg-btn[aria-pressed="true"] { background: var(--ink); color: var(--ink-fg); font-weight: 600; }
+    .seg-btn[aria-pressed="true"] { color: var(--ink-fg); font-weight: 600; }
+    html:not(.js) .seg-btn[aria-pressed="true"] { background: var(--ink); }
 
-    /* Always-Dark #111114 Showcase Frame (crisp gallery contrast in Dark AND Light mode) */
-    .showcase-card {
+    /* Full-width 16:10 Direct-UI Canvas with Crisp Retina Rendering (clears transform once settled) */
+    .showcase-stage {
+      --stage-p: 1;
       margin-top: 32px;
-      display: grid;
-      grid-template-columns: minmax(0, 7.2fr) minmax(0, 4.8fr);
-      border-radius: 18px;
-      border: 1px solid rgba(255, 255, 255, .1);
-      background: #111114;
-      color: #f4f4f5;
-      overflow: hidden;
-      box-shadow: 0 24px 60px -18px rgba(0, 0, 0, .65);
+      transform: translate3d(0, calc((1 - var(--stage-p)) * 24px), 0) scale(calc(.976 + var(--stage-p) * .024));
     }
-    :root[data-theme="light"] .showcase-card {
-      border-color: rgba(15, 23, 42, .12);
-      box-shadow: 0 22px 54px -18px rgba(15, 23, 42, .22);
-    }
+    .showcase-stage.settled { transform: none; }
     .showcase-media {
       position: relative;
       width: 100%;
-      height: 100%;
-      min-height: 410px;
-      background: #09090b;
-      border-right: 1px solid rgba(255, 255, 255, .07);
+      aspect-ratio: 16 / 10;
+      border-radius: 20px;
+      border: 1px solid rgba(255, 255, 255, .12);
+      background: #0b0b0e;
       overflow: hidden;
+      box-shadow: 0 28px 72px -22px rgba(0, 0, 0, .72), inset 0 1px 0 rgba(255, 255, 255, .07);
+    }
+    :root[data-theme="light"] .showcase-media {
+      border-color: rgba(15, 23, 42, .12);
+      box-shadow: 0 24px 64px -20px rgba(15, 23, 42, .22);
     }
     .showcase-media img {
       position: absolute;
@@ -1044,77 +1188,107 @@
       height: 100%;
       object-fit: cover;
       opacity: 0;
-      transform: scale(1.015);
-      transition: opacity .32s var(--ease), transform .45s var(--ease);
+      transform: scale(1.016);
+      transition: opacity .48s var(--ease), transform .64s var(--ease);
       pointer-events: none;
     }
-    .showcase-media img.on { opacity: 1; transform: scale(1); pointer-events: auto; }
+    .showcase-media img.on { opacity: 1; transform: none; pointer-events: auto; }
+    .showcase-sheen {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 2;
+      opacity: 0;
+      background: linear-gradient(112deg, transparent 28%, rgba(255, 255, 255, .065) 50%, transparent 72%);
+      transform: translateX(-110%);
+    }
+    .showcase-sheen.sweep { animation: apple-sheen .82s var(--ease) both; }
+    @keyframes apple-sheen {
+      0% { opacity: 0; transform: translateX(-110%); }
+      30% { opacity: 1; }
+      100% { opacity: 0; transform: translateX(115%); }
+    }
     .showcase-panel {
       display: none;
       flex-direction: column;
-      justify-content: center;
-      padding: clamp(24px, 3vw, 40px);
+      align-items: center;
+      text-align: center;
+      margin-top: 32px;
     }
     .showcase-panel.on { display: flex; }
-    .sc-title { margin-top: 0; font-size: clamp(20px, 2.2vw, 26px); font-weight: 600; letter-spacing: -.025em; line-height: 1.25; color: #fafafa; }
-    .sc-desc { margin-top: 12px; font-size: 14px; line-height: 1.72; color: #a1a1aa; }
-    .sc-points { list-style: none; margin: 22px 0 0; padding: 0; border-top: 1px solid rgba(255, 255, 255, .08); }
+    @keyframes apple-panel-in {
+      from { opacity: 0; transform: translate3d(0, 12px, 0); }
+      to { opacity: 1; transform: translate3d(0, 0, 0); }
+    }
+    .showcase-panel.on .sc-title { animation: apple-panel-in .48s var(--ease) 0ms both; }
+    .showcase-panel.on .sc-desc { animation: apple-panel-in .48s var(--ease) 55ms both; }
+    .showcase-panel.on .sc-points { animation: apple-panel-in .48s var(--ease) 110ms both; }
+    .showcase-panel.on .sc-actions { animation: apple-panel-in .48s var(--ease) 165ms both; }
+    .sc-title {
+      font-size: clamp(20px, 2.3vw, 26px);
+      font-weight: 600;
+      letter-spacing: -.024em;
+      line-height: 1.25;
+      color: var(--text);
+      max-width: 34ch;
+    }
+    .sc-desc {
+      margin-top: 10px;
+      max-width: 62ch;
+      font-size: 15px;
+      line-height: 1.7;
+      color: var(--text-sec);
+    }
+    .sc-points {
+      list-style: none;
+      margin: 28px 0 0;
+      padding: 24px 0 0;
+      width: 100%;
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px;
+      text-align: center;
+    }
     .sc-points li {
       display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 11px 0;
-      border-bottom: 1px solid rgba(255, 255, 255, .08);
-      font-size: 13px;
-      color: #d4d4d8;
-    }
-    .sc-points li span:last-child { font: 11.5px/1 var(--mono); color: #71717a; flex: none; }
-    .sc-actions { margin-top: 24px; display: flex; flex-wrap: wrap; gap: 10px; }
-    .sc-btn-w {
-      display: inline-flex;
+      flex-direction: column;
       align-items: center;
-      gap: 7px;
-      height: 38px;
-      padding: 0 16px;
-      border-radius: 10px;
-      background: #fafafa;
-      color: #09090b;
-      font-size: 13px;
+      gap: 6px;
+      padding: 0 10px;
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--text-sec);
+    }
+    .sc-points li strong {
+      font-size: 14.5px;
       font-weight: 600;
-      transition: opacity .15s;
+      color: var(--text);
+      letter-spacing: -.012em;
     }
-    .sc-btn-w:hover { opacity: .9; text-decoration: none; }
-    .sc-btn-g {
-      display: inline-flex;
+    .sc-actions {
+      margin-top: 28px;
+      display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 7px;
-      height: 38px;
-      padding: 0 15px;
-      border-radius: 10px;
-      border: 1px solid rgba(255, 255, 255, .14);
-      background: rgba(255, 255, 255, .05);
-      color: #f4f4f5;
-      font-size: 13px;
-      font-weight: 500;
-      transition: background-color .15s;
+      justify-content: center;
+      gap: 14px;
     }
-    .sc-btn-g:hover { background: rgba(255, 255, 255, .1); text-decoration: none; }
-    @media (max-width: 980px) {
-      .showcase-card { grid-template-columns: 1fr; }
-      .showcase-media { height: auto; min-height: 0; aspect-ratio: 16 / 9; border-right: 0; border-bottom: 1px solid rgba(255, 255, 255, .07); }
+    @media (max-width: 760px) {
+      .sc-points { grid-template-columns: 1fr; gap: 16px; }
     }
 
-    /* ── 3. Ecosystem 3-Column Hairline Ledger (.fam-ledger) ── */
+    /* ── 3. Ecosystem Symmetric 3-Column Spec Grid ── */
     .dir-ledger {
-      margin-top: 40px;
+      margin-top: 44px;
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 0;
       border-top: 1px solid var(--border);
     }
-    .dir-col { min-width: 0; padding: 26px 26px 0 0; }
+    .dir-col { min-width: 0; padding: 28px 26px 0 0; }
     .dir-col + .dir-col { padding-left: 26px; border-left: 1px solid var(--border); }
+    .dir-col:last-child { padding-right: 0; }
     .dir-col h3 { font-size: 15.5px; font-weight: 600; color: var(--text); }
     .dir-sub { margin-top: 4px; font-size: 12.5px; color: var(--text-sec); }
     .dir-list { list-style: none; margin: 16px 0 0; padding: 0; border-top: 1px solid var(--border); }
@@ -1123,117 +1297,122 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 10px 0;
+      gap: 12px;
+      padding: 11px 0;
       color: var(--text);
-      font-size: 13px;
+      font-size: 13.5px;
       transition: color .15s;
     }
     a.dir-item:hover { color: var(--accent); text-decoration: none; }
-    .dir-l { display: flex; align-items: center; gap: 9px; min-width: 0; }
-    .dir-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .dir-meta { font: 11px/1.2 var(--mono); color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .dir-val { flex: none; font: 11.5px/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--text-sec); }
+    a.dir-item .dir-val { transition: transform .22s var(--ease), color .22s var(--ease); }
+    a.dir-item:hover .dir-val { transform: translateX(3px); color: var(--accent); }
+    .dir-l {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: center;
+      column-gap: 10px;
+      row-gap: 2px;
+      min-width: 0;
+    }
+    .dir-l:has(.dir-meta) > .av,
+    .dir-l:has(.dir-meta) > .dir-dot { grid-row: 1 / span 2; }
+    .dir-name { grid-column: 2; font-weight: 500; line-height: 1.32; }
+    .dir-meta { grid-column: 2; font: 11.5px/1.35 var(--mono); color: var(--text-muted); }
+    .dir-l:not(:has(.av, .dir-dot)) { grid-template-columns: minmax(0, 1fr); }
+    .dir-l:not(:has(.av, .dir-dot)) > .dir-name,
+    .dir-l:not(:has(.av, .dir-dot)) > .dir-meta { grid-column: 1; }
+    .dir-val { flex: none; font: 11.5px/1.2 var(--mono); font-variant-numeric: tabular-nums; color: var(--text-sec); }
     .dir-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--accent); }
-    @media (max-width: 960px) {
+    .ap-sec-foot { margin-top: 28px; display: flex; justify-content: center; }
+    @media (max-width: 900px) {
       .dir-ledger { grid-template-columns: 1fr; }
       .dir-col { padding: 24px 0 0; }
       .dir-col + .dir-col { padding-left: 0; border-left: 0; border-top: 1px solid var(--border); margin-top: 24px; }
     }
 
-    /* ── 4. Always-Dark Centered Install Box (VibeCheck McpInstallBox grammar) ── */
-    .vc-install-box {
-      margin: 30px auto 0;
-      max-width: 660px;
-      border-radius: 16px;
-      border: 1px solid rgba(255, 255, 255, .1);
-      background: #111114;
-      color: #f4f4f5;
-      padding: 18px;
-      text-align: left;
-      box-shadow: 0 22px 54px -18px rgba(0, 0, 0, .65);
+    /* ── 4. Apple-Clean Centered Download Stage (#install — zero box-in-box) ── */
+    .ap-install-stage {
+      margin: 28px auto 0;
+      max-width: 760px;
+      text-align: center;
     }
-    :root[data-theme="light"] .vc-install-box {
-      border-color: rgba(15, 23, 42, .12);
-      box-shadow: 0 20px 50px -18px rgba(15, 23, 42, .22);
-    }
-    .vc-install-top {
+    .vc-install-pane { display: none; padding-top: 6px; }
+    .vc-install-pane.on { display: block; animation: apple-panel-in .38s var(--ease) both; }
+    .vc-dl-row {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding-bottom: 14px;
-      border-bottom: 1px solid rgba(255, 255, 255, .08);
+      justify-content: center;
+      gap: 12px 16px;
     }
-    .vc-seg { display: inline-flex; flex-wrap: wrap; gap: 3px; padding: 3px; border-radius: 10px; background: rgba(255, 255, 255, .06); }
-    .vc-seg button {
-      height: 30px;
-      padding: 0 12px;
-      border: 0;
-      border-radius: 7px;
-      background: transparent;
-      color: #a1a1aa;
-      font-size: 12.5px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background-color .15s, color .15s;
-    }
-    .vc-seg button:hover { color: #fafafa; }
-    .vc-seg button[aria-pressed="true"] { background: #fafafa; color: #09090b; font-weight: 600; }
-    .vc-install-doc { font-size: 12px; color: #a1a1aa; }
-    .vc-install-doc:hover { color: #fafafa; text-decoration: none; }
-    .vc-install-pane { display: none; padding-top: 16px; }
-    .vc-install-pane.on { display: block; }
-    .vc-dl-row { display: flex; flex-wrap: wrap; gap: 8px; }
     .vc-dl-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 7px;
-      height: 38px;
-      padding: 0 15px;
-      border-radius: 10px;
-      border: 1px solid rgba(255, 255, 255, .14);
-      background: rgba(255, 255, 255, .05);
-      color: #f4f4f5;
-      font-size: 13px;
+      min-height: 44px;
+      padding: 0 20px;
+      border-radius: 980px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 14px;
       font-weight: 500;
-      transition: background-color .15s;
+      transition: background-color .18s var(--ease), border-color .18s var(--ease), transform .16s var(--ease);
     }
-    .vc-dl-btn:hover { background: rgba(255, 255, 255, .1); text-decoration: none; }
-    .vc-dl-btn.primary { background: #fafafa; color: #09090b; border-color: transparent; font-weight: 600; }
-    .vc-dl-btn.primary:hover { background: #e4e4e7; }
+    .vc-dl-btn:hover { background: var(--surface-2); border-color: var(--text-muted); text-decoration: none; }
+    .vc-dl-btn:active { transform: scale(.98); }
+    .vc-dl-btn.primary { background: var(--accent-fill); color: var(--accent-ink); border-color: transparent; font-weight: 500; }
+    .vc-dl-btn.primary:hover { background: var(--accent-hover); }
     .vc-cmd-box {
+      max-width: 580px;
+      margin: 0 auto;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 11px 12px 11px 14px;
-      border-radius: 10px;
-      background: #09090b;
-      border: 1px solid rgba(255, 255, 255, .09);
-      font: 12.5px/1.5 var(--mono);
+      gap: 12px;
+      padding: 12px 14px 12px 18px;
+      border-radius: 14px;
+      background: #111114;
+      border: 1px solid rgba(255, 255, 255, .1);
+      font: 13px/1.5 var(--mono);
       color: #e4e4e7;
+      text-align: left;
     }
     .vc-cmd-box code { background: none; border: 0; padding: 0; white-space: nowrap; overflow-x: auto; }
-    .vc-cmd-box .pr { color: #e38466; margin-right: 6px; user-select: none; }
+    .vc-cmd-box .pr { color: #8d9bff; margin-right: 6px; user-select: none; }
     .vc-install-foot {
-      margin-top: 14px;
-      padding-top: 12px;
-      border-top: 1px solid rgba(255, 255, 255, .07);
+      margin-top: 16px;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--text-sec);
+    }
+    .vc-install-foot code {
+      margin-left: 6px;
+      background: none;
+      border: 0;
+      padding: 0;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .vc-center-actions {
+      margin-top: 32px;
       display: flex;
       flex-wrap: wrap;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 12px;
-      color: #a1a1aa;
+      justify-content: center;
+      align-items: center;
+      gap: 8px 20px;
     }
-    .vc-install-foot code { background: none; border: 0; padding: 0; font-size: 11.5px; color: #71717a; }
-    .vc-center-actions { margin-top: 24px; display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
 
-    /* ── 5. Native <details> FAQ (Exact VibeCheck Accordion) ── */
-    .vc-faq-list { margin-top: 28px; max-width: 54rem; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
-    .vc-faq-list details { padding: 18px 0; }
+    /* ── 5. Centered Editorial FAQ Accordion (#home-faq) ── */
+    .vc-faq-list {
+      margin: 40px auto 0;
+      max-width: 820px;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+    .vc-faq-list details { padding: 20px 0; }
     .vc-faq-list details + details { border-top: 1px solid var(--border); }
     .vc-faq-list summary {
       list-style: none;
@@ -1242,18 +1421,23 @@
       justify-content: space-between;
       gap: 16px;
       cursor: pointer;
-      font-size: 15px;
+      font-size: 15.5px;
       font-weight: 500;
       color: var(--text);
     }
     .vc-faq-list summary::-webkit-details-marker { display: none; }
-    .vc-faq-plus { flex: none; font: 400 18px/1 var(--mono); color: var(--text-sec); transition: transform .2s var(--ease); }
+    .vc-faq-plus { flex: none; font: 400 20px/1 var(--mono); color: var(--text-sec); transition: transform .28s cubic-bezier(.22, 1, .36, 1); }
     .vc-faq-list details[open] .vc-faq-plus { transform: rotate(45deg); }
-    .vc-faq-list details p { margin-top: 12px; max-width: 70ch; font-size: 14px; line-height: 1.75; color: var(--text-sec); }
+    .vc-faq-list details p { margin-top: 12px; max-width: 72ch; font-size: 14.5px; line-height: 1.75; color: var(--text-sec); }
+    .vc-faq-list details[open] p { animation: apple-panel-in .32s var(--ease) both; }
 
     @media (prefers-reduced-motion: reduce) {
       .cinema-wall-pause { display: none; }
-      header.nav, header.nav .wrap, .showcase-media img { transition: none; }
+      .cinema-fg-inner, .cinema-wall-grid, .showcase-stage { transform: none !important; opacity: 1 !important; }
+      .js .home-title, .js .home-subtitle, .js .hero-dock, .js .cinema-hero-assist,
+      .showcase-panel.on .sc-title, .showcase-panel.on .sc-desc, .showcase-panel.on .sc-points, .showcase-panel.on .sc-actions,
+      .vc-install-pane.on, .vc-faq-list details[open] p, .showcase-sheen.sweep { animation: none !important; }
+      header.nav, header.nav .wrap, .showcase-media img, .seg-indicator { transition: none; }
     }
   </style>
   <style data-views="claude-code codex">
@@ -1313,11 +1497,13 @@
           </p>
 
           <div class="hero-dock">
-            <a class="dock-main" id="hero-dl" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-arm64.dmg" data-mac-arm="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-arm64.dmg" data-mac-x64="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-x64.dmg" data-win-x64="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-x64.exe" data-win-arm="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-arm64.exe"><span class="hero-dl-label"><span lang="zh">下载桌面版</span><span lang="en">Download Desktop</span></span><span aria-hidden="true">→</span></a>
-            <a class="dock-sec" href="https://gateway.itool.tech/" target="_blank" rel="noopener noreferrer"><span lang="zh">打开网页工作台 ↗</span><span lang="en">Open Web App ↗</span></a>
+            <a class="dock-main" id="hero-dl" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-arm64.dmg" data-mac-arm="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-arm64.dmg" data-mac-x64="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-x64.dmg" data-win-x64="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-x64.exe" data-win-arm="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-arm64.exe"><span class="hero-dl-label"><span lang="zh">下载桌面版</span><span lang="en">Download Desktop</span></span></a>
+            <a class="dock-sec" href="https://gateway.itool.tech/" target="_blank" rel="noopener noreferrer"><span lang="zh">打开网页工作台</span><span lang="en">Open Web App</span><span aria-hidden="true">↗</span></a>
           </div>
 
           <div class="cinema-hero-assist">
+            <a class="hero-intel-alt" id="hero-intel-alt" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-x64.dmg"><span lang="zh">Intel 芯片版本 ›</span><span lang="en">Intel-based Mac ›</span></a>
+            <span class="sep hero-intel-sep" id="hero-intel-sep" style="display:none" aria-hidden="true">·</span>
             <span><span lang="zh">全端支持：</span><span lang="en">Works on:</span></span>
             <a href="#platforms" data-jump-tab="desktop"><span lang="zh">Mac · Windows</span><span lang="en">Mac · Windows</span></a>
             <span class="sep" aria-hidden="true">·</span>
@@ -1336,14 +1522,15 @@
       </button>
     </section>
 
-    <!-- ── 2. Single Unified All-Screen Visual Stage (Desktop · Browser · Fusion · Mobile/Watch) ── -->
+    <!-- ── 2. Full-Width Apple Keynote Showcase Stage (Direct UI · No Hardware Frames) ── -->
     <section class="vc-sec" id="platforms">
       <div class="vc-divider">
-        <div class="vc-head-row">
-          <div>
-            <h2 class="vc-h2"><span lang="zh">桌前用桌面端，出门开浏览器与手机。</span><span lang="en">Desktop at your desk. Browser and phone anywhere.</span></h2>
-            <p class="vc-desc"><span lang="zh">原生桌面端、免安装网页工作台、跨电脑融合模式与手机手表共用同一套节奏。点下方切换，看清每一块屏幕怎么协同。</span><span lang="en">Native desktop apps, a zero-install browser workspace, cross-computer Fusion Mode, and phone + watch — switch tabs to see how every screen fits together.</span></p>
-          </div>
+        <div class="ap-head">
+          <h2 class="vc-h2"><span lang="zh">桌前用桌面端，出门开浏览器与手机。</span><span lang="en">Desktop at your desk. Browser and phone anywhere.</span></h2>
+          <p class="vc-desc"><span lang="zh">原生桌面端、免安装网页工作台、跨电脑融合模式与手机手表共用同一套节奏。切换下方标签，直接查看各端真实界面。</span><span lang="en">Native desktop apps, a zero-install browser workspace, cross-computer Fusion Mode, and phone + watch — switch tabs to inspect each real interface.</span></p>
+        </div>
+
+        <div class="ap-tabs-wrap">
           <div class="seg-bar" id="sc-tabs" role="tablist" aria-label="切换端形态 / Switch surface">
             <button type="button" class="seg-btn" data-sc="desktop" aria-pressed="true"><span lang="zh">Mac / Win 桌面端</span><span lang="en">Desktop</span></button>
             <button type="button" class="seg-btn" data-sc="browser" aria-pressed="false"><span lang="zh">零安装网页版</span><span lang="en">Browser</span></button>
@@ -1352,43 +1539,44 @@
           </div>
         </div>
 
-        <div class="showcase-card" id="sc-stage">
+        <div class="showcase-stage" id="sc-stage">
           <div class="showcase-media">
-            <img class="on" data-sc-img="desktop" src="assets/showcase/desktop.webp" width="1280" height="720" alt="LinkShell Mac 与 Windows 桌面工作台：统一管理多台电脑、代码改动与实时终端 / LinkShell Mac and Windows Desktop Workspace: unified multi-machine sidebar, live coding agent stream and code diffs" />
-            <img data-sc-img="browser" src="assets/showcase/browser.webp" width="1280" height="720" loading="lazy" alt="LinkShell 零安装浏览器工作台：在任意电脑或平板浏览器里打开 gateway.itool.tech 实时操作远端终端与预览 / LinkShell Zero-Install Browser Workspace at gateway.itool.tech with live terminal and web preview" />
-            <img data-sc-img="fusion" src="assets/showcase/fusion.webp" width="1280" height="720" loading="lazy" alt="LinkShell 跨电脑融合模式：远端 Xcode 与 Windows 主机应用作为独立原生窗口并排运行 / LinkShell Fusion Mode running remote macOS and Windows applications as standalone side-by-side windows" />
-            <img data-sc-img="mobile" src="assets/showcase/mobile-watch.webp" width="1280" height="720" loading="lazy" alt="LinkShell iPhone 锁屏与 Apple Watch 实时审批卡片：离开电脑也能一键允许或拒绝 / LinkShell on titanium iPhone and Apple Watch with instant one-tap command approval cards" />
+            <div class="showcase-sheen" id="sc-sheen" aria-hidden="true"></div>
+            <img class="on" data-sc-img="desktop" src="assets/showcase/desktop.webp?v=2x" width="1280" height="800" decoding="async" alt="LinkShell Mac 与 Windows 桌面工作台真实界面：多机侧边栏、Claude Code 对话与代码 diff / LinkShell Desktop Workspace real UI: multi-machine sidebar, Claude Code session and syntax-highlighted diff" />
+            <img data-sc-img="browser" src="assets/showcase/browser.webp?v=2x" width="1280" height="800" loading="lazy" decoding="async" alt="LinkShell 零安装浏览器工作台真实界面：gateway.itool.tech 管理多台在线电脑 / LinkShell Zero-Install Browser Workspace real UI at gateway.itool.tech managing multiple online computers" />
+            <img data-sc-img="fusion" src="assets/showcase/fusion.webp?v=2x" width="1280" height="800" loading="lazy" decoding="async" alt="LinkShell 跨电脑融合模式真实桌面：远端 Xcode 与 Safari 独立原生窗口及程序坞角标 / LinkShell Fusion Mode real desktop: remote Xcode and Safari windows with Dock badges" />
+            <img data-sc-img="mobile" src="assets/showcase/mobile-watch.webp?v=2x" width="1280" height="800" loading="lazy" decoding="async" alt="LinkShell iPhone 锁屏、iPhone Duo 双栏对话与 Apple Watch 真实截图 / LinkShell real screenshots on iPhone Lock Screen, iPhone Duo dual-pane chat and Apple Watch" />
           </div>
 
           <!-- Panel 1: Desktop -->
           <div class="showcase-panel on" data-sc-panel="desktop">
             <h3 class="sc-title"><span lang="zh">一块屏幕，统管手边与远端的所有电脑。</span><span lang="en">One native workspace for every machine you own.</span></h3>
-            <p class="sc-desc"><span lang="zh">左边切电脑看实时 CPU / 内存，中间跟进 20+ Agent 对话，右边审代码 diff、敲真终端、预览本地网页，随时一键进入原画质远程桌面。</span><span lang="en">Switch machines with live CPU &amp; RAM on the left, steer 20+ agents in the center, and inspect diffs, terminals, web previews, or native remote desktop on the right.</span></p>
+            <p class="sc-desc"><span lang="zh">左边切电脑看实时状态，中间跟进 20+ Agent 对话与模型切换，右边审代码 diff、敲真终端、预览本地网页，随时一键进入远程桌面。</span><span lang="en">Switch machines on the left, steer 20+ agents in the center, and inspect diffs, terminals, web previews, or native remote desktop on the right.</span></p>
             <ul class="sc-points">
-              <li><span><span lang="zh">管理本机免登录、免会员，双击即用</span><span lang="en">Local computer works with zero sign-in</span></span><span>macOS · Win</span></li>
-              <li><span><span lang="zh">内置运行环境与 24 小时常驻服务</span><span lang="en">Bundled runtime &amp; 24/7 background service</span></span><span>Apple Silicon · x64</span></li>
-              <li><span><span lang="zh">Windows 内置虚拟屏，合盖也能控锁屏与管理员窗口</span><span lang="en">Windows virtual display &amp; lock-screen control</span></span><span>Win 10 / 11</span></li>
+              <li><strong><span lang="zh">管理本机免登录</span><span lang="en">Zero sign-in locally</span></strong><span><span lang="zh">打开即用，不依赖会员或云端账号</span><span lang="en">Works out of the box with no account required</span></span></li>
+              <li><strong><span lang="zh">全架构内置运行环境</span><span lang="en">All chips, bundled runtime</span></strong><span><span lang="zh">支持全部 Apple 芯片、Intel 与 Windows x64 / ARM64</span><span lang="en">Apple silicon, Intel, and Windows x64 / ARM64</span></span></li>
+              <li><strong><span lang="zh">24 小时后台常驻</span><span lang="en">24/7 background service</span></strong><span><span lang="zh">Windows 内置虚拟屏，合盖也能控锁屏与管理员窗口</span><span lang="en">Windows virtual display &amp; lock-screen control included</span></span></li>
             </ul>
             <div class="sc-actions">
-              <a class="sc-btn-w" href="#install"><span lang="zh">下载桌面版 ↓</span><span lang="en">Download Desktop ↓</span></a>
-              <a lang="zh" class="sc-btn-g" href="/zh/desktop-workspace/">桌面端详情 →</a>
-              <a lang="en" class="sc-btn-g" href="/desktop-workspace/">Desktop guide →</a>
+              <a class="apple-dl-primary" href="#install"><span lang="zh">下载桌面版</span><span lang="en">Download Desktop</span></a>
+              <a lang="zh" class="apple-link" href="/zh/desktop-workspace/">进一步了解桌面端 <span class="chev" aria-hidden="true">›</span></a>
+              <a lang="en" class="apple-link" href="/desktop-workspace/">Learn more about Desktop <span class="chev" aria-hidden="true">›</span></a>
             </div>
           </div>
 
           <!-- Panel 2: Browser -->
           <div class="showcase-panel" data-sc-panel="browser">
             <h3 class="sc-title"><span lang="zh">借一台电脑或 iPad，打开浏览器就能连。</span><span lang="en">Borrow any laptop or iPad. Open a tab and connect.</span></h3>
-            <p class="sc-desc"><span lang="zh">不需要下载任何客户端。在 Chrome、Safari、Edge 或 Firefox 打开网页工作台，直接获得与桌面端一致的多机管理、代码审阅、真终端与带声音的远程桌面。</span><span lang="en">Nothing to install. Open Chrome, Safari, Edge or Firefox for the full multi-machine workspace — diffs, terminals, localhost previews, and remote desktop with system audio.</span></p>
+            <p class="sc-desc"><span lang="zh">无需安装任何软件。在 Chrome、Safari、Edge 或 Firefox 打开网页工作台，直接获得与桌面端一致的多机管理、代码审阅、真终端与带声音的远程桌面。</span><span lang="en">Nothing to install. Open Chrome, Safari, Edge or Firefox for the full multi-machine workspace — diffs, terminals, localhost previews, and remote desktop with audio.</span></p>
             <ul class="sc-points">
-              <li><span><span lang="zh">官方网页工作台登录账号即自动出现全部在线电脑</span><span lang="en">Sign in to see every online machine automatically</span></span><span>gateway.itool.tech</span></li>
-              <li><span><span lang="zh">支持拖拽文件直接上传到远端桌面，关标签即断</span><span lang="en">Drag-and-drop file upload, zero trace on close</span></span><span>E2E Encrypted</span></li>
-              <li><span><span lang="zh">自建私有中继同样自带完整网页端，输入配对码即连</span><span lang="en">Self-hosted gateways bundle the exact same web app</span></span><span>¥0 Self-Host</span></li>
+              <li><strong><span lang="zh">登录即见全部电脑</span><span lang="en">Every machine, one login</span></strong><span><span lang="zh">访问 gateway.itool.tech 自动同步在线设备</span><span lang="en">All online computers appear automatically at gateway.itool.tech</span></span></li>
+              <li><strong><span lang="zh">浏览器内端到端加密</span><span lang="en">In-browser E2E encryption</span></strong><span><span lang="zh">支持拖拽文件上传到远端桌面，关标签即断</span><span lang="en">Drag-and-drop file transfer with zero trace left behind</span></span></li>
+              <li><strong><span lang="zh">自建私有中继同样自带</span><span lang="en">Included in self-hosted relay</span></strong><span><span lang="zh">打开自建服务器地址，输入配对码即可连接</span><span lang="en">Self-hosted gateways bundle the exact same web app</span></span></li>
             </ul>
             <div class="sc-actions">
-              <a class="sc-btn-w" href="https://gateway.itool.tech/" target="_blank" rel="noopener noreferrer"><span lang="zh">立即打开网页版 ↗</span><span lang="en">Open Web App ↗</span></a>
-              <a lang="zh" class="sc-btn-g" href="/zh/browser-workspace/">浏览器工作台指南 →</a>
-              <a lang="en" class="sc-btn-g" href="/browser-workspace/">Browser guide →</a>
+              <a class="apple-dl-primary" href="https://gateway.itool.tech/" target="_blank" rel="noopener noreferrer"><span lang="zh">打开网页工作台</span><span lang="en">Open Web App</span></a>
+              <a lang="zh" class="apple-link" href="/zh/browser-workspace/">进一步了解网页版 <span class="chev" aria-hidden="true">›</span></a>
+              <a lang="en" class="apple-link" href="/browser-workspace/">Learn more about Browser <span class="chev" aria-hidden="true">›</span></a>
             </div>
           </div>
 
@@ -1397,43 +1585,40 @@
             <h3 class="sc-title"><span lang="zh">书房那台电脑的应用，直接开在客厅这台上。</span><span lang="en">Run the studio machine’s apps right beside your local windows.</span></h3>
             <p class="sc-desc"><span lang="zh">告别整块远程桌面来回缩放。融合模式把远端 Mac 的 Xcode 或家里 Windows 主机的重型软件拆成独立原生窗口，直接放进你的程序坞、任务栏和 ⌘Tab / Alt-Tab。</span><span lang="en">No shrinking a full desktop inside a box. Fusion opens remote Mac and Windows apps as standalone native windows right in your Dock, Taskbar, and ⌘Tab / Alt-Tab.</span></p>
             <ul class="sc-points">
-              <li><span><span lang="zh">Mac × Mac 与 Mac × Windows 双向互通</span><span lang="en">Mac × Mac &amp; Mac × Windows cross-OS windows</span></span><span>Native Windows</span></li>
-              <li><span><span lang="zh">文字、图片与文件跨机剪贴板一秒粘贴</span><span lang="en">Shared text, image &amp; file clipboard</span></span><span>⌘C / ⌘V</span></li>
-              <li><span><span lang="zh">局域网优先直连，断线自动恢复、结束还原窗口</span><span lang="en">Direct LAN first, auto-resume &amp; clean restore</span></span><span>Included</span></li>
+              <li><strong><span lang="zh">Mac 与 Windows 双向互通</span><span lang="en">Mac × Windows bidirectional</span></strong><span><span lang="zh">独立原生窗口与角标图标，像本机应用一样切换</span><span lang="en">Standalone native windows with badged Dock &amp; Taskbar icons</span></span></li>
+              <li><strong><span lang="zh">跨机剪贴板一秒粘贴</span><span lang="en">Shared cross-OS clipboard</span></strong><span><span lang="zh">文字、图片与文件直接 ⌘C / ⌘V 互传</span><span lang="en">Copy and paste text, images, and files across computers</span></span></li>
+              <li><strong><span lang="zh">局域网优先直连</span><span lang="en">Direct LAN first</span></strong><span><span lang="zh">短暂断线自动恢复，结束融合自动还原窗口位置</span><span lang="en">Auto-resumes brief drops and cleanly restores windows</span></span></li>
             </ul>
             <div class="sc-actions">
-              <a class="sc-btn-w" href="docs/#d-fusion"><span lang="zh">查看融合模式说明 →</span><span lang="en">Fusion Mode docs →</span></a>
-              <a class="sc-btn-g" href="#install"><span lang="zh">下载桌面版 ↓</span><span lang="en">Get Desktop ↓</span></a>
+              <a class="apple-dl-primary" href="#install"><span lang="zh">下载桌面版体验</span><span lang="en">Download Desktop</span></a>
+              <a class="apple-link" href="docs/#d-fusion"><span lang="zh">查看融合模式文档</span><span lang="en">Fusion Mode docs</span><span class="chev" aria-hidden="true">›</span></a>
             </div>
           </div>
 
           <!-- Panel 4: Mobile & Watch -->
           <div class="showcase-panel" data-sc-panel="mobile">
             <h3 class="sc-title"><span lang="zh">离开工位去买杯咖啡，审批和插话抬手就办。</span><span lang="en">Grab coffee. Approve commands and steer turns from your wrist.</span></h3>
-            <p class="sc-desc"><span lang="zh">iPhone 锁屏与灵动岛实时显示进度，弹出权限请求直接点「允许」或「拒绝」；忙的时候可以排队插话，也可以横屏打开原画质远程桌面和本地网页。</span><span lang="en">Follow progress on the iPhone Lock Screen and Dynamic Island, tap Allow or Deny right from your phone or Apple Watch, queue instructions mid-turn, or open full remote desktop.</span></p>
+            <p class="sc-desc"><span lang="zh">iPhone 锁屏与灵动岛实时显示进度，弹出权限请求直接点「允许」或「拒绝」；忙的时候可以排队插话，也可以横屏打开原画质远程桌面和本地网页。</span><span lang="en">Follow progress on the iPhone Lock Screen and Dynamic Island, tap Allow or Deny from iPhone or Apple&#160;Watch, queue instructions mid-turn, or open full remote desktop.</span></p>
             <ul class="sc-points">
-              <li><span><span lang="zh">iPhone 锁屏实时活动、灵动岛与 iPhone Duo 双栏</span><span lang="en">Lock Screen Live Activities &amp; iPhone Duo dual-pane</span></span><span>iOS 16.4+</span></li>
-              <li><span><span lang="zh">Apple Watch 支持独立联网，不带手机也能批</span><span lang="en">Apple Watch standalone approval &amp; short replies</span></span><span>watchOS 10+</span></li>
-              <li><span><span lang="zh">Android 原生硬件加速远程桌面与完整会话</span><span lang="en">Android native hardware-accelerated remote screen</span></span><span>APK</span></li>
+              <li><strong><span lang="zh">iPhone 锁屏与灵动岛</span><span lang="en">Lock Screen &amp; Live Activity</span></strong><span><span lang="zh">实时跟踪进度与待审批命令，支持 iPhone Duo 双栏</span><span lang="en">Live progress, quick approvals &amp; iPhone Duo dual-pane</span></span></li>
+              <li><strong><span lang="zh">Apple&#160;Watch 独立联网</span><span lang="en">Standalone Apple&#160;Watch</span></strong><span><span lang="zh">不带手机也能抬腕审批、看回复与发送短消息</span><span lang="en">Approve commands and send short replies right on your wrist</span></span></li>
+              <li><strong><span lang="zh">Android 同步支持</span><span lang="en">Android native app</span></strong><span><span lang="zh">硬件加速原生远程桌面、真终端与完整会话同步</span><span lang="en">Hardware-accelerated remote screen, terminal &amp; sessions</span></span></li>
             </ul>
             <div class="sc-actions">
-              <a class="sc-btn-w" href="{{IOS_APP_STORE}}"><span lang="zh">iPhone · App Store ↗</span><span lang="en">iPhone · App Store ↗</span></a>
-              <a class="sc-btn-g" href="{{ANDROID_APK}}">Android APK ↓</a>
+              <a class="apple-dl-primary" href="#install" data-jump-inst="mobile"><span lang="zh">获取 iPhone 与 Android App</span><span lang="en">Get iPhone &amp; Android App</span></a>
+              <a class="apple-link" href="/claude-code-mobile-remote/"><span lang="zh">了解移动端详情</span><span lang="en">Explore Mobile</span><span class="chev" aria-hidden="true">›</span></a>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- ── 3. Full Ecosystem Ledger (Exact VibeCheck 3-Column Hairline Directory) ── -->
+    <!-- ── 3. Full Ecosystem Ledger (Unified Centered Header + 1080px 3-Column Spec Grid) ── -->
     <section class="vc-sec" id="ecosystem">
       <div class="vc-divider">
-        <div class="vc-head-row">
-          <div>
-            <h2 class="vc-h2"><span lang="zh">你在用哪个 Agent，就接着用哪个。</span><span lang="en">Keep using the agent you already use.</span></h2>
-            <p class="vc-desc"><span lang="zh">原生支持 20+ 主流编程 Agent、六大控制端与三大主机系统。全部沿用你电脑上原有的登录与环境，不经过第三方、不额外加价。</span><span lang="en">20+ coding agents, six client surfaces, and macOS / Windows / Linux hosts — running with your own local sign-ins and environment, never proxied.</span></p>
-          </div>
-          <a class="btn btn-s" href="docs/"><span lang="zh">查看完整文档 →</span><span lang="en">Read full docs →</span></a>
+        <div class="ap-head">
+          <h2 class="vc-h2"><span lang="zh">你在用哪个 Agent，就接着用哪个。</span><span lang="en">Keep using the agent you already use.</span></h2>
+          <p class="vc-desc"><span lang="zh">原生支持 20+ 主流编程 Agent、六大控制端与三大主机系统。全部沿用你电脑上原有的登录与环境，不经过第三方、不额外加价。</span><span lang="en">20+ coding agents, six client surfaces, and macOS / Windows / Linux hosts — running with your own local sign-ins and environment, never proxied.</span></p>
         </div>
 
         <div class="dir-ledger">
@@ -1456,12 +1641,12 @@
             <h3><span lang="zh">六大控制端</span><span lang="en">Six Client Surfaces</span></h3>
             <p class="dir-sub"><span lang="zh">桌前、借机或出门，随时无缝接续同一场工作</span><span lang="en">Desk, borrowed laptop, or on the move — one continuous flow</span></p>
             <ul class="dir-list">
-              <li><a lang="zh" class="dir-item" href="/zh/desktop-workspace/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">macOS 桌面端</span><span class="dir-meta">Apple Silicon / Intel</span></span><span class="dir-val">macOS 13+</span></a><a lang="en" class="dir-item" href="/desktop-workspace/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">macOS Desktop</span><span class="dir-meta">Apple Silicon / Intel</span></span><span class="dir-val">macOS 13+</span></a></li>
+              <li><a lang="zh" class="dir-item" href="/zh/desktop-workspace/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">macOS 桌面端</span><span class="dir-meta">Apple 芯片 / Intel</span></span><span class="dir-val">macOS 13+</span></a><a lang="en" class="dir-item" href="/desktop-workspace/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">macOS Desktop</span><span class="dir-meta">Apple silicon / Intel</span></span><span class="dir-val">macOS 13+</span></a></li>
               <li><a lang="zh" class="dir-item" href="/zh/windows-wsl-claude-code/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">Windows 桌面端</span><span class="dir-meta">安装器 / 便携 ZIP</span></span><span class="dir-val">x64 / ARM64</span></a><a lang="en" class="dir-item" href="/windows-wsl-claude-code/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">Windows Desktop</span><span class="dir-meta">Installer / ZIP</span></span><span class="dir-val">x64 / ARM64</span></a></li>
               <li><a lang="zh" class="dir-item" href="/zh/browser-workspace/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">浏览器工作台</span><span class="dir-meta">gateway.itool.tech</span></span><span class="dir-val">零安装</span></a><a lang="en" class="dir-item" href="/browser-workspace/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">Browser Workspace</span><span class="dir-meta">gateway.itool.tech</span></span><span class="dir-val">Zero install</span></a></li>
               <li><a class="dir-item" href="/claude-code-mobile-remote/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">iPhone &amp; iPhone Duo</span><span class="dir-meta"><span lang="zh">锁屏 · 灵动岛 · 双栏</span><span lang="en">Live Activity · Duo</span></span></span><span class="dir-val">iOS 16.4+</span></a></li>
               <li><a class="dir-item" href="/claude-code-mobile-remote/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">Android</span><span class="dir-meta"><span lang="zh">原生远程桌面 · 终端</span><span lang="en">Native screen · PTY</span></span></span><span class="dir-val">APK</span></a></li>
-              <li><a class="dir-item" href="/apple-watch-claude-code/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">Apple Watch</span><span class="dir-meta"><span lang="zh">独立联网 · 腕上审批</span><span lang="en">Standalone · Wrist</span></span></span><span class="dir-val">watchOS 10+</span></a></li>
+              <li><a class="dir-item" href="/apple-watch-claude-code/"><span class="dir-l"><span class="dir-dot"></span><span class="dir-name">Apple&#160;Watch</span><span class="dir-meta"><span lang="zh">独立联网 · 腕上审批</span><span lang="en">Standalone · Wrist</span></span></span><span class="dir-val">watchOS 10+</span></a></li>
             </ul>
           </div>
 
@@ -1478,72 +1663,81 @@
             </ul>
           </div>
         </div>
+
+        <div class="ap-sec-foot">
+          <a class="apple-link" href="docs/"><span lang="zh">查看全部支持列表与文档</span><span lang="en">View full documentation</span><span class="chev" aria-hidden="true">›</span></a>
+        </div>
       </div>
     </section>
 
-    <!-- ── 4. Centered Always-Dark Quick Install (Exact VibeCheck McpInstallBox Grammar) ── -->
+    <!-- ── 4. Unified Centered Download Stage (Apple Pill Tabs + Clean Direct Controls) ── -->
     <section class="vc-sec" id="install">
       <div class="vc-divider">
-        <div class="vc-head-center">
+        <div class="ap-head">
           <h2 class="vc-h2"><span lang="zh">装起来，比泡杯咖啡还快。</span><span lang="en">Set up faster than making coffee.</span></h2>
           <p class="vc-desc"><span lang="zh">桌面版自带全部运行环境，双击即用；不想装客户端也可以直接打开浏览器工作台，或一条命令在终端里配好。全链路端到端加密。</span><span lang="en">Desktop downloads bundle everything and launch in seconds. Or open the browser workspace with zero install, or start from your terminal in one command.</span></p>
         </div>
 
-        <div class="vc-install-box" id="vc-install">
-          <div class="vc-install-top">
-            <div class="vc-seg" role="tablist" aria-label="选择平台 / Choose platform">
-              <button type="button" data-inst="mac" aria-pressed="true">macOS</button>
-              <button type="button" data-inst="win" aria-pressed="false">Windows</button>
-              <button type="button" data-inst="web" aria-pressed="false"><span lang="zh">浏览器</span><span lang="en">Browser</span></button>
-              <button type="button" data-inst="mobile" aria-pressed="false"><span lang="zh">手机与手表</span><span lang="en">Phone &amp; Watch</span></button>
-              <button type="button" data-inst="cli" aria-pressed="false">CLI / Linux</button>
-            </div>
-            <a class="vc-install-doc" href="docs/#d-install"><span lang="zh">完整安装文档 →</span><span lang="en">Install docs →</span></a>
+        <div class="ap-tabs-wrap">
+          <div class="seg-bar" id="vc-inst-tabs" role="tablist" aria-label="选择平台 / Choose platform">
+            <button type="button" class="seg-btn" data-inst="mac" aria-pressed="true">macOS</button>
+            <button type="button" class="seg-btn" data-inst="win" aria-pressed="false">Windows</button>
+            <button type="button" class="seg-btn" data-inst="web" aria-pressed="false"><span lang="zh">浏览器</span><span lang="en">Browser</span></button>
+            <button type="button" class="seg-btn" data-inst="mobile" aria-pressed="false"><span lang="zh">iPhone 与手表</span><span lang="en">iPhone &amp; Watch</span></button>
+            <button type="button" class="seg-btn" data-inst="cli" aria-pressed="false">CLI / Linux</button>
           </div>
+        </div>
 
+        <div class="ap-install-stage" id="vc-install">
           <div class="vc-install-pane on" data-inst-pane="mac">
             <div class="vc-dl-row">
-              <a class="vc-dl-btn primary" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-arm64.dmg">Apple Silicon (M1–M4) ↓</a>
-              <a class="vc-dl-btn" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-x64.dmg">Intel Mac ↓</a>
+              <a class="apple-dl-primary" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-arm64.dmg"><span lang="zh">下载 Mac 版（Apple 芯片）</span><span lang="en">Download for Mac (Apple silicon)</span></a>
+              <a class="apple-link" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-x64.dmg"><span lang="zh">Intel 芯片版本</span><span lang="en">Intel-based Mac</span><span class="chev" aria-hidden="true">›</span></a>
             </div>
-            <div class="vc-install-foot">
-              <span><span lang="zh">支持 macOS 13 及以上，拖进应用程序即可使用，管理本机免登录。</span><span lang="en">macOS 13+, bundled runtime, zero sign-in needed for local control.</span></span>
+            <p class="vc-install-foot">
+              <span lang="zh">支持 macOS 13 或更高版本（全部 Apple 芯片与 Intel 芯片）· 独立安装包，免装 Node，管理本机免登录。</span>
+              <span lang="en">Requires macOS 13 or later (all Apple silicon &amp; Intel-based Macs) · Bundled runtime, zero sign-in locally.</span>
               <code>v0.10.182</code>
-            </div>
+            </p>
           </div>
 
           <div class="vc-install-pane" data-inst-pane="win">
             <div class="vc-dl-row">
-              <a class="vc-dl-btn primary" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-x64.exe">Windows x64 · <span lang="zh">安装器</span><span lang="en">Installer</span> ↓</a>
-              <a class="vc-dl-btn" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-windows-x64.zip">x64 ZIP ↓</a>
-              <a class="vc-dl-btn" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-arm64.exe">ARM64 ↓</a>
+              <a class="vc-dl-btn primary" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-x64.exe">Windows x64 · <span lang="zh">安装器</span><span lang="en">Installer</span></a>
+              <a class="vc-dl-btn" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-windows-x64.zip">x64 ZIP</a>
+              <a class="vc-dl-btn" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-arm64.exe">Windows ARM64</a>
             </div>
-            <div class="vc-install-foot">
-              <span><span lang="zh">支持 Windows 10 / 11，内置虚拟屏与可选锁屏控制服务。</span><span lang="en">Windows 10 / 11 with bundled virtual display &amp; optional lock-screen service.</span></span>
+            <p class="vc-install-foot">
+              <span lang="zh">支持 Windows 10 / 11，内置虚拟屏与可选锁屏控制服务。</span>
+              <span lang="en">Windows 10 / 11 with bundled virtual display &amp; optional lock-screen service.</span>
               <code>v0.10.182</code>
-            </div>
+            </p>
           </div>
 
           <div class="vc-install-pane" data-inst-pane="web">
             <div class="vc-dl-row">
-              <a class="vc-dl-btn primary" href="https://gateway.itool.tech/" target="_blank" rel="noopener noreferrer"><span lang="zh">打开官方浏览器工作台 ↗</span><span lang="en">Launch Official Web App ↗</span></a>
-              <a class="vc-dl-btn" href="docs/#d-gateway"><span lang="zh">自建私有网页版 →</span><span lang="en">Self-Host Web App →</span></a>
+              <a class="apple-dl-primary" href="https://gateway.itool.tech/" target="_blank" rel="noopener noreferrer"><span lang="zh">打开官方浏览器工作台</span><span lang="en">Launch Official Web App</span></a>
+              <a class="apple-link" href="docs/#d-gateway"><span lang="zh">自建私有网页版</span><span lang="en">Self-Host Web App</span><span class="chev" aria-hidden="true">›</span></a>
             </div>
-            <div class="vc-install-foot">
-              <span><span lang="zh">支持 Chrome、Safari、Edge、Firefox，零安装、端到端加密。</span><span lang="en">Works in Chrome, Safari, Edge &amp; Firefox with in-browser E2E encryption.</span></span>
+            <p class="vc-install-foot">
+              <span lang="zh">支持 Chrome、Safari、Edge、Firefox，零安装、浏览器内端到端加密。</span>
+              <span lang="en">Works in Chrome, Safari, Edge &amp; Firefox with in-browser E2E encryption.</span>
               <code>gateway.itool.tech</code>
-            </div>
+            </p>
           </div>
 
           <div class="vc-install-pane" data-inst-pane="mobile">
             <div class="vc-dl-row">
-              <a class="vc-dl-btn primary" href="{{IOS_APP_STORE}}"><span lang="zh">iPhone · 美区 App Store ↗</span><span lang="en">iPhone · U.S. App Store ↗</span></a>
-              <a class="vc-dl-btn" href="{{ANDROID_APK}}">Android APK ↓</a>
+              <a class="apple-store-badge" href="{{IOS_APP_STORE}}" aria-label="下载 App，请前往 App Store / Download on the App Store">
+                <img lang="zh" src="assets/badges/app-store-zh.svg" alt="下载 App，请前往 App Store" height="44" />
+                <img lang="en" src="assets/badges/app-store-en.svg" alt="Download on the App Store" height="44" />
+              </a>
+              <a class="vc-dl-btn" href="{{ANDROID_APK}}">Android APK</a>
             </div>
-            <div class="vc-install-foot">
-              <span><span lang="zh">支持 iPhone 锁屏与灵动岛审批、iPhone Duo 双栏及 Apple Watch 独立联网。</span><span lang="en">Includes Lock Screen Live Activities, iPhone Duo dual-pane &amp; standalone Apple Watch.</span></span>
-              <code>iOS · Android · watchOS</code>
-            </div>
+            <p class="vc-install-foot">
+              <span lang="zh">适用于 iPhone 与 Apple&#160;Watch（美区 App Store 正式上架），同步提供 Android APK。</span>
+              <span lang="en">For iPhone and Apple&#160;Watch on the U.S. App Store, plus Android APK.</span>
+            </p>
           </div>
 
           <div class="vc-install-pane" data-inst-pane="cli">
@@ -1551,25 +1745,27 @@
               <code><span class="pr">$</span>npm i -g linkshell-cli &amp;&amp; linkshell setup</code>
               <button type="button" class="copy" data-copy="npm i -g linkshell-cli && linkshell setup" aria-label="复制命令 / Copy command"></button>
             </div>
-            <div class="vc-install-foot">
-              <span><span lang="zh">适合 Linux 服务器或习惯终端的用户，支持 brew 与 Docker 自建中继。</span><span lang="en">Ideal for Linux servers and terminal workflows; supports Homebrew &amp; Docker relay.</span></span>
+            <p class="vc-install-foot">
+              <span lang="zh">适合 Linux 服务器或习惯终端的用户，支持 Homebrew 与 Docker 自建中继。</span>
+              <span lang="en">Ideal for Linux servers and terminal workflows; supports Homebrew &amp; Docker relay.</span>
               <code>Node.js 22.13+</code>
-            </div>
+            </p>
           </div>
         </div>
 
         <div class="vc-center-actions">
-          <a class="btn btn-p" href="https://gateway.itool.tech/" target="_blank" rel="noopener noreferrer"><span lang="zh">打开网页工作台 ↗</span><span lang="en">Open Web App ↗</span></a>
-          <a class="btn btn-s" href="pricing/"><span lang="zh">查看完整定价</span><span lang="en">View pricing</span></a>
-          <a class="btn btn-s" href="docs/"><span lang="zh">阅读使用文档</span><span lang="en">Read docs</span></a>
+          <a class="apple-link" href="pricing/"><span lang="zh">查看完整定价</span><span lang="en">View pricing</span><span class="chev" aria-hidden="true">›</span></a>
+          <a class="apple-link" href="docs/#d-install"><span lang="zh">完整安装文档</span><span lang="en">Install docs</span><span class="chev" aria-hidden="true">›</span></a>
         </div>
       </div>
     </section>
 
-    <!-- ── 5. Native <details> FAQ (Exact VibeCheck Pattern) ── -->
+    <!-- ── 5. Centered Editorial FAQ Accordion ── -->
     <section class="vc-sec" id="home-faq">
       <div class="vc-divider">
-        <h2 class="vc-h2"><span lang="zh">常见问题</span><span lang="en">Frequently asked questions</span></h2>
+        <div class="ap-head">
+          <h2 class="vc-h2"><span lang="zh">常见问题</span><span lang="en">Frequently asked questions</span></h2>
+        </div>
         <div class="vc-faq-list">
           <details open>
             <summary><span><span lang="zh">Mac / Windows 桌面端和浏览器工作台有什么区别？</span><span lang="en">How do the Mac/Windows desktop apps and Browser Workspace differ?</span></span><span class="vc-faq-plus" aria-hidden="true">+</span></summary>
@@ -1620,7 +1816,7 @@
         <p><span lang="zh">LinkShell 提供 Mac / Windows 独立桌面工作台、免安装的浏览器工作台（<a href="https://gateway.itool.tech/" target="_blank" rel="noopener noreferrer">gateway.itool.tech</a>）、iPhone / Android / Apple Watch 客户端以及命令行工具。下面按顺序带你一分钟配好。</span><span lang="en">LinkShell includes native Mac and Windows desktop apps, a zero-install browser workspace (<a href="https://gateway.itool.tech/" target="_blank" rel="noopener noreferrer">gateway.itool.tech</a>), iPhone, Android and Apple Watch apps, and a CLI. Here is everything in order.</span></p>
 
         <h2 id="d-install"><span lang="zh">安装</span><span lang="en">Install</span></h2>
-        <p class="btns"><a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-arm64.dmg">Mac · Apple Silicon</a> <a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-x64.dmg">Mac · Intel</a></p>
+        <p class="btns"><a class="apple-dl-primary" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-arm64.dmg"><span lang="zh">下载 Mac 版（Apple 芯片）</span><span lang="en">Download for Mac (Apple silicon)</span></a> <a class="apple-dl-secondary" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-x64.dmg"><span lang="zh">Intel 芯片版本</span><span lang="en">Intel-based Mac</span></a></p>
         <p><span lang="zh">独立 Mac App 需要 macOS 13 及以上，内置运行环境，无需另外安装 Node。打开 App 即可登录、管理服务与更新；下面是可选的命令行安装方式。</span><span lang="en">The standalone Mac app requires macOS 13 or later and includes its runtime; no separate Node installation is needed. Open it to sign in, manage the host and install updates. The CLI installation below is an alternative.</span></p>
         <p class="btns"><a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-x64.exe">Windows x64 · <span lang="zh">安装器</span><span lang="en">Installer</span></a> <a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-windows-x64.zip">Windows x64 · ZIP</a> <a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-Setup-0.10.182-windows-arm64.exe">Windows ARM64 · <span lang="zh">安装器</span><span lang="en">Installer</span></a> <a class="btn btn-s" href="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.182/LinkShell-0.10.182-windows-arm64.zip">Windows ARM64 · ZIP</a></p>
         <p><span lang="zh">Windows 桌面版支持 Windows 10 1809+ 和 Windows 11。按系统架构选择 x64 或 ARM64。安装器和便携 ZIP 均内置 CLI、Host、Node 和原生屏幕组件，使用自带浏览器引擎。Windows 制品未签名，可能出现 SmartScreen 或「未知发布者」提示。</span><span lang="en">The Windows desktop app supports Windows 10 1809+ and Windows 11. Choose x64 or ARM64 for your system. Both the installer and portable ZIP bundle the CLI, Host, Node, browser engine and native screen components. The Windows downloads are unsigned and may show SmartScreen or unknown-publisher prompts.</span></p>
@@ -1835,10 +2031,11 @@
               <span lang="en">Claude Code keeps running on your computer. Its replies, edits and permission requests reach your phone as they happen: approve with a tap on iPhone, Android or Apple Watch, or send a message into the running turn.</span>
               <span lang="ja">Claude Code はパソコンで動かしたまま。返信や変更、権限リクエストがすぐにスマホに届き、iPhone・Android・Apple Watch からワンタップで承認できます。実行中のターンにメッセージを送ることもできます。</span>
             </p>
-            <div class="btns">
-              <a class="btn btn-p" href="{{IOS_APP_STORE}}">
-                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.62c-.02-2.3 1.88-3.4 1.96-3.46-1.07-1.56-2.73-1.78-3.32-1.8-1.41-.14-2.76.83-3.47.83-.72 0-1.82-.81-3-.79-1.54.02-2.96.9-3.76 2.28-1.6 2.78-.41 6.9 1.15 9.16.76 1.1 1.67 2.34 2.86 2.3 1.15-.05 1.58-.74 2.97-.74 1.38 0 1.77.74 2.98.72 1.23-.02 2.01-1.12 2.76-2.23.87-1.28 1.23-2.52 1.25-2.58-.03-.01-2.4-.92-2.38-3.69ZM14.1 5.86c.63-.77 1.06-1.83.94-2.89-.91.04-2.01.61-2.66 1.37-.58.67-1.09 1.75-.96 2.79 1.02.08 2.05-.51 2.68-1.27Z"/></svg>
-                <span lang="zh">iPhone · 美区 App Store</span><span lang="en">iPhone · U.S. App Store</span><span lang="ja">iPhone · 米国 App Store</span>
+            <div class="btns" style="align-items:center">
+              <a class="apple-store-badge" href="{{IOS_APP_STORE}}" aria-label="下载 App，请前往 App Store / Download on the App Store / App Store からダウンロード">
+                <img lang="zh" src="assets/badges/app-store-zh.svg" alt="下载 App，请前往 App Store" height="44" />
+                <img lang="en" src="assets/badges/app-store-en.svg" alt="Download on the App Store" height="44" />
+                <img lang="ja" src="assets/badges/app-store-ja.svg" alt="App Store からダウンロード" height="44" />
               </a>
               <a class="btn btn-s" href="{{ANDROID_APK}}">
                 <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.6 9.48l1.84-3.18a.38.38 0 0 0-.65-.38l-1.87 3.23a11.4 11.4 0 0 0-9.84 0L5.2 5.92a.38.38 0 0 0-.65.38L6.4 9.48A10.8 10.8 0 0 0 1 18h22a10.8 10.8 0 0 0-5.4-8.52ZM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Z"/></svg>
@@ -2067,10 +2264,11 @@
               <span lang="en">Codex keeps running on your computer, with the terminal and the phone live together. Follow its progress, approve requests and steer the running turn from iPhone, Android or Apple Watch.</span>
               <span lang="ja">Codex はパソコンで動かしたまま、ターミナルとスマホの両方から同時に操作できます。進み具合の確認、リクエストの承認、実行中のターンへの指示は、iPhone・Android・Apple Watch から。</span>
             </p>
-            <div class="btns">
-              <a class="btn btn-p" href="{{IOS_APP_STORE}}">
-                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.62c-.02-2.3 1.88-3.4 1.96-3.46-1.07-1.56-2.73-1.78-3.32-1.8-1.41-.14-2.76.83-3.47.83-.72 0-1.82-.81-3-.79-1.54.02-2.96.9-3.76 2.28-1.6 2.78-.41 6.9 1.15 9.16.76 1.1 1.67 2.34 2.86 2.3 1.15-.05 1.58-.74 2.97-.74 1.38 0 1.77.74 2.98.72 1.23-.02 2.01-1.12 2.76-2.23.87-1.28 1.23-2.52 1.25-2.58-.03-.01-2.4-.92-2.38-3.69ZM14.1 5.86c.63-.77 1.06-1.83.94-2.89-.91.04-2.01.61-2.66 1.37-.58.67-1.09 1.75-.96 2.79 1.02.08 2.05-.51 2.68-1.27Z"/></svg>
-                <span lang="zh">iPhone · 美区 App Store</span><span lang="en">iPhone · U.S. App Store</span><span lang="ja">iPhone · 米国 App Store</span>
+            <div class="btns" style="align-items:center">
+              <a class="apple-store-badge" href="{{IOS_APP_STORE}}" aria-label="下载 App，请前往 App Store / Download on the App Store / App Store からダウンロード">
+                <img lang="zh" src="assets/badges/app-store-zh.svg" alt="下载 App，请前往 App Store" height="44" />
+                <img lang="en" src="assets/badges/app-store-en.svg" alt="Download on the App Store" height="44" />
+                <img lang="ja" src="assets/badges/app-store-ja.svg" alt="App Store からダウンロード" height="44" />
               </a>
               <a class="btn btn-s" href="{{ANDROID_APK}}">
                 <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.6 9.48l1.84-3.18a.38.38 0 0 0-.65-.38l-1.87 3.23a11.4 11.4 0 0 0-9.84 0L5.2 5.92a.38.38 0 0 0-.65.38L6.4 9.48A10.8 10.8 0 0 0 1 18h22a10.8 10.8 0 0 0-5.4-8.52ZM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Z"/></svg>
@@ -2277,6 +2475,11 @@
             <span lang="zh">MIT 开源核心 · 端到端加密 · © 2026 LinkShell</span>
             <span lang="en">MIT Open-Source Core · End-to-End Encrypted · © 2026 LinkShell</span>
             <span lang="ja">MIT ライセンス · エンドツーエンド暗号化 · © 2026 LinkShell</span>
+          </p>
+          <p class="vc-footer-legal">
+            <span lang="zh">Mac、macOS、iPhone、Apple&#160;Watch 与 Apple 芯片是 Apple Inc. 的商标。</span>
+            <span lang="en">Mac, macOS, iPhone, Apple&#160;Watch, and Apple silicon are trademarks of Apple Inc.</span>
+            <span lang="ja">Mac、macOS、iPhone、Apple&#160;Watch、Apple シリコンは Apple Inc. の商標です。</span>
           </p>
           <div class="vc-footer-links-inline">
             <a href="https://github.com/LiuTianjie/LinkShell" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -2614,11 +2817,13 @@
       }
     })();
 
-    // ── Hero OS-aware desktop download CTA ──
+    // ── Hero OS-aware Apple-standard download CTA ──
     (() => {
       const btn = document.getElementById('hero-dl');
       if (!btn) return;
       const label = btn.querySelector('.hero-dl-label');
+      const intelAlt = document.getElementById('hero-intel-alt');
+      const intelSep = document.getElementById('hero-intel-sep');
       const ua = navigator.userAgent || '';
       const zh = currentLang === 'zh';
       if (/Windows/i.test(ua)) {
@@ -2626,41 +2831,127 @@
         btn.href = arm ? btn.dataset.winArm : btn.dataset.winX64;
         if (label) label.textContent = zh ? (arm ? '下载 Windows ARM64 版' : '下载 Windows 桌面版') : (arm ? 'Download Windows ARM64' : 'Download for Windows');
       } else if (/Macintosh|Mac OS X/i.test(ua)) {
+        btn.dataset.os = 'mac';
         btn.href = btn.dataset.macArm;
-        if (label) label.textContent = zh ? '下载 Mac 桌面版' : 'Download for Mac';
+        if (label) label.textContent = zh ? '下载 Mac 版（Apple 芯片）' : 'Download for Mac (Apple silicon)';
+        if (intelAlt) intelAlt.classList.add('show');
+        if (intelSep) intelSep.style.display = '';
       }
     })();
 
-    // ── Single Unified All-Screen Showcase Switcher (#platforms) ──
+    // ── Apple-style Sliding Capsule Indicator Helper ──
+    function attachSlidingPill(container, selector) {
+      if (!container) return () => {};
+      const pill = document.createElement('span');
+      pill.className = 'seg-indicator';
+      pill.setAttribute('aria-hidden', 'true');
+      container.prepend(pill);
+      let first = true;
+      function sync() {
+        const active = container.querySelector(`${selector}[aria-pressed="true"]`);
+        if (!active) return;
+        const cRect = container.getBoundingClientRect();
+        const bRect = active.getBoundingClientRect();
+        if (!bRect.width) return;
+        const prevTrans = pill.style.transition;
+        if (first) { pill.style.transition = 'none'; }
+        pill.style.width = `${bRect.width}px`;
+        pill.style.transform = `translate3d(${bRect.left - cRect.left - container.clientLeft}px, 0, 0)`;
+        pill.classList.add('ready');
+        if (first) {
+          void pill.offsetWidth;
+          pill.style.transition = prevTrans;
+          first = false;
+        }
+      }
+      requestAnimationFrame(sync);
+      window.addEventListener('resize', sync, { passive: true });
+      if (document.fonts && document.fonts.ready) document.fonts.ready.then(sync);
+      return sync;
+    }
+
+    // ── Single Unified All-Screen Showcase Switcher (#platforms) with Apple Sheen & Sliding Pill ──
     (() => {
+      const bar = document.getElementById('sc-tabs');
       const tabs = [...document.querySelectorAll('#sc-tabs [data-sc]')];
       const imgs = [...document.querySelectorAll('#sc-stage [data-sc-img]')];
       const panels = [...document.querySelectorAll('#sc-stage [data-sc-panel]')];
+      const sheen = document.getElementById('sc-sheen');
       if (!tabs.length) return;
-      function activate(key) {
+      const syncPill = attachSlidingPill(bar, '[data-sc]');
+      function activate(key, withSheen = true) {
         tabs.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.sc === key)));
         imgs.forEach((img) => img.classList.toggle('on', img.dataset.scImg === key));
         panels.forEach((p) => p.classList.toggle('on', p.dataset.scPanel === key));
+        syncPill();
+        if (withSheen && sheen) {
+          sheen.classList.remove('sweep');
+          void sheen.offsetWidth;
+          sheen.classList.add('sweep');
+        }
       }
-      tabs.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.sc)));
+      tabs.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.sc, true)));
       document.addEventListener('click', (event) => {
         const jump = event.target.closest && event.target.closest('[data-jump-tab]');
         if (!jump) return;
-        activate(jump.dataset.jumpTab);
+        activate(jump.dataset.jumpTab, true);
       });
     })();
 
-    // ── VibeCheck-style Interactive Install Box (#vc-install) ──
+    // ── Unified Download Stage (#install) with Sliding Pill & Jump Support ──
     (() => {
-      const box = document.getElementById('vc-install');
-      if (!box) return;
-      const btns = [...box.querySelectorAll('[data-inst]')];
-      const panes = [...box.querySelectorAll('[data-inst-pane]')];
-      btns.forEach((btn) => btn.addEventListener('click', () => {
-        const key = btn.dataset.inst;
-        btns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      const seg = document.getElementById('vc-inst-tabs');
+      const stage = document.getElementById('vc-install');
+      if (!seg || !stage) return;
+      const btns = [...seg.querySelectorAll('[data-inst]')];
+      const panes = [...stage.querySelectorAll('[data-inst-pane]')];
+      const syncPill = attachSlidingPill(seg, '[data-inst]');
+      function activate(key) {
+        btns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.inst === key)));
         panes.forEach((p) => p.classList.toggle('on', p.dataset.instPane === key));
-      }));
+        syncPill();
+      }
+      btns.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.inst)));
+      document.addEventListener('click', (event) => {
+        const jump = event.target.closest && event.target.closest('[data-jump-inst]');
+        if (!jump) return;
+        activate(jump.dataset.jumpInst);
+      });
+    })();
+
+    // ── Apple Product-Page Scroll Choreography (Hero Depth + Hardware Stage Lift) ──
+    (() => {
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      const hero = document.getElementById('cinema-hero');
+      const stage = document.getElementById('sc-stage');
+      if (!hero && !stage) return;
+      let ticking = false;
+      function updateScroll() {
+        ticking = false;
+        const vh = window.innerHeight || 800;
+        if (hero) {
+          const hRect = hero.getBoundingClientRect();
+          const span = Math.max(hRect.height * 0.72, 420);
+          const p = Math.min(1, Math.max(0, -hRect.top / span));
+          hero.style.setProperty('--hero-p', p.toFixed(4));
+        }
+        if (stage) {
+          const sRect = stage.getBoundingClientRect();
+          const raw = (vh - sRect.top) / (vh * 0.56);
+          const clamped = Math.min(1, Math.max(0, raw));
+          const eased = 1 - Math.pow(1 - clamped, 3);
+          stage.style.setProperty('--stage-p', eased.toFixed(4));
+          stage.classList.toggle('settled', eased >= 0.995);
+        }
+      }
+      function onScroll() {
+        if (ticking) return;
+        ticking = true;
+        requestAnimationFrame(updateScroll);
+      }
+      updateScroll();
+      window.addEventListener('scroll', onScroll, { passive: true });
+      window.addEventListener('resize', onScroll, { passive: true });
     })();
 
     // ── Interactive Approval Card (#ask on Claude Code / Codex subpages) ──
