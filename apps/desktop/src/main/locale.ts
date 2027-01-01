@@ -112,6 +112,7 @@ const zh = {
   "mac.recover": "服务恢复需要处理：{message}",
   "mac.recoverSentence": "服务恢复需要处理：{message}。",
   "mac.retry": "可点击更新并重启重试。",
+  "mac.watchFailed": "无法启动更新后的自动恢复程序",
   // Errors the shell shows itself (the problem page, update progress); see errors.ts.
   "error.timeout": "操作超时，请重试",
   "error.failed": "操作失败，请重试",
@@ -242,6 +243,7 @@ const en: Dictionary = {
   "mac.recover": "The service needs recovery: {message}",
   "mac.recoverSentence": "The service needs recovery: {message}. ",
   "mac.retry": "Click Update & Restart to retry.",
+  "mac.watchFailed": "Could not start automatic recovery for this update",
   "error.timeout": "The operation timed out. Try again.",
   "error.failed": "The operation failed. Try again.",
   "error.cliFailed": "Couldn't run the CLI ({detail}). Make sure the latest LinkShell is installed, or run linkshell app in a terminal.",
@@ -369,6 +371,7 @@ const ja: Dictionary = {
   "mac.recover": "サービスの復旧が必要です：{message}",
   "mac.recoverSentence": "サービスの復旧が必要です：{message}。",
   "mac.retry": "「アップデートして再起動」から再試行できます。",
+  "mac.watchFailed": "更新後の自動復旧プログラムを起動できませんでした",
   "error.timeout": "操作がタイムアウトしました。もう一度お試しください",
   "error.failed": "操作に失敗しました。もう一度お試しください",
   "error.cliFailed": "CLI を実行できませんでした（{detail}）。最新の LinkShell がインストールされているか確認するか、ターミナルで linkshell app を実行してください。",

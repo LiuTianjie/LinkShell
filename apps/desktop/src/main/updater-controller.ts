@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { join, resolve } from "node:path";
-import { net } from "electron";
+import { app, net } from "electron";
 import type { MainKey, MainLocale } from "./locale.js";
 import { localizeMainError, localizeUpdaterMessage } from "./locale.js";
 import { desktopError } from "./errors.js";
 import type { DesktopUpdateState } from "./ipc-contract.js";
 import { macUpdatePreparation } from "./mac-update-preparation.js";
+import { macUpdateInstalled, watchMacUpdate } from "./mac-update-watch.js";
 import type { NativeModule } from "./native.js";
 import type { Runtime } from "./runtime.js";
 import type { SettingsStore } from "./settings-store.js";
@@ -48,6 +49,7 @@ export interface UpdaterDeps {
  */
 export class UpdaterController {
   relaunching = false;
+  preparingMacUpdate?: Promise<void>;
   private windowsUpdate: DesktopUpdateState = { checking: false, installing: false, available: false, message: "" };
   private windowsInstaller?: WindowsRelease;
   private windowsDownloaded?: DownloadedInstaller;
@@ -169,21 +171,38 @@ export class UpdaterController {
       return;
     }
     const native = this.deps.getNative();
-    if (!native || !runtime.standalone) return;
+    const bundle = runtime.bundle;
+    if (!native || !runtime.standalone || !bundle) return;
+    let cancelWatch: (() => void) | undefined;
+    let targetVersion: string | undefined;
+    const installed = () => targetVersion !== this.deps.appVersion() && macUpdateInstalled(bundle, targetVersion);
     const prepare = macUpdatePreparation({
       confirm: () => this.deps.flushOrConfirm(t("flush.install")),
       prepare: async (options) => {
-        await this.deps.prepareLocalMediaShutdown().catch(() => undefined);
         this.deps.rememberBounds();
         await settings.save();
-        const targetVersion = this.macUpdate.version || this.deps.getUpdateAvailable();
-        return this.deps.runHostAction("prepare-update", {
+        if (!runtime.helper) throw new Error(t("mac.watchFailed"));
+        cancelWatch = await watchMacUpdate(runtime.helper, runtime.home, t("mac.watchFailed"));
+        await this.deps.prepareLocalMediaShutdown().catch(() => undefined);
+        targetVersion = this.macUpdate.version || this.deps.getUpdateAvailable();
+        await this.deps.runHostAction("prepare-update", {
           ...(targetVersion ? { targetVersion } : {}),
           ...(options?.force ? { force: true } : {}),
+        }).catch((error: unknown) => {
+          if (!installed()) throw error;
         });
       },
-      recover: () => this.deps.runHostAction("recover-update"),
-      resume: () => { this.relaunching = true; this.deps.getNative()?.updaterPrepared(); },
+      recover: async () => {
+        if (!cancelWatch) return;
+        cancelWatch();
+        cancelWatch = undefined;
+        await this.deps.runHostAction("recover-update");
+      },
+      resume: () => {
+        this.relaunching = true;
+        if (installed()) app.quit();
+        else native.updaterPrepared();
+      },
       cancelled: () => {
         const message = t("mac.postponed");
         this.recordMacEvent("message", {}, message);
@@ -207,11 +226,14 @@ export class UpdaterController {
       event: (name, detail) => {
         if (name === "prepare") {
           // User explicitly confirmed install via Sparkle: pass force so stale/stuck markers self-heal.
-          void prepare({ force: true });
+          this.preparingMacUpdate ??= prepare({ force: true }).finally(() => { this.preparingMacUpdate = undefined; });
           return;
         }
         if (name === "recover") {
+          if (installed()) return;
           this.relaunching = false;
+          cancelWatch?.();
+          cancelWatch = undefined;
           void this.deps.runHostAction("recover-update").catch((error: unknown) => {
             this.deps.send("linkshell-desktop-update", {
               name: "message",

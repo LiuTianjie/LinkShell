@@ -70,6 +70,8 @@ Host 按需读取 `CODEX_HOME` 下的 `sessions` / `archived_sessions` 和 `CLAU
 
 点击安装并确认后，App 写入 `desktop-update.json`（v2，兼容从旧版 `0.10.135` 写入的 v1 升级）、按 `hostMode` 优雅停止运行中的 Host（含跨通道 npm/Homebrew Host），交由 Sparkle 验证签名并替换 App。新版打开后通过 Clean-Takeover 恢复并启动新版 Host，强校验版本、本地 `machineId` 与 `identityId` 且确认零残留旧进程，同时移除冗余的 `~/.linkshell/LinkShell.app` 副本。网关暂时离线或配对设备变动仅记录软告警而不再造成恢复标记死锁；超过 24 小时的过期标记自动归档至 `desktop-update.stale.json`。取消或失败会尝试恢复；更新期间正在执行的 Agent 轮次、终端或远程连接可能中断，请先完成重要操作。
 
+远程升级会中断当前画面。屏幕助手与桌面使用同一个 App，Sparkle 可能在屏幕助手退出时提前完成替换。桌面收到提前退出请求时会停止菜单栏助手的自动重启，等待 Host 停机流程结束。独立恢复进程最多等待 120 秒，确认旧桌面退出且目标版本已安装后，再给正常启动留出 5 秒。如果本次更新标记仍未被接管，恢复进程会从原安装路径重新打开桌面，沿用原状态目录。恢复进程不会直接启动 Host。
+
 **只改 CLI 或 Host 也会发布新版独立 App。** 用户一次更新即可，不需要分别运行 npm。由 App 安装的 `linkshell upgrade` 会打开 App 更新器；外部 npm/Homebrew 安装继续走自己的升级流程。
 
 ## 数据和权限

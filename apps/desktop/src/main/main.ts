@@ -1434,6 +1434,17 @@ app.on("before-quit", (event) => {
   if (quitConfirmed) { quitting = true; return; }
   event.preventDefault();
   if (quitting) return;
+  // Sparkle can send Quit as soon as a same-bundle screen helper exits. Keep
+  // the sidecar alive until prepare-update finishes, even on that early Quit.
+  if (updater.preparingMacUpdate) {
+    trayMenu.stop();
+    void updater.preparingMacUpdate.then(() => {
+      if (updater.relaunching) app.quit();
+      else trayMenu.start();
+    });
+    return;
+  }
+  if (updater.relaunching) trayMenu.stop();
   quitting = true;
   const stopAll = quitStopAll;
   quitStopAll = false;

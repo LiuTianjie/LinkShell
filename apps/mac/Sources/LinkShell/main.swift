@@ -53,6 +53,14 @@ final class HelperReopen: NSObject, NSApplicationDelegate {
   }
 }
 
+if let pid = Launch.value(after: "--watch-update") {
+  guard let owner = pid_t(pid), owner == getppid(), let home = Launch.value(after: "--home"),
+        DesktopRuntime.bundled else { exit(1) }
+  let watch = UpdateRelaunch(bundle: Bundle.main.bundlePath, home: home, since: Date())
+  Link.standard.emit(["ready": true])
+  watch.waitForExit(of: owner)
+  exit(0)
+}
 if Launch.has("--status") {
   Link.standard.emit(Permissions.status())
   exit(0)
@@ -130,6 +138,7 @@ if Launch.has("--dashboard") || Launch.has("--dashboard-preview") || Launch.has(
 }
 
 if let path = Launch.value(after: "--menubar") {
+  UpdateRelaunch.handleLegacyMenuBar(socket: path)
   guard let link = Link(path: path) else { exit(1) }
   MainActor.assumeIsolated { MenuBar.run(link: link) }
 }
