@@ -94,6 +94,8 @@ interface ThreadPage {
 
 /** The most threads `thread/list` gives in one page. */
 const THREAD_PAGE = 100;
+/** Per-session Host preference, never sent to Codex as a model or turn override. */
+const KEEP_CONTROL = "keep_control";
 /** How far back `reportOlderThreads` goes. */
 const OLDER_THREADS_LIMIT = 5000;
 
@@ -1073,6 +1075,7 @@ export class CodexDriver implements AgentDriver {
       }
       // (Not `startedHere`: unlike a new thread, a fork has turns to import when it is opened.)
       this.forkedHere.add(result.thread.id);
+      this.host?.state(this.id, result.thread.id).set(KEEP_CONTROL, "on");
       this.settings.set(result.thread.id, settingsFrom(result as unknown as Record<string, unknown>));
       return result;
     })();
@@ -1097,6 +1100,7 @@ export class CodexDriver implements AgentDriver {
       model: options.model ?? null,
     }).then((result) => {
       this.startedHere.add(result.thread.id);
+      this.host?.state(this.id, result.thread.id).set(KEEP_CONTROL, "on");
       this.fresh.add(result.thread.id);
       this.cwds.set(result.thread.id, result.thread.cwd ?? options.cwd);
       this.settings.set(result.thread.id, settingsFrom(result as unknown as Record<string, unknown>));
@@ -1359,6 +1363,12 @@ export class CodexDriver implements AgentDriver {
 
   /** Says where the joined thread stands, then lets through what arrived while it was being read. */
   private goLive(threadId: string, { thread, underWay }: Joined, options?: { skipStartForTurnId?: string }): void {
+    // Older Hosts didn't store this preference. Only adopt a known LinkShell
+    // thread after a successful resume, never just because discovery saw it.
+    if (thread.originator === "linkshell" && !this.inShared.has(threadId)) {
+      const memory = this.host?.state(this.id, threadId);
+      if (memory?.get(KEEP_CONTROL) === undefined) memory?.set(KEEP_CONTROL, "on");
+    }
     void this.syncTasks(threadId);
     const state = this.stateOf(threadId);
     const active = thread.turns?.find((turn) => turn.status === "inProgress");
@@ -1990,15 +2000,22 @@ export class CodexDriver implements AgentDriver {
     this.releases.delete(threadId);
   }
 
-  /**
-   * A thread stays loaded, and closed to every other Codex program, for as
-   * long as this host is subscribed to it. One that no device has open and
-   * that isn't working is let go after a while, so the desktop app or a
-   * `codex` in a terminal can open it; opening it on a device joins it again.
-   */
+  private controlPreference(threadId: string): string | undefined {
+    if (!this.attached.has(threadId) || this.inShared.has(threadId) || this.observed.has(threadId)) return undefined;
+    return this.host?.state(this.id, threadId).get(KEEP_CONTROL);
+  }
+
+  private shouldStayLoaded(threadId: string): boolean {
+    // "kept" also means a TUI can answer approvals. A phone-owned thread
+    // needs the writer lock across disconnects without implying a second client.
+    return this.watching.has(threadId) || this.kept.has(threadId) || this.fresh.has(threadId) ||
+      this.controlPreference(threadId) === "on";
+  }
+
+  /** Borrowed threads become available to other Codex clients once idle and unwatched. */
   private considerRelease(threadId: string): void {
     this.cancelRelease(threadId);
-    if (this.watching.has(threadId) || this.kept.has(threadId) || this.fresh.has(threadId)) return;
+    if (this.shouldStayLoaded(threadId)) return;
     if (!this.attached.has(threadId) && !this.observed.has(threadId)) return;
     const timer = setTimeout(() => {
       this.releases.delete(threadId);
@@ -2009,7 +2026,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   private async release(threadId: string): Promise<void> {
-    if (this.watching.has(threadId) || this.kept.has(threadId) || this.fresh.has(threadId)) return;
+    if (this.shouldStayLoaded(threadId)) return;
     const observed = this.observed.get(threadId);
     if (observed) {
       // Keep observing while the desktop turn is active (e.g. waiting on an async question)
@@ -2034,7 +2051,7 @@ export class CodexDriver implements AgentDriver {
       return;
     }
     if (background.length > 0) return this.considerRelease(threadId);
-    if (busy() || this.watching.has(threadId) || this.kept.has(threadId)) return;
+    if (busy() || this.shouldStayLoaded(threadId)) return;
     this.host?.detached(this.id, threadId);
     await this.detach(threadId);
   }
@@ -2387,6 +2404,16 @@ export class CodexDriver implements AgentDriver {
 
   /** Codex freezes a turn's sandbox: a permission change continues the same thread in a new turn. */
   async setConfig(nativeId: string, optionId: string, value: string): Promise<void> {
+    if (optionId === KEEP_CONTROL) {
+      if (value !== "on" && value !== "off") throw RpcError.app("invalid_params", "无效的会话控制权设置");
+      if (!this.controlPreference(nativeId) || this.kept.has(nativeId)) {
+        throw RpcError.app("not_supported", "仅可为 LinkShell 独立控制的会话修改此设置");
+      }
+      this.host?.state(this.id, nativeId).set(KEEP_CONTROL, value);
+      this.considerRelease(nativeId);
+      this.publishConfig(nativeId, this.lastModels);
+      return;
+    }
     const models = await this.loadModels();
     const base = this.settings.get(nativeId) ?? {};
     const current = effective(base, this.overridesOf(nativeId), models);
@@ -2899,6 +2926,14 @@ export class CodexDriver implements AgentDriver {
 
   private publishConfig(nativeId: string, models: CodexModel[]): void {
     const options = configOptions(this.settings.get(nativeId) ?? {}, this.overridesOf(nativeId), models);
+    const current = this.controlPreference(nativeId);
+    if (current && !this.kept.has(nativeId)) {
+      options.push({
+        id: KEEP_CONTROL, name: "Keep control when idle", type: "boolean", category: "other", current,
+        description: "Turn off to let desktop Codex open this session after you leave and work finishes.",
+        values: [{ value: "on", name: "On" }, { value: "off", name: "Off" }],
+      });
+    }
     if (options.length > 0 && this.isNews(`config:${nativeId}`, options)) this.host?.update(this.id, nativeId, { sessionUpdate: "ls_config", options });
   }
 
@@ -2952,6 +2987,15 @@ export class CodexDriver implements AgentDriver {
 
   async archive(nativeId: string, archived: boolean): Promise<void> {
     await this.rpcFor(nativeId, archived ? "thread/archive" : "thread/unarchive", { threadId: nativeId });
+    if (archived) this.releaseArchived(nativeId);
+  }
+
+  private releaseArchived(nativeId: string): void {
+    const memory = this.host?.state(this.id, nativeId);
+    if (memory?.get(KEEP_CONTROL) !== "on") return;
+    memory.set(KEEP_CONTROL, "off");
+    this.considerRelease(nativeId);
+    if (this.watching.has(nativeId)) this.publishConfig(nativeId, this.lastModels);
   }
 
   async rename(nativeId: string, title: string): Promise<void> {
@@ -3147,6 +3191,8 @@ export class CodexDriver implements AgentDriver {
   private async reattachLoaded(): Promise<void> {
     const loaded = (await this.server?.request<{ data: string[] }>("thread/loaded/list", {}).catch(() => ({ data: [] }))) ?? { data: [] };
     for (const threadId of loaded.data) {
+      // A socket reconnect also lists our own subscriptions, with no TUI present.
+      if (this.attached.has(threadId) || this.startedHere.has(threadId) || this.forkedHere.has(threadId)) continue;
       this.kept.add(threadId);
       this.follow(threadId);
     }
@@ -3632,6 +3678,7 @@ export class CodexDriver implements AgentDriver {
    * are reported in the order they came, however long each read takes.
    */
   private reportArchive(threadId: string, archived: boolean, from: Home): void {
+    if (archived) this.releaseArchived(threadId);
     const report = (this.archiveReports.get(threadId) ?? Promise.resolve())
       .then(async () => {
         if (this.stopped) return;

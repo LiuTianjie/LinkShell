@@ -449,9 +449,11 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
     await waitFor(() => phone.turnsEnded(forked.id).length === 1);
     expect(phone.agentText(forked.id)).toBe("Looking.Built.Tests passed.Idle follow-up done.echo: continue in fork");
 
-    // Because `fork()` tracks `forkedHere`, the forked thread is NOT misclassified as external `kept`
-    // and cleanly unloads + releases its writer lock once no client watches it.
+    // The new fork belongs to LinkShell even though the source belongs to desktop.
     await phone.client.call("sessions.unsubscribe", { sessionId: forked.id });
+    await sleep(400);
+    expect(existsSync(join(disk, `${forked.nativeId}.lock`))).toBe(true);
+    await phone.client.call("sessions.archive", { sessionId: forked.id, archived: true });
     await waitFor(() => !existsSync(join(disk, `${forked.nativeId}.lock`)));
   });
 
@@ -509,33 +511,33 @@ describe("a Codex thread held by a Codex that can't be joined (the desktop app)"
 });
 
 describe("a Codex thread the host loaded itself", () => {
-  it("is let go when no device has it open, so another Codex can open it — unless it has left something running", async () => {
-    const started = async (message: string) => {
+  it("keeps control across idle disconnects until opted out, without unloading background work", async () => {
+    const started = async (message: string, release = false) => {
       const { session } = await phone.client.call("sessions.create", { agent: "codex", cwd: "/own/project" });
       await phone.client.call("sessions.subscribe", { sessionId: session.id, fromSeq: 0 });
       await prompt(session.id, `own-${message}`, message);
       await waitFor(() => phone.turnsEnded(session.id).length === 1);
+      if (release) await phone.client.call("sessions.setConfig", { sessionId: session.id, optionId: "keep_control", value: "off" });
       await phone.client.call("sessions.unsubscribe", { sessionId: session.id });
       return session;
     };
     const plain = await started("hello");
-    const serving = await started("BACKGROUND start the dev server");
-    // Idle and unwatched: unloaded, its lock gone, and a terminal's Codex can load it.
-    await waitFor(() => !existsSync(join(disk, `${plain.nativeId}.lock`)));
-    const terminal = await terminalCodex(sharedSocket);
-    await terminal.peer.request("thread/resume", { threadId: plain.nativeId });
-    terminal.close();
-    // The one with a dev server running stays loaded: unloading it would end the server.
+    const serving = await started("BACKGROUND start the dev server", true);
     await sleep(400);
+    const terminal = await terminalCodex(sharedSocket);
+    await expect(terminal.peer.request("thread/resume", { threadId: plain.nativeId })).rejects.toThrow(/active writer/);
     expect(existsSync(join(disk, `${serving.nativeId}.lock`))).toBe(true);
 
-    // Opened again on the phone, each carries on, once.
-    await waitFor(() => !existsSync(join(disk, `${plain.nativeId}.lock`)));
     await phone.client.call("sessions.subscribe", { sessionId: plain.id, fromSeq: host.hub.getSession(plain.id).lastSeq });
     expect(await prompt(plain.id, "own-again", "again")).toEqual({ delivery: "started" });
     await waitFor(() => phone.turnsEnded(plain.id).length === 2);
     expect(phone.said(plain.id)).toEqual(["hello", "again"]);
     expect(phone.agentText(plain.id)).toBe("echo: helloecho: again");
+    await phone.client.call("sessions.setConfig", { sessionId: plain.id, optionId: "keep_control", value: "off" });
+    await phone.client.call("sessions.unsubscribe", { sessionId: plain.id });
+    await waitFor(() => !existsSync(join(disk, `${plain.nativeId}.lock`)));
+    await terminal.peer.request("thread/resume", { threadId: plain.nativeId });
+    terminal.close();
   });
 });
 

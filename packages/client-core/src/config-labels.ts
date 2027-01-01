@@ -19,6 +19,7 @@ const OPTION_LABELS: Record<string, Copy> = {
   fast: { zh: "快速模式", en: "Fast Mode", ja: "高速モード" },
   service_tier: { zh: "响应速度", en: "Service Tier", ja: "速度ティア" },
   plan: { zh: "计划模式", en: "Plan Mode", ja: "プランモード" },
+  keep_control: { zh: "空闲时保留控制权", en: "Keep control when idle", ja: "待機中も操作権を保持" },
   agent: { zh: "Agent 角色", en: "Agent Role", ja: "エージェント役割" },
 };
 
@@ -293,6 +294,11 @@ const DEFAULT_MODEL_HINT: Copy = {
 
 /** What the agents say an option is for (Claude's ACP adapter), in each language. */
 const OPTION_DESCRIPTIONS: Record<string, Copy> = {
+  "turn off to let desktop codex open this session after you leave and work finishes.": {
+    zh: "关闭此项，桌面端 Codex 可在所有设备离开会话且任务结束后接手。",
+    en: "Turn off to let desktop Codex open this session after you leave and work finishes.",
+    ja: "オフにすると、すべての端末でセッションを閉じて作業が完了した後、デスクトップ版の Codex で開けます。",
+  },
   "ai model to use": { zh: "要使用的 AI 模型", en: "AI model to use", ja: "使用する AI モデル" },
   "available effort levels for this model": { zh: "此模型可用的推理强度", en: "Available effort levels for this model", ja: "このモデルで使える推論強度" },
   "faster responses on supported models": { zh: "在支持的模型上回复更快", en: "Faster responses on supported models", ja: "対応モデルで応答を高速化" },
