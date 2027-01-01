@@ -2,7 +2,7 @@
 // Cache verified inputs across clean Expo prebuilds. The app downloads only the packs it needs.
 import { createHash } from "node:crypto";
 import { execFileSync, execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -66,37 +66,62 @@ const headers = join(root, "include");
 const fresh = (output, inputs) => existsSync(output) && inputs.every((p) => statSync(p).mtimeMs < statSync(output).mtimeMs);
 const common = [fileURLToPath(import.meta.url), join(headers, "LinkDictation.h"), join(headers, "module.modulemap")];
 if (platform === "ios") {
-  // Both LinkScreen and LinkLayout ship Rust static libraries. Coalesce each
-  // slice before hiding Rust symbols so its private std never collides with
-  // the transport's (even when the two use different LTO settings).
-  function isolate(triple) {
-    const lib = build(triple);
-    const dir = dirname(lib);
-    const archive = join(dir, "isolated/liblink_dictation.a");
-    if (fresh(archive, [...common, lib])) return archive;
-    mkdirSync(dirname(archive), { recursive: true });
-    const obj = join(dir, "dictation.o");
-    const exports = join(dir, "dictation.exports");
-    const device = triple === "aarch64-apple-ios";
-    const sdk = device ? "iphoneos" : "iphonesimulator";
-    const version = execFileSync("xcrun", ["--sdk", sdk, "--show-sdk-version"], { encoding: "utf8" }).trim();
-    const arch = triple.startsWith("aarch64") ? "arm64" : "x86_64";
-    writeFileSync(exports, ["new", "push", "asset", "text", "finish", "free"].map((name) => "_ls_dictation_" + name + "\n").join(""));
-    run("xcrun", ["--sdk", sdk, "ld", "-r", "-arch", arch, "-platform_version",
-      device ? "ios" : "ios-simulator", "16.4", version, "-all_load", "-exported_symbols_list", exports, lib, "-o", obj]);
-    run("xcrun", ["libtool", "-static", "-o", archive, obj]);
-    return archive;
-  }
-  const device = isolate("aarch64-apple-ios");
-  const sims = ["aarch64-apple-ios-sim", "x86_64-apple-ios"].map(isolate);
-  const sim = join(root, "target/liblink_dictation.a");
+  // Hiding symbols in a relocatable object still leaves two Rust unwind
+  // personalities in the executable alongside ObjC and C++. Give dictation
+  // its own Mach-O image so each image has a single Rust runtime.
   const output = join(layout, "ios/Frameworks/LinkDictation.xcframework");
-  if (!fresh(join(output, "Info.plist"), [...common, device, ...sims])) {
-    run("lipo", ["-create", ...sims, "-output", sim]);
-    mkdirSync(dirname(output), { recursive: true });
-    rmSync(output, { recursive: true, force: true });
-    run("xcodebuild", ["-create-xcframework", "-library", device, "-headers", headers,
-      "-library", sim, "-headers", headers, "-output", output]);
+  const slices = [
+    { sdk: "iphoneos", platform: "iPhoneOS", libs: [build("aarch64-apple-ios")] },
+    { sdk: "iphonesimulator", platform: "iPhoneSimulator", libs: [build("aarch64-apple-ios-sim"), build("x86_64-apple-ios")] },
+  ];
+  const inputs = [...common, ...slices.flatMap(({ libs }) => libs)];
+  if (!fresh(join(output, "Info.plist"), inputs)) {
+    const stage = mkdtempSync(join(root, "target/dictation-ios-"));
+    try {
+      const symbols = join(stage, "exports");
+      writeFileSync(symbols, ["new", "push", "asset", "text", "finish", "free"].map((name) => "_ls_dictation_" + name + "\n").join(""));
+      const frameworks = [];
+      for (const { sdk, platform, libs } of slices) {
+        const dir = join(stage, sdk, "LinkDictation.framework");
+        mkdirSync(join(dir, "Headers"), { recursive: true });
+        mkdirSync(join(dir, "Modules"));
+        copyFileSync(join(headers, "LinkDictation.h"), join(dir, "Headers/LinkDictation.h"));
+        writeFileSync(join(dir, "Modules/module.modulemap"), "framework " + readFileSync(join(headers, "module.modulemap"), "utf8"));
+        writeFileSync(join(dir, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>LinkDictation</string>
+  <key>CFBundleIdentifier</key><string>com.bd.linkshell.dictation</string>
+  <key>CFBundleName</key><string>LinkDictation</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundlePackageType</key><string>FMWK</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>MinimumOSVersion</key><string>16.4</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>${platform}</string></array>
+</dict></plist>
+`);
+        const binary = join(dir, "LinkDictation");
+        const parts = libs.map((lib, i) => {
+          const arch = i === 0 ? "arm64" : "x86_64";
+          const dest = libs.length === 1 ? binary : join(stage, arch);
+          const target = arch + "-apple-ios16.4" + (sdk === "iphonesimulator" ? "-simulator" : "");
+          run("xcrun", ["--sdk", sdk, "clang", "-target", target, "-dynamiclib",
+            "-install_name", "@rpath/LinkDictation.framework/LinkDictation",
+            "-Xlinker", "-exported_symbols_list", "-Xlinker", symbols,
+            "-Xlinker", "-force_load", "-Xlinker", lib, "-Wl,-dead_strip", "-o", dest]);
+          return dest;
+        });
+        if (parts.length > 1) run("lipo", ["-create", ...parts, "-output", binary]);
+        frameworks.push("-framework", dir);
+      }
+      const next = join(stage, "LinkDictation.xcframework");
+      run("xcrun", ["xcodebuild", "-create-xcframework", ...frameworks, "-output", next]);
+      mkdirSync(dirname(output), { recursive: true });
+      rmSync(output, { recursive: true, force: true });
+      renameSync(next, output);
+    } finally {
+      rmSync(stage, { recursive: true, force: true });
+    }
   }
 } else {
   const bin = detectToolchainBin(detectAndroidNdk());

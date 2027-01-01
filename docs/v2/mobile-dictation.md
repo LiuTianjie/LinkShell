@@ -43,6 +43,10 @@ iOS 的 AVAudioEngine 经 AVAudioConverter 重采样，Android 用 AudioRecord �
 
 `pnpm dev:ios`、`pnpm dev:android` 和移动端发布脚本会先运行 `apps/client/scripts/build-dictation.mjs`。直接用 Xcode 或 Gradle 时，在 apps/client 先执行 `node scripts/build-dictation.mjs ios` 或 `node scripts/build-dictation.mjs android`，iOS 新加 Pod 资源后需要重新安装 Pods。使用与屏幕传输相同的 Rust targets、Android NDK 和 Xcode。修改原生代码或模型需要新的手机安装包。
 
+iOS 将听写打包成动态框架 `LinkDictation.framework`，只导出六个 `ls_dictation_*` 接口。屏幕传输仍静态链接到主程序。这样两个 Rust 运行时各自拥有独立的异常展开表。此前用 `ld -r` 隐藏静态库符号仍会在同一个 Mach-O 里留下两份 Rust 异常处理入口，加上 Objective-C 和 C++ 就会触发 `Too many personality routines for compact unwind`。
+
+从旧静态库升级已有的 iOS 工程时，先在 `apps/client` 运行 `node scripts/build-dictation.mjs ios`，再在 `ios` 目录执行 `pod install`，让 CocoaPods 更新链接、嵌入和签名步骤。验证归档时确认 `LinkShell.app/Frameworks/LinkDictation.framework/LinkDictation` 存在，主程序通过 `@rpath` 加载它。
+
 首次构建从 [TinyASR](https://github.com/dkaraush/tinyasr) 下载固定版本的源码，按 `modules/link-layout/asr/upstream.json` 验证，缓存源码并打包许可声明。模型清单 `modules/link-layout/asr/models.json` 同时提供给 JS 和 Rust。模型数据不随安装包发布。
 
 ## 官网 CDN
