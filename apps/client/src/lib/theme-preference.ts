@@ -2,7 +2,7 @@ import Storage from "expo-sqlite/kv-store";
 import { Appearance } from "react-native";
 import { create } from "zustand";
 
-type ThemePreference = "system" | "light" | "dark";
+export type ThemePreference = "system" | "light" | "dark";
 const KEY = "appearance.theme";
 
 function loadTheme(): ThemePreference {

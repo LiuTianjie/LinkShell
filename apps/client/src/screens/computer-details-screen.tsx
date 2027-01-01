@@ -24,6 +24,7 @@ import { Icon } from "@/components/icon";
 import { Button } from "@/components/button";
 import { LinkDot } from "@/components/status";
 import { relativeTime } from "@/lib/format";
+import { formatConnectionDetail } from "@/components/connection-banner";
 import { ComputerArt } from "@/components/computer-art";
 import { ComputerMetrics } from "@/components/computer-metrics";
 import { SettingsDivider, SettingsRow, SettingsSection } from "@/components/settings-list";
@@ -1039,10 +1040,12 @@ export function ComputerDetailsScreen() {
 }
 
 function Details() {
-  const { t, pick } = useLocale();
+  const { t, pick, locale } = useLocale();
   const { computer, name, machine, profile, description, transport } = useComputerPresentation();
   const { link, store } = useConnectionFor(computer.key);
   const online = useClient((s) => s.status === "online");
+  const statusDetail = useClient((s) => s.statusDetail);
+  const connectionError = !online ? formatConnectionDetail(statusDetail, locale) : undefined;
   const [agentsExpanded, setAgentsExpanded] = useState(false);
   const insets = usePageInsets();
   const data = useMachineMetrics();
@@ -1172,6 +1175,9 @@ function Details() {
           ) : null}
         </View>
       </View>
+      {connectionError && connectionError !== t("connection.offline") ? (
+        <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{connectionError}</Text>
+      ) : null}
       {online ? (
         <>
           {/* Align with docs/design/visual-system.md: mobile resources use compact info rows directly with trend history collapsed by default. */}

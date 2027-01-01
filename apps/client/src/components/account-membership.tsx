@@ -9,18 +9,18 @@ import {
   type ProMembership,
 } from "@linkshell/client-core";
 import { Text } from "@/components/fixed-text";
-import { Button } from "@/components/button";
 import { Icon } from "@/components/icon";
 import { useAccount } from "@/lib/account";
 import { loadAccountMembership } from "@/lib/account-membership";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
+import { pickLocaleText } from "@/lib/locale-text";
 import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 
 interface MobileMembershipPresentation {
   headline: string;
-  subtitle: string;
+  subtitle?: string;
   freeHint?: string;
 }
 
@@ -29,14 +29,11 @@ export function formatMobileMembershipState(
   loading: boolean,
   locale: Locale,
 ): MobileMembershipPresentation {
-  const pro = membership?.plan === "pro";
-  if (pro && membership) {
+  if (membership?.plan === "pro") {
     const headline = membershipTierLabel(membership.tier, { locale });
-    const subtitle = membership.expiresAt
-      ? translateKey(locale, "mobile.membership.validUntil", {
-          date: new Date(membership.expiresAt).toLocaleDateString(dateLocaleTag(locale)),
-        })
-      : translateKey(locale, "mobile.membership.title");
+    if (!membership.expiresAt) return { headline };
+    const date = new Date(membership.expiresAt).toLocaleDateString(dateLocaleTag(locale));
+    const subtitle = pickLocaleText(locale, { zh: `${date} 到期`, en: `Expires ${date}`, ja: `${date} まで有効` });
     return { headline, subtitle };
   }
   if (membership?.plan === "free") {
@@ -56,7 +53,7 @@ export function formatMobileMembershipState(
  * Shows the account's iTool entitlement status. The phone never sells anything: zero links,
  * zero URLs, zero prices, and zero buttons leading to a purchase (App Store 3.1.1).
  */
-export function AccountMembership({ userId, embedded = false }: { userId: string; embedded?: boolean }) {
+export function AccountMembership({ userId }: { userId: string }) {
   const { locale, t } = useLocale();
   const [membership, setMembership] = useState<ProMembership>();
   const [loading, setLoading] = useState(true);
@@ -105,103 +102,38 @@ export function AccountMembership({ userId, embedded = false }: { userId: string
 
   const presentation = formatMobileMembershipState(membership, loading, locale);
 
-  if (embedded) {
-    return (
-      <View style={{ paddingHorizontal: 16, paddingVertical: 11, gap: 6 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-          <View
-            style={{
-              width: 30,
-              height: 30,
-              borderRadius: radius.control,
-              borderCurve: "continuous",
-              backgroundColor: colors.fill,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Icon
-              sf="sparkles"
-              md="auto_awesome"
-              size={15}
-              color={colors.secondaryLabel}
-              weight="medium"
-            />
-          </View>
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text numberOfLines={1} style={[type.callout, { color: colors.label, fontWeight: "500" }]}>
-              {presentation.headline}
-            </Text>
-            <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel }]}>
-              {presentation.subtitle}
-            </Text>
-          </View>
-          <Pressable
-            onPress={() => {
-              if (loading) return;
-              haptics.selection();
-              void refresh();
-            }}
-            disabled={loading}
-            hitSlop={10}
-            accessibilityRole="button"
-            accessibilityLabel={loading ? t("mobile.membership.refreshing") : t("mobile.membership.refresh")}
-            style={({ pressed }) => ({
-              width: 30,
-              height: 30,
-              borderRadius: 15,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? colors.fill : undefined,
-              opacity: pressed ? 0.6 : 1,
-            })}
-          >
-            {loading ? (
-              <ActivityIndicator size="small" color={colors.secondaryLabel} />
-            ) : (
-              <Icon sf="arrow.clockwise" md="refresh" size={14} color={colors.secondaryLabel} weight="medium" />
-            )}
-          </Pressable>
-        </View>
-        {presentation.freeHint ? (
-          <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingLeft: 42 }]}>{presentation.freeHint}</Text>
-        ) : null}
-        {error ? (
-          <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.danger, paddingLeft: 42 }]}>
-            {error}
-          </Text>
-        ) : null}
-      </View>
-    );
-  }
-
   return (
     <View style={{ gap: 4 }}>
-      <View style={{ paddingVertical: 12, gap: 12 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          {/* Status is informational only, using neutral fill styling. */}
-          <View style={{ width: 30, height: 30, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.fill, alignItems: "center", justifyContent: "center" }}>
-            <Icon sf="sparkles" md="auto_awesome" size={16} color={colors.label} />
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flex: 1, flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 10, rowGap: 4 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: colors.fill, borderRadius: radius.chip, paddingHorizontal: 8, paddingVertical: 4 }}>
+            {membership?.plan === "pro" ? <Icon sf="checkmark.seal.fill" md="verified" size={14} color={colors.label} /> : null}
+            <Text style={[type.footnote, { color: colors.label, fontWeight: "600" }]}>{presentation.headline}</Text>
           </View>
-          <View style={{ flex: 1, gap: 3 }}>
-            <Text style={[type.headline, { color: colors.label }]}>{presentation.headline}</Text>
-            <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{presentation.subtitle}</Text>
-          </View>
-          {loading ? <ActivityIndicator size="small" color={colors.secondaryLabel} /> : null}
+          {presentation.subtitle ? (
+            <Text style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>{presentation.subtitle}</Text>
+          ) : null}
         </View>
-        {presentation.freeHint ? (
-          <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{presentation.freeHint}</Text>
-        ) : null}
-        {error ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.danger }]}>{error}</Text> : null}
-        {membership || error ? (
-          <Button
-            title={loading ? t("mobile.membership.refreshing") : t("mobile.membership.refresh")}
-            variant="plain"
-            onPress={() => void refresh()}
-            busy={loading}
-          />
-        ) : null}
+        <Pressable
+          onPress={() => {
+            haptics.selection();
+            void refresh();
+          }}
+          disabled={loading}
+          accessibilityState={{ disabled: loading, busy: loading }}
+          accessibilityRole="button"
+          accessibilityLabel={loading ? t("mobile.membership.refreshing") : t("mobile.membership.refresh")}
+          style={({ pressed }) => ({
+            width: 44, height: 44, marginRight: -10, alignItems: "center", justifyContent: "center",
+            opacity: pressed ? 0.5 : 1,
+          })}
+        >
+          {loading ? <ActivityIndicator size="small" color={colors.secondaryLabel} />
+            : <Icon sf="arrow.clockwise" md="refresh" size={17} color={colors.secondaryLabel} weight="medium" />}
+        </Pressable>
       </View>
+      {presentation.freeHint ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{presentation.freeHint}</Text> : null}
+      {error ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.danger }]}>{error}</Text> : null}
     </View>
   );
 }

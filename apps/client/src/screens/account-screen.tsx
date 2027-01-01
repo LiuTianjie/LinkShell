@@ -9,6 +9,7 @@ import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { usePageInsets } from "@/components/adaptive-page";
 import Svg, { Path } from "react-native-svg";
 import { Icon } from "@/components/icon";
+import { ThemePicker } from "@/components/theme-picker";
 import { AccountMembership } from "@/components/account-membership";
 import { SIGN_UP_URL, useAccount, type OAuthProvider } from "@/lib/account";
 import { checkForAndroidAppUpdate, currentAppVersion, openAndroidUpdateUrl } from "@/lib/app-update";
@@ -17,7 +18,7 @@ import { haptics } from "@/lib/haptics";
 import { MOBILE_LOCALE_OPTIONS, useLocale, type Locale } from "@/lib/locale";
 import { useThemePreference } from "@/lib/theme-preference";
 import { colors, palette } from "@/theme/colors";
-import { listLayout, type } from "@/theme/type";
+import { listLayout, radius, type } from "@/theme/type";
 
 function localizedSignUpUrl(locale: Locale): string {
   return locale === "zh" ? SIGN_UP_URL : SIGN_UP_URL.replace("/zh/register", "/en/register");
@@ -97,24 +98,25 @@ function PreferencesSection() {
   const { locale, preference, setPreference, t, pick } = useLocale();
   const { theme, setTheme } = useThemePreference();
   return (
-    <Section title={pick({ zh: "偏好设置", en: "Preferences", ja: "設定" })}>
-      <SettingsMenu icon={{ sf: "globe", md: "language" }} title={t("locale.label")} selected={preference}
-        options={MOBILE_LOCALE_OPTIONS.map(({ value, label }) => ({ value, label: label(locale) }))}
-        onChange={setPreference} />
-      <Separator inset={34} />
-      <SettingsMenu icon={{ sf: "circle.lefthalf.filled", md: "contrast" }}
-        title={pick({ zh: "主题", en: "Theme", ja: "テーマ" })} selected={theme}
-        options={[
-          { value: "system", label: t("locale.system") },
-          { value: "light", label: pick({ zh: "浅色", en: "Light", ja: "ライト" }) },
-          { value: "dark", label: pick({ zh: "深色", en: "Dark", ja: "ダーク" }) },
-        ]}
-        onChange={setTheme} />
-    </Section>
+    <>
+      <Section title={pick({ zh: "主题", en: "Theme", ja: "テーマ" })}>
+        <ThemePicker selected={theme} onChange={setTheme} />
+      </Section>
+      <Section title={pick({ zh: "通用", en: "General", ja: "一般" })}>
+        <SettingsMenu icon={{ sf: "globe", md: "language" }} title={t("locale.label")} selected={preference}
+          options={MOBILE_LOCALE_OPTIONS.map(({ value, label }) => ({ value, label: label(locale) }))}
+          onChange={setPreference} />
+        <Separator inset={listLayout.icon + listLayout.gap} />
+        <SettingsRow icon={{ sf: "mic", md: "mic" }}
+          title={pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" })}
+          onPress={() => router.push("/dictation")} />
+        {Platform.OS === "android" ? <AndroidUpdateRow /> : null}
+      </Section>
+    </>
   );
 }
 
-function AppSection() {
+function AndroidUpdateRow() {
   const { t, pick } = useLocale();
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateStatusText, setUpdateStatusText] = useState<string | null>(null);
@@ -153,33 +155,27 @@ function AppSection() {
   };
 
   return (
-    <Section title={pick({ zh: "应用", en: "App", ja: "アプリ" })}>
-      <SettingsRow icon={{ sf: "info.circle", md: "info" }}
-        title={pick({ zh: "当前版本", en: "Version", ja: "バージョン" })} value={`v${currentAppVersion()}`} />
-      {Platform.OS === "android" ? (
-        <>
-          <Separator inset={34} />
-          <SettingsRow
-            icon={{ sf: "arrow.down.circle", md: "system_update" }}
-            title={t("android.checkForUpdate")}
-            detail={updateStatusText ?? undefined}
-            accessory={
-              updateBusy ? (
-                <ActivityIndicator size="small" color={colors.secondaryLabel} />
-              ) : downloadUrl ? (
-                <Icon sf="arrow.up.right" md="open_in_new" size={14} color={colors.accent} />
-              ) : (
-                <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} />
-              )
-            }
-            onPress={() => {
-              if (downloadUrl) void openAndroidUpdateUrl(downloadUrl);
-              else void checkAndroidUpdate();
-            }}
-          />
-        </>
-      ) : null}
-    </Section>
+    <>
+      <Separator inset={listLayout.icon + listLayout.gap} />
+      <SettingsRow
+        icon={{ sf: "arrow.down.circle", md: "system_update" }}
+        title={t("android.checkForUpdate")}
+        detail={updateStatusText ?? undefined}
+        accessory={
+          updateBusy ? (
+            <ActivityIndicator size="small" color={colors.secondaryLabel} />
+          ) : downloadUrl ? (
+            <Icon sf="arrow.up.right" md="open_in_new" size={14} color={colors.accent} />
+          ) : (
+            <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} />
+          )
+        }
+        onPress={() => {
+          if (downloadUrl) void openAndroidUpdateUrl(downloadUrl);
+          else void checkAndroidUpdate();
+        }}
+      />
+    </>
   );
 }
 
@@ -365,18 +361,19 @@ function SignInForm({ width }: { width: number }) {
 
 function AccountProfile({ userId, email }: { userId: string; email?: string }) {
   const { t, pick } = useLocale();
-  const initial = (email ?? "?").slice(0, 1).toUpperCase();
+  const initial = email?.trim().slice(0, 1).toUpperCase();
   return (
-    <Section>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 14 }}>
-        <View style={{ width: 46, height: 46, borderRadius: 23, backgroundColor: colors.accentFill, alignItems: "center", justifyContent: "center" }}>
-          <Text style={[type.title3, { fontWeight: "600", color: colors.onAccent }]}>{initial}</Text>
+    <View style={{ paddingHorizontal: 16, paddingTop: 18, paddingBottom: 10, gap: 8, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.inset }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+        <View style={{ width: 52, height: 52, borderRadius: 26, backgroundColor: colors.accentFill, alignItems: "center", justifyContent: "center" }}>
+          {initial ? <Text style={[type.title, { color: colors.onAccent }]}>{initial}</Text>
+            : <Icon sf="person.fill" md="person" size={24} color={colors.onAccent} />}
         </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>
-            {email ?? t("common.signedIn")}
+        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+          <Text numberOfLines={1} ellipsizeMode="middle" style={[type.headline, { color: colors.label }]}>
+            {email || t("common.signedIn")}
           </Text>
-          <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel }]}>
+          <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
             {pick({
               zh: "iTool 账号 · 自动同步电脑",
               en: "iTool Account · Auto-sync",
@@ -385,37 +382,37 @@ function AccountProfile({ userId, email }: { userId: string; email?: string }) {
           </Text>
         </View>
       </View>
-      <Separator inset={0} />
-      <AccountMembership key={userId} userId={userId} embedded />
-    </Section>
+      <AccountMembership key={userId} userId={userId} />
+    </View>
   );
 }
 
 function SignOutSection() {
   const { t, pick } = useLocale();
   return (
-    <Section>
-      <SettingsRow
-        icon={{ sf: "rectangle.portrait.and.arrow.right", md: "logout" }}
-        title={t("common.signOut")}
-        tint={colors.danger}
-        accessory={false}
-        onPress={() =>
-          Alert.alert(
-            pick({ zh: "退出登录？", en: "Sign out?", ja: "サインアウトしますか？" }),
-            pick({
-              zh: "同一账号下的电脑会从列表里隐藏，配对过的电脑不受影响。",
-              en: "Account-discovered computers will be hidden; paired computers stay on this device.",
-              ja: "アカウント経由の PC は非表示になりますが、ペアリング済みの PC は残ります。",
-            }),
-            [
-              { text: t("common.cancel"), style: "cancel" },
-              { text: t("common.signOut"), style: "destructive", onPress: () => void useAccount.getState().signOut() },
-            ],
-          )
-        }
-      />
-    </Section>
+    <Pressable accessibilityRole="button"
+      onPress={() =>
+        Alert.alert(
+          pick({ zh: "退出登录？", en: "Sign out?", ja: "サインアウトしますか？" }),
+          pick({
+            zh: "同一账号下的电脑会从列表里隐藏，配对过的电脑不受影响。",
+            en: "Account-discovered computers will be hidden; paired computers stay on this device.",
+            ja: "アカウント経由の PC は非表示になりますが、ペアリング済みの PC は残ります。",
+          }),
+          [
+            { text: t("common.cancel"), style: "cancel" },
+            { text: t("common.signOut"), style: "destructive", onPress: () => void useAccount.getState().signOut() },
+          ],
+        )
+      }
+      style={({ pressed }) => ({
+        minHeight: 52, alignItems: "center", justifyContent: "center",
+        borderRadius: 26, borderCurve: "continuous", backgroundColor: pressed ? colors.fillStrong : colors.fill,
+      })}>
+      <Text style={[type.callout, { color: colors.danger, fontWeight: "500" }]}>
+        {pick({ zh: "退出登录", en: "Sign out", ja: "サインアウト" })}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -429,15 +426,15 @@ export function AccountScreen() {
       contentInsetAdjustmentBehavior="never"
       style={{ flex: 1, backgroundColor: colors.plain }}
       contentContainerStyle={{
-        width: "100%", maxWidth: 640, alignSelf: "center", gap: listLayout.sectionGap,
-        paddingHorizontal: listLayout.inset, paddingTop: 16, paddingBottom: Math.max(insets.bottom, 24) + 32,
+        width: "100%", maxWidth: 560, alignSelf: "center", gap: listLayout.sectionGap,
+        paddingHorizontal: listLayout.inset, paddingTop: 16, paddingBottom: Math.max(insets.bottom, 24) + 16,
       }}
     >
       {account ? (
         <AccountProfile userId={account.userId} email={account.email} />
       ) : (
         <Pressable accessibilityRole="button" onPress={() => router.push("/sign-in")}
-          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 14, paddingVertical: 10, opacity: pressed ? 0.6 : 1 })}>
+          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 12, padding: 16, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.inset, opacity: pressed ? 0.6 : 1 })}>
           <Image source={require("../../assets/mark.png")} style={{ width: 48, height: 48 }} contentFit="contain" />
           <View style={{ flex: 1, gap: 3 }}>
             <Text style={[type.headline, { color: colors.label }]}>{pick({ zh: "登录 LinkShell", en: "Sign in to LinkShell", ja: "LinkShell にサインイン" })}</Text>
@@ -447,13 +444,12 @@ export function AccountScreen() {
         </Pressable>
       )}
       <PreferencesSection />
-      <Section title={pick({ zh: "语音输入", en: "Voice input", ja: "音声入力" })}>
-        <SettingsRow icon={{ sf: "mic", md: "mic" }}
-          title={pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" })}
-          onPress={() => router.push("/dictation")} />
-      </Section>
-      <AppSection />
-      {account ? <SignOutSection /> : null}
+      <View style={{ gap: 16 }}>
+        {account ? <SignOutSection /> : null}
+        <Text selectable style={[type.footnote, { textAlign: "center", color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
+          LinkShell v{currentAppVersion()}
+        </Text>
+      </View>
     </ScrollView>
   );
 }

@@ -15,7 +15,7 @@ import { AppMenu } from "@/components/app-menu";
 import { AttentionIsland } from "@/components/attention-island";
 import { isHostLowBattery } from "@/components/computer-metrics";
 import { ConnectionBanner } from "@/components/connection-banner";
-import { ListSwipeAction } from "@/components/list-swipe-action";
+import { ListSwipeAction, swipeContentGutter } from "@/components/list-swipe-action";
 import { NeedCard } from "@/components/need-card";
 import { SectionHeader } from "@/components/section-header";
 import { SessionAvatar, SessionRow, SIDEBAR_ROW_HEIGHT, type RowPosition } from "@/components/session-row";
@@ -1018,9 +1018,10 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
       onSwipeableWillOpen={startSwipe}
       onSwipeableClose={endSwipe}
       // The sidebar highlight is translucent. Cover the unrevealed part of both actions as the row slides.
-      childrenContainerStyle={{ backgroundColor: colors.background }}
+      childrenContainerStyle={[{ backgroundColor: colors.background }, !sidebar && swipeContentGutter]}
       renderLeftActions={() => (
         <ListSwipeAction
+          gutter={sidebar ? undefined : "right"}
           compact={sidebar}
           onPress={handlePin}
           sf={pinned ? "pin.slash" : "pin.fill"}
@@ -1033,6 +1034,7 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
       )}
       renderRightActions={() => (
         <ListSwipeAction
+          gutter={sidebar ? undefined : "left"}
           compact={sidebar}
           onPress={handleArchive}
           sf={session.archived ? "tray.and.arrow.up" : "archivebox"}
@@ -1788,7 +1790,7 @@ function HomeList({
           onPress={toggleSearch} />
       ) : null}
       {inlineControls || Platform.OS !== "ios" ? (
-        <TabAction primary={!compact} icon={NEW_SESSION.icon} label={NEW_SESSION.label} onPress={NEW_SESSION.onPress} />
+        <TabAction icon={NEW_SESSION.icon} label={NEW_SESSION.label} onPress={NEW_SESSION.onPress} />
       ) : null}
     </>
   );

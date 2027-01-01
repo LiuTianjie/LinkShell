@@ -271,7 +271,7 @@ export function ProjectsScreen() {
               onPress={() => { setQuery(""); setSearchOpen(!searchOpen); }} />
           ) : null}
           {hasComputer && chrome.inlineControls ? (
-            <TabAction primary icon={NEW_SESSION.icon} label={NEW_SESSION.label} onPress={NEW_SESSION.onPress} />
+            <TabAction icon={NEW_SESSION.icon} label={NEW_SESSION.label} onPress={NEW_SESSION.onPress} />
           ) : null}
         </TabHeading>
         {hasComputer ? (

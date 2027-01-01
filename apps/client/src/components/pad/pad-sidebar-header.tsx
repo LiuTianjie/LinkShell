@@ -115,7 +115,7 @@ export function PadSidebarHeader({
             hitSlop={4}
             style={sidebarControls.button}
           >
-            <Icon {...NEW_SESSION.icon} size={15} color={colors.label} />
+            <Icon {...NEW_SESSION.icon} size={14} color={colors.secondaryLabel} />
           </PadSpringPressable>
         </View>
       </View>

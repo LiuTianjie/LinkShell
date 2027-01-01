@@ -2,7 +2,7 @@ import { useRef, type ReactNode } from "react";
 import { Alert, Pressable, View, type ColorValue } from "react-native";
 import { Icon } from "./icon";
 import ReanimatedSwipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
-import { ListSwipeAction } from "@/components/list-swipe-action";
+import { ListSwipeAction, swipeContentGutter } from "@/components/list-swipe-action";
 import { GatewayUnreachable, useComputers, type Computer } from "@/lib/computers";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
@@ -59,11 +59,12 @@ function confirmRemoveComputer(computer: Computer, name: string, done?: () => vo
  * A computer's row that swipes left to 移除, like a system list. `children` gets `remove` so the
  * row's own button can offer the same to VoiceOver, which cannot swipe a row open.
  */
-export function ComputerSwipe({ computer, name, enabled, editing, background, children }: {
+export function ComputerSwipe({ computer, name, enabled, editing, inset, background, children }: {
   computer: Computer;
   name: string;
   enabled: boolean;
   editing?: boolean;
+  inset: boolean;
   background: ColorValue;
   children: (remove?: () => void) => ReactNode;
 }) {
@@ -93,9 +94,10 @@ export function ComputerSwipe({ computer, name, enabled, editing, background, ch
       rightThreshold={40}
       overshootRight={false}
       dragOffsetFromRightEdge={12}
-      childrenContainerStyle={{ backgroundColor: background }}
+      childrenContainerStyle={[{ backgroundColor: background }, !inset && swipeContentGutter]}
       renderRightActions={() => (
         <ListSwipeAction
+          gutter={inset ? undefined : "left"}
           onPress={remove}
           sf="trash"
           md="delete"

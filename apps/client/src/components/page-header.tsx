@@ -39,17 +39,16 @@ export function TabHeading({ title, count, search, children }: {
   );
 }
 
-export function TabActionIcon({ icon, primary }: Pick<PageAction, "icon"> & { primary: boolean }) {
+export function TabActionIcon({ icon }: Pick<PageAction, "icon">) {
   return (
-    <View style={primary ? { width: 32, height: 32, alignItems: "center", justifyContent: "center", borderRadius: 16, backgroundColor: colors.accentFill } : undefined}>
-      <Icon {...icon} size={20} weight={primary ? "semibold" : "medium"} color={primary ? colors.onAccent : colors.label} />
+    <View style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+      <Icon {...icon} size={20} weight="medium" color={colors.label} />
     </View>
   );
 }
 
-export function TabAction({ icon, label, onPress, expanded, primary = false }: Pick<PageAction, "icon" | "label" | "onPress"> & {
+export function TabAction({ icon, label, onPress, expanded }: Pick<PageAction, "icon" | "label" | "onPress"> & {
   expanded?: boolean;
-  primary?: boolean;
 }) {
   return (
     <Pressable
@@ -57,9 +56,9 @@ export function TabAction({ icon, label, onPress, expanded, primary = false }: P
       accessibilityLabel={label}
       accessibilityState={expanded === undefined ? undefined : { expanded }}
       onPress={() => { haptics.selection(); onPress(); }}
-      style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+      style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
     >
-      <TabActionIcon primary={primary} icon={icon} />
+      <TabActionIcon icon={icon} />
     </Pressable>
   );
 }
