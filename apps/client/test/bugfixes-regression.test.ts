@@ -15,7 +15,7 @@ const accountSubscribers: Array<(state: { session?: { userId: string } }, prev: 
 let accountState: { session?: { userId: string } } = { session: { userId: "user-1" } };
 
 vi.stubGlobal("__DEV__", false);
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: {
     getItemSync: (key: string) => kvMap.get(key) ?? null,
     setItemSync: (key: string, value: string) => kvMap.set(key, value),
@@ -422,11 +422,11 @@ describe("P1 Mobile UX pure helpers & structural contracts", () => {
 
     // The LAN URL is the computer's `--lan` gateway (`/v2/connect`): it must go through the E2EE tunnel.
     const clientSrc = readFileSync(resolve(CLIENT_ROOT, "src/lib/client.tsx"), "utf8");
-    expect(clientSrc).toContain("new TunnelSocket(relayFor(lanUrl), deviceIdentity(), active.machine)");
-    expect(clientSrc).toContain("new TunnelSocket(relayFor(targetUrl), deviceIdentity(), machine)");
-    expect(clientSrc).toContain("new TunnelSocket(relayFor(targetUrl), deviceIdentity(), latest.machine)");
+    expect(clientSrc).toContain("new TunnelSocket(relayFor(lanUrl), deviceIdentity(), active.machine, { codec: mobileChannelCodec() })");
+    expect(clientSrc).toContain("new TunnelSocket(relayFor(targetUrl), deviceIdentity(), machine, { codec: mobileChannelCodec() })");
+    expect(clientSrc).toContain("new TunnelSocket(relayFor(targetUrl), deviceIdentity(), latest.machine, { codec: mobileChannelCodec() })");
     const pushSrc = readFileSync(resolve(CLIENT_ROOT, "src/lib/live-activity-push.ts"), "utf8");
-    expect(pushSrc).toContain("new TunnelSocket(relayFor(url), deviceIdentity(), target.machine)");
+    expect(pushSrc).toContain("new TunnelSocket(relayFor(url), deviceIdentity(), target.machine, { codec: mobileChannelCodec() })");
     const connectSrc = readFileSync(resolve(CLIENT_ROOT, "src/screens/connect-screen.tsx"), "utf8");
     expect(connectSrc).toContain("<Switch value={lanE2ee} onValueChange={setLanE2ee} />");
 

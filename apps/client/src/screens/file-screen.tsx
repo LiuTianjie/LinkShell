@@ -37,7 +37,7 @@ import { haptics } from "@/lib/haptics";
 import { copyImageUriToClipboard } from "@/lib/image-clipboard";
 import { LinkBase } from "@/lib/links";
 import { colors, palette } from "@/theme/colors";
-import { mono, radius, type } from "@/theme/type";
+import { listLayout, mono, type } from "@/theme/type";
 
 type Loaded = FileReadResult;
 
@@ -100,9 +100,10 @@ function MoreRow({
         onPress={onReload}
         accessibilityRole="button"
         accessibilityLabel={pick({ zh: "重新加载文件", en: "Reload file", ja: "ファイルを再読み込み" })}
-        style={{ width, alignItems: "center", gap: 3, paddingHorizontal: 16, paddingVertical: 14 }}
+        style={{ width, alignItems: "center", gap: 3, paddingHorizontal: listLayout.inset, paddingVertical: 14 }}
       >
-        <Text style={[type.subhead, { color: colors.waiting, fontWeight: "600" }]}>
+        {/* Something to tap, like "继续加载" beside it: the accent, not the colour of a session waiting for an answer. */}
+        <Text style={[type.subhead, { color: colors.accent, fontWeight: "600" }]}>
           {pick({ zh: "文件已更新，点按重新加载", en: "File changed. Tap to reload", ja: "ファイルが更新されました。タップで再読み込み" })}
         </Text>
         <Text style={[type.caption, note]}>
@@ -114,7 +115,7 @@ function MoreRow({
   if (atLimit(file)) {
     return (
       // Stay within the current pane beside lines that run past it.
-      <View style={{ width, paddingHorizontal: 16, paddingVertical: 14 }}>
+      <View style={{ width, paddingHorizontal: listLayout.inset, paddingVertical: 14 }}>
         <Text style={[type.footnote, note]}>{pick({ zh: `文件较大，只显示前 2 MB（共 ${fileSize(file.size)}）`, en: `Large file: showing the first 2 MB of ${fileSize(file.size)}`, ja: `大きなファイルのため先頭 2 MB のみ表示（全 ${fileSize(file.size)}）` })}</Text>
       </View>
     );
@@ -125,7 +126,7 @@ function MoreRow({
       onPress={onPress}
       accessibilityRole="button"
       accessibilityLabel={pick({ zh: "继续加载", en: "Load more", ja: "続きを読み込む" })}
-      style={{ width, alignItems: "center", gap: 3, paddingHorizontal: 16, paddingVertical: 14 }}
+      style={{ width, alignItems: "center", gap: 3, paddingHorizontal: listLayout.inset, paddingVertical: 14 }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 7, minHeight: 20 }}>
         {state === "loading" ? <ActivityIndicator size="small" color={colors.secondaryLabel} /> : null}
@@ -618,47 +619,34 @@ export function FileContent({
     >
       <ContentWidth value={paneWidth}>
       {embedded ? (
+        // The rows' grid: the back glyph in the icon column, the name where a row's text starts, the menu's glyph on the margin.
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 8,
-            paddingHorizontal: compact ? 10 : 12,
-            minHeight: compact ? 46 : 58,
+            gap: listLayout.gap,
+            paddingHorizontal: listLayout.inset,
+            minHeight: compact ? 48 : 56,
             borderBottomWidth: StyleSheet.hairlineWidth,
-            borderBottomColor: colors.separator,
+            borderBottomColor: colors.fill,
           }}
         >
           {hideBack ? null : (
             <Pressable
               onPress={onBack}
-              hitSlop={compact ? 7 : 0}
+              hitSlop={{ top: 11, bottom: 11, left: listLayout.inset, right: listLayout.gap }}
               accessibilityRole="button"
               accessibilityLabel={backLabel ?? pick({ zh: "返回文件列表", en: "Back to files", ja: "ファイル一覧に戻る" })}
-              style={({ pressed }) => ({
-                width: compact ? 30 : 44,
-                height: compact ? 30 : 44,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: compact
-                  ? pressed
-                    ? colors.fillStrong
-                    : backIcon
-                      ? "transparent"
-                      : colors.accentSoft
-                  : pressed
-                    ? colors.fill
-                    : "transparent",
-              })}
+              style={({ pressed }) => ({ width: listLayout.icon, height: 22, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
             >
-              <Icon {...(backIcon ?? { sf: "sidebar.left", md: "menu_open" })} size={compact ? 16 : 20} color={colors.accent} />
+              {backIcon
+                ? <Icon {...backIcon} size={14} color={colors.label} weight="semibold" />
+                : <Icon sf="sidebar.left" md="menu_open" size={17} color={colors.secondaryLabel} />}
             </Pressable>
           )}
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>{name}</Text>
-            <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel }]}>{file ? `${fileSize(file.size)} · ${relativeTime(file.modifiedAt)}` : shortPath(directory)}</Text>
+          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+            <Text numberOfLines={1} ellipsizeMode="middle" style={[compact ? type.subhead : type.callout, { color: colors.label, fontWeight: "600" }]}>{name}</Text>
+            <Text numberOfLines={1} style={[type.caption, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{file ? `${fileSize(file.size)} · ${relativeTime(file.modifiedAt)}` : shortPath(directory)}</Text>
           </View>
           <AppMenu
             actions={items.map((item, index) => ({
@@ -667,9 +655,12 @@ export function FileContent({
               image: item.icon.sf,
               ...(item.destructive ? { attributes: { destructive: true } } : {}),
             }))}
+            onOpenMenu={() => haptics.selection()}
             onPressAction={({ nativeEvent }) => items[Number(nativeEvent.event)]?.onPress?.()}
           >
-            <View accessibilityRole="button" accessibilityLabel={pick({ zh: "文件操作", en: "File actions", ja: "ファイル操作" })} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}><Icon sf="ellipsis" md="more_vert" size={20} color={colors.accent} /></View>
+            <View accessible accessibilityRole="button" accessibilityLabel={pick({ zh: "文件操作", en: "File actions", ja: "ファイル操作" })} style={{ width: 44, height: 44, marginLeft: -listLayout.gap, marginRight: -(44 - 17) / 2, alignItems: "center", justifyContent: "center" }}>
+              <Icon sf="ellipsis" md="more_horiz" size={17} color={colors.secondaryLabel} />
+            </View>
           </AppMenu>
         </View>
       ) : <>
@@ -682,7 +673,7 @@ export function FileContent({
               <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>
                 {name}
               </Text>
-              <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel }]}>
+              <Text numberOfLines={1} style={[type.caption, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
                 {file ? `${fileSize(file.size)} · ${relativeTime(file.modifiedAt)}` : shortPath(directory)}
               </Text>
             </View>
@@ -716,7 +707,7 @@ export function FileContent({
       ) : !file ? (
         <ScrollableState><LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} /></ScrollableState>
       ) : file.kind === "image" && showSvgImage ? (
-        <Image source={{ uri: `data:${file.mimeType};base64,${file.data}` }} style={{ flex: 1, margin: 16 }} contentFit="contain" />
+        <Image source={{ uri: `data:${file.mimeType};base64,${file.data}` }} style={{ flex: 1, margin: listLayout.inset }} contentFit="contain" />
       ) : file.kind === "binary" ? (
         <ScrollableState>
           <EmptyState icon={{ sf: "doc", md: "description" }} title={pick({ zh: "这个文件没法预览", en: "Can't preview this file", ja: "このファイルはプレビューできません" })} message={`${fileSize(file.size)} · ${pick({ zh: "可以保存到手机后用别的 App 打开。", en: "Save it to the phone and open it in another app.", ja: "端末に保存して別のアプリで開けます。" })}`} action={saving.busy ? undefined : { title: pick({ zh: "保存到文件", en: "Save to Files", ja: "ファイルに保存" }), onPress: saving.save }} />
@@ -724,8 +715,8 @@ export function FileContent({
       ) : html ? (
         <HtmlPreview key={attempt} file={file} cwd={cwd} />
       ) : mermaidPreview ? (
-        <ScrollView contentContainerStyle={{ paddingVertical: 18, paddingBottom: insets.bottom + 32 }}>
-          <View style={{ paddingHorizontal: 18 }}>
+        <ScrollView contentContainerStyle={{ paddingVertical: 16, paddingBottom: insets.bottom + 32 }}>
+          <View style={{ paddingHorizontal: listLayout.inset }}>
             <MermaidBlock
               code={file.text ?? ""}
               colors={scheme === "dark" ? palette.dark : palette.light}
@@ -736,8 +727,8 @@ export function FileContent({
         </ScrollView>
       ) : markdown ? (
         <LinkBase value={directory}>
-          <ScrollView contentContainerStyle={{ paddingVertical: 18, paddingBottom: insets.bottom + 32 }}>
-            <View style={{ paddingHorizontal: 18 }}>
+          <ScrollView contentContainerStyle={{ paddingVertical: 16, paddingBottom: insets.bottom + 32 }}>
+            <View style={{ paddingHorizontal: listLayout.inset }}>
               <Markdown text={file.text ?? ""} />
             </View>
             {footer}

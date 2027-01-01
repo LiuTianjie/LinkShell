@@ -180,6 +180,7 @@ export function createComposerDrafts(storage?: DraftStorage, saveDelayMs = 400) 
   };
   return createStore<{
     entries: Record<string, ComposerDraft>;
+    changedKey?: string;
     update: (key: string, change: (draft: ComposerDraft) => ComposerDraft) => void;
   }>((set) => ({
     entries: kept,
@@ -191,7 +192,7 @@ export function createComposerDrafts(storage?: DraftStorage, saveDelayMs = 400) 
       delete entries[key];
       if (draft.text || draft.attachments.length) entries[key] = draft;
       if (draft.text !== before.text) persist(entries);
-      return { entries };
+      return { entries, changedKey: key };
     }),
   }));
 }

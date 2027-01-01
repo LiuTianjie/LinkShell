@@ -318,11 +318,26 @@ interface BatchItemsMeta {
  */
 const viewMetaCache = new WeakMap<SessionView, CommittedViewMeta>();
 const itemsMetaCache = new WeakMap<readonly TimelineItem[], CommittedViewMeta>();
-const addedToolChain = new WeakMap<ReadonlySet<string>, { prev: ReadonlySet<string>; added: string }>();
-const itemsDeltaCache = new WeakMap<
-  readonly TimelineItem[],
-  { prev: readonly TimelineItem[]; untouchedPrefixLen: number }
->();
+// A weak key alone does not break a chain of strong references from the newest
+// collection to every previous copy. Keep only bounded, collection-free deltas.
+// Pruning a shared ancestor simply makes an older branch use its exact fallback.
+interface Delta<T> { prev?: Delta<T>; change?: T }
+function recordDelta<K extends object, T>(
+  cache: WeakMap<K, Delta<T>>, base: K, next: K, change: T, limit: number,
+): void {
+  const current = cache.get(next);
+  if (current) {
+    current.change = change;
+    return;
+  }
+  let parent = cache.get(base);
+  if (!parent) cache.set(base, parent = {});
+  cache.set(next, { prev: parent, change });
+  for (let i = 1; i < limit && parent.prev; i++) parent = parent.prev;
+  delete parent.prev;
+}
+const addedToolChain = new WeakMap<ReadonlySet<string>, Delta<string>>();
+const itemsDeltaCache = new WeakMap<readonly TimelineItem[], Delta<number>>();
 const itemSeqCache = new WeakMap<TimelineItem, { firstSeq: number; lastSeq: number }>();
 
 /**
@@ -336,13 +351,12 @@ export function unchangedTimelinePrefix(
 ): boolean {
   if (prefixLen <= 0 || prev === next) return prev.length >= prefixLen && next.length >= prefixLen;
   if (prev.length < prefixLen || next.length < prefixLen) return false;
-  let cursor: readonly TimelineItem[] | undefined = next;
-  for (let hop = 0; hop < 12 && cursor; hop += 1) {
-    const step = itemsDeltaCache.get(cursor);
-    if (!step) break;
-    if (step.untouchedPrefixLen < prefixLen) return false;
-    if (step.prev === prev) return true;
-    cursor = step.prev;
+  const target = itemsDeltaCache.get(prev);
+  let step = itemsDeltaCache.get(next);
+  while (target && step?.prev && step.change !== undefined) {
+    if (step.change < prefixLen) return false;
+    if (step.prev === target) return true;
+    step = step.prev;
   }
   for (let i = 0; i < prefixLen; i += 1) {
     if (prev[i] !== next[i]) return false;
@@ -410,7 +424,7 @@ function snapshotBatchMeta(items: readonly TimelineItem[], meta: BatchItemsMeta)
 function syncBatchMeta(items: TimelineItem[], meta: BatchItemsMeta): void {
   itemsMetaCache.set(items, snapshotBatchMeta(items, meta));
   if (meta.baseItems !== items) {
-    itemsDeltaCache.set(items, { prev: meta.baseItems, untouchedPrefixLen: meta.minTouchedIdx });
+    recordDelta(itemsDeltaCache, meta.baseItems, items, meta.minTouchedIdx, 12);
   }
 }
 
@@ -463,7 +477,7 @@ function addAllToolId(meta: BatchItemsMeta, id: string): void {
   const prev = meta.allToolIds;
   const next = new Set(prev);
   next.add(id);
-  addedToolChain.set(next, { prev, added: id });
+  recordDelta(addedToolChain, prev, next, id, 24);
   meta.allToolIds = next;
 }
 
@@ -485,13 +499,12 @@ function collectAddedToolsFast(prev: ReadonlySet<string>, next: ReadonlySet<stri
   if (prev === next) return [];
   if (prev.size === 0) return [...next];
   const added: string[] = [];
-  let cursor: ReadonlySet<string> | undefined = next;
-  for (let steps = 0; steps < 24 && cursor; steps += 1) {
-    if (cursor === prev) return added;
-    const link = addedToolChain.get(cursor);
-    if (!link) return null;
-    added.push(link.added);
-    cursor = link.prev;
+  const target = addedToolChain.get(prev);
+  let link = addedToolChain.get(next);
+  while (target && link?.prev && link.change !== undefined) {
+    added.push(link.change);
+    if (link.prev === target) return added;
+    link = link.prev;
   }
   return null;
 }

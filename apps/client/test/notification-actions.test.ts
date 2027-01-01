@@ -2,7 +2,7 @@ import type { SessionSummary } from "@linkshell/wire";
 import { describe, expect, it, vi } from "vitest";
 import type { LocalApprovalNotificationPayload, NativeNotificationAction } from "../modules/link-layout";
 
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: { getItemSync: () => null, setItemSync: vi.fn() },
 }));
 vi.mock("react-native", () => ({

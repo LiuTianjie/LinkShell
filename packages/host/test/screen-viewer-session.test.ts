@@ -703,13 +703,13 @@ describe("the running viewer screen session", () => {
 
   it("localizes controls across zh, en, and ja and persists runtime language changes", async () => {
     const en = viewer({ search: "&lang=en" }); await en.ready();
-    expect(en.elements.get("connheadtext")!.textContent).toBe("Connection & Privacy");
+    expect(en.elements.get("connheadtext")!.textContent).toBe("Connection info");
     expect(en.elements.get("pastecomputer")!.querySelector("b")!.textContent).toBe("Paste to Computer");
     expect(en.elements.get("privacycurtain")!.querySelector("b")!.textContent).toBe("Privacy Curtain");
 
     const jaTile = en.elements.get("langs")!.querySelectorAll(".tile").find((tile) => tile.dataset.lang === "ja")!;
     jaTile.emit("pointerdown"); jaTile.emit("pointerup");
-    expect(en.elements.get("connheadtext")!.textContent).toBe("接続とプライバシー");
+    expect(en.elements.get("connheadtext")!.textContent).toBe("接続情報");
     expect(en.elements.get("copycomputer")!.querySelector("b")!.textContent).toBe("PC から取得");
     expect(en.reports.some((message) => message.type === "locale" && message.locale === "ja")).toBe(true);
   });

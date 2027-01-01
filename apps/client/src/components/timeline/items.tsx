@@ -26,14 +26,14 @@ import { duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { pickLocaleText, type Locale } from "@/lib/locale-text";
-import { AnimatedChevron, fadeEntering, fadeExiting } from "@/lib/motion";
+import { fadeEntering, fadeExiting } from "@/lib/motion";
 import { showToast } from "@/lib/toast";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
 import { Icon } from "../icon";
 import { Markdown } from "../markdown";
 import { Attachments, LinkChip } from "./attachments";
-import { GLYPH } from "./tool-call";
+import { GLYPH, ROW_HEIGHT, ROW_SLOP, RowChevron, RowGlyph } from "./tool-call";
 import { TranscriptWidgetView } from "./widget";
 import { DocumentQuote, TranscriptDocument } from "./document";
 import { AgentInbox } from "./agent-inbox";
@@ -44,6 +44,23 @@ import { automationMessage, cleanAgentHeartbeatText, questionReplies, userEventL
 type Of<K extends TimelineItem["kind"]> = Extract<TimelineItem, { kind: K }>;
 
 const LONG_MESSAGE_LINES = 8;
+const ACTION_GLYPH = 15;
+/** A row of message actions is pulled out by this much, so the first glyph (not its 44 pt target) starts on the text's edge. */
+const ACTION_BLEED = -(44 - ACTION_GLYPH) / 2;
+
+/** One action under a message: a bare glyph in a 44 pt target, the same under the user's words and the agent's. */
+function MessageAction({ icon, label, tint, onPress }: { icon: Pick<ComponentProps<typeof Icon>, "sf" | "md">; label: string; tint?: ComponentProps<typeof Icon>["color"]; onPress: () => void }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+    >
+      <Icon sf={icon.sf} md={icon.md} size={ACTION_GLYPH} color={tint ?? colors.secondaryLabel} />
+    </Pressable>
+  );
+}
 const EMPTY_PICKED: Record<string, string> = {};
 
 /** What a client attached to a message, by kind (the same kinds the web shows). */
@@ -286,74 +303,13 @@ export const UserMessage = memo(function UserMessage({
         <Animated.View
           entering={fadeEntering(reduced)}
           exiting={fadeExiting(reduced)}
-          style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6, paddingTop: 2 }}
+          style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", marginRight: ACTION_BLEED, marginTop: -4 }}
         >
-          <Pressable
-            onPress={handleCopy}
-            accessibilityRole="button"
-            accessibilityLabel={t("common.copy")}
-            hitSlop={6}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              height: 28,
-              paddingHorizontal: 9,
-              borderRadius: radius.chip,
-              borderCurve: "continuous",
-              backgroundColor: colors.fill,
-              opacity: pressed ? 0.6 : 1,
-            })}
-          >
-            <Icon sf="doc.on.doc" md="content_copy" size={12} color={colors.secondaryLabel} />
-            <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>{t("common.copy")}</Text>
-          </Pressable>
+          <MessageAction icon={{ sf: "doc.on.doc", md: "content_copy" }} label={pick({ zh: "复制这条消息", en: "Copy message", ja: "メッセージをコピー" })} onPress={handleCopy} />
           {composerActions ? (
             <>
-              <Pressable
-                onPress={handleQuote}
-                accessibilityRole="button"
-                accessibilityLabel={pick({ zh: "引用消息", en: "Quote message", ja: "メッセージを引用" })}
-                hitSlop={6}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  height: 28,
-                  paddingHorizontal: 9,
-                  borderRadius: radius.chip,
-                  borderCurve: "continuous",
-                  backgroundColor: colors.fill,
-                  opacity: pressed ? 0.6 : 1,
-                })}
-              >
-                <Icon sf="quote.opening" md="format_quote" size={12} color={colors.secondaryLabel} />
-                <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>
-                  {pick({ zh: "引用", en: "Quote", ja: "引用" })}
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={handleReuse}
-                accessibilityRole="button"
-                accessibilityLabel={pick({ zh: "重新填入编辑", en: "Edit in composer", ja: "入力欄に再入力" })}
-                hitSlop={6}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  height: 28,
-                  paddingHorizontal: 9,
-                  borderRadius: radius.chip,
-                  borderCurve: "continuous",
-                  backgroundColor: colors.fill,
-                  opacity: pressed ? 0.6 : 1,
-                })}
-              >
-                <Icon sf="square.and.pencil" md="edit" size={12} color={colors.secondaryLabel} />
-                <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "500" }]}>
-                  {pick({ zh: "编辑", en: "Edit", ja: "編集" })}
-                </Text>
-              </Pressable>
+              <MessageAction icon={{ sf: "quote.opening", md: "format_quote" }} label={pick({ zh: "引用这条消息", en: "Quote message", ja: "メッセージを引用" })} onPress={handleQuote} />
+              <MessageAction icon={{ sf: "square.and.pencil", md: "edit" }} label={pick({ zh: "重新填入编辑", en: "Edit in composer", ja: "入力欄に再入力" })} onPress={handleReuse} />
             </>
           ) : null}
         </Animated.View>
@@ -386,7 +342,7 @@ export const AgentMessage = memo(function AgentMessage({ item, last = false }: {
     }
     return items.length > 0 ? items : undefined;
   }, [composerActions, quoteLabel, side, sideLabel]);
-  const { text: displayText } = cleanAgentHeartbeatText(item.text);
+  const { text: displayText } = useMemo(() => cleanAgentHeartbeatText(item.text), [item.text]);
   const parts = useMemo(() => adapter.turn === "phased" ? transcriptParts(displayText, item.streaming) : undefined,
     [adapter, displayText, item.streaming]);
   const variant = presentation === "commentary" ? "thought" : "chat";
@@ -400,8 +356,8 @@ export const AgentMessage = memo(function AgentMessage({ item, last = false }: {
       {parts ? parts.map((part, index) => {
         if (part.type === "pending") return <Text key={index} style={[type.subhead, { color: colors.secondaryLabel }]}>{widgetCopy[locale].loading}</Text>;
         if (part.type === "visualization") return <TranscriptWidgetView key={JSON.stringify([item.id, index, part.file])} widget={part} />;
-        return <Markdown key={index} text={part.text} streaming={item.streaming && index === parts.length - 1} menu={menu} variant={variant} />;
-      }) : hasText ? <Markdown text={displayText} streaming={item.streaming} menu={menu} variant={variant} /> : null}
+        return <Markdown key={index} text={part.text} streaming={item.streaming && index === parts.length - 1} menu={menu} variant={variant} bleed={presentation === "plan" ? 0 : 16} />;
+      }) : hasText ? <Markdown text={displayText} streaming={item.streaming} menu={menu} variant={variant} bleed={presentation === "plan" ? 0 : 16} /> : null}
       {presentation === "plan" && !item.streaming && hasText ? (
         <DocumentQuote text={displayText} source={transcriptCopy(locale).plan} />
       ) : null}
@@ -483,8 +439,7 @@ function AsyncQuestions({ itemId, questions, titlesShown }: { itemId: string; ti
                       minHeight: 44,
                       justifyContent: "center",
                       paddingHorizontal: 14,
-                      borderRadius: 22,
-                      borderCurve: "continuous",
+                      borderRadius: 999,
                       backgroundColor: chosen ? colors.accentFill : colors.fill,
                       opacity: done && !chosen ? 0.45 : pressed ? 0.6 : 1,
                     })}
@@ -513,8 +468,11 @@ const ReplyActions = memo(function ReplyActions({ itemId, text }: { itemId: stri
   }, []);
   const copied = copiedId === itemId;
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginLeft: -7, marginTop: -4 }}>
-      <Pressable
+    <View style={{ flexDirection: "row", alignItems: "center", marginLeft: ACTION_BLEED, marginTop: -4 }}>
+      <MessageAction
+        icon={copied ? { sf: "checkmark", md: "check" } : { sf: "doc.on.doc", md: "content_copy" }}
+        tint={copied ? colors.ok : undefined}
+        label={pick({ zh: "复制这条回复", en: "Copy reply", ja: "返信をコピー" })}
         onPress={() => {
           void Clipboard.setStringAsync(text.trim());
           haptics.success();
@@ -524,40 +482,26 @@ const ReplyActions = memo(function ReplyActions({ itemId, text }: { itemId: stri
             setCopiedId((current) => (current === itemId ? null : current));
           }, 1600);
         }}
-        accessibilityRole="button"
-        accessibilityLabel={pick({ zh: "复制这条回复", en: "Copy reply", ja: "返信をコピー" })}
-        hitSlop={4}
-        style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-      >
-        <Icon sf={copied ? "checkmark" : "doc.on.doc"} md={copied ? "check" : "content_copy"} size={15} color={copied ? colors.ok : colors.secondaryLabel} />
-      </Pressable>
+      />
       {composerActions ? (
-        <Pressable
+        <MessageAction
+          icon={{ sf: "quote.opening", md: "format_quote" }}
+          label={pick({ zh: "引用这条回复", en: "Quote reply", ja: "返信を引用" })}
           onPress={() => {
             haptics.selection();
             composerActions.quote(text.trim());
           }}
-          accessibilityRole="button"
-          accessibilityLabel={pick({ zh: "引用这条回复", en: "Quote reply", ja: "返信を引用" })}
-          hitSlop={4}
-          style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-        >
-          <Icon sf="quote.opening" md="format_quote" size={15} color={colors.secondaryLabel} />
-        </Pressable>
+        />
       ) : null}
       {fork ? (
-        <Pressable
+        <MessageAction
+          icon={{ sf: "arrow.triangle.branch", md: "fork_right" }}
+          label={pick({ zh: "从这里分叉", en: "Fork from here", ja: "ここからフォーク" })}
           onPress={() => {
             haptics.selection();
             fork(itemId);
           }}
-          accessibilityRole="button"
-          accessibilityLabel={pick({ zh: "从这里分叉", en: "Fork from here", ja: "ここからフォーク" })}
-          hitSlop={4}
-          style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
-        >
-          <Icon sf="arrow.triangle.branch" md="fork_right" size={15} color={colors.secondaryLabel} />
-        </Pressable>
+        />
       ) : null}
     </View>
   );
@@ -582,25 +526,22 @@ export const Thought = memo(function Thought({ item }: { item: Of<"thought"> }) 
         }}
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
-        // A tool row's height, so a run of steps keeps one rhythm; the slop keeps the target 44.
-        hitSlop={8}
-        style={{ flexDirection: "row", alignItems: "center", gap: 8, alignSelf: "flex-start", minHeight: 28 }}
+        hitSlop={ROW_SLOP}
+        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 8, minHeight: ROW_HEIGHT, opacity: pressed ? 0.6 : 1 })}
       >
         {/* One glyph: a spinner while it thinks, the sparkle once it's done; in the tool rows' glyph column, so the run lines up. */}
-        <View style={{ width: GLYPH, alignItems: "center" }}>
+        <RowGlyph>
           {item.streaming ? (
-            <ActivityIndicator size="small" color={colors.tertiaryLabel} style={{ transform: [{ scale: 0.75 }], width: 13, height: 13 }} />
+            <ActivityIndicator size="small" color={colors.tertiaryLabel} style={{ transform: [{ scale: 0.75 }], width: 14, height: 14 }} />
           ) : (
             <Icon sf="sparkles" md="auto_awesome" size={14} color={colors.secondaryLabel} />
           )}
-        </View>
-        <Text style={[type.subhead, { flexShrink: 1, color: colors.secondaryLabel }]}>{label}</Text>
-        {item.streaming ? null : (
-          <AnimatedChevron open={open} direction="right" size={10} color={colors.tertiaryLabel} />
-        )}
+        </RowGlyph>
+        <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.secondaryLabel }]}>{label}</Text>
+        {item.streaming ? null : <RowChevron open={open} />}
       </Pressable>
       {open ? (
-        <View style={{ borderLeftWidth: 2, borderLeftColor: colors.separator, paddingLeft: 12, marginLeft: GLYPH / 2 - 1 }}>
+        <View style={{ borderLeftWidth: 1.5, borderLeftColor: colors.separator, paddingLeft: GLYPH + 8 - 6 - 1.5, marginLeft: 6 }}>
           <Markdown text={item.text.trim()} variant="thought" />
         </View>
       ) : null}
@@ -619,7 +560,7 @@ export const PlanCard = memo(function PlanCard({ item, active }: { item: Of<"pla
   return (
     <View style={{ backgroundColor: colors.inset, borderRadius: radius.card, borderCurve: "continuous", padding: 14, gap: 10 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Icon sf="checklist" md="checklist" size={15} color={colors.accent} />
+        <Icon sf="checklist" md="checklist" size={15} color={colors.secondaryLabel} />
         <Text style={[type.subhead, { flex: 1, color: colors.label, fontWeight: "600" }]}>{title ?? pick({ zh: "计划", en: "Plan", ja: "計画" })}</Text>
         {total ? <Text style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
           {done}/{total}
@@ -731,7 +672,7 @@ export const Notice = memo(function Notice({ item, live = false }: { item: Of<"n
 });
 
 export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }) {
-  const { locale, pick, t } = useLocale();
+  const { locale, pick } = useLocale();
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -745,7 +686,8 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
   return (
     <View
       style={{
-        backgroundColor: colors.dangerSoft,
+        // The page's own raised surface: two failures in a row are two notes, not half a screen of red.
+        backgroundColor: colors.inset,
         borderRadius: radius.card,
         borderCurve: "continuous",
         padding: 14,
@@ -767,13 +709,12 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
               setCopiedId((current) => (current === item.id ? null : current));
             }, 1500);
           }}
-          hitSlop={8}
+          hitSlop={{ top: 14, bottom: 14, left: 12, right: 12 }}
           accessibilityRole="button"
           accessibilityLabel={pick({ zh: "复制错误信息", en: "Copy error", ja: "エラーをコピー" })}
-          style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+          style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
         >
-          <Icon sf={copied ? "checkmark" : "doc.on.doc"} md={copied ? "check" : "content_copy"} size={12} color={colors.secondaryLabel} />
-          <Text style={[type.caption, { color: colors.secondaryLabel }]}>{copied ? t("common.copied") : t("common.copy")}</Text>
+          <Icon sf={copied ? "checkmark" : "doc.on.doc"} md={copied ? "check" : "content_copy"} size={ACTION_GLYPH} color={copied ? colors.ok : colors.secondaryLabel} />
         </Pressable>
       </View>
       {shown.kind ? (
@@ -786,10 +727,10 @@ export const ErrorCard = memo(function ErrorCard({ item }: { item: Of<"error"> }
             }}
             accessibilityRole="button"
             accessibilityState={{ expanded: details }}
-            hitSlop={8}
-            style={{ alignSelf: "flex-start", minHeight: 28, justifyContent: "center" }}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            style={({ pressed }) => ({ alignSelf: "flex-start", minHeight: 28, justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
           >
-            <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600" }]}>{details ? pick({ zh: "收起详情", en: "Hide details", ja: "詳細を閉じる" }) : pick({ zh: "查看详情", en: "Details", ja: "詳細を見る" })}</Text>
+            <Text style={[type.footnote, { color: colors.label, fontWeight: "600" }]}>{details ? pick({ zh: "收起详情", en: "Hide details", ja: "詳細を閉じる" }) : pick({ zh: "查看详情", en: "Details", ja: "詳細を見る" })}</Text>
           </Pressable>
           {details && shown.detail ? (
             <Text selectable style={[type.footnote, { color: colors.secondaryLabel, fontFamily: mono }]}>

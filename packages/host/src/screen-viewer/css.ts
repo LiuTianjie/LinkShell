@@ -29,10 +29,10 @@ export const VIEWER_STYLE = String.raw`
   #bar .tool { touch-action: pan-x; }
   #bar #grip { touch-action: none; cursor: grab; color: rgba(255,255,255,0.72); }
   #bar #moretools { order: 1; }
-  /* Clipboard and connection info open the same panel. Keep one entry on phones. */
-  #bar.mobile #info,
   #bar.mobile:not(.more) :is(#clipbar,#audiobar,#micbar,#divebar),
-  #bar.mobile.more :is(#mode,#keyboard,#quick,#fit,#full) { display: none; }
+  #bar.mobile.more :is(#mode,#keyboard,#quick,#info,#full),
+  #bar.mobile.more:not(.compact-tools) #fit,
+  #bar.mobile.compact-tools:not(.more) #fit { display: none; }
   #bar.side { flex-direction: column; overflow-x: hidden; overflow-y: auto; touch-action: pan-y; }
   #bar.side .tool { touch-action: pan-y; }
   #bar.fade-r { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent); }
@@ -67,6 +67,8 @@ export const VIEWER_STYLE = String.raw`
   .choice i svg { width: 20px; height: 20px; }
   #connectionhead { display: flex; align-items: center; padding-left: 10px; font-size: calc(13px * var(--text-scale, 1)); color: rgba(255,255,255,0.7); }
   #connectionhead span { flex: 1; }
+  #connection.clipboard-tools :is(#status,#widths,#match,#pacing,#micpanel,#langs),
+  #connection:not(.clipboard-tools) :is(#clipboard,#privacy) { display: none; }
   .choice:active { background: rgba(255,255,255,0.12); }
   .choice.on { background: rgba(255,255,255,0.16); }
   .choice b { display: block; font-weight: 600; font-size: calc(15px * var(--text-scale, 1)); }

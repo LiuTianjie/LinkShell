@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 // The phone's key-value store, as a map.
 const kept = new Map<string, string>();
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: {
     getItemSync: (key: string) => kept.get(key) ?? null,
     setItemSync: (key: string, value: string) => void kept.set(key, value),

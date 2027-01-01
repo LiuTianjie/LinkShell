@@ -1,6 +1,6 @@
 import { ComputerPreviewVisible } from "@/lib/use-computer-preview";
-import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { createContext, memo, use, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { BackHandler, Platform, ScrollView, StyleSheet, View } from "react-native";
 import { useReducedMotion } from "react-native-reanimated";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -12,6 +12,7 @@ import { SideContent } from "@/screens/side-screen";
 import { PreviewContent } from "@/screens/preview-screen";
 import type { TerminalInfo } from "@linkshell/wire";
 import { PadFilesPane } from "@/components/pad/pad-files-pane";
+import { PadHeaderButton, padHeader, usePadHeaderHeight } from "@/components/pad/pad-header";
 import { PadSpringPressable } from "@/components/pad/pad-motion";
 import { PadPaneResizer, usePadToolWidth } from "@/components/pad/pad-pane-resizer";
 import { useHasPadTabs, usePadRail } from "@/components/pad/pad-rail-tabs";
@@ -19,20 +20,17 @@ import { PadTerminalPane } from "@/components/pad/pad-terminal-pane";
 import { usePadTerminalTabs } from "@/components/pad/use-pad-terminal-tabs";
 import { useLocale } from "@/lib/locale";
 import { terminalState } from "@/lib/terminals";
-import { ConsumedTopInset, usePageInsets } from "./adaptive-page";
+import { ConsumedTopInset, usePageGeometry, usePageInsets } from "./adaptive-page";
 import { MountedMotionPane, type PaneFrame } from "./mounted-motion-pane";
 import { PreviewPicker } from "@/screens/ports-screen";
 import { useClient } from "@/lib/client";
-import { useLayoutGeometry } from "@/lib/use-layout-geometry";
 import { workspaceLayout } from "@/lib/workspace-layout";
 import { hasSideToolbar, homeNavigationLayout } from "@/lib/home-layout";
 import { SessionFoldLayoutContext } from "@/lib/session-fold-layout";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { type } from "@/theme/type";
 import { Icon, type IconProps } from "./icon";
-import { Button } from "./button";
 import { haptics } from "@/lib/haptics";
-import { LayoutProbe } from "../../modules/link-layout";
 
 export type Panel = "changes" | "preview" | "side" | "terminal" | "files";
 const PANEL_ICON: Record<Panel, Pick<IconProps, "sf" | "md">> = {
@@ -56,7 +54,7 @@ const NOOP = () => {};
 /** The conversation and browser stay mounted while the window folds or resizes. */
 export function SessionWorkspace({ sessionId, initialPanel, children }: { sessionId: string; initialPanel?: Panel; children: ReactNode }) {
   const window = useWindowDimensions();
-  const geometry = useLayoutGeometry();
+  const geometry = usePageGeometry();
   const { width, height } = geometry.frame;
   const regions = geometry.metrics?.divisions ?? [];
   const { split, folded, gap: baseGap, axis, before, after } = workspaceLayout(width, window.fontScale, regions, height);
@@ -152,8 +150,7 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
   return (
     <Workspace value={context}>
       <View style={{ flex: 1, backgroundColor: colors.plain }}>
-        <View onLayout={geometry.onLayout} style={{ flex: 1, overflow: "hidden" }}>
-          <LayoutProbe onMetrics={geometry.onMetrics} revision={geometry.revision} />
+        <View style={{ flex: 1, overflow: "hidden" }}>
           <MountedMotionPane fixedWidth={chat.width > 0 ? chat.width : undefined} frame={chat} visible={chatVisible}>
             <ConsumedTopInset height={consumedChatTop}><SessionFoldLayoutContext value={foldLayout}><ComputerPreviewVisible value={chatVisible}>{children}</ComputerPreviewVisible></SessionFoldLayoutContext></ConsumedTopInset>
           </MountedMotionPane>
@@ -183,12 +180,12 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
                 requestedPort={requestedPort}
                 onPanel={showPanel}
                 onClose={closeTools}
-                active={activeToolsOpen}
+                active={focused && activeToolsOpen}
                 allowTerminal={allowEmbeddedTools}
                 allowFiles={allowEmbeddedTools}
                 terminalId={padTerminals.terminalIdFor(sessionId)}
                 availableTerminals={padTerminals.availableTerminals}
-                onTerminalChange={(nextId) => padTerminals.setTerminalForSession(sessionId, nextId)}
+                onTerminalChange={padTerminals.selectTerminal}
                 onSelectTerminal={padTerminals.selectTerminal}
                 onCloseTerminal={padTerminals.closeTerminal}
                 onCreateTerminal={session ? () => padTerminals.createTerminal(session.id, session.cwd) : undefined}
@@ -201,7 +198,7 @@ export function SessionWorkspace({ sessionId, initialPanel, children }: { sessio
   );
 }
 
-export function SessionTools({
+export const SessionTools = memo(function SessionTools({
   sessionId,
   panel,
   requestedPort,
@@ -256,7 +253,7 @@ export function SessionTools({
   const handleFilesPathChange = useCallback((nextPath: string) => {
     filesPathRef.current = nextPath;
   }, []);
-  const compactTabs = allowTerminal || allowFiles;
+  const headerHeight = usePadHeaderHeight();
   const reduced = useReducedMotion();
   const tabStripRef = useRef<ScrollView>(null);
   const tabStripWidthRef = useRef(0);
@@ -276,7 +273,7 @@ export function SessionTools({
   const panelLabels = useMemo<Record<Panel, string>>(
     () => ({
       changes: t("nav.changes"),
-      preview: pick({ zh: "预览", en: "Preview", ja: "プレビュー" }),
+      preview: t("nav.ports"),
       side: pick({ zh: "旁支", en: "Side", ja: "サイド" }),
       terminal: t("nav.terminals"),
       files: t("nav.files"),
@@ -293,7 +290,7 @@ export function SessionTools({
   const activeTabRect = tabRects[panel];
   const scrollActiveTabIntoView = useCallback(
     (rect: { x: number; width: number } | undefined, animate: boolean) => {
-      if (!compactTabs || !rect) return;
+      if (!rect) return;
       const viewportW = tabStripWidthRef.current;
       if (viewportW <= 0) return;
       const maxOffset = Math.max(0, tabContentWidthRef.current - viewportW);
@@ -301,17 +298,16 @@ export function SessionTools({
       const targetX = Math.max(0, Math.min(maxOffset, rect.x + rect.width / 2 - viewportW / 2));
       tabStripRef.current?.scrollTo({ x: targetX, animated: animate && !reduced });
     },
-    [compactTabs, reduced],
+    [reduced],
   );
   useEffect(() => {
-    if (!compactTabs || !activeTabRect || activeTabRect.width <= 0) return;
+    if (!activeTabRect || activeTabRect.width <= 0) return;
     scrollActiveTabIntoView(activeTabRect, true);
-  }, [compactTabs, activeTabRect, scrollActiveTabIntoView]);
+  }, [activeTabRect, scrollActiveTabIntoView]);
   const tabButtons = panels.map((item) => {
     const label = panelLabels[item];
-    const tabA11yLabel = pick({ zh: `${label}面板`, en: `${label} panel`, ja: `${label}パネル` });
     const selected = panel === item;
-    return compactTabs ? (
+    return (
       <PadSpringPressable
         key={item}
         onLayout={(event) => {
@@ -326,148 +322,104 @@ export function SessionTools({
         onPress={() => { haptics.selection(); onPanel(item); }}
         accessibilityRole="tab"
         accessibilityState={{ selected }}
-        accessibilityLabel={tabA11yLabel}
+        accessibilityLabel={pick({ zh: `${label}面板`, en: `${label} panel`, ja: `${label}パネル` })}
+        hitSlop={{ top: 6, bottom: 6 }}
         style={{
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
-          minHeight: 34,
-          paddingHorizontal: 10,
-          borderRadius: radius.control,
+          height: 32,
+          paddingHorizontal: 12,
+          borderRadius: 16,
           borderCurve: "continuous",
-          backgroundColor: selected ? colors.card : "transparent",
+          // The same capsule in light and dark: `card` was white on the white pane.
+          backgroundColor: selected ? colors.fill : "transparent",
         }}
       >
         <Icon {...PANEL_ICON[item]} size={14} color={selected ? colors.label : colors.secondaryLabel} />
-        <Text style={[type.footnote, { color: selected ? colors.label : colors.secondaryLabel, fontWeight: "600" }]}>{label}</Text>
+        <Text style={[type.footnote, { color: selected ? colors.label : colors.secondaryLabel, fontWeight: selected ? "600" : "500" }]}>{label}</Text>
       </PadSpringPressable>
-    ) : (
-      <Pressable
-        key={item}
-        onPress={() => { haptics.selection(); onPanel(item); }}
-        accessibilityRole="tab"
-        accessibilityState={{ selected }}
-        accessibilityLabel={tabA11yLabel}
-        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, paddingHorizontal: 12, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: selected ? colors.card : "transparent", opacity: pressed ? 0.6 : 1 })}
-      >
-        <Icon {...PANEL_ICON[item]} size={16} color={selected ? colors.label : colors.secondaryLabel} />
-        <Text style={[type.subhead, { color: selected ? colors.label : colors.secondaryLabel, fontWeight: "600" }]}>{label}</Text>
-      </Pressable>
     );
   });
-  const closeA11yLabel = pick({
-    zh: "关闭侧栏，返回对话",
-    en: "Close pane and return to chat",
-    ja: "パネルを閉じてチャットに戻る",
-  });
+  const fullScreen = { sf: "arrow.up.left.and.arrow.down.right", md: "open_in_full" } as const;
   return (
-    <View style={{ flex: 1 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: compactTabs ? "nowrap" : "wrap", paddingHorizontal: 10, paddingVertical: 5, minHeight: compactTabs ? 46 : 52, gap: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
-        {compactTabs ? (
-          <ScrollView
-            ref={tabStripRef}
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            onLayout={(event) => {
-              tabStripWidthRef.current = Math.round(event.nativeEvent.layout.width);
-              scrollActiveTabIntoView(activeTabRect, false);
-            }}
-            onContentSizeChange={(contentW) => {
-              tabContentWidthRef.current = Math.round(contentW);
-              scrollActiveTabIntoView(activeTabRect, false);
-            }}
-            style={{ flex: 1, minWidth: 0 }}
-            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-          >
-            {tabButtons}
-          </ScrollView>
-        ) : (
-          <>
-            {tabButtons}
-            <View style={{ flex: 1 }} />
-          </>
-        )}
+    <View style={{ flex: 1, backgroundColor: colors.plain }}>
+      <View style={[padHeader.bar, { height: headerHeight, gap: 4 }]}>
+        <ScrollView
+          ref={tabStripRef}
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          onLayout={(event) => {
+            tabStripWidthRef.current = Math.round(event.nativeEvent.layout.width);
+            scrollActiveTabIntoView(activeTabRect, false);
+          }}
+          onContentSizeChange={(contentW) => {
+            tabContentWidthRef.current = Math.round(contentW);
+            scrollActiveTabIntoView(activeTabRect, false);
+          }}
+          style={{ flex: 1, minWidth: 0 }}
+          contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+        >
+          {tabButtons}
+        </ScrollView>
         {panel === "preview" && port !== null ? (
-          <Button
-            title={pick({ zh: "切换端口", en: "Switch Port", ja: "ポート切替" })}
-            variant="plain"
-            size="small"
+          <PadHeaderButton
+            icon={{ sf: "arrow.left.arrow.right", md: "swap_horiz" }}
+            label={pick({ zh: "切换端口", en: "Switch Port", ja: "ポート切替" })}
             onPress={() => setPort(null)}
           />
         ) : null}
         {allowTerminal && panel === "terminal" && onCreateTerminal ? (
-          <PadSpringPressable
-            onPress={() => { haptics.selection(); onCreateTerminal(); }}
-            accessibilityRole="button"
-            accessibilityLabel={pick({ zh: "新建终端", en: "New terminal", ja: "新しいターミナル" })}
-            hitSlop={4}
-            style={{ width: 32, height: 32, borderRadius: radius.control, borderCurve: "continuous", alignItems: "center", justifyContent: "center" }}
-          >
-            <Icon sf="plus" md="add" size={15} color={colors.secondaryLabel} />
-          </PadSpringPressable>
+          <PadHeaderButton
+            icon={{ sf: "plus", md: "add" }}
+            label={pick({ zh: "新建终端", en: "New terminal", ja: "新しいターミナル" })}
+            onPress={onCreateTerminal}
+          />
         ) : null}
         {allowTerminal && panel === "terminal" && terminalId ? (
-          <PadSpringPressable
-            onPress={() => {
-              haptics.selection();
-              router.push({ pathname: "/terminal/[id]", params: { id: terminalId } });
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={pick({ zh: "全屏打开终端", en: "Open terminal full screen", ja: "ターミナルを全画面で開く" })}
-            hitSlop={4}
-            style={{ width: 32, height: 32, borderRadius: radius.control, borderCurve: "continuous", alignItems: "center", justifyContent: "center" }}
-          >
-            <Icon sf="arrow.up.left.and.arrow.down.right" md="open_in_full" size={13} color={colors.secondaryLabel} />
-          </PadSpringPressable>
+          <PadHeaderButton
+            icon={fullScreen}
+            size={14}
+            label={pick({ zh: "全屏打开终端", en: "Open terminal full screen", ja: "ターミナルを全画面で開く" })}
+            onPress={() => router.push({ pathname: "/terminal/[id]", params: { id: terminalId } })}
+          />
         ) : null}
         {allowFiles && panel === "files" ? (
-          <PadSpringPressable
+          <PadHeaderButton
+            icon={fullScreen}
+            size={14}
+            label={pick({ zh: "全屏打开文件", en: "Open files full screen", ja: "ファイルを全画面で開く" })}
             onPress={() => {
-              haptics.selection();
               const targetPath = filesPathRef.current ?? cwd;
               router.push({ pathname: "/files", params: targetPath ? { path: targetPath } : {} });
             }}
-            accessibilityRole="button"
-            accessibilityLabel={pick({ zh: "全屏打开文件", en: "Open files full screen", ja: "ファイルを全画面で開く" })}
-            hitSlop={4}
-            style={{ width: 32, height: 32, borderRadius: radius.control, borderCurve: "continuous", alignItems: "center", justifyContent: "center" }}
-          >
-            <Icon sf="arrow.up.left.and.arrow.down.right" md="open_in_full" size={13} color={colors.secondaryLabel} />
-          </PadSpringPressable>
+          />
         ) : null}
         {onClose ? (
-          compactTabs ? (
-            <PadSpringPressable
-              onPress={() => { haptics.selection(); onClose(); }}
-              accessibilityRole="button"
-              accessibilityLabel={closeA11yLabel}
-              hitSlop={6}
-              style={{ width: 32, height: 32, alignItems: "center", justifyContent: "center" }}
-            >
-              <Icon sf="xmark" md="close" size={14} color={colors.secondaryLabel} />
-            </PadSpringPressable>
-          ) : (
-            <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel={closeA11yLabel} hitSlop={6} style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}><Icon sf="xmark" md="close" size={16} color={colors.secondaryLabel} /></Pressable>
-          )
+          <PadHeaderButton
+            icon={{ sf: "xmark", md: "close" }}
+            label={pick({ zh: "关闭侧栏，返回对话", en: "Close pane and return to chat", ja: "パネルを閉じてチャットに戻る" })}
+            onPress={onClose}
+          />
         ) : null}
       </View>
       <View onLayout={(event) => { const { width, height } = event.nativeEvent.layout; const nw = Math.round(width); const nh = Math.round(height); setBody((current) => current.width === nw && current.height === nh ? current : { width: nw, height: nh }); }} style={{ flex: 1, overflow: "hidden" }}>
-        <MountedMotionPane frame={{ left: panel === "changes" ? 0 : -12, top: 0, ...body }} visible={panel === "changes"}>
+        <MountedMotionPane fixedWidth={body.width || undefined} frame={{ left: panel === "changes" ? 0 : -12, top: 0, ...body }} visible={panel === "changes"}>
           {changesVisited ? <ChangesContent sessionId={sessionId} embedded active={active && panel === "changes"} /> : null}
         </MountedMotionPane>
-        <MountedMotionPane frame={{ left: panel === "preview" ? 0 : 12, top: 0, ...body }} visible={panel === "preview"}>
+        <MountedMotionPane fixedWidth={body.width || undefined} frame={{ left: panel === "preview" ? 0 : 12, top: 0, ...body }} visible={panel === "preview"}>
           <>
-            {port !== null ? <PreviewContent key={port} port={port} sessionId={sessionId} embedded /> : null}
+            {port !== null ? <PreviewContent key={port} port={port} sessionId={sessionId} embedded active={active && panel === "preview"} /> : null}
             <View style={{ flex: 1, display: port === null ? "flex" : "none" }}>{previewVisited || (active && panel === "preview") ? <PreviewPicker cwd={cwd} onOpen={setPort} active={panel === "preview" && port === null && active} /> : null}</View>
           </>
         </MountedMotionPane>
         {side ? (
-          <MountedMotionPane frame={{ left: panel === "side" ? 0 : 12, top: 0, ...body }} visible={panel === "side"}>
-            {sideVisited ? <SideContent sessionId={sessionId} embedded /> : null}
+          <MountedMotionPane fixedWidth={body.width || undefined} frame={{ left: panel === "side" ? 0 : 12, top: 0, ...body }} visible={panel === "side"}>
+            {sideVisited ? <SideContent sessionId={sessionId} embedded active={active && panel === "side"} /> : null}
           </MountedMotionPane>
         ) : null}
         {allowTerminal ? (
-          <MountedMotionPane frame={{ left: panel === "terminal" ? 0 : 12, top: 0, ...body }} visible={panel === "terminal"}>
+          <MountedMotionPane fixedWidth={body.width || undefined} frame={{ left: panel === "terminal" ? 0 : 12, top: 0, ...body }} visible={panel === "terminal"}>
             <PadTerminalPane
               terminalId={terminalId}
               cwdTerminals={cwdTerminals}
@@ -480,9 +432,10 @@ export function SessionTools({
           </MountedMotionPane>
         ) : null}
         {allowFiles ? (
-          <MountedMotionPane frame={{ left: panel === "files" ? 0 : 12, top: 0, ...body }} visible={panel === "files"}>
+          <MountedMotionPane fixedWidth={body.width || undefined} frame={{ left: panel === "files" ? 0 : 12, top: 0, ...body }} visible={panel === "files"}>
             {filesVisited ? (
               <PadFilesPane
+                active={active && panel === "files"}
                 initialPath={cwd}
                 onPathChange={handleFilesPathChange}
               />
@@ -492,4 +445,4 @@ export function SessionTools({
       </View>
     </View>
   );
-}
+});

@@ -162,7 +162,7 @@ export const SubagentCard = memo(function SubagentCard({ item }: { item: ToolIte
           ) : null}
         </View>
         <StatusMark running={running && !progress.paused} failed={failed} paused={progress.paused} stopped={progress.stopped} unknown={progress.unknown} />
-        <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
+        <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.quaternaryLabel} weight="semibold" />
       </View>
 
       {progress.task ? (

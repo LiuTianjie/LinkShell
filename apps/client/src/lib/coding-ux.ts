@@ -1,6 +1,6 @@
 import { transcriptAdapter, transcriptDocuments, t as translateKey, type Locale, type TimelineItem } from "@linkshell/client-core";
 import { plainPreview, type GitDiffFile, type PortInfo } from "@linkshell/wire";
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 import { fileChanges, type FileChange } from "./describe";
 
 // ── 1. `@file` fuzzy autocomplete ─────────────────────────────────────

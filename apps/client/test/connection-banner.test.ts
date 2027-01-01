@@ -21,7 +21,7 @@ vi.mock("react", async (importOriginal) => {
 });
 
 vi.mock("expo-router", () => ({ router: { push: vi.fn() } }));
-vi.mock("expo-sqlite/kv-store", () => ({ default: { getItemSync: () => null, setItemSync: () => {} } }));
+vi.mock("@/lib/storage", () => ({ default: { getItemSync: () => null, setItemSync: () => {} } }));
 vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
   Pressable: "Pressable",

@@ -9,7 +9,7 @@ interface TestRelay {
   event(name: string, payload: { id: string; online: boolean }): void;
 }
 const fake = vi.hoisted(() => ({ relays: [] as TestRelay[] }));
-vi.mock("expo-sqlite/kv-store", () => ({ default: { getItemSync: () => null, setItemSync: vi.fn() } }));
+vi.mock("@/lib/storage", () => ({ default: { getItemSync: () => null, setItemSync: vi.fn() } }));
 vi.mock("react-native", () => ({ Platform: { OS: "ios" } }));
 vi.mock("expo-device", () => ({ deviceName: "Test phone" }));
 vi.mock("../src/lib/identity", () => ({ deviceIdentity: () => ({ id: "test-phone" }) }));

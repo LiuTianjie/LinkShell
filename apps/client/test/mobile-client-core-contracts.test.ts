@@ -47,11 +47,12 @@ vi.mock("react-native-reanimated", () => ({
   default: { View: "Animated.View", Text: "Animated.Text" },
   cubicBezier: () => ({}),
 }));
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: { getItemSync: () => null, setItemSync: vi.fn(), removeItemSync: vi.fn() },
 }));
 vi.mock("@/components/fixed-text", () => ({ Text: "Text", TextInput: "TextInput" }));
 vi.mock("@/components/adaptive-page", () => ({ usePageInsets: () => ({ top: 0, bottom: 0 }) }));
+vi.mock("@/components/page-header", () => ({ TabAction: "TabAction", TabHeading: "TabHeading" }));
 vi.mock("@/components/app-menu", () => ({ AppMenu: "AppMenu" }));
 vi.mock("@/components/acp-file-editor", () => ({ AcpFileEditor: "AcpFileEditor" }));
 vi.mock("@/components/file-save-actions", () => ({ useFileSave: () => ({ busy: false, items: [], save: vi.fn(), strip: null }) }));
@@ -72,6 +73,9 @@ vi.mock("@/components/branch-tag", () => ({ BranchTag: "BranchTag" }));
 vi.mock("@/components/session-row", () => ({ SessionRow: "SessionRow" }));
 vi.mock("@/components/terminal-row", () => ({ TerminalRow: "TerminalRow" }));
 vi.mock("@/components/floating-tabs", () => ({ useFloatingTabInset: () => 0 }));
+// The project page draws the tabs' in-page heading; neither it nor the tab chrome loads without React Native.
+vi.mock("@/components/page-header", () => ({ TabAction: "TabAction", TabHeading: "TabHeading" }));
+vi.mock("@/lib/use-nav-chrome", () => ({ useNavChrome: () => ({ inlineControls: true }) }));
 vi.mock("@/lib/terminals", () => ({ useTerminals: () => ({ terminals: [] }) }));
 vi.mock("@/lib/client", () => ({
   useActions: () => ({}),
@@ -89,6 +93,7 @@ vi.mock("@/lib/computers", () => ({
 vi.mock("@/lib/haptics", () => ({ haptics: { selection: vi.fn(), success: vi.fn(), error: vi.fn() } }));
 vi.mock("@/lib/image-clipboard", () => ({ copyImageUriToClipboard: vi.fn() }));
 vi.mock("@/lib/links", () => ({ LinkBase: "LinkBase" }));
+vi.mock("@/lib/use-nav-chrome", () => ({ useNavChrome: () => ({ bottomInset: 0 }) }));
 vi.mock("@/lib/use-now", () => ({ useNow: () => 0 }));
 vi.mock("@/components/timeline/attachments", () => ({ Attachments: "Attachments", LinkChip: "LinkChip" }));
 vi.mock("@/components/timeline/tool-call", () => ({ GLYPH: 16 }));
@@ -129,6 +134,7 @@ vi.mock("@/theme/colors", () => ({
 }));
 vi.mock("@/theme/type", () => ({
   mono: "Menlo",
+  listLayout: { icon: 22, gap: 12 },
   radius: { card: 12, control: 8, chip: 8 },
   type: { subhead: {}, footnote: {}, caption: {}, headline: {}, chat: {} },
 }));

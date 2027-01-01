@@ -1,0 +1,33 @@
+diff --git a/build/SymbolView.js b/build/SymbolView.js
+--- a/build/SymbolView.js
++++ b/build/SymbolView.js
+@@ -1,4 +1,4 @@
+ import { Fragment as _Fragment, jsx as _jsx } from "react/jsx-runtime";
+-import { loadAsync } from 'expo-font';
++import { isLoaded, loadAsync } from 'expo-font';
+ import { useState, useEffect, useMemo } from 'react';
+ import { Platform, PlatformColor, Text, View } from 'react-native';
+@@ -12,6 +12,9 @@
+         ? props.name[Platform.OS === 'android' ? 'android' : 'web']
+         : null;
+-    const [loaded, setLoaded] = useState(false);
++    const [loadedName, setLoadedName] = useState(null);
++    const loaded = loadedName === font.name || isLoaded(font.name);
+     useEffect(() => {
++        if (loaded) return;
++        let current = true;
+         loadAsync({
+             [font.name]: {
+@@ -20,9 +23,10 @@
+             },
+         })
+-            .then(() => setLoaded(true))
++            .then(() => { if (current) setLoadedName(font.name); })
+             .catch(() => {
+             /* noop */
+         });
+-    }, []);
++        return () => { current = false; };
++    }, [loaded, font.name, font.font]);
+     if (!name) {
+         return _jsx(_Fragment, { children: props.fallback });

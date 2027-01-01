@@ -169,6 +169,10 @@ export function normalizeSessionForReachability(session: SessionSummary, reachab
   return session;
 }
 
+// Keep a single projection per immutable session/terminal, including its scope
+// and grouping, so a sort elsewhere doesn't invalidate every visible cell.
+const rowCache = new WeakMap<SessionSummary | TerminalInfo, HomeItem>();
+
 function rowOf(
   entry: ScopedEntry,
   position: RowPosition,
@@ -177,10 +181,17 @@ function rowOf(
   showComputerBadge: boolean,
 ): HomeItem {
   const computerName = showComputerBadge ? entry.computerName : undefined;
-  return entry.kind === "session"
+  const value = entry.kind === "session" ? entry.session : entry.terminal;
+  const key = entry.kind === "session"
+    ? `${prefix}:${entry.computerKey}:${entry.session.id}`
+    : `${prefix}:t:${entry.computerKey}:${entry.terminal.id}`;
+  const old = rowCache.get(value);
+  if (old && (old.type === "row" || old.type === "terminal") && old.key === key &&
+      old.position === position && old.showProject === showProject && old.computerName === computerName) return old;
+  const row: HomeItem = entry.kind === "session"
     ? {
         type: "row",
-        key: `${prefix}:${entry.computerKey}:${entry.session.id}`,
+        key,
         computerKey: entry.computerKey,
         computerName,
         session: entry.session,
@@ -189,13 +200,15 @@ function rowOf(
       }
     : {
         type: "terminal",
-        key: `${prefix}:t:${entry.computerKey}:${entry.terminal.id}`,
+        key,
         computerKey: entry.computerKey,
         computerName,
         terminal: entry.terminal,
         position,
         showProject,
       };
+  rowCache.set(value, row);
+  return row;
 }
 
 const newestScoped = (a: ScopedSession, b: ScopedSession) => b.session.updatedAt - a.session.updatedAt;
@@ -291,82 +304,37 @@ export function buildMultiComputerItems(
     });
   }
 
-  const snoozedSessions = allLiveSessions
-    .filter((entry) => isSessionSnoozed(entry.session, now, snoozedMap))
-    .sort(newestScoped);
-  const live = allLiveSessions.filter((entry) => !isSessionSnoozed(entry.session, now, snoozedMap));
-
-  const waiting = live.filter((entry) => needsAttention(entry.session)).sort(newestScoped);
-  const failed = live
-    .filter((entry) => !needsAttention(entry.session) && entry.session.state === "error")
-    .sort(newestScoped);
-
-  const busyTerminals = allTerminals.filter((entry) => entry.computerOnline && terminalState(entry.terminal).busy);
-  const busyTerminalKeys = new Set(busyTerminals.map((entry) => `${entry.computerKey}\n${entry.terminal.id}`));
-
-  const running: ScopedEntry[] = [
-    ...live
-      .filter((entry) => entry.session.state === "running" && !needsAttention(entry.session))
-      .map(
-        (entry): ScopedEntry => ({
-          kind: "session",
-          computerKey: entry.computerKey,
-          computerName: entry.computerName,
-          session: entry.session,
-          at: entry.session.updatedAt,
-        }),
-      ),
-    ...busyTerminals.map(
-      (entry): ScopedEntry => ({
-        kind: "terminal",
-        computerKey: entry.computerKey,
-        computerName: entry.computerName,
-        terminal: entry.terminal,
-        at: entry.terminal.activeAt,
-      }),
-    ),
-  ].sort((a, b) => b.at - a.at);
-
-  const pinned = live
-    .filter(
-      (entry) =>
-        !needsAttention(entry.session) &&
-        entry.session.state !== "running" &&
-        entry.session.state !== "error" &&
-        pinnedSet.has(entry.session.id),
-    )
-    .sort(newestScoped);
-
-  const recent: ScopedEntry[] = [
-    ...live
-      .filter(
-        (entry) =>
-          !needsAttention(entry.session) &&
-          entry.session.state !== "running" &&
-          entry.session.state !== "error" &&
-          !pinnedSet.has(entry.session.id),
-      )
-      .map(
-        (entry): ScopedEntry => ({
-          kind: "session",
-          computerKey: entry.computerKey,
-          computerName: entry.computerName,
-          session: entry.session,
-          at: entry.session.updatedAt,
-        }),
-      ),
-    ...allTerminals
-      .filter((entry) => !busyTerminalKeys.has(`${entry.computerKey}\n${entry.terminal.id}`))
-      .map(
-        (entry): ScopedEntry => ({
-          kind: "terminal",
-          computerKey: entry.computerKey,
-          computerName: entry.computerName,
-          terminal: entry.terminal,
-          at: entry.terminal.activeAt,
-        }),
-      ),
-  ].sort((a, b) => b.at - a.at);
+  const snoozedSessions: ScopedSession[] = [];
+  const waiting: ScopedSession[] = [];
+  const failed: ScopedSession[] = [];
+  const pinned: ScopedSession[] = [];
+  const running: ScopedEntry[] = [];
+  const recent: ScopedEntry[] = [];
+  let pinnedCount = 0;
+  const showRecent = filter === "all" && sortMode === "recent";
+  for (const entry of allLiveSessions) {
+    const { session, computerKey, computerName } = entry;
+    const pin = pinnedSet.has(session.id);
+    if (pin) pinnedCount++;
+    if (isSessionSnoozed(session, now, snoozedMap)) snoozedSessions.push(entry);
+    else if (needsAttention(session)) waiting.push(entry);
+    else if (session.state === "error") failed.push(entry);
+    else if (session.state === "running") running.push({ kind: "session", computerKey, computerName, session, at: session.updatedAt });
+    else if (pin) pinned.push(entry);
+    else if (showRecent) recent.push({ kind: "session", computerKey, computerName, session, at: session.updatedAt });
+  }
+  for (const { terminal, computerKey, computerName, computerOnline } of allTerminals) {
+    const busy = computerOnline && terminalState(terminal).busy;
+    if (busy || showRecent) (busy ? running : recent).push({ kind: "terminal", computerKey, computerName, terminal, at: terminal.activeAt });
+  }
+  if (filter === "snoozed") snoozedSessions.sort(newestScoped);
+  if (filter === "all" || filter === "attention") {
+    waiting.sort(newestScoped);
+    failed.sort(newestScoped);
+  }
+  if (filter === "all") pinned.sort(newestScoped);
+  if (showRecent || filter === "running") running.sort((a, b) => b.at - a.at);
+  recent.sort((a, b) => b.at - a.at);
 
   const items: HomeItem[] = [];
 
@@ -652,7 +620,7 @@ export function buildMultiComputerItems(
     waiting: waiting.length,
     running: running.length,
     failed: failed.length,
-    pinnedCount: allLiveSessions.filter((entry) => pinnedSet.has(entry.session.id)).length,
+    pinnedCount,
     snoozedCount: snoozedSessions.length,
     totalTerminals: allTerminals.length,
     totalLiveSessions: allLiveSessions.length,

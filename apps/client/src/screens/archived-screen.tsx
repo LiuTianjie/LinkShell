@@ -2,6 +2,7 @@ import { LegendList } from "@legendapp/list/react-native";
 import type { SessionSummary } from "@linkshell/wire";
 import { useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { View } from "react-native";
 import { usePageInsets } from "@/components/adaptive-page";
 import { SessionRow, positionOf } from "@/components/session-row";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
@@ -10,8 +11,8 @@ import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { listComputers, useComputers } from "@/lib/computers";
 import { effectiveHomeScope, useHomeScope } from "@/lib/home-sort-store";
 import { describeActionError, useLocale } from "@/lib/locale";
-import { useNow } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
+import { listLayout } from "@/theme/type";
 
 interface ArchivedEntry {
   key: string;
@@ -42,9 +43,8 @@ export function ArchivedScreen() {
   const status = useClient((state) => state.status);
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const now = useNow();
 
-  const retained = useRetainedComputers(computers, allScope);
+  const retained = useRetainedComputers(computers, allScope, "metadata");
   const online = status === "online";
   const nextBefore = useClient((state) => state.archivedNextBefore);
   const paging = useRef(false);
@@ -159,6 +159,15 @@ export function ArchivedScreen() {
     ? allAnyOnline && archived.length === 0 && (allLoadedCount === 0 || allHasMore)
     : !loaded || nextBefore !== undefined;
 
+  const renderArchived = useCallback(({ item, index }: { item: ArchivedEntry; index: number }) => (
+    <SessionRow
+      session={item.session}
+      computerKey={allScope ? item.computerKey : undefined}
+      computerName={item.computerName}
+      position={positionOf(index, archived.length)}
+    />
+  ), [allScope, archived.length]);
+
   const archiveLabel = pick({ zh: "归档的会话", en: "archived sessions", ja: "アーカイブ済みのセッション" });
   const archiveContent = stillLoading ? (
     <LoadingState label={pick({ zh: "正在读取…", en: "Loading…", ja: "読み込み中…" })} />
@@ -167,23 +176,17 @@ export function ArchivedScreen() {
   );
 
   return (
+    // One column of sessions, as wide as the Computers tab's: on an iPad the rows ran 808 pt.
+    <View style={{ flex: 1, width: "100%", maxWidth: 720, alignSelf: "center" }}>
     <LegendList<ArchivedEntry>
       onEndReached={more}
       onEndReachedThreshold={0.5}
       data={archived}
       keyExtractor={(entry) => entry.key}
-      renderItem={({ item, index }) => (
-        <SessionRow
-          session={item.session}
-          computerKey={allScope ? item.computerKey : undefined}
-          computerName={item.computerName}
-          position={positionOf(index, archived.length)}
-          now={now}
-        />
-      )}
+      renderItem={renderArchived}
       estimatedItemSize={64}
       contentInsetAdjustmentBehavior="automatic"
-      contentContainerStyle={{ padding: 16, paddingBottom: Math.max(16, insets.bottom + 16) }}
+      contentContainerStyle={{ paddingHorizontal: listLayout.inset, paddingTop: 8, paddingBottom: Math.max(16, insets.bottom + 16) }}
       style={{ flex: 1, backgroundColor: colors.background }}
       ListEmptyComponent={
         !allScope && status === "locked" ? (
@@ -195,5 +198,6 @@ export function ArchivedScreen() {
         ) : archiveContent
       }
     />
+    </View>
   );
 }

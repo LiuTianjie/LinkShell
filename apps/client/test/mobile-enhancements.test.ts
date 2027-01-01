@@ -3,7 +3,7 @@ import { emptyView } from "@linkshell/client-core";
 import { describe, expect, it, vi } from "vitest";
 
 const saved = new Map<string, string>();
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: {
     getItemSync: (key: string) => saved.get(key) ?? null,
     setItemSync: (key: string, value: string) => saved.set(key, value),

@@ -17,7 +17,7 @@ vi.mock("react-native", () => ({
   View: "View",
 }));
 
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: {
     getItemSync: () => null,
     setItemSync: () => {},
@@ -465,7 +465,8 @@ describe("Mobile layout & navigation invariants", () => {
     expect(accountSource).not.toContain("useComputers");
     expect(accountSource).toContain("<PreferencesSection />");
     expect(accountSource).toContain("onChange={setTheme}");
-    expect(accountSource).toContain("backgroundColor: colors.plain");
+    expect(accountSource).toContain("backgroundColor: colors.background");
+    expect(accountSource).not.toContain("colors.plain");
 
     const projectsSource = readFileSync(resolve(CLIENT_ROOT, "src/screens/projects-screen.tsx"), "utf8");
     expect(projectsSource).toContain('t("nav.projects")');

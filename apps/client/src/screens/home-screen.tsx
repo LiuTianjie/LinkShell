@@ -4,8 +4,8 @@ import type { ClientState, Locale } from "@linkshell/client-core";
 import type { SessionSummary } from "@linkshell/wire";
 import { router, Stack } from "expo-router";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BackHandler, Platform, Pressable, ScrollView, StyleSheet, useColorScheme, View } from "react-native";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { BackHandler, Platform, Pressable, StyleSheet, useColorScheme, View } from "react-native";
 import ReanimatedSwipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Text } from "@/components/fixed-text";
@@ -15,7 +15,7 @@ import { AppMenu } from "@/components/app-menu";
 import { AttentionIsland } from "@/components/attention-island";
 import { isHostLowBattery } from "@/components/computer-metrics";
 import { ConnectionBanner } from "@/components/connection-banner";
-import { ListSwipeAction, swipeContentGutter } from "@/components/list-swipe-action";
+import { ListSwipeAction, SWIPE_ACTION_WIDTH, swipeBleed } from "@/components/list-swipe-action";
 import { NeedCard } from "@/components/need-card";
 import { SectionHeader } from "@/components/section-header";
 import { SessionAvatar, SessionRow, SIDEBAR_ROW_HEIGHT, type RowPosition } from "@/components/session-row";
@@ -25,7 +25,7 @@ import { useMultiTerminals, useTerminals } from "@/lib/terminals";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
 import { BranchTag } from "@/components/branch-tag";
 import { branchOf, useGitInfo } from "@/lib/worktree";
-import { LinkDot, StatusDot, sessionDot } from "@/components/status";
+import { LinkDot, StatusDot } from "@/components/status";
 import {
   useActions,
   useActionsFor,
@@ -73,18 +73,22 @@ import {
   useSnoozedSessions,
   type HomeFilterMode,
 } from "@/lib/session-attention";
-import { useNow } from "@/lib/use-now";
+import { useClockValue } from "@/lib/use-now";
 import { colors } from "@/theme/colors";
 import { listLayout, radius, type } from "@/theme/type";
 import { useFloatingTabInset, useHideFloatingTabs } from "@/components/floating-tabs";
-import { PadSidebarNavigation } from "@/components/pad/pad-rail-tabs";
-import { PadPaneGlide, PadPaneResizer, PadSidebarHeader, usePadTerminalTabs, usePadToolWidth } from "@/components/pad";
+import { PadHeaderButton, padHeader, usePadHeaderHeight } from "@/components/pad/pad-header";
+import { PadPaneGlide } from "@/components/pad/pad-motion";
+import { PadPaneResizer, usePadToolWidth } from "@/components/pad/pad-pane-resizer";
+import { PadSidebarHeader } from "@/components/pad/pad-sidebar-header";
+import { usePadTerminalTabs } from "@/components/pad/use-pad-terminal-tabs";
 import { useContentWidth } from "@/lib/content-width";
 import { NEW_SESSION } from "@/components/new-session-action";
-import { PageSearch, StatusBarFade, TabAction, TabHeading } from "@/components/page-header";
+import { PageSearch, StatusBarFade, TabAction, TabActionIcon, TabHeading } from "@/components/page-header";
+import { CONTROL_SLOP, FilterChips, SortControl } from "@/components/list-controls";
+import { ScopeSwitcher as Summary } from "@/components/scope-switcher";
 import { SessionContent } from "./session-screen";
 import { MountedMotionPane, type PaneFrame } from "@/components/mounted-motion-pane";
-import { useLayoutGeometry } from "@/lib/use-layout-geometry";
 import { homeSplitMetrics, workspaceLayout } from "@/lib/workspace-layout";
 import { hasSideToolbar, homeNavigationLayout, homeUsesInlineControls } from "@/lib/home-layout";
 import { useNavChrome } from "@/lib/use-nav-chrome";
@@ -92,8 +96,7 @@ import { SessionFoldLayoutContext } from "@/lib/session-fold-layout";
 import { baseName } from "@/lib/format";
 import { Glass } from "@/components/glass";
 import { barsNeedMaterial } from "@/lib/bar-material";
-import { LayoutProbe } from "../../modules/link-layout";
-import { AdaptivePage, ConsumedTopInset, usePageInsets } from "@/components/adaptive-page";
+import { AdaptivePage, ConsumedTopInset, usePageGeometry, usePageInsets } from "@/components/adaptive-page";
 import { HeaderActions, type HeaderAction } from "@/components/header-actions";
 import { SessionTools, type Panel } from "@/components/session-workspace";
 
@@ -134,99 +137,6 @@ function sectionWords(locale: Locale) {
   };
 }
 
-function Summary({
-  small = false,
-  batteryPercent,
-  lowBattery,
-  allScope = false,
-  onlineCount = 0,
-  totalCount = 0,
-  anyConnecting = false,
-}: {
-  small?: boolean;
-  batteryPercent?: number | null;
-  lowBattery?: boolean;
-  allScope?: boolean;
-  onlineCount?: number;
-  totalCount?: number;
-  anyConnecting?: boolean;
-}) {
-  const { computer } = useConnection();
-  const names = useComputerNames((state) => state.names);
-  const name = computerDisplayName(computer, names);
-  const status = useConnectionStatus();
-  const settling = useConnectionSettling();
-  const loaded = useClient((state) => state.sessionsLoaded);
-  const quietReady = loaded && settling && status === "connecting";
-  const { t, pick } = useLocale();
-  const allLabel = pick({ zh: "所有电脑", en: "All computers", ja: "すべての PC" });
-  const health = allScope
-    ? onlineCount > 0
-      ? "online"
-      : anyConnecting
-        ? "connecting"
-        : "offline"
-    : status === "online" || quietReady
-      ? "online"
-      : status === "connecting"
-        ? "connecting"
-        : "offline";
-  const label = allScope ? allLabel : name;
-  return (
-    <Pressable
-      onPress={() => {
-        haptics.selection();
-        router.push({ pathname: "/computers", params: { allowAll: "1" } });
-      }}
-      accessibilityRole="button"
-      accessibilityLabel={
-        allScope
-          ? pick({
-              zh: `所有电脑，${onlineCount} 台在线，共 ${totalCount} 台`,
-              en: `All computers, ${onlineCount} of ${totalCount} online`,
-              ja: `すべての PC、${totalCount} 台中 ${onlineCount} 台オンライン`,
-            })
-          : `${name} · ${t("nav.computers")}`
-      }
-      hitSlop={6}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        alignSelf: "flex-start",
-        gap: 6,
-        minHeight: small ? 24 : 36,
-        paddingHorizontal: small ? 8 : 0,
-        paddingVertical: 3,
-        borderRadius: radius.control,
-        borderCurve: "continuous",
-        backgroundColor: small ? (pressed ? colors.fillStrong : colors.fill) : "transparent",
-        opacity: pressed ? 0.6 : 1,
-      })}
-    >
-      <LinkDot health={health} />
-      <Text numberOfLines={1} style={[small ? type.footnote : type.subhead, { color: colors.label, fontWeight: "500", flexShrink: 1 }]}>
-        {label}
-      </Text>
-      {allScope ? (
-        <Text
-          numberOfLines={1}
-          style={[
-            type.caption,
-            { flexShrink: 0, color: colors.secondaryLabel, fontVariant: ["tabular-nums"], fontWeight: "500" },
-          ]}
-        >
-          {onlineCount}/{totalCount}
-        </Text>
-      ) : typeof batteryPercent === "number" ? (
-        <Text numberOfLines={1} style={[type.caption, { flexShrink: 0, color: lowBattery ? colors.danger : colors.tertiaryLabel, fontVariant: ["tabular-nums"], fontWeight: lowBattery ? "600" : "400" }]}>
-          {Math.round(batteryPercent)}%
-        </Text>
-      ) : null}
-      <Icon sf="chevron.up.chevron.down" md="unfold_more" size={11} color={colors.tertiaryLabel} />
-    </Pressable>
-  );
-}
-
 export function HomeScreen() {
   const { computer } = useConnection();
   const saved = useComputers((state) => state.saved);
@@ -254,7 +164,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
   const padRail = chrome.padRail;
   const padTabs = chrome.padTabs;
   const window = useWindowDimensions();
-  const geometry = useLayoutGeometry();
+  const geometry = usePageGeometry();
   const { t } = useLocale();
   const { width, height } = geometry.frame;
   const divisions = geometry.metrics?.divisions ?? [];
@@ -262,7 +172,6 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
   const { split, axis } = layout;
   const folded = layout.folded;
   const laptop = folded && axis === "column";
-  const sessions = useClient((state) => state.sessions);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailOpened, setDetailOpened] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -273,14 +182,24 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
   }, [laptop, geometry.pending]);
   const [detailVisited, setDetailVisited] = useState(false);
   const [tool, setTool] = useState<Panel | null>(null);
-  const first = useMemo(
-    () =>
-      Object.values(sessions)
-        .filter((session) => !session.archived)
-        .sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)) || b.updatedAt - a.updatedAt)[0],
-    [sessions],
-  );
-  const selected = selectedId && sessions[selectedId] && !sessions[selectedId].archived ? sessions[selectedId] : first;
+  const selected = useClient(useMemo(() => {
+    let previous: ClientState["sessions"] | undefined;
+    let result: SessionSummary | undefined;
+    return ({ sessions, status }: ClientState) => {
+      if (previous === sessions || (!homeFocused && previous && status !== "locked")) return result;
+      previous = sessions;
+      const chosen = selectedId ? sessions[selectedId] : undefined;
+      if (chosen && !chosen.archived) return result = chosen;
+      result = undefined;
+      if (!split && !detailOpened && !detailVisited) return result;
+      for (const session of Object.values(sessions)) {
+        if (session.archived) continue;
+        const priority = result ? Number(needsAttention(session)) - Number(needsAttention(result)) : 0;
+        if (!result || priority > 0 || (priority === 0 && session.updatedAt > result.updatedAt)) result = session;
+      }
+      return result;
+    };
+  }, [selectedId, split, detailOpened, detailVisited, homeFocused]));
   const select = useCallback(
     (id: string, targetComputerKey?: string) => {
       if (targetComputerKey && targetComputerKey !== computer.key) {
@@ -300,6 +219,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
     [split, computer.key],
   );
   useEffect(() => {
+    if (!homeFocused) return;
     if (split && selected) {
       setSelectedId(selected.id);
       setDetailOpened(true);
@@ -307,7 +227,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
       setDetailOpened(false);
       setTool(null);
     }
-  }, [split, selected]);
+  }, [split, selected, homeFocused]);
   const showDetail = !!selected && (split || detailOpened);
   const sideToolbar = Platform.OS === "ios" && !padTabs && hasSideToolbar(systemInsets);
   const compactLandscapeSplit = Platform.OS === "ios" && !padTabs && !sideToolbar && split && !folded && height > 0 && height < 500;
@@ -318,8 +238,8 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
   const effectiveInlineControls = inlineControls || compactLandscapeSplit;
   const navigationLayout = homeNavigationLayout(insets, systemInsets, headerHeight, !effectiveInlineControls);
   useEffect(() => {
-    if (showDetail) setDetailVisited(true);
-  }, [showDetail]);
+    if (showDetail && homeFocused) setDetailVisited(true);
+  }, [showDetail, homeFocused]);
   const online = useClient((state) => state.status === "online");
   const duoLandscapeSplit = sideToolbar && split && axis === "row" && !folded;
   const allowEmbeddedTerminal = (padRail || duoLandscapeSplit) && split && axis === "row";
@@ -366,6 +286,8 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
   const bottom = !split ? 0 : laptop
     ? Math.max(12, Platform.OS === "ios" ? insets.bottom : tabInset)
     : padTabs && !padRail ? 0 : Math.max(chrome.bottomInset, insets.bottom, systemInsets.bottom);
+  // Duo has no bottom tab bar. Let the composer supply its own keyboard/edge gap.
+  const detailBottom = sideToolbar && rowSplit ? 0 : bottom;
   const foldLayout = useMemo(() => (laptop ? { bottomReserved: bottom } : null), [laptop, bottom]);
   const sidebarTop = Platform.OS === "ios" ? (padTabs ? paneTop : navigationTop) : split ? insets.top : 0;
   const padEmpty = Platform.OS === "ios" && Platform.isPad && split && !folded && !showDetail;
@@ -376,12 +298,11 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
       ? { left: 0, top: sidebarTop, width, height: showSidebar ? Math.max(0, layout.before - sidebarTop) : 0 }
       : { left: 0, top: sidebarTop, width: showSidebar ? (split ? activeSidebarWidth : width) : 0, height: Math.max(0, height - sidebarTop) };
   const detailVisible = showDetail && (split || !showTools);
-  const detailLeft =
-    folded && axis === "row" && !showSidebar && !showTools
-      ? layout.before + layout.gap
-      : showSidebar && split && axis === "row"
-        ? sidebarWidth + (folded ? layout.gap : 0)
-        : 0;
+  // Duo's display is continuous. Split the crease between the two surfaces
+  // instead of painting the entire reserved strip as part of the sidebar.
+  const detailLeft = folded && rowSplit && !showTools
+    ? layout.before + (sideToolbar ? layout.gap / 2 : layout.gap)
+    : showSidebar && rowSplit ? sidebarWidth : 0;
   // In tabletop/laptop mode, keep the detail pane cleanly below the horizontal hinge
   // so chat messages and the composer never straddle the crease or sit under top overlays.
   const laptopDetailTop = Math.max(paneTop, layout.before + layout.gap);
@@ -428,6 +349,10 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
     onShowPanel: showPanel,
     onCollapseSidebar: collapseSidebar,
   });
+  const { createTerminal } = padTerminals;
+  const createSelectedTerminal = useCallback(() => {
+    if (selected) createTerminal(selected.id, selected.cwd);
+  }, [createTerminal, selected]);
   const openTool = useCallback(
     (panel: Panel) => {
       if (allowEmbeddedTerminal && !threePane && !showTools) setSidebarCollapsed(true);
@@ -479,7 +404,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
   }, [homeFocused, showTools, split, showDetail, laptop, laptopListOpen, closeTool]);
   const detailTopInset = Math.max(0, insets.top - paneTop);
   const paneStyle = rowSplit
-    ? { backgroundColor: colors.plain, paddingTop: paneTop, paddingBottom: bottom }
+    ? { backgroundColor: colors.plain, paddingTop: paneTop }
     : {
         backgroundColor: colors.plain,
         borderRadius: laptop ? radius.panel : 0,
@@ -490,7 +415,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
   const safeTool: Panel = activeTool ?? "changes";
   const showUnifiedPaneHeader = (padTabs || compactLandscapeSplit) && (!folded || axis === "row");
   const showPaneHeader = Platform.OS === "ios" && !showUnifiedPaneHeader && split && (!folded || axis === "row");
-  const sessionTools: HeaderAction[] = showPaneHeader
+  const sessionTools = useMemo<HeaderAction[]>(() => !split ? [] : showPaneHeader
     ? [{ ...NEW_SESSION, kind: "button" }]
     : [
         { ...NEW_SESSION, kind: "button" },
@@ -503,7 +428,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
             onPress: () => toggleTool(panel),
           }),
         ),
-      ];
+      ], [split, showPaneHeader, t, toggleTool]);
   const paneHeader = useMemo(
     () =>
       showUnifiedPaneHeader
@@ -543,13 +468,14 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
           {!padTabs && !showDetail && !effectiveInlineControls ? <HeaderActions actions={[{ ...NEW_SESSION, kind: "button" }]} /> : null}
         </>
       ) : null}
-      <View onLayout={geometry.onLayout} style={{ flex: 1, overflow: "hidden" }}>
-        <LayoutProbe onMetrics={geometry.onMetrics} revision={geometry.revision} />
+      <View style={{ flex: 1, overflow: "hidden" }}>
         <MountedMotionPane
           frame={sidebar}
           visible={showSidebar}
           fixedWidth={split && axis === "row" ? activeSidebarWidth : width}
-          style={{ zIndex: laptop ? 1 : 0 }}
+          // Beside the rail the sidebar shares its surface (raised in dark, the page's grey in light) and,
+          // like the other two panes, stops at the bottom safe area now that no navigation row fills it.
+          style={{ zIndex: laptop ? 1 : 0, ...(padRail && rowSplit ? { backgroundColor: colors.inset, paddingBottom: bottom } : {}) }}
         >
           <ConsumedTopInset height={sidebar.top}>
             {padTabs ? (
@@ -565,7 +491,6 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
                   allScope={allScope}
                   computers={computers}
                 />
-                {padRail ? <PadSidebarNavigation /> : null}
               </PadPaneGlide>
             ) : (
               <HomeList
@@ -588,12 +513,13 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
           fixedWidth={detail.width > 0 ? detail.width : undefined}
           style={{
             ...paneStyle,
+            paddingBottom: rowSplit ? detailBottom : 0,
             ...(rowSplit && !folded && showSidebar ? { borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.fill } : {}),
           }}
         >
           <ConsumedTopInset height={paneTop}>
           <SessionFoldLayoutContext value={foldLayout}>
-            {selected && (showDetail || detailVisited) ? (
+            {selected && ((homeFocused && showDetail) || detailVisited) ? (
               <>
                 {showPaneHeader ? (
                   <WorkspacePaneHeader
@@ -601,7 +527,6 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
                     online={online}
                     tool={activeTool}
                     onToggleTool={toggleTool}
-                    onOpenTerminal={allowEmbeddedTerminal ? padTerminals.openTerminal : undefined}
                   />
                 ) : null}
                 {Platform.OS !== "ios" ? (
@@ -644,7 +569,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
                         <Icon sf="sidebar.left" md="view_sidebar" size={20} color={colors.secondaryLabel} />
                       </Pressable>
                     ) : null}
-                    <SessionAvatar session={selected} size={34} />
+                    <SessionAvatar session={selected} size={34} surface={colors.plain} reachable={online} />
                     {/* A floor for the title: on a fold half the two labelled pills left it nothing in ja. */}
                     <View style={{ flex: 1, minWidth: 96, gap: 3 }}>
                       <Text numberOfLines={1} style={[type.headline, { color: colors.label }]}>
@@ -677,12 +602,14 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
                   key={`${computer.key}:${selected.id}`}
                   sessionId={selected.id}
                   embedded
-                  consumedBottomInset={padTabs && !padRail ? Math.max(bottom, insets.bottom, systemInsets.bottom) : bottom}
+                  active={homeFocused && detailVisible}
+                  consumedBottomInset={padTabs && !padRail ? Math.max(bottom, insets.bottom, systemInsets.bottom) : detailBottom}
                   navigation={Platform.OS === "ios" && showDetail && !showUnifiedPaneHeader && !compactLandscapeSplit}
                   navigationTitle={split ? "" : undefined}
-                  toolbarActions={split ? sessionTools : []}
+                  toolbarActions={sessionTools}
                   suppressChangesAction={showPaneHeader}
                   paneHeader={paneHeader}
+                  showConnectionBanner={!showSidebar || allScope}
                   onOpenPanel={openTool}
                   onOpenTerminal={allowEmbeddedTerminal ? padTerminals.openTerminal : undefined}
                   onOpenFiles={allowEmbeddedTerminal ? openFiles : undefined}
@@ -727,6 +654,7 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
           fixedWidth={split && axis === "column" ? width : toolWidth}
           style={{
             ...paneStyle,
+            paddingBottom: rowSplit ? bottom : 0,
             zIndex: laptop ? 2 : 0,
             ...(rowSplit && !folded && detailVisible ? { borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.fill } : {}),
           }}
@@ -734,22 +662,22 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
           <ConsumedTopInset height={rowSplit ? paneTop : tools.top}>
             {selected ? (
               padTabs ? (
-                <PadPaneGlide enabled={padRail} triggerKey={showTools ? 1 : 0} active={showTools} offsetX={28}>
+                <PadPaneGlide enabled={padRail} triggerKey={showTools ? 1 : 0} active={homeFocused && showTools} offsetX={28}>
                   <SessionTools
                     key={`${computer.key}:${selected.id}`}
                     sessionId={selected.id}
                     panel={safeTool}
                     onPanel={showPanel}
                     onClose={closeTool}
-                    active={showTools}
+                    active={homeFocused && showTools}
                     allowTerminal={allowEmbeddedTerminal}
                     allowFiles={allowEmbeddedTerminal}
                     terminalId={padTerminals.terminalIdFor(selected.id)}
                     availableTerminals={padTerminals.availableTerminals}
-                    onTerminalChange={(nextId) => padTerminals.setTerminalForSession(selected.id, nextId)}
+                    onTerminalChange={padTerminals.selectTerminal}
                     onSelectTerminal={padTerminals.selectTerminal}
                     onCloseTerminal={padTerminals.closeTerminal}
-                    onCreateTerminal={() => padTerminals.createTerminal(selected.id, selected.cwd)}
+                    onCreateTerminal={createSelectedTerminal}
                   />
                 </PadPaneGlide>
               ) : (
@@ -759,15 +687,15 @@ function HomeWorkspace({ allScope, computers }: { allScope: boolean; computers: 
                   panel={safeTool}
                   onPanel={showPanel}
                   onClose={closeTool}
-                  active={showTools}
+                  active={homeFocused && showTools}
                   allowTerminal={allowEmbeddedTerminal}
                   allowFiles={allowEmbeddedTerminal}
                   terminalId={padTerminals.terminalIdFor(selected.id)}
                   availableTerminals={padTerminals.availableTerminals}
-                  onTerminalChange={(nextId) => padTerminals.setTerminalForSession(selected.id, nextId)}
+                  onTerminalChange={padTerminals.selectTerminal}
                   onSelectTerminal={padTerminals.selectTerminal}
                   onCloseTerminal={padTerminals.closeTerminal}
-                  onCreateTerminal={() => padTerminals.createTerminal(selected.id, selected.cwd)}
+                  onCreateTerminal={createSelectedTerminal}
                 />
               )
             ) : null}
@@ -785,162 +713,53 @@ function WorkspacePaneHeader({
   online,
   tool,
   onToggleTool,
-  onOpenTerminal,
 }: {
   session: SessionSummary;
   online: boolean;
   tool: Panel | null;
   onToggleTool: (panel: Panel) => void;
-  onOpenTerminal?: () => void;
 }) {
-  const { t, pick } = useLocale();
+  const { pick } = useLocale();
+  const height = usePadHeaderHeight();
   const contentWidth = useContentWidth();
-  const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
-  const headerWidth = measuredWidth ?? (contentWidth > 0 ? contentWidth : null);
-  const compactScreenAction = headerWidth !== null && headerWidth < 500;
-  const showBranch = headerWidth === null || headerWidth >= 360;
+  const showBranch = !contentWidth || contentWidth >= 360;
   const git = useGitInfo(session.cwd);
   const branch = branchOf(git) ?? session.worktree?.branch;
-  const dot = sessionDot(session);
+  // The pane reopens on the tool last used in it; each tool is a labelled tab there.
+  const lastTool = useRef<Panel>("changes");
+  useEffect(() => {
+    if (tool) lastTool.current = tool;
+  }, [tool]);
   return (
     <View
-      onLayout={(event) => {
-        const next = Math.round(event.nativeEvent.layout.width);
-        if (next > 0) setMeasuredWidth((prev) => (prev === next ? prev : next));
-      }}
-      style={{
-        minHeight: onOpenTerminal ? 46 : 52,
-        paddingHorizontal: onOpenTerminal ? 12 : 14,
-        paddingVertical: onOpenTerminal ? 5 : 8,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: onOpenTerminal ? 8 : 10,
-        borderBottomWidth: StyleSheet.hairlineWidth,
-        borderBottomColor: colors.fill,
-      }}
+      style={[padHeader.bar, { height, gap: 8, paddingLeft: 16 }]}
     >
-      <SessionAvatar session={session} size={onOpenTerminal ? 26 : 28} />
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+      <SessionAvatar session={session} size={24} surface={colors.plain} reachable={online} />
+      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
         <Text numberOfLines={1} style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>
           {sessionTitle(session)}
         </Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {dot.marked ? <StatusDot color={dot.color} /> : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
           <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, flexShrink: 1 }]}>
             {baseName(session.cwd)}
           </Text>
           {branch && showBranch ? <BranchTag branch={branch} max={18} own={!!session.worktree} /> : null}
         </View>
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+      <View style={padHeader.group}>
         {online ? (
-          compactScreenAction ? (
-            <Pressable
-              onPress={() => {
-                haptics.selection();
-                router.push("/screen");
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={pick({ zh: "打开远程屏幕", en: "Remote screen", ja: "リモート画面" })}
-              hitSlop={4}
-              style={({ pressed }) => ({
-                width: 34,
-                height: 34,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: pressed ? colors.fill : "transparent",
-              })}
-            >
-              <Icon sf="display" md="desktop_windows" size={15} color={colors.secondaryLabel} />
-            </Pressable>
-          ) : (
-            <Pressable
-              onPress={() => {
-                haptics.selection();
-                router.push("/screen");
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={pick({ zh: "打开远程屏幕", en: "Remote screen", ja: "リモート画面" })}
-              hitSlop={4}
-              style={({ pressed }) => ({
-                minHeight: 34,
-                paddingHorizontal: 10,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                backgroundColor: pressed ? colors.fillStrong : colors.fill,
-              })}
-            >
-              <Icon sf="display" md="desktop_windows" size={14} color={colors.label} />
-              <Text style={[type.caption, { color: colors.label, fontWeight: "600" }]}>{t("nav.screen")}</Text>
-            </Pressable>
-          )
+          <PadHeaderButton
+            icon={{ sf: "display", md: "desktop_windows" }}
+            label={pick({ zh: "打开远程屏幕", en: "Remote screen", ja: "リモート画面" })}
+            onPress={() => router.push("/screen")}
+          />
         ) : null}
-        {(["changes", "preview"] as const).map((panel) => {
-          const active = tool === panel;
-          return (
-            <Pressable
-              key={panel}
-              onPress={() => {
-                haptics.selection();
-                onToggleTool(panel);
-              }}
-              accessibilityRole="button"
-              accessibilityState={{ selected: active }}
-              accessibilityLabel={panel === "changes" ? t("nav.changes") : t("nav.ports")}
-              hitSlop={4}
-              style={({ pressed }) => ({
-                width: 34,
-                height: 34,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: active ? colors.accentSoft : pressed ? colors.fill : "transparent",
-              })}
-            >
-              <Icon
-                sf={panel === "changes" ? "plus.forwardslash.minus" : "globe"}
-                md={panel === "changes" ? "difference" : "language"}
-                size={15}
-                color={active ? colors.accent : colors.secondaryLabel}
-              />
-            </Pressable>
-          );
-        })}
-        {onOpenTerminal ? (
-          <Pressable
-            onPress={() => {
-              haptics.selection();
-              if (tool === "terminal") onToggleTool("terminal");
-              else onOpenTerminal();
-            }}
-            accessibilityRole="button"
-            accessibilityState={{ selected: tool === "terminal" }}
-            accessibilityLabel={t("nav.terminals")}
-            hitSlop={4}
-            style={({ pressed }) => ({
-              width: 34,
-              height: 34,
-              borderRadius: radius.control,
-              borderCurve: "continuous",
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: tool === "terminal" ? colors.accentSoft : pressed ? colors.fill : "transparent",
-            })}
-          >
-            <Icon
-              sf="terminal"
-              md="terminal"
-              size={15}
-              color={tool === "terminal" ? colors.accent : colors.secondaryLabel}
-            />
-          </Pressable>
-        ) : null}
+        <PadHeaderButton
+          icon={{ sf: "sidebar.right", md: "view_sidebar" }}
+          label={pick({ zh: "工具面板", en: "Tools pane", ja: "ツールパネル" })}
+          expanded={tool !== null}
+          onPress={() => onToggleTool(tool ?? lastTool.current)}
+        />
       </View>
     </View>
   );
@@ -952,26 +771,28 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
   computerName,
   position,
   sidebar,
+  margin,
   showProject = true,
-  now,
   onSelect,
   selected,
   pinned,
   snoozed,
 }: {
+  /** The list's page margin, which a swiped row crosses to reach the screen edge. */
+  margin: number;
   session: SessionSummary;
   computerKey?: string;
   computerName?: string;
   position: RowPosition;
   sidebar: boolean;
   showProject?: boolean;
-  now: number;
   onSelect: (id: string, computerKey?: string) => void;
   selected: boolean;
   pinned: boolean;
   snoozed: boolean;
 }) {
   const swipeRef = useRef<SwipeableMethods>(null);
+  const bleed = swipeBleed(margin);
   const [swiping, setSwiping] = useState(false);
   const startSwipe = useCallback(() => setSwiping(true), []);
   const endSwipe = useCallback(() => setSwiping(false), []);
@@ -1018,10 +839,10 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
       onSwipeableWillOpen={startSwipe}
       onSwipeableClose={endSwipe}
       // The sidebar highlight is translucent. Cover the unrevealed part of both actions as the row slides.
-      childrenContainerStyle={[{ backgroundColor: colors.background }, !sidebar && swipeContentGutter]}
-      renderLeftActions={() => (
+      containerStyle={bleed.containerStyle}
+      childrenContainerStyle={[{ backgroundColor: sidebar ? colors.inset : colors.background }, bleed.childrenContainerStyle]}
+      renderLeftActions={() => !swiping ? <View style={{ width: SWIPE_ACTION_WIDTH, backgroundColor: colors.accentFill }} /> : (
         <ListSwipeAction
-          gutter={sidebar ? undefined : "right"}
           compact={sidebar}
           onPress={handlePin}
           sf={pinned ? "pin.slash" : "pin.fill"}
@@ -1032,9 +853,8 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
           color={colors.onAccent}
         />
       )}
-      renderRightActions={() => (
+      renderRightActions={() => !swiping ? <View style={{ width: SWIPE_ACTION_WIDTH, backgroundColor: colors.fillStrong }} /> : (
         <ListSwipeAction
-          gutter={sidebar ? undefined : "left"}
           compact={sidebar}
           onPress={handleArchive}
           sf={session.archived ? "tray.and.arrow.up" : "archivebox"}
@@ -1054,7 +874,6 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
         sidebar={sidebar}
         swiping={swiping}
         showProject={showProject}
-        now={now}
         onPress={handlePress}
         selected={selected}
         pinned={pinned}
@@ -1064,7 +883,7 @@ const SwipeableSessionRow = memo(function SwipeableSessionRow({
   );
 });
 
-function HomeList({
+const HomeList = memo(function HomeList({
   onSelect,
   selectedId,
   selectedComputerKey,
@@ -1112,18 +931,18 @@ function HomeList({
   const hasComputer = useHasComputer();
   const { refresh, loadMoreSessions } = useActions();
   const refreshAllComputers = useRefreshAllComputers();
-  const retained = useRetainedComputers(computers, allScope);
+  const retained = useRetainedComputers(computers, allScope && focused);
   const multiTerminals = useMultiTerminals(retained.connections, allScope);
-  const { metrics } = useMachineMetrics();
+  const { metrics } = useMachineMetrics(allScope ? "off" : "power");
   const power = metrics?.power;
   const lowBattery = isHostLowBattery(power);
-  const now = useNow(focused ? 30_000 : null);
   const [refreshing, setRefreshing] = useState(false);
   const loadingMoreRef = useRef(false);
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [filter, setFilter] = useState<HomeFilterMode>("all");
-  const words = useMemo(() => searchWords(query), [query]);
+  const deferredQuery = useDeferredValue(query);
+  const words = useMemo(() => searchWords(deferredQuery), [deferredQuery]);
   const searching = words.length > 0;
 
   const pinnedIds = usePinnedSessionIds();
@@ -1133,7 +952,7 @@ function HomeList({
   const foldedGroups = useProjectGroupFolds();
   const foldedComputers = useComputerGroupFolds();
 
-  const day = new Date(now).toDateString();
+  const day = useClockValue((now) => new Date(now).toDateString(), focused);
   const liveSigRef = useRef<string | null>(null);
   const frozenLiveRef = useRef<{ views: ClientState["views"]; promptProgress: ClientState["promptProgress"] } | null>(null);
   const { views, promptProgress } = useClient((state) => {
@@ -1293,10 +1112,13 @@ function HomeList({
 
   const frozenBuiltRef = useRef<ReturnType<typeof buildMultiComputerItems> | null>(null);
   // A snooze ends by the clock, not by anything the computer sends: while one runs, the list follows the clock.
-  const snoozeNow = Object.keys(snoozedMap).length > 0 ? now : 0;
+  const expired = useClockValue((now) => Object.values(snoozedMap).filter((until) => until <= now).length, focused);
+  // Only midnight or an actual snooze expiry changes list membership.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const snoozeNow = useMemo(() => Date.now(), [focused, day, snoozedMap, expired]);
   const { items, waiting, running, failed, pinnedCount, snoozedCount, totalTerminals, totalLiveSessions } = useMemo(() => {
     if (!focused && frozenBuiltRef.current !== null) return frozenBuiltRef.current;
-    const next = buildMultiComputerItems(computerInputs, snoozeNow || Date.now(), locale, {
+    const next = buildMultiComputerItems(computerInputs, snoozeNow, locale, {
       pinnedIds,
       snoozedMap,
       filter,
@@ -1340,6 +1162,11 @@ function HomeList({
       setFilter("all");
     }
   }, [filter, filterChips]);
+
+  const activeFilterLabel = filter === "all" ? undefined : filterChips.find((chip) => chip.key === filter)?.label;
+  // A row says which computer it is on only when rows come from more than one: with a single
+  // source the name repeated on every line and left the summary a dozen characters.
+  const nameRows = allScope && computerInputs.filter((input) => input.sessions.length + input.terminals.length > 0).length > 1;
 
   const onRefresh = useCallback(async () => {
     if (allScope) {
@@ -1387,6 +1214,8 @@ function HomeList({
     ({ item }: { item: HomeItem }) => {
       switch (item.type) {
         case "header":
+          // Under its own filter the group title would repeat the chip right above it.
+          if (item.title === activeFilterLabel) return <View style={{ height: 4 }} />;
           return <SectionHeader compact={sidebar} title={item.title} count={item.count} tone={item.warn ? colors.danger : undefined} />;
         case "locked-banner":
           return (
@@ -1646,8 +1475,7 @@ function HomeList({
                 sidebar
                 session={item.session}
                 computerKey={allScope ? item.computerKey : undefined}
-                computerName={item.computerName}
-                now={now}
+                computerName={nameRows ? item.computerName : undefined}
                 selected={selectedId === item.session.id && (!allScope || selectedComputerKey === item.computerKey)}
                 onPress={() => onSelect(item.session.id, allScope ? item.computerKey : undefined)}
               />
@@ -1658,9 +1486,8 @@ function HomeList({
               <NeedCard
                 session={item.session}
                 computerKey={allScope ? item.computerKey : undefined}
-                computerName={item.computerName}
+                computerName={nameRows ? item.computerName : undefined}
                 position={compact ? "only" : item.position}
-                now={now}
                 onPress={() => onSelect(item.session.id, allScope ? item.computerKey : undefined)}
               />
             </View>
@@ -1670,16 +1497,16 @@ function HomeList({
             <View style={compact && !sidebar && item.position !== "last" && item.position !== "only" ? { paddingBottom: 8 } : undefined}>
               <SwipeableSessionRow
                 sidebar={sidebar}
+                margin={sidebar ? 0 : compact ? 12 : listLayout.inset}
                 session={item.session}
                 computerKey={allScope ? item.computerKey : undefined}
-                computerName={item.computerName}
+                computerName={nameRows ? item.computerName : undefined}
                 position={compact ? "only" : item.position}
                 showProject={item.showProject}
-                now={now}
                 onSelect={onSelect}
                 selected={selectedId === item.session.id && (!allScope || selectedComputerKey === item.computerKey)}
                 pinned={pinnedSet.has(item.session.id)}
-                snoozed={isSessionSnoozed(item.session, now, snoozedMap)}
+                snoozed={isSessionSnoozed(item.session, snoozeNow, snoozedMap)}
               />
             </View>
           );
@@ -1690,16 +1517,15 @@ function HomeList({
                 sidebar={sidebar}
                 terminal={item.terminal}
                 computerKey={allScope ? item.computerKey : undefined}
-                computerName={item.computerName}
+                computerName={nameRows ? item.computerName : undefined}
                 showProject={item.showProject}
                 position={compact ? "only" : item.position}
-                now={now}
               />
             </View>
           );
       }
     },
-    [now, compact, sidebar, onSelect, selectedId, selectedComputerKey, pinnedSet, snoozedMap, pick, allScope],
+    [snoozeNow, compact, sidebar, onSelect, selectedId, selectedComputerKey, pinnedSet, snoozedMap, pick, allScope, activeFilterLabel, nameRows],
   );
 
   const openHeroFromIsland = useCallback(() => {
@@ -1794,6 +1620,10 @@ function HomeList({
       ) : null}
     </>
   );
+  const sortLabels: Record<HomeSortMode, string> = {
+    recent: pick({ zh: "最近活跃", en: "Recent", ja: "最近の順" }),
+    project: pick({ zh: "按项目分组", en: "By Project", ja: "プロジェクト別" }),
+  };
   const summaryNode = (
     <Summary
       small={padRail || compact}
@@ -1820,7 +1650,7 @@ function HomeList({
 
   return (
     <>
-      <View style={listInsets}>
+      <View style={[listInsets, sidebar ? { backgroundColor: colors.inset } : null]}>
         {padRail ? (
           <PadSidebarHeader
             summary={summaryNode}
@@ -1839,8 +1669,8 @@ function HomeList({
           <View
             style={{
               paddingTop: (inlineControls ? 8 : 16) + (Platform.OS === "ios" ? 0 : insets.top),
-              paddingBottom: 8,
-              gap: compact ? 6 : 4,
+              paddingBottom: 10,
+              gap: compact ? 6 : 2,
             }}
           >
             {!compact ? (
@@ -1852,59 +1682,37 @@ function HomeList({
               </View>
               {listLoaded && !empty && !searching ? (
                 <AppMenu
-                  title={pick({ zh: "会话排序方式", en: "Sort & group sessions", ja: "セッションの並び替え" })}
                   shouldOpenOnLongPress={false}
                   onOpenMenu={() => haptics.selection()}
                   actions={[
-                    {
-                      id: "project",
-                      title: pick({ zh: "按项目分组", en: "Group by Project", ja: "プロジェクト別" }),
-                      image: "folder",
-                      state: sortMode === "project" ? "on" : "off",
-                    },
-                    {
-                      id: "recent",
-                      title: pick({ zh: "按最近活跃时间", en: "Sort by Recent Activity", ja: "最近のアクティビティ順" }),
-                      image: "clock",
-                      state: sortMode === "recent" ? "on" : "off",
-                    },
+                    { id: "recent", title: sortLabels.recent, image: "clock", state: sortMode === "recent" ? "on" : "off" },
+                    { id: "project", title: sortLabels.project, image: "folder", state: sortMode === "project" ? "on" : "off" },
+                    // The list is paged and can run to hundreds of rows: its end is no place for the only way in.
+                    { id: "archived", title: t("nav.archived"), image: "archivebox" },
                   ]}
-                  onPressAction={({ nativeEvent }) => setHomeSortMode(nativeEvent.event as HomeSortMode)}
+                  onPressAction={({ nativeEvent }) => {
+                    if (nativeEvent.event === "archived") router.push({ pathname: "/archived", params: { scope: allScope ? "all" : "current" } });
+                    else setHomeSortMode(nativeEvent.event as HomeSortMode);
+                  }}
                 >
                   <View
+                    accessible
                     accessibilityRole="button"
-                    accessibilityLabel={
-                      sortMode === "project"
-                        ? pick({ zh: "当前：按项目分组，切换排序方式", en: "Grouped by project. Change sort", ja: "プロジェクト別表示。並び替えを変更" })
-                        : pick({ zh: "当前：按最近活跃时间，切换排序方式", en: "Sorted by recent activity. Change sort", ja: "最近のアクティビティ順。並び替えを変更" })
-                    }
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      minHeight: compact ? 32 : 36,
-                      paddingHorizontal: compact ? 9 : 0,
-                      borderRadius: radius.control,
-                      borderCurve: "continuous",
-                      backgroundColor: compact ? colors.fill : "transparent",
-                    }}
+                    accessibilityLabel={pick({
+                      zh: `排序：${sortLabels[sortMode]}`,
+                      en: `Sort: ${sortLabels[sortMode]}`,
+                      ja: `並び替え：${sortLabels[sortMode]}`,
+                    })}
+                    hitSlop={CONTROL_SLOP}
                   >
-                    <Icon
-                      sf={sortMode === "project" ? "folder" : "clock"}
-                      md={sortMode === "project" ? "folder_open" : "schedule"}
-                      size={12}
-                      color={colors.secondaryLabel}
-                    />
-                    {!compact ? (
-                      <>
-                        <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "500" }]}>
-                          {sortMode === "project"
-                            ? pick({ zh: "按项目", en: "By Project", ja: "プロジェクト別" })
-                            : pick({ zh: "按活跃", en: "Recent", ja: "最近順" })}
-                        </Text>
-                        <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} />
-                      </>
-                    ) : null}
+                    {compact ? (
+                      <TabActionIcon icon={sortMode === "project" ? { sf: "folder", md: "folder_open" } : { sf: "clock", md: "schedule" }} />
+                    ) : (
+                      <SortControl
+                        icon={sortMode === "project" ? { sf: "folder", md: "folder_open" } : { sf: "clock", md: "schedule" }}
+                        label={sortLabels[sortMode]}
+                      />
+                    )}
                   </View>
                 </AppMenu>
               ) : null}
@@ -1912,60 +1720,9 @@ function HomeList({
             </View>
             {compact ? searchField : null}
             {!searching && filterChips.length > 1 ? (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                keyboardShouldPersistTaps="handled"
-                contentContainerStyle={{ gap: 7, paddingHorizontal: 2 }}
-              >
-                {filterChips.map((chip) => {
-                  const active = filter === chip.key;
-                  return (
-                    <Pressable
-                      key={chip.key}
-                      onPress={() => {
-                        haptics.selection();
-                        setFilter(chip.key);
-                      }}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: active }}
-                      accessibilityLabel={chip.label}
-                      style={({ pressed }) => ({
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                        height: 32,
-                        paddingHorizontal: 12,
-                        borderRadius: 16,
-                        borderCurve: "continuous",
-                        borderWidth: StyleSheet.hairlineWidth,
-                        borderColor: "transparent",
-                        backgroundColor: active ? colors.fillStrong : "transparent",
-                        opacity: pressed ? 0.6 : 1,
-                      })}
-                    >
-                      <Text
-                        style={[
-                          type.caption,
-                          {
-                            color: active ? colors.label : colors.secondaryLabel,
-                            fontWeight: active ? "600" : "500",
-                          },
-                        ]}
-                      >
-                        {chip.label}
-                      </Text>
-                      {chip.count !== undefined ? (
-                        <View style={{ height: 18, alignItems: "center", justifyContent: "center" }}>
-                          <Text style={[type.caption2, { color: colors.secondaryLabel, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>
-                            {chip.count}
-                          </Text>
-                        </View>
-                      ) : null}
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
+              <View style={{ paddingTop: 4 }}>
+                <FilterChips chips={filterChips} selected={filter} onSelect={setFilter} bleed={listInsets.paddingHorizontal} />
+              </View>
             ) : null}
           </View>
         )}
@@ -1976,7 +1733,7 @@ function HomeList({
         keyExtractor={(item) => item.key}
         getItemType={(item) => item.type}
         renderItem={renderItem}
-        extraData={`${sidebar}:${allScope ? "all" : "one"}:${selectedId ?? ""}:${selectedComputerKey ?? ""}:${now}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${Object.keys(foldedComputers).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}:${retained.version}:${Platform.OS === "android" ? (scheme ?? "") : ""}`}
+        extraData={`${nameRows}:${sidebar}:${allScope ? "all" : "one"}:${selectedId ?? ""}:${selectedComputerKey ?? ""}:${snoozeNow}:${filter}:${sortMode}:${Object.keys(foldedGroups).join(",")}:${Object.keys(foldedComputers).join(",")}:${locale}:${pinnedIds.join(",")}:${Object.keys(snoozedMap).join(",")}:${Platform.OS === "android" ? (scheme ?? "") : ""}`}
         estimatedItemSize={sidebar ? SIDEBAR_ROW_HEIGHT : 68}
         showsVerticalScrollIndicator={!sidebar}
         recycleItems
@@ -1987,7 +1744,8 @@ function HomeList({
           ...listInsets,
           paddingBottom: padRail ? 12 : 24 + chrome.bottomInset,
         }}
-        style={{ flex: 1, backgroundColor: colors.background }}
+        // The iPad sidebar is a raised surface in dark mode; the list on it is that surface too.
+        style={{ flex: 1, backgroundColor: sidebar ? colors.inset : colors.background }}
         refreshing={refreshing}
         onRefresh={onRefresh}
         onEndReached={onEndReached}
@@ -2091,4 +1849,4 @@ function HomeList({
       />
     </>
   );
-}
+});

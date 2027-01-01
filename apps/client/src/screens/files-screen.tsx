@@ -16,7 +16,7 @@ import { BranchTag } from "@/components/branch-tag";
 import { HeaderActions, useHeaderTitleWidth } from "@/components/header-actions";
 import { Icon, type IconProps } from "@/components/icon";
 import { PadPaneGlide, PadSpringPressable } from "@/components/pad/pad-motion";
-import { PressableFeedback } from "@/components/pressable-feedback";
+import { PressableFeedback, PressedWash } from "@/components/pressable-feedback";
 import { positionOf, type RowPosition } from "@/components/session-row";
 import { EmptyState, LoadingState, LockedComputer, unreachable, WaitingForComputer } from "@/components/state-views";
 import { TextPromptModal } from "@/components/text-prompt-modal";
@@ -32,7 +32,7 @@ import { branchOf, useGitInfo } from "@/lib/worktree";
 import { ContentPane, useContentWidth } from "@/lib/content-width";
 import { FileContent } from "./file-screen";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { listLayout, radius, type } from "@/theme/type";
 
 interface Listing {
   path: string;
@@ -51,7 +51,7 @@ const CODE =
 const PROSE = /\.(md|mdx|markdown|txt|log|rst|csv|tsv|pdf)$/i;
 
 /** A rough kind from the name alone; nothing is read to draw a row. */
-function fileGlyph(name: string): Glyph {
+export function fileGlyph(name: string): Glyph {
   if (IMAGE.test(name)) return { sf: "photo", md: "image" };
   if (MEDIA.test(name)) return { sf: "play.rectangle", md: "movie" };
   if (ARCHIVE.test(name)) return { sf: "archivebox", md: "folder_zip" };
@@ -60,6 +60,18 @@ function fileGlyph(name: string): Glyph {
   return { sf: "doc", md: "draft" };
 }
 
+const FOLDER: Glyph = { sf: "folder", md: "folder" };
+
+/** A folder's short path for a breadcrumb: what leads to it, and its own name. */
+function crumbs(path: string): [lead: string, name: string] {
+  const short = shortPath(path);
+  const cut = Math.max(short.lastIndexOf("/"), short.lastIndexOf("\\"));
+  return cut < 0 || cut === short.length - 1 ? ["", short] : [short.slice(0, cut + 1), short.slice(cut + 1)];
+}
+
+/** How far a pane row's highlight reaches past its content, as the lifted row of a menu does. */
+const HIGHLIGHT_OUTSET = 8;
+
 const Row = memo(function Row({
   entry,
   position,
@@ -67,10 +79,13 @@ const Row = memo(function Row({
   onRename,
   onDelete,
   selected,
+  pane,
 }: {
   entry: DirectoryEntry;
   position: RowPosition;
   selected?: boolean;
+  /** Listed in a column beside something else: denser, and the row in use is marked like a sidebar's. */
+  pane: boolean;
   onPress: (entry: DirectoryEntry) => void;
   onRename: (entry: DirectoryEntry) => void;
   onDelete: (entry: DirectoryEntry) => void;
@@ -78,11 +93,13 @@ const Row = memo(function Row({
   const menu = useRef<FloatingMenuHandle>(null);
   const { pick } = useLocale();
   const bottom = position === "last" || position === "only";
-  const glyph: Glyph = entry.file ? fileGlyph(entry.name) : { sf: "folder.fill", md: "folder" };
+  const highlight = pane
+    ? ({ left: -HIGHLIGHT_OUTSET, right: -HIGHLIGHT_OUTSET, borderRadius: radius.control, borderCurve: "continuous" } as const)
+    : null;
   return (
     <OwnedFloatingMenu
       handle={menu}
-      previewBackground={colors.plain}
+      previewBackground={pane ? colors.plain : colors.background}
       title={entry.name}
       actions={[
         { id: "rename", title: pick({ zh: "重命名", en: "Rename", ja: "名前を変更" }), image: "square.and.pencil" },
@@ -107,45 +124,39 @@ const Row = memo(function Row({
           if (event.nativeEvent.actionName === "rename") onRename(entry);
           else if (event.nativeEvent.actionName === "delete") onDelete(entry);
         }}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 12,
-          paddingLeft: 4,
-          backgroundColor: selected ? colors.accentSoft : "transparent",
-        }}
       >
-        <View style={{ width: 24, alignItems: "center" }}>
-          <Icon {...glyph} size={entry.file ? 18 : 20} color={entry.file ? colors.secondaryLabel : colors.accent} />
-        </View>
-        <View
-          style={{
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 10,
-            minHeight: 46,
-            paddingVertical: 10,
-            paddingRight: 4,
-            borderBottomWidth: bottom ? 0 : StyleSheet.hairlineWidth,
-            borderBottomColor: colors.separator,
-          }}
-        >
-          <Text numberOfLines={1} ellipsizeMode="middle" style={[type.callout, { flex: 1, color: colors.label }]}>
-            {entry.name}
-          </Text>
-          {entry.file ? (
-            entry.size !== undefined ? (
-              <Text style={[type.footnote, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{fileSize(entry.size)}</Text>
-            ) : null
-          ) : (
-            <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
-          )}
-        </View>
+        {({ pressed }) => (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: listLayout.gap, minHeight: pane ? PANE_ROW : PAGE_ROW, paddingVertical: 8 }}>
+            {selected ? <View pointerEvents="none" style={[StyleSheet.absoluteFill, highlight, { backgroundColor: colors.accentSoft }]} /> : null}
+            <PressedWash pressed={pressed} style={highlight} />
+            <View style={{ width: listLayout.icon, alignItems: "center" }}>
+              {/* Folders and files are told apart by their shape; colour is kept for what is selected. */}
+              <Icon {...(entry.file ? fileGlyph(entry.name) : FOLDER)} size={pane ? 17 : 19} color={colors.secondaryLabel} />
+            </View>
+            <Text numberOfLines={1} ellipsizeMode="middle" style={[pane ? type.subhead : type.callout, { flex: 1, minWidth: 0, color: colors.label }]}>
+              {entry.name}
+            </Text>
+            {entry.file ? (
+              entry.size !== undefined ? (
+                <Text style={[pane ? type.caption : type.footnote, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>{fileSize(entry.size)}</Text>
+              ) : null
+            ) : (
+              <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.quaternaryLabel} weight="semibold" />
+            )}
+            {bottom || selected ? null : (
+              <View style={{ position: "absolute", left: listLayout.icon + listLayout.gap, right: 0, bottom: 0, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
+            )}
+          </View>
+        )}
       </PressableFeedback>
     </OwnedFloatingMenu>
   );
 });
+
+const PAGE_ROW = 46;
+const PANE_ROW = 40;
+/** The breadcrumb line's glyphs: each in a 44 pt target, the last one's edge on the margin. */
+const CRUMB_GLYPH = 17;
 
 function HeaderTitle({ name, path, maxWidth }: { name: string; path: string; maxWidth: number }) {
   return (
@@ -154,11 +165,9 @@ function HeaderTitle({ name, path, maxWidth }: { name: string; path: string; max
         {name}
       </Text>
       {path ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text numberOfLines={1} ellipsizeMode="head" style={[type.caption, { flexShrink: 1, color: colors.secondaryLabel }]}>
-            {path}
-          </Text>
-        </View>
+        <Text numberOfLines={1} ellipsizeMode="head" style={[type.caption, { color: colors.tertiaryLabel }]}>
+          {path}
+        </Text>
       ) : null}
     </View>
   );
@@ -182,11 +191,13 @@ export function FilesContent({
   initialPath,
   embedded = false,
   compact = false,
+  active = true,
   onPathChange,
 }: {
   initialPath?: string;
   embedded?: boolean;
   compact?: boolean;
+  active?: boolean;
   onPathChange?: (path: string) => void;
 }) {
   const insets = usePageInsets();
@@ -237,7 +248,7 @@ export function FilesContent({
 
   // (Again) whenever the computer comes back, and on "刷新".
   useEffect(() => {
-    if (!online) return;
+    if (!online || !active) return;
     let cancelled = false;
     setError(null);
     link
@@ -247,7 +258,7 @@ export function FilesContent({
     return () => {
       cancelled = true;
     };
-  }, [link, online, activePath, hidden, round]);
+  }, [link, online, active, activePath, hidden, round]);
 
   const path = listing?.path ?? activePath ?? "";
   const parentPath = path ? parentDirectory(path) : "";
@@ -257,6 +268,11 @@ export function FilesContent({
   }, [embedded, onPathChange, path]);
   const branch = branchOf(useGitInfo(path || undefined));
   const entries = listing?.entries ?? [];
+  // A column beside the reader, or the tools pane: the list is a sidebar there, not a page.
+  const pane = embedded || wide;
+  const [crumbLead, crumbName] = crumbs(path);
+  // A narrow column has no room for the branch beside the path: it heads the list instead.
+  const branchInCrumbs = embedded && (wide ? listWidth : width) >= 320;
 
   const goToDirectory = (nextPath: string) => {
     navigatedRef.current = true;
@@ -341,6 +357,8 @@ export function FilesContent({
             options={{
               title: path ? baseName(path) : pick({ zh: "文件", en: "Files", ja: "ファイル" }),
               headerTitle: () => <HeaderTitle name={path ? baseName(path) : pick({ zh: "文件", en: "Files", ja: "ファイル" })} path={path ? shortPath(path) : ""} maxWidth={headerTitleWidth} />,
+              // No line under the bar: the list starts on the same surface, as on every other page.
+              headerShadowVisible: false,
             }}
           />
           <HeaderActions
@@ -371,19 +389,18 @@ export function FilesContent({
         }}
         style={{ flex: 1, flexDirection: "row", minHeight: 0 }}
       >
-      <ContentPane style={{ width: wide ? listWidth : "100%", display: showList ? "flex" : "none", borderRightWidth: wide ? StyleSheet.hairlineWidth : 0, borderRightColor: colors.separator }}>
+      <ContentPane style={{ width: wide ? listWidth : "100%", display: showList ? "flex" : "none", borderRightWidth: wide ? StyleSheet.hairlineWidth : 0, borderRightColor: colors.fill }}>
       {embedded ? (
+        // One line says where this is and takes you up: the pane already has a header above it.
         <View
           style={{
-            minHeight: 46,
-            paddingHorizontal: 10,
-            paddingVertical: 4,
+            minHeight: 44,
+            paddingHorizontal: listLayout.inset,
             flexDirection: "row",
             alignItems: "center",
-            gap: 6,
-            backgroundColor: colors.plain,
+            gap: listLayout.gap,
             borderBottomWidth: StyleSheet.hairlineWidth,
-            borderBottomColor: colors.separator,
+            borderBottomColor: colors.fill,
           }}
         >
           <PadSpringPressable
@@ -395,88 +412,66 @@ export function FilesContent({
             accessibilityRole="button"
             accessibilityLabel={pick({ zh: "返回上一级目录", en: "Up one folder", ja: "1 つ上のフォルダへ" })}
             accessibilityState={{ disabled: !canGoUp }}
-            hitSlop={4}
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: radius.control,
-              borderCurve: "continuous",
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: canGoUp ? 1 : 0.35,
-            }}
+            hitSlop={{ top: 11, bottom: 11, left: listLayout.inset, right: listLayout.gap }}
+            // The rows' icon column: the arrow stands over the folder glyphs, the path over their names.
+            style={{ width: listLayout.icon, height: 22, alignItems: "center", justifyContent: "center" }}
           >
-            <Icon sf="chevron.left" md="arrow_back" size={14} color={colors.label} weight="semibold" />
+            <Icon sf="chevron.left" md="arrow_back" size={14} color={canGoUp ? colors.label : colors.quaternaryLabel} weight="semibold" />
           </PadSpringPressable>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text numberOfLines={1} ellipsizeMode="middle" style={[type.footnote, { color: colors.label, fontWeight: "600" }]}>
-              {path ? baseName(path) : pick({ zh: "文件", en: "Files", ja: "ファイル" })}
-            </Text>
-            {path ? (
-              <Text numberOfLines={1} ellipsizeMode="head" style={[type.caption, { color: colors.tertiaryLabel }]}>
-                {shortPath(path)}
-              </Text>
-            ) : null}
-          </View>
-          <AppMenu
-            actions={[
-              {
-                id: "hidden",
-                title: hidden ? pick({ zh: "不显示隐藏文件", en: "Hide Hidden Files", ja: "隠しファイルを隠す" }) : pick({ zh: "显示隐藏文件", en: "Show Hidden Files", ja: "隠しファイルを表示" }),
-                ...(Platform.OS === "ios" ? { image: hidden ? "eye.slash" : "eye" } : {}),
-                ...(hidden ? { state: "on" as const } : {}),
-              },
-              {
-                id: "refresh",
-                title: t("common.refresh"),
-                ...(Platform.OS === "ios" ? { image: "arrow.clockwise" } : {}),
-              },
-            ]}
-            shouldOpenOnLongPress={false}
-            onOpenMenu={() => haptics.selection()}
-            onPressAction={({ nativeEvent }) => {
-              if (nativeEvent.event === "hidden") setHidden(!hidden);
-              else if (nativeEvent.event === "refresh") setRound((value) => value + 1);
-            }}
-          >
-            <View
-              accessibilityRole="button"
-              accessibilityLabel={pick({ zh: "目录选项", en: "Folder options", ja: "フォルダのオプション" })}
-              hitSlop={4}
-              style={{
-                width: 28,
-                height: 28,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Icon sf="ellipsis" md="more_vert" size={15} color={colors.secondaryLabel} />
+          <Text numberOfLines={1} ellipsizeMode="head" style={[type.footnote, { flex: 1, minWidth: 0, color: colors.tertiaryLabel }]}>
+            {path ? crumbLead : ""}
+            <Text style={{ color: colors.label, fontWeight: "600" }}>{path ? crumbName : pick({ zh: "文件", en: "Files", ja: "ファイル" })}</Text>
+          </Text>
+          {branch && branchInCrumbs ? (
+            <View style={{ flexShrink: 0, maxWidth: "36%" }}>
+              <BranchTag branch={branch} max={16} />
             </View>
-          </AppMenu>
-          {wide && selected ? (
-            <PadSpringPressable
-              onPress={() => {
-                haptics.selection();
-                setCollapsed(true);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={pick({ zh: "收起文件列表", en: "Hide file list", ja: "ファイル一覧を隠す" })}
-              hitSlop={4}
-              style={{
-                width: 28,
-                height: 28,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: colors.fill,
+          ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", marginLeft: -listLayout.gap, marginRight: -(44 - CRUMB_GLYPH) / 2 }}>
+            {wide && selected ? (
+              <PadSpringPressable
+                onPress={() => {
+                  haptics.selection();
+                  setCollapsed(true);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={pick({ zh: "收起文件列表", en: "Hide file list", ja: "ファイル一覧を隠す" })}
+                style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
+              >
+                <Icon sf="sidebar.left" md="menu_open" size={CRUMB_GLYPH} color={colors.secondaryLabel} />
+              </PadSpringPressable>
+            ) : null}
+            <AppMenu
+              actions={[
+                {
+                  id: "hidden",
+                  title: hidden ? pick({ zh: "不显示隐藏文件", en: "Hide Hidden Files", ja: "隠しファイルを隠す" }) : pick({ zh: "显示隐藏文件", en: "Show Hidden Files", ja: "隠しファイルを表示" }),
+                  ...(Platform.OS === "ios" ? { image: hidden ? "eye.slash" : "eye" } : {}),
+                  ...(hidden ? { state: "on" as const } : {}),
+                },
+                {
+                  id: "refresh",
+                  title: t("common.refresh"),
+                  ...(Platform.OS === "ios" ? { image: "arrow.clockwise" } : {}),
+                },
+              ]}
+              shouldOpenOnLongPress={false}
+              onOpenMenu={() => haptics.selection()}
+              onPressAction={({ nativeEvent }) => {
+                if (nativeEvent.event === "hidden") setHidden(!hidden);
+                else if (nativeEvent.event === "refresh") setRound((value) => value + 1);
               }}
             >
-              <Icon sf="sidebar.left" md="menu_open" size={14} color={colors.secondaryLabel} />
-            </PadSpringPressable>
-          ) : null}
+              <View
+                accessible
+                accessibilityRole="button"
+                accessibilityLabel={pick({ zh: "目录选项", en: "Folder options", ja: "フォルダのオプション" })}
+                style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
+              >
+                <Icon sf="ellipsis" md="more_horiz" size={CRUMB_GLYPH} color={colors.secondaryLabel} />
+              </View>
+            </AppMenu>
+          </View>
         </View>
       ) : null}
       <LegendList<DirectoryEntry>
@@ -486,6 +481,7 @@ export function FilesContent({
           <Row
             entry={item}
             position={positionOf(index, entries.length)}
+            pane={pane}
             onPress={open}
             onRename={(entry) => {
               haptics.selection();
@@ -495,19 +491,21 @@ export function FilesContent({
             selected={selected === item.path}
           />
         )}
-        estimatedItemSize={46}
-        ListHeaderComponent={branch ? (
-          // A tag like the terminal's directory: the folder's branch, said once above its files.
-          <View style={{ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", height: 26, paddingHorizontal: 10, marginBottom: 12, borderRadius: radius.chip, borderCurve: "continuous", backgroundColor: colors.fill }}>
-            <BranchTag branch={branch} max={28} />
+        estimatedItemSize={pane ? PANE_ROW : PAGE_ROW}
+        ListHeaderComponent={branch && !branchInCrumbs ? (
+          // The folder's branch, said once above its files, as a project's page says it.
+          <View style={{ flexDirection: "row", paddingBottom: 8 }}>
+            <BranchTag branch={branch} font={type.footnote} max={28} />
           </View>
         ) : null}
         contentInsetAdjustmentBehavior={embedded ? "never" : "automatic"}
         contentContainerStyle={{
-          padding: embedded ? 12 : 16,
-          paddingBottom: !embedded && Platform.OS === "android" ? 16 + insets.bottom : embedded ? 12 : 16,
+          paddingHorizontal: listLayout.inset,
+          paddingTop: embedded ? 4 : 8,
+          paddingBottom: !embedded && Platform.OS === "android" ? 16 + insets.bottom : 16,
         }}
-        style={{ flex: 1, backgroundColor: colors.background }}
+        // A pane's list is on the pane's own surface; a page's on the page's.
+        style={{ flex: 1, backgroundColor: embedded ? colors.plain : colors.background }}
         ListEmptyComponent={
           error ? (
             <EmptyState
@@ -522,13 +520,13 @@ export function FilesContent({
             <EmptyState
               icon={{ sf: "folder", md: "folder_open" }}
               title={pick({ zh: "这个文件夹是空的", en: "This folder is empty", ja: "このフォルダは空です" })}
-              message={hidden ? undefined : embedded ? pick({ zh: "隐藏文件没有显示，可在目录栏 ··· 中打开。", en: "Hidden files aren't shown. Turn them on from ··· in the folder bar.", ja: "隠しファイルは非表示です。フォルダバーの ··· から表示できます。" }) : pick({ zh: "隐藏文件没有显示，可以在右上角打开。", en: "Hidden files aren't shown. Turn them on at the top right.", ja: "隠しファイルは非表示です。右上から表示できます。" })}
+              message={hidden ? undefined : embedded ? pick({ zh: "隐藏文件没有显示，可在上方的 ··· 中打开。", en: "Hidden files aren't shown. Turn them on from ··· above.", ja: "隠しファイルは非表示です。上の ··· から表示できます。" }) : pick({ zh: "隐藏文件没有显示，可以在右上角打开。", en: "Hidden files aren't shown. Turn them on at the top right.", ja: "隠しファイルは非表示です。右上から表示できます。" })}
             />
           )
         }
         ListFooterComponent={
           listing?.truncated && !error ? (
-            <Text style={[type.footnote, { color: colors.tertiaryLabel, textAlign: "center", paddingTop: 14 }]}>{pick({ zh: "只显示前 1000 项", en: "Showing the first 1,000 items", ja: "先頭 1000 件のみ表示" })}</Text>
+            <Text style={[type.footnote, { color: colors.secondaryLabel, textAlign: "center", paddingTop: 14 }]}>{pick({ zh: "只显示前 1000 项", en: "Showing the first 1,000 items", ja: "先頭 1000 件のみ表示" })}</Text>
           ) : null
         }
       />
@@ -544,7 +542,7 @@ export function FilesContent({
                 compact={compact}
                 hideBack={wide && showList}
                 backIcon={!wide ? { sf: "chevron.left", md: "arrow_back" } : undefined}
-                backLabel={wide ? (showList ? pick({ zh: "收起文件列表", en: "Hide file list", ja: "ファイル一覧を隠す" }) : pick({ zh: "显示文件列表", en: "Show file list", ja: "ファイル一覧を表示" })) : pick({ zh: "返回文件列表", en: "Back to files", ja: "ファイル一覧に戻る" })}
+                backLabel={wide ? pick({ zh: "显示文件列表", en: "Show file list", ja: "ファイル一覧を表示" }) : pick({ zh: "返回文件列表", en: "Back to files", ja: "ファイル一覧に戻る" })}
                 onBack={() => (wide ? setCollapsed((value) => !value) : setSelected(null))}
                 onRenamed={(fromPath, toPath) => {
                   setSelected((current) => (current ? rewritePathPrefix(current, fromPath, toPath) : current));
@@ -562,8 +560,8 @@ export function FilesContent({
               path={selected}
               embedded
               compact={compact}
-              backLabel={wide ? (showList ? pick({ zh: "收起文件列表", en: "Hide file list", ja: "ファイル一覧を隠す" }) : pick({ zh: "显示文件列表", en: "Show file list", ja: "ファイル一覧を表示" })) : pick({ zh: "返回文件列表", en: "Back to files", ja: "ファイル一覧に戻る" })}
-              onBack={() => (wide ? setCollapsed((value) => !value) : setSelected(null))}
+              // The navigation bar already shows and hides the list: no second button for it here.
+              hideBack
               onRenamed={(fromPath, toPath) => {
                 setSelected((current) => (current ? rewritePathPrefix(current, fromPath, toPath) : current));
                 setRound((value) => value + 1);

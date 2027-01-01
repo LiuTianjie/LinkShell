@@ -12,11 +12,12 @@ import { SheetHeader } from "@/components/sheet-header";
 import { COMPUTER_NAME_LIMIT, renameComputer, syncComputerName, useComputerNames } from "@/lib/computer-names";
 import { listComputers, relayFor, useComputers } from "@/lib/computers";
 import { accessToken, useConnection } from "@/lib/client";
+import { mobileChannelCodec } from "@/lib/channel-codec";
 import { deviceIdentity } from "@/lib/identity";
 import { createSocket } from "@/lib/socket";
 import { haptics } from "@/lib/haptics";
 import { colors } from "@/theme/colors";
-import { type, radius } from "@/theme/type";
+import { listLayout, radius, type } from "@/theme/type";
 
 export function RenameComputerScreen() {
   const { computer: key } = useLocalSearchParams<{ computer: string }>();
@@ -44,7 +45,7 @@ function ComputerNameForm({ computerKey }: { computerKey: string }) {
     const link = shared ? active.link : computer.kind === "direct"
       ? new HostLink({ url: computer.url, createSocket, accessToken: accessToken(computer) })
       : new HostLink({ url: computer.key, accessToken: accessToken(computer),
-        createSocket: () => new TunnelSocket(relayFor(computer.gateway), deviceIdentity(), computer.machine) });
+        createSocket: () => new TunnelSocket(relayFor(computer.gateway), deviceIdentity(), computer.machine, { codec: mobileChannelCodec() }) });
     target.current = link;
     setLoading(true);
     setSaving(false);
@@ -84,15 +85,15 @@ function ComputerNameForm({ computerKey }: { computerKey: string }) {
     }
   };
 
-  return <KeyboardAwareScrollView contentInsetAdjustmentBehavior="never" style={{ flex: 1, backgroundColor: colors.sheet }} contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 16, paddingBottom: insets.bottom + 24, gap: 14 }} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" bottomOffset={20}>
+  return <KeyboardAwareScrollView contentInsetAdjustmentBehavior="never" style={{ flex: 1, backgroundColor: colors.sheet }} contentContainerStyle={{ paddingHorizontal: listLayout.inset, paddingTop: 16, paddingBottom: insets.bottom + 24, gap: 14 }} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" bottomOffset={20}>
     <SheetHeader title={pick({ zh: "电脑名称", en: "Computer name", ja: "コンピュータ名" })} actions={[{ key: "save", label: saving ? pick({ zh: "同步中", en: "Syncing", ja: "同期中" }) : t("common.save"), icon: { sf: "checkmark", md: "check" }, onPress: () => void save(value), disabled: !computer || loading || saving || !machine?.naming, prominent: true }]} />
-    <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", paddingHorizontal: 16 }}>
+    <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 16 }}>
       <TextInput value={value} onChangeText={(text) => { setValue(text); setError(""); }} autoFocus selectTextOnFocus
         accessibilityLabel={pick({ zh: "电脑名称", en: "Computer name", ja: "コンピュータ名" })} placeholder={pick({ zh: "例如：办公室 Mac mini", en: "e.g. Office Mac mini", ja: "例：オフィスの Mac mini" })} placeholderTextColor={colors.placeholder as string}
         returnKeyType="done" onSubmitEditing={() => void save(value)} maxLength={COMPUTER_NAME_LIMIT} editable={Boolean(computer && machine?.naming && !loading && !saving)}
-        style={[type.body, { fontSize: 17, minHeight: 52, color: colors.label, paddingVertical: 13 }]} />
+        style={[type.body, { minHeight: 50, color: colors.label, paddingVertical: 13 }]} />
     </View>
-    <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>
+    <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
       {computer
         ? loading
           ? pick({ zh: "正在读取电脑名称…", en: "Reading the computer's name…", ja: "コンピュータ名を読み込み中…" })
@@ -101,9 +102,9 @@ function ComputerNameForm({ computerKey }: { computerKey: string }) {
             : pick({ zh: "连接电脑后可读取原名", en: "Connect to read the original name", ja: "接続すると元の名前を読み込めます" })}\n${pick({ zh: "名称保存在这台电脑上，并同步到所有端。留空可恢复原名。", en: "The name is stored on this computer and syncs everywhere. Leave it empty to restore the original.", ja: "名前はこの PC に保存され、すべての端末に同期されます。空欄にすると元の名前に戻ります。" })}`
         : pick({ zh: "这台电脑已不在设备列表中。", en: "This computer is no longer in your list.", ja: "この PC は一覧にありません。" })}
     </Text>
-    {(machine?.naming?.customName || names[computerKey]) && computer ? <Pressable accessibilityRole="button" disabled={loading || saving || !machine?.naming} onPress={() => void save("")} style={({ pressed }) => ({ minHeight: 44, justifyContent: "center", paddingHorizontal: 4, opacity: pressed || loading || saving ? 0.6 : 1 })}>
-      <Text style={[type.body, { color: colors.accent }]}>{pick({ zh: "恢复原名", en: "Restore Original Name", ja: "元の名前に戻す" })}</Text>
+    {(machine?.naming?.customName || names[computerKey]) && computer ? <Pressable accessibilityRole="button" disabled={loading || saving || !machine?.naming} onPress={() => void save("")} style={({ pressed }) => ({ alignSelf: "flex-start", minHeight: 44, justifyContent: "center", opacity: pressed || loading || saving ? 0.6 : 1 })}>
+      <Text style={[type.subhead, { color: colors.accent }]}>{pick({ zh: "恢复原名", en: "Restore Original Name", ja: "元の名前に戻す" })}</Text>
     </Pressable> : null}
-    {error ? <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.danger, paddingHorizontal: 4 }]}>{error}</Text> : null}
+    {error ? <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.danger }]}>{error}</Text> : null}
   </KeyboardAwareScrollView>;
 }

@@ -1,6 +1,6 @@
 import { randomUUID } from "expo-crypto";
-import Storage from "expo-sqlite/kv-store";
-import { useCallback, type SetStateAction } from "react";
+import Storage from "@/lib/storage";
+import { useCallback, useSyncExternalStore, type SetStateAction } from "react";
 import { useStore } from "zustand";
 import { useConnection } from "./client";
 import { composerDraftKey, createComposerDrafts, EMPTY_DRAFT, type DraftAttachment } from "./composer-drafts";
@@ -85,34 +85,52 @@ export function transferComposerDraft(computerKey: string, fromSessionId: string
   }
 }
 
-/** The welcome view only needs presence, not a re-render for every keystroke. */
+// One subscription per store. Typing only touches the matching row, and
+// only when its indicator changes between empty and present.
+const indicators = new Map<string, Set<() => void>>();
+function notifyIndicator(key: string) {
+  for (const notify of indicators.get(key) ?? []) notify();
+}
+function draftPresent(draft: typeof EMPTY_DRAFT | undefined) {
+  return !!(draft?.attachments.length || draft?.text.trim());
+}
+drafts.subscribe((state, prev) => {
+  const key = state.changedKey;
+  if (key && draftPresent(state.entries[key]) !== draftPresent(prev.entries[key])) notifyIndicator(key);
+});
+quotes.subscribe((state, prev) => {
+  const key = state.changedKey;
+  if (key && !!state.entries[key]?.length !== !!prev.entries[key]?.length) notifyIndicator(key);
+});
+
 export function useHasComposerDraft(sessionId: string) {
-  const { computer } = useConnection();
-  const key = composerDraftKey(computer.key, sessionId);
-  const hasDraft = useStore(drafts, (state) => {
-    const draft = state.entries[key];
-    return !!(draft?.text.trim() || draft?.attachments.length);
-  });
-  const hasQuotes = useStore(quotes, (state) => (state.entries[key]?.length ?? 0) > 0);
+  const { hasDraft, hasQuotes } = useSessionDraftIndicators(sessionId);
   return hasDraft || hasQuotes;
 }
 
-/** Lightweight per-row draft/quote indicators for the session list. */
 export function useSessionDraftIndicators(sessionId: string, computerKey?: string): { hasDraft: boolean; hasQuotes: boolean } {
   const { computer } = useConnection();
   const key = composerDraftKey(computerKey ?? computer.key, sessionId);
-  const hasDraft = useStore(drafts, (state) => {
-    const draft = state.entries[key];
-    return !!(draft?.text.trim() || draft?.attachments.length);
-  });
-  const hasQuotes = useStore(quotes, (state) => (state.entries[key]?.length ?? 0) > 0);
-  return { hasDraft, hasQuotes };
+  const subscribe = useCallback((notify: () => void) => {
+    let set = indicators.get(key);
+    if (!set) indicators.set(key, set = new Set());
+    set.add(notify);
+    return () => {
+      set.delete(notify);
+      if (!set.size) indicators.delete(key);
+    };
+  }, [key]);
+  const read = () => (draftPresent(drafts.getState().entries[key]) ? 1 : 0) |
+    (quotes.getState().entries[key]?.length ? 2 : 0);
+  const flags = useSyncExternalStore(subscribe, read, read);
+  return { hasDraft: !!(flags & 1), hasQuotes: !!(flags & 2) };
 }
 
 export function useComposerDraft(sessionId: string) {
   const { computer } = useConnection();
   const key = composerDraftKey(computer.key, sessionId);
   const draft = useStore(drafts, (state) => state.entries[key] ?? EMPTY_DRAFT);
+  const readDraft = useCallback(() => drafts.getState().entries[key] ?? EMPTY_DRAFT, [key]);
   const setText = useCallback(
     (next: SetStateAction<string>) => {
       drafts.getState().update(key, (current) => ({ ...current, text: typeof next === "function" ? next(current.text) : next }));
@@ -125,7 +143,7 @@ export function useComposerDraft(sessionId: string) {
     },
     [key],
   );
-  return { ...draft, setText, setAttachments };
+  return { ...draft, draftKey: key, readDraft, setText, setAttachments };
 }
 
 export function useComposerQuotes(sessionId: string) {

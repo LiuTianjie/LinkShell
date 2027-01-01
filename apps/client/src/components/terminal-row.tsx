@@ -5,7 +5,8 @@ import { memo } from "react";
 import { Alert, useColorScheme, View } from "react-native";
 import { useConnectionFor } from "@/lib/client";
 import { useComputers } from "@/lib/computers";
-import { baseName, relativeTime } from "@/lib/format";
+import { RelativeTime } from "./relative-time";
+import { baseName } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { localText } from "@/lib/locale-text";
@@ -86,7 +87,6 @@ export const TerminalRow = memo(function TerminalRow({
   position = "only",
   sidebar = false,
   showProject = true,
-  now,
 }: {
   terminal: TerminalInfo;
   computerKey?: string;
@@ -94,7 +94,6 @@ export const TerminalRow = memo(function TerminalRow({
   position?: RowPosition;
   sidebar?: boolean;
   showProject?: boolean;
-  now: number;
 }) {
   const { link } = useConnectionFor(computerKey);
   const { pick } = useLocale();
@@ -106,7 +105,7 @@ export const TerminalRow = memo(function TerminalRow({
       leading={<TerminalTile size={sidebar ? 16 : 20} busy={state.busy} dimmed={state.ended} />}
       title={state.title}
       titleMono={state.mono}
-      time={relativeTime(terminal.activeAt, now)}
+      time={<RelativeTime at={terminal.activeAt} />}
       project={project}
       detail={state.detail}
       detailColor={state.busy ? colors.running : state.failed ? colors.danger : colors.secondaryLabel}

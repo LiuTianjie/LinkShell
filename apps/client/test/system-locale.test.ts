@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // "Follow the system" on a Chinese or Japanese phone: the app's language comes from the system's
 // own list (`link-layout`'s `preferredLanguages`), not from Hermes' Intl, which reports the
 // localization iOS picked among the ones the app declares.
-vi.mock("expo-sqlite/kv-store", () => ({ default: { getItemSync: () => null, setItemSync: () => {} } }));
+vi.mock("@/lib/storage", () => ({ default: { getItemSync: () => null, setItemSync: () => {} } }));
 
 const globals = globalThis as { expo?: { modules?: Record<string, unknown> } };
 const require = createRequire(import.meta.url);

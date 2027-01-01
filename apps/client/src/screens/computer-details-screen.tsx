@@ -2,7 +2,6 @@ import {
   formatUpgradeElapsed,
   hasHostFeature,
   isRemoteUpgradeInFlight,
-  isRemoteUpgradeRunning,
   remoteUpgradeChannelLabel,
   remoteUpgradePhaseLabel,
   remoteUpgradeSteps,
@@ -12,7 +11,7 @@ import type { AgentInfo, GatewayStatus, SessionSummary } from "@linkshell/wire";
 import * as Clipboard from "expo-clipboard";
 import { router } from "expo-router";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { ActivityIndicator, Alert, Pressable, ScrollView, View } from "react-native";
 import { usePageInsets } from "@/components/adaptive-page";
 import { Text } from "@/components/fixed-text";
 import { needsAttention, sessionTitle } from "@/lib/describe";
@@ -22,13 +21,13 @@ import { usePorts } from "@/lib/ports";
 import { AgentTile } from "@/components/agent-tile";
 import { Icon } from "@/components/icon";
 import { Button } from "@/components/button";
-import { LinkDot } from "@/components/status";
 import { relativeTime } from "@/lib/format";
 import { formatConnectionDetail } from "@/components/connection-banner";
 import { ComputerArt } from "@/components/computer-art";
 import { ComputerMetrics } from "@/components/computer-metrics";
 import { SettingsDivider, SettingsRow, SettingsSection } from "@/components/settings-list";
-import { ComputerSheetHeading, ComputerAction, useComputerPresentation } from "@/components/computer-controls";
+import { ComputerAction, useComputerPresentation } from "@/components/computer-controls";
+import { SheetHeader } from "@/components/sheet-header";
 import { useClient, useConnection, useConnectionFor } from "@/lib/client";
 import {
   checkMobileRemoteUpgrade,
@@ -41,11 +40,10 @@ import { haptics } from "@/lib/haptics";
 import { deviceIdentity } from "@/lib/identity";
 import { useLocale } from "@/lib/locale";
 import { useMachineMetrics } from "@/lib/machine-metrics";
-import { AnimatedChevron, SmoothDisclosure } from "@/lib/motion";
 import { sheetBottom } from "@/lib/sheet-bottom";
 import { agentCapabilityTags, agentLook, tierCopy } from "@/theme/agents";
 import { colors } from "@/theme/colors";
-import { mono, radius, type } from "@/theme/type";
+import { listLayout, mono, radius, type } from "@/theme/type";
 
 function hostOf(url: string): string {
   try {
@@ -66,7 +64,15 @@ const authMethod: Record<string, string> = {
   vertex: "Google Vertex",
 };
 
-function AgentRow({ agent, first, online }: { agent: AgentInfo; first: boolean; online: boolean }) {
+/** Where a row's text starts: the sheet's one text edge, past the icon column. */
+const TEXT_INSET = listLayout.icon + listLayout.gap;
+
+/** What an expanded row opened: the same rows, continuing on the text edge. */
+function Nested({ children }: { children: ReactNode }) {
+  return <View style={{ paddingLeft: TEXT_INSET }}>{children}</View>;
+}
+
+function AgentRow({ agent, online }: { agent: AgentInfo; online: boolean }) {
   const { locale, t, pick } = useLocale();
   const pending = useClient((state) => state.interactions[agent.id]?.length ?? 0);
   const look = agentLook(agent.id, agent.label);
@@ -77,139 +83,95 @@ function AgentRow({ agent, first, online }: { agent: AgentInfo; first: boolean; 
   const auth =
     agent.auth?.state === "ok" && agent.auth.method ? (authMethod[agent.auth.method] ?? agent.auth.method) : null;
   const capabilities = agentCapabilityTags(agent, locale);
+  // How it works with the phone leads the facts, as words: a tag per agent made the list a row of badges.
   const detail = missing
     ? (agent.auth?.hint ?? pick({ zh: "还没登录", en: "Not signed in", ja: "未ログイン" }))
-    : [agent.version ? `v${agent.version.replace(/^v/i, "")}` : undefined, auth, ...capabilities]
+    : [tierCopy[agent.tier]?.label, agent.version ? `v${agent.version.replace(/^v/i, "")}` : undefined, auth, ...capabilities]
         .filter(Boolean)
         .join(" · ") || pick({ zh: "可用", en: "Ready", ja: "利用可能" });
-  const tierLabel = tierCopy[agent.tier]?.label;
 
   return (
     <View>
-      {first ? null : (
-        <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator, marginLeft: 44 }} />
-      )}
-      <View style={{ paddingVertical: 10, gap: 10 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-          <Pressable
-            disabled={!ready}
-            accessibilityRole={ready ? "button" : undefined}
-            accessibilityLabel={ready ? pick({ zh: `${look.name}，新建会话`, en: `${look.name}, new session`, ja: `${look.name}、新規セッション` }) : look.name}
-            onPress={() => {
-              haptics.selection();
-              router.push({ pathname: "/new", params: { agent: agent.id } });
-            }}
-            style={({ pressed }) => ({
-              flex: 1,
-              minWidth: 0,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 12,
-              opacity: ready && pressed ? 0.65 : 1,
-            })}
-          >
-            <AgentTile agent={agent.id} size={34} dimmed={!agent.installed} />
-            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <Text
-                  numberOfLines={1}
-                  style={[type.callout, { fontWeight: "600", color: colors.label, flexShrink: 1 }]}
-                >
-                  {look.name}
-                </Text>
-                {tierLabel ? (
-                  <View
-                    style={{
-                      paddingHorizontal: 6,
-                      paddingVertical: 1,
-                      borderRadius: radius.chip,
-                      borderCurve: "continuous",
-                      backgroundColor: agent.tier === "multi_client" ? colors.accentSoft : colors.fill,
-                    }}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        type.caption,
-                        {
-                          fontWeight: "600",
-                          color: agent.tier === "multi_client" ? colors.accent : colors.secondaryLabel,
-                        },
-                      ]}
-                    >
-                      {tierLabel}
-                    </Text>
-                  </View>
-                ) : null}
-              </View>
-              <Text
-                numberOfLines={2}
-                style={[type.footnote, { color: missing ? colors.waiting : colors.secondaryLabel }]}
-              >
-                {detail}
-              </Text>
-            </View>
-          </Pressable>
-          {missing ? <Icon sf="exclamationmark.circle.fill" md="error" size={16} color={colors.waiting} /> : null}
-          {agent.capabilities.acp ? (
-            <Button
-              title={
-                pending ? `${pick({ zh: "等你处理", en: "Needs You", ja: "確認待ち" })} ${pending}` : t("nav.settings")
-              }
-              size="small"
-              variant={pending ? "warning" : "plain"}
-              onPress={() => router.push({ pathname: "/acp", params: { agent: agent.id } })}
-            />
-          ) : ready ? (
-            <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} weight="semibold" />
-          ) : null}
-        </View>
-        {missing && login ? (
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 10,
-              marginLeft: 46,
-              padding: 10,
-              borderRadius: radius.control,
-              borderCurve: "continuous",
-              backgroundColor: colors.code,
-            }}
-          >
-            <Text
-              selectable
-              style={{
-                flex: 1,
-                fontFamily: mono,
-                fontSize: 13,
-                color: colors.codeText,
-              }}
-            >
-              {login}
+      <SettingsDivider inset={TEXT_INSET} />
+      <View style={{ minHeight: 52, flexDirection: "row", alignItems: "center", gap: listLayout.gap }}>
+        <Pressable
+          disabled={!ready}
+          accessibilityRole={ready ? "button" : undefined}
+          accessibilityLabel={ready ? pick({ zh: `${look.name}，新建会话`, en: `${look.name}, new session`, ja: `${look.name}、新規セッション` }) : look.name}
+          onPress={() => {
+            haptics.selection();
+            router.push({ pathname: "/new", params: { agent: agent.id } });
+          }}
+          style={({ pressed }) => ({
+            flex: 1,
+            minWidth: 0,
+            minHeight: 52,
+            paddingVertical: 10,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: listLayout.gap,
+            opacity: ready && pressed ? 0.6 : 1,
+          })}
+        >
+          <AgentTile agent={agent.id} size={listLayout.icon} dimmed={!agent.installed} />
+          <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+            <Text numberOfLines={1} style={[type.callout, { color: colors.label }]}>
+              {look.name}
             </Text>
-            <Button
-              title={copied ? t("common.copied") : t("common.copy")}
-              size="small"
-              icon={{
-                sf: copied ? "checkmark" : "doc.on.doc",
-                md: copied ? "check" : "content_copy",
-              }}
-              onPress={() => {
-                void Clipboard.setStringAsync(login);
-                haptics.success();
-                setCopied(true);
-                setTimeout(() => setCopied(false), 2000);
-              }}
-            />
+            <Text numberOfLines={2} style={[type.footnote, { color: missing ? colors.waiting : colors.secondaryLabel }]}>
+              {detail}
+            </Text>
           </View>
+        </Pressable>
+        {agent.capabilities.acp ? (
+          <Button
+            title={
+              pending ? `${pick({ zh: "等你处理", en: "Needs You", ja: "確認待ち" })} ${pending}` : t("nav.settings")
+            }
+            size="small"
+            variant={pending ? "warning" : "plain"}
+            onPress={() => router.push({ pathname: "/acp", params: { agent: agent.id } })}
+          />
+        ) : ready ? (
+          <Icon sf="chevron.right" md="chevron_right" size={13} color={colors.quaternaryLabel} weight="semibold" />
         ) : null}
       </View>
+      {missing && login ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+            marginLeft: TEXT_INSET,
+            marginBottom: 10,
+            paddingLeft: 12,
+            paddingRight: 4,
+            borderRadius: radius.control,
+            borderCurve: "continuous",
+            backgroundColor: colors.code,
+          }}
+        >
+          <Text selectable style={{ flex: 1, fontFamily: mono, fontSize: 13, color: colors.codeText }}>
+            {login}
+          </Text>
+          <Button
+            title={copied ? t("common.copied") : t("common.copy")}
+            size="small"
+            variant="plain"
+            onPress={() => {
+              void Clipboard.setStringAsync(login);
+              haptics.success();
+              setCopied(true);
+              setTimeout(() => setCopied(false), 2000);
+            }}
+          />
+        </View>
+      ) : null}
     </View>
   );
 }
 
-function CatalogAgentRow({ agent, first }: { agent: AgentInfo; first: boolean }) {
+function CatalogAgentRow({ agent }: { agent: AgentInfo }) {
   const { t, pick } = useLocale();
   const look = agentLook(agent.id, agent.label);
   const [copied, setCopied] = useState(false);
@@ -217,19 +179,17 @@ function CatalogAgentRow({ agent, first }: { agent: AgentInfo; first: boolean })
 
   return (
     <View>
-      {first ? null : (
-        <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator, marginLeft: 38 }} />
-      )}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8 }}>
-        <AgentTile agent={agent.id} size={28} dimmed />
-        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-          <Text numberOfLines={1} style={[type.subhead, { fontWeight: "500", color: colors.label }]}>
+      <SettingsDivider inset={TEXT_INSET} />
+      <View style={{ minHeight: 52, paddingVertical: 4, flexDirection: "row", alignItems: "center", gap: listLayout.gap }}>
+        <AgentTile agent={agent.id} size={listLayout.icon} dimmed />
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text numberOfLines={1} style={[type.callout, { color: colors.label }]}>
             {look.name}
           </Text>
           <Text
             numberOfLines={1}
             style={[
-              install ? { fontFamily: mono, fontSize: 11, lineHeight: 15 } : type.caption,
+              install ? { fontFamily: mono, fontSize: 12, lineHeight: 16 } : type.footnote,
               { color: colors.tertiaryLabel },
             ]}
           >
@@ -238,31 +198,34 @@ function CatalogAgentRow({ agent, first }: { agent: AgentInfo; first: boolean })
           </Text>
         </View>
         {install ? (
-          <Pressable
-            accessibilityRole="button"
+          <Button
+            title={copied ? t("common.copied") : t("common.copy")}
             accessibilityLabel={`${t("common.copy")} ${look.name}`}
-            hitSlop={8}
+            size="small"
+            variant="plain"
             onPress={() => {
               void Clipboard.setStringAsync(install);
               haptics.success();
               setCopied(true);
               setTimeout(() => setCopied(false), 1800);
             }}
-            style={({ pressed }) => ({
-              paddingHorizontal: 9,
-              paddingVertical: 4,
-              borderRadius: radius.chip,
-              borderCurve: "continuous",
-              backgroundColor: copied ? colors.okSoft : colors.fill,
-              opacity: pressed ? 0.65 : 1,
-            })}
-          >
-            <Text style={[type.caption, { fontWeight: "600", color: copied ? colors.ok : colors.secondaryLabel }]}>
-              {copied ? t("common.copied") : t("common.copy")}
-            </Text>
-          </Pressable>
+          />
         ) : null}
       </View>
+    </View>
+  );
+}
+
+function CatalogGroup({ title, agents }: { title: string; agents: AgentInfo[] }) {
+  if (!agents.length) return null;
+  return (
+    <View>
+      <Text style={[type.footnote, { color: colors.secondaryLabel, paddingLeft: TEXT_INSET, paddingTop: 10, paddingBottom: 6 }]}>
+        {title}
+      </Text>
+      {agents.map((agent) => (
+        <CatalogAgentRow key={agent.id} agent={agent} />
+      ))}
     </View>
   );
 }
@@ -278,89 +241,25 @@ function UninstalledAgentsCatalog({ agents }: { agents: AgentInfo[] }) {
     () => agents.filter((agent) => agentLook(agent.id, agent.label).group !== "domestic"),
     [agents],
   );
-  const preview = useMemo(() => [...domestic, ...global].slice(0, 6), [domestic, global]);
 
   if (!agents.length) return null;
 
   return (
     <View>
-      <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
-        onPress={() => {
-          haptics.selection();
-          setOpen((value) => !value);
-        }}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 10,
-          minHeight: 46,
-          paddingVertical: 10,
-          opacity: pressed ? 0.65 : 1,
-        })}
-      >
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text numberOfLines={1} style={[type.subhead, { fontWeight: "500", color: colors.secondaryLabel }]}>
-            {pick({
-              zh: `更多支持的 Agent（未安装 ${agents.length}）`,
-              en: `More Supported Agents (${agents.length})`,
-              ja: `その他の対応 Agent（未導入 ${agents.length}）`,
-            })}
-          </Text>
-          {!open ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, marginTop: 3 }}>
-              {preview.map((agent) => (
-                <AgentTile key={agent.id} agent={agent.id} size={20} dimmed />
-              ))}
-              {agents.length > preview.length ? (
-                <Text
-                  style={[type.caption, { color: colors.tertiaryLabel, marginLeft: 2, fontVariant: ["tabular-nums"] }]}
-                >
-                  +{agents.length - preview.length}
-                </Text>
-              ) : null}
-            </View>
-          ) : null}
-        </View>
-        <AnimatedChevron open={open} size={12} color={colors.tertiaryLabel} />
-      </Pressable>
-
-      <SmoothDisclosure open={open}>
-        <View style={{ paddingBottom: 8, gap: 10 }}>
-          {domestic.length > 0 ? (
-            <View style={{ gap: 2 }}>
-              <Text
-                style={[
-                  type.caption,
-                  { fontWeight: "600", color: colors.tertiaryLabel, paddingTop: 2, paddingBottom: 4 },
-                ]}
-              >
-                {pick({ zh: "国产主流", en: "Chinese Coding Agents", ja: "中国主要 Agent" })}
-              </Text>
-              {domestic.map((agent, index) => (
-                <CatalogAgentRow key={agent.id} agent={agent} first={index === 0} />
-              ))}
-            </View>
-          ) : null}
-          {global.length > 0 ? (
-            <View style={{ gap: 2 }}>
-              <Text
-                style={[
-                  type.caption,
-                  { fontWeight: "600", color: colors.tertiaryLabel, paddingTop: 4, paddingBottom: 4 },
-                ]}
-              >
-                {pick({ zh: "国际与开源", en: "Global & Open Source", ja: "グローバル / OSS" })}
-              </Text>
-              {global.map((agent, index) => (
-                <CatalogAgentRow key={agent.id} agent={agent} first={index === 0} />
-              ))}
-            </View>
-          ) : null}
-        </View>
-      </SmoothDisclosure>
+      <SettingsDivider inset={TEXT_INSET} />
+      <ComputerAction
+        icon={{ sf: "square.and.arrow.down", md: "download" }}
+        label={pick({ zh: "更多支持的 Agent", en: "More supported agents", ja: "その他の対応 Agent" })}
+        detail={pick({ zh: `未安装 ${agents.length}`, en: `${agents.length} not installed`, ja: `未導入 ${agents.length}` })}
+        expanded={open}
+        onPress={() => setOpen((value) => !value)}
+      />
+      {open ? (
+        <>
+          <CatalogGroup title={pick({ zh: "国产主流", en: "Chinese Coding Agents", ja: "中国主要 Agent" })} agents={domestic} />
+          <CatalogGroup title={pick({ zh: "国际与开源", en: "Global & Open Source", ja: "グローバル / OSS" })} agents={global} />
+        </>
+      ) : null}
     </View>
   );
 }
@@ -369,61 +268,30 @@ type PairedDevice = GatewayStatus["devices"][number];
 
 function DeviceRow({ device, own, onRemove }: { device: PairedDevice; own: boolean; onRemove: () => void }) {
   const { t, pick } = useLocale();
+  const name = device.name || pick({ zh: "手机", en: "Device", ja: "デバイス" });
   return (
     <View>
-      <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator, marginLeft: 44 }} />
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 10 }}>
-        <View
-          style={{
-            width: 32,
-            height: 32,
-            borderRadius: radius.control,
-            borderCurve: "continuous",
-            backgroundColor: colors.fill,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Icon sf="iphone" md="smartphone" size={16} color={colors.label} />
-        </View>
-        <View style={{ flex: 1, gap: 1 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text numberOfLines={1} style={[type.callout, { flexShrink: 1, fontWeight: "500", color: colors.label }]}>
-              {device.name || pick({ zh: "手机", en: "Device", ja: "デバイス" })}
-            </Text>
-            {own ? (
-              <View
-                style={{
-                  paddingHorizontal: 6,
-                  paddingVertical: 1,
-                  borderRadius: radius.chip,
-                  borderCurve: "continuous",
-                  backgroundColor: colors.fill,
-                }}
-              >
-                <Text style={[type.caption, { color: colors.label, fontWeight: "600" }]}>
-                  {pick({ zh: "本机", en: "This device", ja: "この端末" })}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-            <LinkDot health={device.online ? "online" : "offline"} />
-            <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.secondaryLabel }]}>
-              {device.online ? t("connection.online") : t("connection.offline")} · {relativeTime(device.pairedAt)}
-            </Text>
-          </View>
-        </View>
-        <Pressable
-          onPress={onRemove}
-          accessibilityRole="button"
-          accessibilityLabel={t("session.delete")}
-          hitSlop={10}
-          style={({ pressed }) => ({ paddingHorizontal: 6, paddingVertical: 6, opacity: pressed ? 0.6 : 1 })}
-        >
-          <Text style={[type.subhead, { color: colors.danger }]}>{pick({ zh: "移除", en: "Remove", ja: "削除" })}</Text>
-        </Pressable>
-      </View>
+      <SettingsDivider inset={TEXT_INSET} />
+      <SettingsRow
+        icon={{ sf: "iphone", md: "smartphone" }}
+        title={name}
+        detail={[
+          own ? pick({ zh: "本机", en: "This device", ja: "この端末" }) : undefined,
+          device.online ? t("connection.online") : t("connection.offline"),
+          relativeTime(device.pairedAt),
+        ].filter(Boolean).join(" · ")}
+        accessory={
+          <Pressable
+            onPress={onRemove}
+            accessibilityRole="button"
+            accessibilityLabel={`${pick({ zh: "移除", en: "Remove", ja: "削除" })} ${name}`}
+            hitSlop={12}
+            style={({ pressed }) => ({ minHeight: 32, justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+          >
+            <Text style={[type.subhead, { color: colors.danger }]}>{pick({ zh: "移除", en: "Remove", ja: "削除" })}</Text>
+          </Pressable>
+        }
+      />
     </View>
   );
 }
@@ -439,7 +307,7 @@ function ComputerPanel({ title, children, expanded, onToggle, detail, icon }: {
   return (
     <View>
       <SettingsRow icon={icon} title={title} value={detail} expanded={expanded} onPress={onToggle} />
-      {expanded ? <View style={{ paddingBottom: 8 }}>{children}</View> : null}
+      {expanded ? children : null}
     </View>
   );
 }
@@ -472,9 +340,8 @@ function DevicesSection({ defaultExpanded }: { defaultExpanded: boolean }) {
 
   if (!gateway) return null;
   const off = gateway.status === "off";
-  const up = gateway.status === "online";
   const own = deviceIdentity().id;
-  const state = up
+  const state = gateway.status === "online"
     ? t("connection.online")
     : gateway.status === "connecting"
       ? t("connection.connecting")
@@ -518,65 +385,43 @@ function DevicesSection({ defaultExpanded }: { defaultExpanded: boolean }) {
   };
 
   return (
+    <>
+    <SettingsDivider inset={TEXT_INSET} />
     <ComputerPanel
-      icon={{ sf: "antenna.radiowaves.left.and.right", md: "devices" }}
-      title={pick({ zh: "连接与配对设备", en: "Relay & Paired Devices", ja: "中継とペアリング端末" })}
+      icon={{ sf: "antenna.radiowaves.left.and.right", md: "cell_tower" }}
+      // The row reports the computer's link to its relay and the phones paired through it, not this phone's connection.
+      title={pick({ zh: "中继与配对设备", en: "Relay & Paired Devices", ja: "中継とペアリング端末" })}
       expanded={expanded}
       onToggle={() => {
         haptics.selection();
         setExpanded((value) => !value);
       }}
-      detail={gateway.devices.length > 0 ? String(gateway.devices.length) : state}
+      detail={
+        gateway.devices.length > 0
+          ? pick({ zh: `${gateway.devices.length} 台设备`, en: `${gateway.devices.length} paired`, ja: `${gateway.devices.length} 台` })
+          : off
+            ? pick({ zh: "未启用中继", en: "Relay off", ja: "中継オフ" })
+            : undefined
+      }
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 10 }}>
-        <View
-          style={{
-            width: 32,
-            height: 32,
-            borderRadius: radius.control,
-            borderCurve: "continuous",
-            backgroundColor: colors.fill,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Icon
-            sf="antenna.radiowaves.left.and.right"
-            md="cell_tower"
-            size={16}
-            color={off ? colors.tertiaryLabel : colors.label}
-          />
+      <SettingsDivider inset={TEXT_INSET} />
+      <Nested>
+        <SettingsRow
+          title={off ? t("connection.lanDirect") : hostOf(gateway.url ?? "")}
+          detail={
+            off
+              ? pick({ zh: "未启用中继，仅限同一局域网直连", en: "No relay: local network only", ja: "中継なし：同一ネットワーク内のみ" })
+              : pick({ zh: `中继${state}`, en: `Relay: ${state}`, ja: `中継：${state}` })
+          }
+        />
+      </Nested>
+      {gateway.devices.map((device) => (
+        <View key={device.id} style={{ opacity: removing === device.id ? 0.4 : 1 }}>
+          <DeviceRow device={device} own={device.id === own} onRemove={() => remove(device)} />
         </View>
-        <View style={{ flex: 1, gap: 1 }}>
-          <Text numberOfLines={1} style={[type.callout, { fontWeight: "500", color: colors.label }]}>
-            {off ? t("connection.lanDirect") : hostOf(gateway.url ?? "")}
-          </Text>
-          {off ? (
-            <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
-              {pick({ zh: "仅限同一局域网直连", en: "Local Wi-Fi only", ja: "同一ネットワーク内のみ" })}
-            </Text>
-          ) : (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              <LinkDot
-                health={
-                  up ? "online" : gateway.status === "connecting" ? "connecting" : gateway.error ? "error" : "offline"
-                }
-              />
-              <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.secondaryLabel }]}>
-                {state}
-              </Text>
-            </View>
-          )}
-        </View>
-      </View>
-      {gateway.devices.length > 0
-        ? gateway.devices.map((device) => (
-            <View key={device.id} style={{ opacity: removing === device.id ? 0.4 : 1 }}>
-              <DeviceRow device={device} own={device.id === own} onRemove={() => remove(device)} />
-            </View>
-          ))
-        : null}
+      ))}
     </ComputerPanel>
+    </>
   );
 }
 
@@ -597,7 +442,6 @@ function RemoteUpgradeStatus({
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const inFlight = isRemoteUpgradeInFlight(entry.stage);
-  const running = isRemoteUpgradeRunning(entry.stage);
 
   useEffect(() => {
     if (!inFlight) return undefined;
@@ -728,92 +572,61 @@ function RemoteUpgradeStatus({
   })();
 
   return (
-    <View
-      style={{
-        borderTopWidth: StyleSheet.hairlineWidth,
-        borderTopColor: colors.fillStrong,
-        paddingVertical: 12,
-        gap: 10,
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-        {inFlight ? (
-          <ActivityIndicator size="small" color={tintColor} />
-        ) : (
-          <Icon
-            sf={
-              entry.stage === "succeeded" || entry.stage === "up_to_date"
-                ? "checkmark.circle.fill"
-                : entry.stage === "available"
-                  ? "arrow.down.circle.fill"
-                  : entry.stage === "unsupported"
-                    ? "exclamationmark.triangle.fill"
-                    : "exclamationmark.circle.fill"
-            }
-            md={
-              entry.stage === "succeeded" || entry.stage === "up_to_date"
-                ? "check_circle"
-                : entry.stage === "available"
-                  ? "system_update"
-                  : entry.stage === "unsupported"
-                    ? "warning"
-                    : "error"
-            }
-            size={18}
-            color={tintColor}
-          />
-        )}
+    <View style={{ gap: 10 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: listLayout.gap }}>
+        <View style={{ width: listLayout.icon, alignItems: "center" }}>
+          {inFlight ? (
+            <ActivityIndicator size="small" color={tintColor} />
+          ) : (
+            <Icon
+              sf={
+                entry.stage === "succeeded" || entry.stage === "up_to_date"
+                  ? "checkmark.circle.fill"
+                  : entry.stage === "available"
+                    ? "arrow.down.circle.fill"
+                    : entry.stage === "unsupported"
+                      ? "exclamationmark.triangle.fill"
+                      : "exclamationmark.circle.fill"
+              }
+              md={
+                entry.stage === "succeeded" || entry.stage === "up_to_date"
+                  ? "check_circle"
+                  : entry.stage === "available"
+                    ? "system_update"
+                    : entry.stage === "unsupported"
+                      ? "warning"
+                      : "error"
+              }
+              size={19}
+              color={tintColor}
+            />
+          )}
+        </View>
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text style={[type.callout, { fontWeight: "600", color: colors.label }]}>{title}</Text>
+          <Text style={[type.callout, { color: colors.label }]}>{title}</Text>
           {versionText || channelLabel || statsParts.length > 0 ? (
-            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-              {versionText ? (
-                <Text style={[type.caption, { fontFamily: mono, color: colors.secondaryLabel }]}>
-                  {versionText}
-                </Text>
-              ) : null}
-              {channelLabel ? (
-                <View
-                  style={{
-                    paddingHorizontal: 6,
-                    paddingVertical: 1,
-                    borderRadius: radius.chip,
-                    backgroundColor: colors.fill,
-                  }}
-                >
-                  <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
-                    {channelLabel}
-                  </Text>
-                </View>
-              ) : null}
+            <Text style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
+              {[versionText, channelLabel].filter(Boolean).join(" · ")}
               {statsParts.length > 0 ? (
-                <Text style={[type.caption, { color: tintColor, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>
-                  {statsParts.join(" · ")}
+                <Text style={{ color: tintColor, fontWeight: "600" }}>
+                  {versionText || channelLabel ? " · " : ""}{statsParts.join(" · ")}
                 </Text>
               ) : null}
-            </View>
+            </Text>
           ) : null}
         </View>
         {canDismiss ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("common.close")}
-            hitSlop={8}
+            hitSlop={12}
             onPress={() => {
               haptics.selection();
               onDismiss();
             }}
-            style={({ pressed }) => ({
-              width: 28,
-              height: 28,
-              borderRadius: 14,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: colors.fill,
-              opacity: pressed ? 0.6 : 1,
-            })}
+            style={({ pressed }) => ({ width: 20, height: 20, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
           >
-            <Icon sf="xmark" md="close" size={12} color={colors.secondaryLabel} weight="semibold" />
+            <Icon sf="xmark" md="close" size={14} color={colors.secondaryLabel} weight="semibold" />
           </Pressable>
         ) : null}
       </View>
@@ -881,6 +694,7 @@ function RemoteUpgradeStatus({
           style={{
             padding: 10,
             borderRadius: radius.control,
+            borderCurve: "continuous",
             backgroundColor: colors.dangerSoft,
           }}
         >
@@ -912,7 +726,7 @@ function RemoteUpgradeStatus({
             {hasLogs ? (
               <Pressable
                 accessibilityRole="button"
-                hitSlop={6}
+                hitSlop={14}
                 onPress={() => {
                   haptics.selection();
                   setLogsExpanded((v) => !v);
@@ -951,45 +765,36 @@ function RemoteUpgradeStatus({
         </View>
       ) : null}
 
+      {/* Dismissing is the x in the corner at every stage; the row below holds the one thing to do next. */}
       {entry.stage === "available" ? (
-        <View style={{ flexDirection: "row", gap: 10, paddingTop: 2 }}>
-          <Button
-            title={
-              entry.mode === "interactive"
-                ? pick({ zh: "在远端打开更新", en: "Open Updater", ja: "Mac で開く" })
-                : pick({ zh: "立即更新", en: "Update Now", ja: "今すぐ更新" })
-            }
-            variant="primary"
-            size="small"
-            icon={{ sf: "arrow.down.circle", md: "system_update" }}
-            wide
-            onPress={onStart}
-          />
-          <Button title={t("common.cancel")} variant="tonal" size="small" onPress={onDismiss} />
-        </View>
+        <Button
+          title={
+            entry.mode === "interactive"
+              ? pick({ zh: "在远端打开更新", en: "Open Updater", ja: "Mac で開く" })
+              : pick({ zh: "立即更新", en: "Update Now", ja: "今すぐ更新" })
+          }
+          variant="primary"
+          size="small"
+          icon={{ sf: "arrow.down.circle", md: "system_update" }}
+          onPress={onStart}
+        />
       ) : entry.stage === "interactive" ? (
-        <View style={{ flexDirection: "row", gap: 10, paddingTop: 2 }}>
-          <Button
-            title={pick({ zh: "重新检查", en: "Check Again", ja: "再確認" })}
-            variant="tonal"
-            size="small"
-            icon={{ sf: "arrow.clockwise", md: "refresh" }}
-            onPress={onRecheck}
-          />
-          <Button title={t("common.close")} variant="plain" size="small" onPress={onDismiss} />
-        </View>
+        <Button
+          title={pick({ zh: "重新检查", en: "Check Again", ja: "再確認" })}
+          variant="tonal"
+          size="small"
+          icon={{ sf: "arrow.clockwise", md: "refresh" }}
+          onPress={onRecheck}
+        />
       ) : entry.stage === "failed" ? (
-        <View style={{ flexDirection: "row", gap: 10, paddingTop: 2 }}>
-          <Button
-            title={pick({ zh: "重试", en: "Retry", ja: "再試行" })}
-            variant="primary"
-            size="small"
-            icon={{ sf: "arrow.clockwise", md: "refresh" }}
-            onPress={onRecheck}
-          />
-          <Button title={t("common.close")} variant="tonal" size="small" onPress={onDismiss} />
-        </View>
-      ) : !running && entry.stage === "succeeded" ? null : null}
+        <Button
+          title={pick({ zh: "重试", en: "Retry", ja: "再試行" })}
+          variant="primary"
+          size="small"
+          icon={{ sf: "arrow.clockwise", md: "refresh" }}
+          onPress={onRecheck}
+        />
+      ) : null}
     </View>
   );
 }
@@ -1007,6 +812,9 @@ function featured(sessions: Record<string, SessionSummary>) {
   return best;
 }
 
+/** One glyph for a web server on the computer, wherever a row leads to one. */
+const PORT_ICON = { sf: "globe", md: "language" } as const;
+
 function RecentWork() {
   const { pick, t } = useLocale();
   const sessions = useClient((s) => s.sessions);
@@ -1016,19 +824,19 @@ function RecentWork() {
     <>
       {session ? (
         <>
-          <ComputerAction label={sessionTitle(session)} icon={{ sf: "bubble.left", md: "chat" }}
+          <ComputerAction label={sessionTitle(session)} icon={{ sf: "bubble.left", md: "chat_bubble" }}
             detail={pick({ zh: "会话", en: "Session", ja: "セッション" })} onPress={() => openSession(session.id)} />
-          <SettingsDivider inset={34} />
+          <SettingsDivider inset={TEXT_INSET} />
         </>
       ) : null}
       {ports?.slice(0, 2).map((port) => (
         <View key={port.port}>
-          <ComputerAction label={port.title || "localhost"} icon={{ sf: "globe", md: "language" }}
+          <ComputerAction label={port.title || "localhost"} icon={PORT_ICON}
             detail={`:${port.port}`} onPress={() => openPreview(port.port, port.title)} />
-          <SettingsDivider inset={34} />
+          <SettingsDivider inset={TEXT_INSET} />
         </View>
       ))}
-      <ComputerAction label={t("nav.ports")} icon={{ sf: "network", md: "lan" }}
+      <ComputerAction label={t("nav.ports")} icon={PORT_ICON}
         detail={ports ? String(ports.length) : undefined} onPress={() => router.push("/ports")} />
     </>
   );
@@ -1041,7 +849,7 @@ export function ComputerDetailsScreen() {
 
 function Details() {
   const { t, pick, locale } = useLocale();
-  const { computer, name, machine, profile, description, transport } = useComputerPresentation();
+  const { computer, name, machine, profile, description, modelDetail, transport } = useComputerPresentation();
   const { link, store } = useConnectionFor(computer.key);
   const online = useClient((s) => s.status === "online");
   const statusDetail = useClient((s) => s.statusDetail);
@@ -1090,7 +898,7 @@ function Details() {
   const agentPanel = (
     <ComputerPanel
       icon={{ sf: "terminal", md: "terminal" }}
-      title="Agent"
+      title={pick({ zh: "Agent 列表", en: "Agent list", ja: "Agent 一覧" })}
       expanded={agentsExpanded}
       onToggle={() => {
         haptics.selection();
@@ -1103,149 +911,141 @@ function Details() {
               en: `${installedAgents.length} ready`,
               ja: `${installedAgents.length} 件利用可`,
             })
-          : online
-            ? "0"
-            : t("connection.offline")
+          : "0"
       }
     >
       {installedAgents.length === 0 ? (
-        <Text style={[type.subhead, { color: colors.secondaryLabel, paddingTop: 10, paddingBottom: 14 }]}>
-          {online
-            ? pick({
+        <>
+          <SettingsDivider inset={TEXT_INSET} />
+          <Nested>
+            <Text style={[type.footnote, { color: colors.secondaryLabel, paddingVertical: 12 }]}>
+              {pick({
                 zh: "这台电脑上还没有检测到已安装的 Agent，可展开下方列表复制安装命令。",
                 en: "No coding agents detected yet. Expand the list below for install commands.",
                 ja: "導入済み Agent がありません。下の一覧からインストールコマンドをコピーできます。",
-              })
-            : t("connection.offline")}
-        </Text>
+              })}
+            </Text>
+          </Nested>
+        </>
       ) : (
-        installedAgents.map((agent, index) => (
-          <AgentRow key={agent.id} agent={agent} first={index === 0} online={online} />
-        ))
+        installedAgents.map((agent) => <AgentRow key={agent.id} agent={agent} online={online} />)
       )}
 
       <UninstalledAgentsCatalog agents={uninstalledAgents} />
 
-      {online ? (
-        <View>
-          <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.separator }} />
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              haptics.selection();
-              router.push("/acp");
-            }}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 10,
-              minHeight: 44,
-              paddingVertical: 10,
-              opacity: pressed ? 0.65 : 1,
-            })}
-          >
-            <Icon sf="plus.circle" md="add_circle_outline" size={18} color={colors.accent} />
-            <Text style={[type.subhead, { flex: 1, fontWeight: "500", color: colors.accent }]}>
-              {pick({ zh: "自定义 ACP 连接", en: "Custom ACP Agents", ja: "カスタム ACP 設定" })}
-            </Text>
-            <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} weight="semibold" />
-          </Pressable>
-        </View>
-      ) : null}
+      <SettingsDivider inset={TEXT_INSET} />
+      <ComputerAction
+        icon={{ sf: "plus.circle", md: "add_circle" }}
+        label={pick({ zh: "自定义 ACP 连接", en: "Custom ACP Agents", ja: "カスタム ACP 設定" })}
+        onPress={() => router.push("/acp")}
+      />
     </ComputerPanel>
   );
 
   return (
-    <ScrollView
-      contentInsetAdjustmentBehavior="never"
-      onAccessibilityEscape={() => router.back()}
-      style={{ flex: 1, backgroundColor: colors.sheet }}
-      contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: sheetBottom(insets.bottom), gap: 16 }}
-    >
-      <ComputerSheetHeading title={pick({ zh: "主机详情", en: "Computer details", ja: "コンピュータの詳細" })} />
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
-        <ComputerArt profile={profile} />
-        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text style={[type.headline, { color: colors.label }]}>{name}</Text>
-          {description ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{description}</Text> : null}
-          {machine?.naming?.defaultName && machine.naming.defaultName !== name ? (
-            <Text selectable style={[type.footnote, { color: colors.secondaryLabel }]}>
-              {machine.naming.defaultName}
-            </Text>
+    <View onAccessibilityEscape={() => router.back()} style={{ flex: 1, backgroundColor: colors.sheet }}>
+      {/* Outside the scroll view: the title and the close button stay put on Android too. */}
+      <SheetHeader title={pick({ zh: "主机详情", en: "Computer details", ja: "コンピュータの詳細" })} />
+      <ScrollView
+        contentInsetAdjustmentBehavior="never"
+        style={{ flex: 1 }}
+        contentContainerStyle={{
+          paddingHorizontal: listLayout.inset,
+          paddingTop: 16,
+          paddingBottom: sheetBottom(insets.bottom),
+          gap: listLayout.sectionGap,
+        }}
+      >
+        <View style={{ gap: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
+            <ComputerArt profile={profile} />
+            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+              <Text style={[type.headline, { color: colors.label }]}>{name}</Text>
+              {description ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{description}</Text> : null}
+              {modelDetail ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{modelDetail}</Text> : null}
+              {machine?.naming?.defaultName && machine.naming.defaultName !== name ? (
+                <Text selectable style={[type.footnote, { color: colors.tertiaryLabel }]}>
+                  {machine.naming.defaultName}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+          {connectionError && connectionError !== t("connection.offline") ? (
+            <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{connectionError}</Text>
           ) : null}
         </View>
-      </View>
-      {connectionError && connectionError !== t("connection.offline") ? (
-        <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{connectionError}</Text>
-      ) : null}
-      {online ? (
-        <>
-          {/* Align with docs/design/visual-system.md: mobile resources use compact info rows directly with trend history collapsed by default. */}
-          <ComputerMetrics data={data} />
-          <SettingsSection title={pick({ zh: "工作区", en: "Workspace", ja: "ワークスペース" })}>
-            <RecentWork />
-            <SettingsDivider inset={34} />
-            {hasHostFeature(machine, "live") ? (
-              <>
-                <ComputerAction label={pick({ zh: "Dive 设置", en: "Dive settings", ja: "Dive 設定" })}
-                  icon={{ sf: "waveform", md: "graphic_eq" }} onPress={() => router.push("/dive-settings")} />
-                <SettingsDivider inset={34} />
-              </>
-            ) : null}
-            {agentPanel}
-            <SettingsDivider inset={34} />
-            <ComputerAction
-              label={t("nav.usage")}
-              icon={{ sf: "chart.bar", md: "bar_chart" }}
-              onPress={() => router.push("/usage")}
-            />
-          </SettingsSection>
-        </>
-      ) : null}
-      <SettingsSection title={pick({ zh: "电脑设置", en: "Computer settings", ja: "コンピュータ設定" })}>
-        {online && <>
-          <DevicesSection defaultExpanded={false} />
-          <SettingsDivider inset={34} />
-        </>}
-        <ComputerAction
-          label={pick({ zh: "连接方式", en: "Connection", ja: "接続方式" })}
-          detail={transport}
-          icon={{ sf: "network", md: "lan" }}
-          onPress={() => router.push("/connect")}
-        />
-        <SettingsDivider inset={34} />
-        <ComputerAction
-          label={pick({ zh: "电脑名称", en: "Computer name", ja: "コンピュータ名" })}
-          detail={name}
-          icon={{ sf: "pencil", md: "edit" }}
-          onPress={() => router.push({ pathname: "/rename-computer", params: { computer: computer.key } })}
-        />
-        {supportsRemoteUpgrade && !upgradeEntry ? (
+        {online ? (
           <>
-            <SettingsDivider inset={34} />
-            <ComputerAction
-              label={pick({ zh: "远程检查更新", en: "Check & update host", ja: "リモート更新を確認" })}
-              detail={machine?.hostVersion ? `v${machine.hostVersion}` : undefined}
-              icon={{ sf: "arrow.triangle.2.circlepath", md: "system_update" }}
-              onPress={handleRemoteUpgradeCheck}
-            />
+            {/* docs/design/visual-system.md: resources are plain rows, the history stays folded until asked for. */}
+            <ComputerMetrics data={data} />
+            <SettingsSection title={pick({ zh: "会话与预览", en: "Sessions & previews", ja: "セッションとプレビュー" })}>
+              <RecentWork />
+            </SettingsSection>
+            <SettingsSection title="Agent">
+              {agentPanel}
+              <SettingsDivider inset={TEXT_INSET} />
+              <ComputerAction
+                label={t("nav.usage")}
+                icon={{ sf: "chart.bar", md: "bar_chart" }}
+                onPress={() => router.push("/usage")}
+              />
+            </SettingsSection>
           </>
         ) : null}
-      </SettingsSection>
-      {upgradeEntry ? (
-        <RemoteUpgradeStatus
-          entry={upgradeEntry}
-          name={name}
-          onStart={handleRemoteUpgradeStart}
-          onRecheck={handleRemoteUpgradeCheck}
-          onDismiss={() => dismissMobileRemoteUpgrade(computer.key)}
-        />
-      ) : null}
-      {machine?.hostVersion ? (
-        <Text style={[type.footnote, { textAlign: "center", color: colors.secondaryLabel }]}>
-          LinkShell Host · v{machine.hostVersion}
-        </Text>
-      ) : null}
-    </ScrollView>
+        <SettingsSection title={pick({ zh: "电脑设置", en: "Computer settings", ja: "コンピュータ設定" })}>
+          <ComputerAction
+            label={pick({ zh: "电脑名称", en: "Computer name", ja: "コンピュータ名" })}
+            detail={name}
+            icon={{ sf: "pencil", md: "edit" }}
+            onPress={() => router.push({ pathname: "/rename-computer", params: { computer: computer.key } })}
+          />
+          <SettingsDivider inset={TEXT_INSET} />
+          <ComputerAction
+            label={pick({ zh: "连接方式", en: "Connection", ja: "接続方式" })}
+            detail={transport}
+            icon={{ sf: "link", md: "link" }}
+            onPress={() => router.push("/connect")}
+          />
+          {online ? <DevicesSection defaultExpanded={false} /> : null}
+          {online && hasHostFeature(machine, "live") ? (
+            <>
+              <SettingsDivider inset={TEXT_INSET} />
+              <ComputerAction label={pick({ zh: "Dive 设置", en: "Dive settings", ja: "Dive 設定" })}
+                icon={{ sf: "waveform", md: "graphic_eq" }} onPress={() => router.push("/dive-settings")} />
+            </>
+          ) : null}
+          {supportsRemoteUpgrade && !upgradeEntry ? (
+            <>
+              <SettingsDivider inset={TEXT_INSET} />
+              <ComputerAction
+                label={pick({ zh: "远程检查更新", en: "Check & update host", ja: "リモート更新を確認" })}
+                detail={machine?.hostVersion ? `v${machine.hostVersion}` : undefined}
+                icon={{ sf: "arrow.triangle.2.circlepath", md: "system_update" }}
+                onPress={handleRemoteUpgradeCheck}
+              />
+            </>
+          ) : null}
+          {upgradeEntry ? (
+            <>
+              <SettingsDivider inset={TEXT_INSET} />
+              <View style={{ paddingVertical: 12 }}>
+                <RemoteUpgradeStatus
+                  entry={upgradeEntry}
+                  name={name}
+                  onStart={handleRemoteUpgradeStart}
+                  onRecheck={handleRemoteUpgradeCheck}
+                  onDismiss={() => dismissMobileRemoteUpgrade(computer.key)}
+                />
+              </View>
+            </>
+          ) : null}
+        </SettingsSection>
+        {machine?.hostVersion ? (
+          <Text style={[type.footnote, { textAlign: "center", color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
+            LinkShell Host · v{machine.hostVersion}
+          </Text>
+        ) : null}
+      </ScrollView>
+    </View>
   );
 }

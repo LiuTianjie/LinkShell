@@ -4,6 +4,7 @@ import { HostLink, TunnelSocket, type ClientSnapshot } from "@linkshell/client-c
 import type { ProjectSummary, SessionSummary } from "@linkshell/wire";
 import { accessToken, type Connection } from "./client";
 import { relayFor, type Computer } from "./computers";
+import { mobileChannelCodec } from "@/lib/channel-codec";
 import { deviceIdentity } from "./identity";
 import { createSocket } from "./socket";
 import { useAccount } from "./account";
@@ -21,7 +22,7 @@ const emptyOverview = (): ProjectOverview => ({ projects: [], sessions: [], load
 
 /**
  * Derives a `ProjectOverview` directly from the shared multi-computer connection pool
- * (plus offline SQLite snapshot fallback), avoiding duplicate connections or polling loops.
+ * (plus offline MMKV snapshot fallback), avoiding duplicate connections or polling loops.
  */
 export function projectOverviewFromPool(
   computer: Computer,
@@ -135,7 +136,7 @@ export function useProjectOverview(computer: Computer, enabled: boolean): Projec
         ? new HostLink({ url: computer.url, createSocket, lazyImages: true, accessToken: accessToken(computer) })
         : new HostLink({
           url: computer.key,
-          createSocket: () => new TunnelSocket(relayFor(computer.gateway), deviceIdentity(), computer.machine),
+          createSocket: () => new TunnelSocket(relayFor(computer.gateway), deviceIdentity(), computer.machine, { codec: mobileChannelCodec() }),
           lazyImages: true,
           accessToken: accessToken(computer),
         });

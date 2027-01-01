@@ -8,7 +8,7 @@ import { saveRemoteFile } from "@/lib/file-save";
 import { fileSize } from "@/lib/format";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
-import { type } from "@/theme/type";
+import { listLayout, type } from "@/theme/type";
 
 /**
  * Saving a remote file to the phone. The actions live in the file's ⋯ menu,
@@ -60,7 +60,7 @@ export function useFileSave(path: string) {
     { title: pick({ zh: "保存到文件", en: "Save to Files", ja: "ファイルに保存" }), icon: { sf: "square.and.arrow.down", md: "file_download" } as const, onPress: () => void save("files") },
   ];
   const strip = busy || message || error ? (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 10, minHeight: 44, paddingHorizontal: listLayout.inset, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fill }}>
       {busy ? <ActivityIndicator size="small" color={colors.secondaryLabel} /> : null}
       <Text accessibilityLiveRegion="polite" numberOfLines={2} style={[type.footnote, { flex: 1, color: error ? colors.danger : colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
         {error || (busy

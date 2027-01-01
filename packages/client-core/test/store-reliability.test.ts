@@ -318,7 +318,7 @@ describe("client store reliability", () => {
     expect(store.getState().views[baseSession.id]?.items).toMatchObject([{ kind: "agent", id: "a1", text: "hello" }]);
   });
 
-  it("hydrates snapshots synchronously at 0ms, catches up incrementally from cached lastSeq, and wipes on locked status", async () => {
+  it.each([false, true])("hydrates snapshots, catches up from cached lastSeq, and wipes on lock (lazy: %s)", async (lazy) => {
     const snapshots = new Map<string, ClientSnapshot>();
     const snapshotStorage = {
       load: vi.fn((key: string) => snapshots.get(key)),
@@ -431,9 +431,17 @@ describe("client store reliability", () => {
       throw new Error(`unexpected ${method}`);
     });
 
+    const loadView = vi.fn((key: string, id: string) => snapshots.get(key)?.views.find((view) => view.sessionId === id));
     const store2 = createClientStore(link2, {
       snapshotKey: "comp-snap",
-      snapshotStorage,
+      snapshotStorage: lazy ? {
+        ...snapshotStorage,
+        loadHead(key) {
+          const snap = snapshots.get(key)!;
+          return { ...snap, views: [], deferredViewIds: snap.views.map((view) => view.sessionId) };
+        },
+        loadView,
+      } : snapshotStorage,
       outboxKey: "comp-snap",
       outboxStorage,
     });
@@ -444,7 +452,10 @@ describe("client store reliability", () => {
     expect(store2.getState().sessionsSynced).toBe(false);
     expect(store2.getState().machine?.home).toBe("/Users/dev");
     expect(store2.getState().projects).toHaveLength(1);
-    expect(store2.getState().views[baseSession.id]?.items.map((it) => it.id)).toEqual(["u1", "a1", "local-unsent-1"]);
+    expect(loadView).not.toHaveBeenCalled();
+    expect(store2.getState().views[baseSession.id]?.items.map((it) => it.id)).toEqual(
+      lazy ? ["local-unsent-1"] : ["u1", "a1", "local-unsent-1"],
+    );
 
     // Opening the session subscribes from cached lastSeq = 2 and merges seq = 3 seamlessly.
     statusListener2("online");
@@ -453,6 +464,7 @@ describe("client store reliability", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(store2.getState().sessionsSynced).toBe(true);
+    expect(loadView).toHaveBeenCalledTimes(lazy ? 1 : 0);
     expect(subscribedCursor).toBe(2);
     // `onOnline(machine)` skipped redundant `machine.info` RPC!
     expect(callSpy2.mock.calls.some(([method]) => method === "machine.info")).toBe(false);

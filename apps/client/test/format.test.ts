@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { baseName, clockTime, compactNumber, duration, fileSize, relativeTime, setHostHome, shortPath } from "@/lib/format";
+import { registerLocaleSource, type Locale } from "@/lib/locale-text";
 
 // A Wednesday afternoon, in whatever time zone the test runs.
 const now = new Date(2026, 8, 30, 15, 0).getTime();
@@ -15,14 +16,29 @@ describe("when something happened", () => {
   it("names yesterday and the days of the past week, then gives the date", () => {
     expect(relativeTime(at(2026, 8, 29, 23, 59), now)).toBe("昨天");
     expect(relativeTime(at(2026, 8, 27, 12), now)).toBe("周日");
-    expect(relativeTime(at(2026, 8, 3, 12), now)).toBe("9月3日");
-    expect(relativeTime(at(2025, 8, 3, 12), now)).toBe("2025年9月3日");
+    expect(relativeTime(at(2026, 8, 3, 12), now)).toBe("9/3");
+    expect(relativeTime(at(2025, 8, 3, 12), now)).toBe("25/9/3");
+  });
+
+  it("keeps a row's date short in every language", () => {
+    let locale: Locale = "en";
+    registerLocaleSource(() => locale);
+    try {
+      expect(relativeTime(at(2026, 8, 3, 12), now)).toBe("9/3");
+      expect(relativeTime(at(2025, 8, 3, 12), now)).toBe("9/3/25");
+      locale = "ja";
+      expect(relativeTime(at(2025, 8, 3, 12), now)).toBe("25/9/3");
+    } finally {
+      registerLocaleSource(() => "zh");
+    }
   });
 
   it("adds the day to the time only when it isn't today", () => {
     expect(clockTime(now - 5 * 60_000, now)).toBe("14:55");
     expect(clockTime(at(2026, 8, 30, 9, 5), now)).toBe("09:05");
     expect(clockTime(at(2026, 8, 29, 9, 5), now)).toBe("昨天 09:05");
+    // A separator has the line to itself: it spells the date out.
+    expect(clockTime(at(2025, 8, 3, 9, 5), now)).toBe("2025年9月3日 09:05");
   });
 });
 

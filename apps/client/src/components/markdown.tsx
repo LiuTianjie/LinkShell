@@ -25,7 +25,7 @@ import { MathBlock } from "./math-block";
 import { MermaidBlock } from "./mermaid-block";
 import { LinkChip, MarkdownImage } from "./timeline/attachments";
 
-function markdownStyle(p: Palette, variant: "chat" | "thought", dark: boolean): MarkdownStyle {
+function markdownStyle(p: Palette, variant: "chat" | "thought", dark: boolean, bleed: number): MarkdownStyle {
   const body =
     variant === "thought"
       ? { fontSize: type.subhead.fontSize, lineHeight: 21, color: p.secondaryLabel }
@@ -84,6 +84,9 @@ function markdownStyle(p: Palette, variant: "chat" | "thought", dark: boolean): 
       rowOddBackgroundColor: p.inlineCodeBackground,
       cellPaddingHorizontal: 10,
       cellPaddingVertical: 7,
+      // A table wider than the column rests on the text margin and scrolls out past it, to the
+      // edge of the screen: the cut-off column at that edge is what says there is more.
+      horizontalOverflow: bleed,
       marginBottom: 12,
     },
     thematicBreak: { color: p.separator, height: 1, marginTop: 8, marginBottom: 14 },
@@ -345,7 +348,7 @@ const MarkdownSegmentItem = memo(function MarkdownSegmentItem({
         <Text style={[type.footnote, { color: colors.label, fontWeight: "500" }]}>
           {segment.label}
         </Text>
-        <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} />
+        <Icon sf="chevron.right" md="chevron_right" size={12} color={themeColors.quaternaryLabel} weight="semibold" />
       </Pressable>
     ) : (
       <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
@@ -404,10 +407,13 @@ const MarkdownBody = memo(function MarkdownBody({
   streaming = false,
   variant = "chat",
   menu,
+  bleed = 0,
 }: {
   text: string;
   streaming?: boolean;
   variant?: "chat" | "thought";
+  /** The margin between this text and the screen's edge, which a wide table may scroll into. 0 inside a card. */
+  bleed?: number;
   /** Actions added to the menu of selected text, ahead of Copy. */
   menu?: TextContextMenuItem[];
 }) {
@@ -416,7 +422,7 @@ const MarkdownBody = memo(function MarkdownBody({
   const base = useLinkBase();
   const sessionId = use(TimelineSession);
   const { locale } = useLocale();
-  const style = useMemo(() => markdownStyle(colors, variant, dark), [colors, variant, dark]);
+  const style = useMemo(() => markdownStyle(colors, variant, dark, bleed), [colors, variant, dark, bleed]);
   const handleLinkPress = useCallback(
     ({ url }: { url: string }) => openLink(url, base, sessionId),
     [base, sessionId],
@@ -436,18 +442,8 @@ const MarkdownBody = memo(function MarkdownBody({
 
   const segments = useMemo((): RichMarkdownSegment[] => {
     const cache = frozenRef.current;
-    if (!streaming) {
-      if (cache.frozenEnd > 0) {
-        cache.guardText = "";
-        cache.frozenEnd = 0;
-        cache.frozenSegments = [];
-        cache.hasLinkDefs = false;
-      }
-      return parseRichMarkdownSegments(text);
-    }
-
     if (
-      cache.frozenEnd > 0 &&
+      (cache.frozenEnd > 0 || cache.hasLinkDefs) &&
       (text.length < cache.guardText.length || !text.startsWith(cache.guardText))
     ) {
       cache.guardText = "";
@@ -456,12 +452,19 @@ const MarkdownBody = memo(function MarkdownBody({
       cache.hasLinkDefs = false;
     }
 
+    if (!streaming && (!cache.frozenEnd || cache.hasLinkDefs)) {
+      cache.hasLinkDefs = false;
+      return parseRichMarkdownSegments(text);
+    }
     if (!cache.hasLinkDefs) {
       const tailRaw = cache.frozenEnd > 0 ? text.slice(cache.frozenEnd) : text;
       if (MOBILE_LINK_REF_DEF_RE.test(tailRaw)) {
         cache.hasLinkDefs = true;
+        cache.guardText = text;
+        cache.frozenEnd = 0;
+        cache.frozenSegments = [];
       } else {
-        const boundary = findMobileFrozenBoundary(tailRaw);
+        const boundary = streaming && findMobileFrozenBoundary(tailRaw);
         let activeTailRaw = tailRaw;
         if (boundary) {
           const completedChunk = tailRaw.slice(0, boundary.cutOffset);

@@ -124,7 +124,8 @@ export function AccountMembership({ userId }: { userId: string }) {
           accessibilityRole="button"
           accessibilityLabel={loading ? t("mobile.membership.refreshing") : t("mobile.membership.refresh")}
           style={({ pressed }) => ({
-            width: 44, height: 44, marginRight: -10, alignItems: "center", justifyContent: "center",
+            // A 17 pt glyph in a 44 pt target: its edge, not the target's, rests on the card's padding.
+            width: 44, height: 44, marginRight: -13, alignItems: "center", justifyContent: "center",
             opacity: pressed ? 0.5 : 1,
           })}
         >

@@ -1,4 +1,4 @@
-import { Children, createContext, use, useState, type ComponentType, type ReactNode } from "react";
+import { Children, createContext, use, useMemo, useState, type ComponentType, type ReactNode } from "react";
 import { useColorScheme, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ContentWidth, useContentWidth } from "@/lib/content-width";
@@ -6,6 +6,13 @@ import { colors } from "@/theme/colors";
 import { LayoutProbe } from "../../modules/link-layout";
 import { useLayoutGeometry } from "@/lib/use-layout-geometry";
 import { safeContentInsets, type ContentInsets } from "@/lib/adaptive-insets";
+
+const PageGeometry = createContext<Pick<ReturnType<typeof useLayoutGeometry>, "frame" | "metrics" | "pending"> | null>(null);
+export function usePageGeometry() {
+  const geometry = use(PageGeometry);
+  if (!geometry) throw new Error("Workspace requires AdaptivePage");
+  return geometry;
+}
 
 const PageInsets = createContext<ContentInsets | null>(null);
 export function usePageInsets() {
@@ -17,7 +24,8 @@ export function usePageInsets() {
 /** A pane placed below the native bar must not reserve its top inset again. */
 export function ConsumedTopInset({ height, children }: { height: number; children: ReactNode }) {
   const insets = usePageInsets();
-  return <PageInsets value={{ ...insets, top: Math.max(0, insets.top - height) }}>{children}</PageInsets>;
+  const value = useMemo(() => ({ ...insets, top: Math.max(0, insets.top - height) }), [insets, height]);
+  return <PageInsets value={value}>{children}</PageInsets>;
 }
 
 type Options = { maxWidth?: number; surface?: "plain" | "background" | "sheet" | "code" };
@@ -29,13 +37,27 @@ export function AdaptivePage({ children, maxWidth, surface = "background" }: Opt
   const fallback = useSafeAreaInsets();
   const geometry = useLayoutGeometry();
   const insets = safeContentInsets(geometry.metrics, fallback);
-  const [width, setWidth] = useState<number | null>(null);
+  const { frame, metrics, pending } = geometry;
+  const width = Math.max(0, Math.min(maxWidth ?? Infinity, frame.width - insets.left - insets.right));
+  const offset = (frame.width - insets.left - insets.right - width) / 2 + insets.left;
+  const pageInsets = useMemo(() => ({ top: insets.top, bottom: insets.bottom, left: 0, right: 0 }), [insets.top, insets.bottom]);
+  // Both workspaces fill this page. Translate the hinge from probe coordinates
+  // once, in the same commit as safe-area padding and the pane width.
+  const pageGeometry = useMemo(() => ({
+    frame: { ...frame, width }, pending,
+    metrics: metrics && { ...metrics, width, insets: pageInsets,
+      divisions: metrics.divisions.map((region) => ({ ...region, x: region.x - offset })),
+      occlusions: metrics.occlusions.map((region) => ({ ...region, x: region.x - offset })),
+    },
+  }), [frame, metrics, width, offset, pending, pageInsets]);
   return (
     <View onLayout={geometry.onLayout} style={{ flex: 1, backgroundColor: colors[surface] }}>
       <LayoutProbe onMetrics={geometry.onMetrics} revision={geometry.revision} />
       <View style={{ flex: 1, paddingLeft: insets.left, paddingRight: insets.right }}>
-      <View onLayout={(event) => { const next = Math.round(event.nativeEvent.layout.width); if (next > 0) setWidth((prev) => (prev === next ? prev : next)); }} style={{ flex: 1, width: "100%", maxWidth, alignSelf: "center" }}>
-        <PageInsets value={{ ...insets, left: 0, right: 0 }}><ContentWidth value={width}>{children}</ContentWidth></PageInsets>
+      <View style={{ flex: 1, width: "100%", maxWidth, alignSelf: "center" }}>
+        <PageGeometry value={pageGeometry}>
+          <PageInsets value={pageInsets}><ContentWidth value={Math.round(width)}>{children}</ContentWidth></PageInsets>
+        </PageGeometry>
       </View>
       </View>
     </View>

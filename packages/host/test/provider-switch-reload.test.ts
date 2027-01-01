@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import type { SessionEvent } from "@linkshell/wire";
@@ -282,7 +282,7 @@ describe.skipIf(process.platform === "win32")("Agent provider switch reload (mod
     expect(afterSwitch.models).toEqual([]);
   });
 
-  it("restarts Claude's managed ACP adapter when settings.json switches provider and serves new models on prompt", async () => {
+  it("keeps Claude's chosen model across clients and settings refreshes until the provider switches", async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "ls-claude-prov-")));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const configDir = join(dir, "claude-config");
@@ -295,7 +295,8 @@ describe.skipIf(process.platform === "win32")("Agent provider switch reload (mod
       HOME: dir,
       CLAUDE_CONFIG_DIR: configDir,
       FAKE_ACP_CLAUDE_DIR: configDir,
-      FAKE_ACP_STORE: join(dir, "fake-acp-store.json"),
+      // No persisted ACP store: after a restart, resume returns the provider default.
+      FAKE_ACP_CLAUDE_RESUME_LOG: join(dir, "resume.log"),
       FAKE_ACP_SESSION_OPTIONS: "1",
       FAKE_ACP_CLAUDE_SETTINGS_MODELS: "1",
     };
@@ -317,7 +318,9 @@ describe.skipIf(process.platform === "win32")("Agent provider switch reload (mod
       log: () => {},
     });
     const client = await connectHost(host.paths.hostSocket);
+    const desktop = await connectHost(host.paths.hostSocket);
     cleanups.push(async () => {
+      desktop.close();
       client.close();
       await host.stop();
     });
@@ -325,16 +328,33 @@ describe.skipIf(process.platform === "win32")("Agent provider switch reload (mod
     const events: SessionEvent[] = [];
     client.on("session.event", (event) => events.push(event));
 
-    const { session } = await client.call("sessions.create", { agent: "claude", cwd: workDir });
+    const { session } = await client.call("sessions.create", { agent: "claude", cwd: workDir, model: "opus" });
     await client.call("sessions.subscribe", { sessionId: session.id, fromSeq: 0 });
-    await client.call("sessions.prompt", {
-      sessionId: session.id,
-      clientMessageId: "c1",
-      content: [{ type: "text", text: "hello" }],
-    });
-    await waitFor(() =>
-      events.some((e) => e.sessionId === session.id && e.update.sessionUpdate === "ls_turn" && e.update.state === "ended"),
-    );
+    const currentModel = () => {
+      const last = events.filter((e) => e.sessionId === session.id && e.update.sessionUpdate === "ls_config").at(-1)?.update;
+      return last?.sessionUpdate === "ls_config" && last.options.find((o) => o.category === "model")?.current;
+    };
+    const prompt = async (peer: typeof client, id: string) => {
+      const ended = () => events.filter((e) => e.sessionId === session.id && e.update.sessionUpdate === "ls_turn" && e.update.state === "ended").length;
+      const before = ended();
+      await peer.call("sessions.prompt", { sessionId: session.id, clientMessageId: id, content: [{ type: "text", text: id }] });
+      await waitFor(() => ended() > before);
+    };
+    await prompt(client, "from phone");
+    const modelsForProject = () => desktop.call("agents.models", { agent: "claude", cwd: workDir });
+    const initial = await modelsForProject();
+    writeFileSync(join(configDir, ".claude.json"), JSON.stringify({ projects: { [workDir]: { lastCost: 1 } } }));
+    expect((await modelsForProject()).configEpoch).toBe(initial.configEpoch);
+    await prompt(desktop, "from desktop");
+    expect(existsSync(env.FAKE_ACP_CLAUDE_RESUME_LOG)).toBe(false);
+    expect(currentModel()).toBe("opus");
+
+    // A real settings reload on the same API should reapply the choice on resume.
+    writeFileSync(join(configDir, "settings.json"), JSON.stringify({ permissions: { allow: ["Read"] } }));
+    await modelsForProject();
+    await prompt(client, "back on phone");
+    expect(existsSync(env.FAKE_ACP_CLAUDE_RESUME_LOG)).toBe(true);
+    expect(currentModel()).toBe("opus");
 
     // Switch provider via settings.json and immediately send a prompt (without waiting for tick or calling agents.models first).
     writeFileSync(
@@ -351,22 +371,9 @@ describe.skipIf(process.platform === "win32")("Agent provider switch reload (mod
       "utf8",
     );
 
-    const endedBefore = events.filter(
-      (e) => e.sessionId === session.id && e.update.sessionUpdate === "ls_turn" && e.update.state === "ended",
-    ).length;
-    await client.call("sessions.prompt", {
-      sessionId: session.id,
-      clientMessageId: "c2",
-      content: [{ type: "text", text: "hello on new provider" }],
-    });
-    await waitFor(
-      () =>
-        events.filter(
-          (e) => e.sessionId === session.id && e.update.sessionUpdate === "ls_turn" && e.update.state === "ended",
-        ).length > endedBefore,
-    );
-
-    const models = await client.call("agents.models", { agent: "claude", cwd: workDir });
+    await prompt(client, "new provider");
+    expect(currentModel()).toBe("default");
+    const models = await modelsForProject();
     expect(models.models.some((entry) => entry.value === "claude-sonnet-5.6[1m]")).toBe(true);
   });
 });

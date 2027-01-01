@@ -47,12 +47,23 @@ export function ComputerScreen() {
   return (
     <>
       <Stack.Screen options={{ title: "", headerShown: !chrome.inlineControls, headerTransparent: true, headerLargeTitleEnabled: false }} />
+      {!chrome.inlineControls ? (
+        <HeaderActions actions={[{
+          kind: "menu", key: "add-computer", label: addLabel, icon: addIcon,
+          items: [
+            { title: pairLabel, icon: { sf: "qrcode.viewfinder", md: "qr_code_scanner" }, onPress: () => router.push("/pair") },
+            { title: lanLabel, icon: { sf: "wifi", md: "wifi" }, onPress: () => router.push("/connect") },
+          ],
+        }]} />
+      ) : null}
       <ScrollView
         contentInsetAdjustmentBehavior={chrome.inlineControls ? "never" : "automatic"}
+        stickyHeaderIndices={[0]}
         style={{ flex: 1, backgroundColor: colors.background }}
         contentContainerStyle={{
-          width: "100%", maxWidth: 720, alignSelf: "center", paddingHorizontal: listLayout.inset,
-          paddingTop: chrome.inlineControls ? chrome.inlineTopPadding : 16, paddingBottom: (chrome.inlineControls ? chrome.bottomInset : 0) + 24,
+          // One column for the heading and the rows: the row's actions end under the heading's, at any width.
+          width: "100%", maxWidth: 760, alignSelf: "center", paddingHorizontal: listLayout.inset,
+          paddingBottom: (chrome.inlineControls ? chrome.bottomInset : 0) + 24,
         }}
         refreshControl={<RefreshControl refreshing={refreshing} progressViewOffset={chrome.inlineTopPadding}
           onRefresh={async () => {
@@ -60,15 +71,7 @@ export function ComputerScreen() {
             try { await refresh(); } finally { setRefreshing(false); }
           }} />}
       >
-        {!chrome.inlineControls ? (
-          <HeaderActions actions={[{
-            kind: "menu", key: "add-computer", label: addLabel, icon: addIcon,
-            items: [
-              { title: pairLabel, icon: { sf: "qrcode.viewfinder", md: "qr_code_scanner" }, onPress: () => router.push("/pair") },
-              { title: lanLabel, icon: { sf: "wifi", md: "wifi" }, onPress: () => router.push("/connect") },
-            ],
-          }]} />
-        ) : null}
+        <View style={{ backgroundColor: colors.background, paddingTop: chrome.inlineControls ? chrome.inlineTopPadding : 16 }}>
         <TabHeading title={t("nav.computers")}>
           {!chrome.padRail ? <TabAction label={t("nav.settings")} icon={{ sf: "gearshape", md: "settings" }} onPress={() => router.push("/account")} /> : null}
           {chrome.inlineControls ? (
@@ -84,6 +87,8 @@ export function ComputerScreen() {
             </AppMenu>
           ) : null}
         </TabHeading>
+        </View>
+        <View>
         <ComputerList
           emptyState={<Welcome />}
           onAction={(key, action) => {
@@ -96,6 +101,7 @@ export function ComputerScreen() {
             else useComputers.getState().select(key);
           }}
         />
+        </View>
       </ScrollView>
       {Platform.OS === "ios" && !chrome.padTabs && barsNeedMaterial() ? <StatusBarFade /> : null}
     </>

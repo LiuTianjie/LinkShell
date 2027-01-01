@@ -9,6 +9,7 @@ import {
   type PublicIdentity,
   type RelayClient,
   type SecureChannel,
+  type TunnelOptions,
 } from "@linkshell/wire";
 import type { SocketLike } from "./host-link.js";
 import { t } from "./i18n.js";
@@ -52,7 +53,7 @@ export class TunnelSocket implements SocketLike {
     private readonly relay: RelayClient,
     device: Identity,
     private readonly machine: PublicIdentity,
-    options: { /** `false` sends and expects whole messages only, as apps before parts did. */ fragments?: boolean } = {},
+    options: TunnelOptions = {},
   ) {
     // The id is the hash of the signing key: a key that doesn't hash to it isn't this computer's.
     if (idOf(machine.signKey) !== machine.id) {
@@ -148,7 +149,7 @@ export class TunnelSocket implements SocketLike {
         return;
       }
       // Parts are offered only through a gateway that says it won't close a peer for the backlog they make.
-      opening = openTunnel(device, machine, this.ch, { fragments: (options.fragments ?? true) && relay.flowControlled === true });
+      opening = openTunnel(device, machine, this.ch, { codec: options.codec, fragments: (options.fragments ?? true) && relay.flowControlled === true });
       helloSent = true;
       if (relay.send(machine.id, opening.hello) === false) {
         this.fail("与网关的连接断开了");

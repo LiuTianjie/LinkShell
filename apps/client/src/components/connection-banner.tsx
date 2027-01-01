@@ -86,6 +86,11 @@ export function shouldHideConnectionBanner(input: {
 
 /** Shown while the host is unreachable; tapping opens the connection sheet. */
 export function ConnectionBanner() {
+  return useConnectionBanner();
+}
+
+/** A transparent navigation bar needs an inset only when the row is actually shown. */
+export function useConnectionBanner() {
   const status = useConnectionStatus();
   const settling = useConnectionSettling();
   const loaded = useClient((state) => state.sessionsLoaded);
@@ -98,7 +103,7 @@ export function ConnectionBanner() {
   );
   // Non-blocking upgrade notice whenever an unlocked host lags behind `HOST_PROTOCOL` (v5).
   const outdated = useClient((state) => isHostOutdated(state.machine));
-  const row = { paddingVertical: 12, paddingHorizontal: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fillStrong };
+  const row = { paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fillStrong };
   if (status === "online" && outdated) {
     return (
       <View style={{ marginTop: 8, flexDirection: "row", alignItems: "center", gap: 12, ...row }}>

@@ -4,3 +4,4 @@ export { PadSessionHeader, type SessionPaneHeaderConfig } from "./pad-session-he
 export { PadSidebarHeader } from "./pad-sidebar-header";
 export { PadPaneGlide } from "./pad-motion";
 export { usePadTerminalTabs } from "./use-pad-terminal-tabs";
+export { PadHeaderButton, padHeader, usePadHeaderHeight } from "./pad-header";

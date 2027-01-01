@@ -9,6 +9,9 @@ import brand from "@/theme/brand-colors.json";
 import { colors } from "@/theme/colors";
 import { listLayout, radius, type } from "@/theme/type";
 
+/** The selection ring and the gap inside it. */
+const RING = 4;
+
 // The previews always show the target palette, regardless of the current theme.
 function Conversation({ dark }: { dark: boolean }) {
   const index = dark ? 1 : 0;
@@ -37,10 +40,10 @@ export function ThemePicker({ selected, onChange }: { selected: ThemePreference;
     { value: "dark", label: pick({ zh: "深色", en: "Dark", ja: "ダーク" }) },
   ] as const;
   return (
-    <View style={{ flexDirection: "row", gap: listLayout.gap, paddingTop: 10 }} accessibilityRole="radiogroup">
+    // Pulled out by the ring's room, so the pictures, not their empty rings, stand on the page margin.
+    <View style={{ flexDirection: "row", gap: listLayout.gap - 2 * RING, marginHorizontal: -RING, paddingTop: 10 }} accessibilityRole="radiogroup">
       {options.map(({ value, label }) => {
         const active = selected === value;
-        const borderWidth = active ? 2 : StyleSheet.hairlineWidth;
         return (
           <Pressable key={value} accessibilityRole="radio" accessibilityState={{ checked: active }} accessibilityLabel={label}
             onPress={() => {
@@ -49,11 +52,9 @@ export function ThemePicker({ selected, onChange }: { selected: ThemePreference;
               onChange(value);
             }}
             style={({ pressed }) => ({ flex: 1, minWidth: 0, gap: 8, opacity: pressed ? 0.65 : 1 })}>
-            <View pointerEvents="none" style={[styles.preview, {
-              borderWidth, padding: 4 - borderWidth,
-              borderColor: active ? colors.accent : colors.separator,
-            }]}>
-              <View style={{ flex: 1, overflow: "hidden", borderRadius: radius.chip }}>
+            {/* The ring's room is always there, so choosing another theme moves nothing. */}
+            <View pointerEvents="none" style={[styles.preview, { borderColor: active ? colors.accent : "transparent" }]}>
+              <View style={styles.picture}>
                 <Svg width="100%" height="100%" viewBox="0 0 112 80" preserveAspectRatio="none">
                   <Conversation dark={value === "dark"} />
                   {value === "system" ? (
@@ -63,11 +64,13 @@ export function ThemePicker({ selected, onChange }: { selected: ThemePreference;
                     </>
                   ) : null}
                 </Svg>
+                {/* The picture's own edge: the light one is the card's white and the dark one the dark page's black. */}
+                <View style={[StyleSheet.absoluteFill, styles.edge, { borderColor: colors.separator }]} />
               </View>
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4 }}>
               {active ? <Icon sf="checkmark.circle.fill" md="check_circle" size={15} color={colors.accent} /> : null}
-              <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: active ? colors.accent : colors.label, fontWeight: active ? "600" : "500" }]}>
+              <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "500" }]}>
                 {label}
               </Text>
             </View>
@@ -79,5 +82,7 @@ export function ThemePicker({ selected, onChange }: { selected: ThemePreference;
 }
 
 const styles = StyleSheet.create({
-  preview: { aspectRatio: 1.36, borderRadius: radius.control, borderCurve: "continuous" },
+  preview: { aspectRatio: 1.36, borderWidth: 2, padding: RING - 2, borderRadius: radius.control, borderCurve: "continuous" },
+  picture: { flex: 1, overflow: "hidden", borderRadius: radius.chip, borderCurve: "continuous" },
+  edge: { borderWidth: 1, borderRadius: radius.chip, borderCurve: "continuous" },
 });

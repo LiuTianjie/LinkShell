@@ -6,6 +6,7 @@ import {
   SecureChannel,
   sign,
   verifySignature,
+  type ChannelCodec,
   type Identity,
   type PublicIdentity,
 } from "./crypto.js";
@@ -225,6 +226,7 @@ function helloMessage(kind: "hello" | "welcome", channel: string, from: string, 
 export const TUNNEL_FRAGMENTS = 1;
 
 export interface TunnelOptions {
+  codec?: ChannelCodec;
   /** Offer (device) or accept (machine) long messages in several frames. Off unless asked for. */
   fragments?: boolean;
 }
@@ -252,6 +254,7 @@ export function openTunnel(device: Identity, machine: PublicIdentity, channel: s
       }
       return new SecureChannel(
         channelKeys({ initiator: true, local: device, localEphemeral: eph.secret, remoteBoxKey: machine.boxKey, remoteEphemeral: welcome.eph }),
+        options.codec,
       );
     },
   };
@@ -273,6 +276,7 @@ export function answerTunnel(machine: Identity, device: PublicIdentity, hello: E
   };
   const channel = new SecureChannel(
     channelKeys({ initiator: false, local: machine, localEphemeral: eph.secret, remoteBoxKey: device.boxKey, remoteEphemeral: hello.eph }),
+    options.codec,
   );
   return { welcome, channel, fragments };
 }

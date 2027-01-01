@@ -17,11 +17,13 @@ export interface PooledConnectionLike {
 export interface PooledConnectionEntry<T extends PooledConnectionLike> {
   connection: T;
   close: () => void;
+  activate?: () => void;
 }
 
 interface InternalEntry<T extends PooledConnectionLike> {
   connection: T;
   close: () => void;
+  activate?: () => void;
   users: number;
   streamUsers: number;
 }
@@ -73,6 +75,7 @@ export class ComputerConnectionPool<T extends PooledConnectionLike, K = unknown>
     const usesStreams = !options?.metadataOnly;
     if (usesStreams && retained.streamUsers++ === 0) {
       try {
+        retained.activate?.();
         retained.connection.streams.start();
       } catch (error) {
         retained.streamUsers -= 1;
@@ -118,6 +121,7 @@ export class ComputerConnectionPool<T extends PooledConnectionLike, K = unknown>
       entry = {
         connection: opened.connection,
         close: opened.close,
+        activate: opened.activate,
         users: 0,
         streamUsers: 0,
       };
@@ -147,6 +151,7 @@ export class ComputerConnectionPool<T extends PooledConnectionLike, K = unknown>
       entry = {
         connection: existing.connection,
         close: existing.close,
+        activate: existing.activate,
         users: 0,
         streamUsers: 0,
       };

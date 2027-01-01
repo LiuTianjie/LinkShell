@@ -1,7 +1,7 @@
 import { subagentKey, toolOutput, type SessionView, type TimelineItem } from "@linkshell/client-core";
 import { useLocalSearchParams } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
-import { Alert, Platform, Pressable, ScrollView, View } from "react-native";
+import { Alert, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Button } from "@/components/button";
 import { Text } from "@/components/fixed-text";
 import { useSharedValue } from "react-native-reanimated";
@@ -17,7 +17,7 @@ import { useActions, useClient, useConnection, useSessionSubscription } from "@/
 import { useTimelineSession } from "@/components/timeline/context";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
-import { type } from "@/theme/type";
+import { listLayout, type } from "@/theme/type";
 
 type ToolItem = Extract<TimelineItem, { kind: "tool" }>;
 
@@ -116,7 +116,7 @@ function SubagentSheet({ item, fullScreen }: { item: ToolItem; fullScreen: boole
     // Keep the native container intact: a form sheet otherwise mistakes the
     // task's flattened ScrollView for its main content and overwrites its frame.
     <View collapsable={false} onLayout={(event) => setHeight(event.nativeEvent.layout.height)} style={{ flex: 1, backgroundColor: colors.plain }}>
-      <View collapsable={false} style={{ paddingTop: Math.max(12, insets.top + 8), paddingHorizontal: 20, paddingBottom: 12, gap: 10 }}>
+      <View collapsable={false} style={{ paddingTop: Math.max(12, insets.top + 8), paddingHorizontal: listLayout.inset, paddingBottom: 12, gap: 10 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
           <SubagentGlyph sessionId={sessionId} toolCallId={item.id} size={40} />
           <View style={{ flex: 1, gap: 2 }}>
@@ -140,7 +140,7 @@ function SubagentSheet({ item, fullScreen }: { item: ToolItem; fullScreen: boole
           </ScrollView>
         ) : null}
       </View>
-      <View style={{ height: 0.5, backgroundColor: colors.separator }} />
+      <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
       {progress.children.length === 0 ? (
         <ScrollableState>
         {progress.failed || progress.stopped ? (

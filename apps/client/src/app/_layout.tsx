@@ -59,6 +59,8 @@ export default function RootLayout() {
       // Native "auto" can read the device style even when the app overrides it.
       ...(nativeStatusBar ? ({ statusBarStyle: isDark ? "light" : "dark", statusBarHidden: false } as const) : {}),
       headerStyle: { backgroundColor: colors.background as string },
+      // Back arrows and bar glyphs are chrome: neutral, like every other glyph. The accent is for a page's own action.
+      headerTintColor: colors.label as string,
       ...(Platform.OS === "android"
         ? {
             headerTintColor: colors.label as string,
@@ -237,7 +239,7 @@ export default function RootLayout() {
                     headerShown: true,
                   }}
                 />
-                <Stack.Screen name="computer-details" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.78, 1]), sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: false }} />
+                <Stack.Screen name="computer-details" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.78, 1]), sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
                 <Stack.Screen
                   name="dive-settings"
                   options={{
@@ -260,13 +262,13 @@ export default function RootLayout() {
                     sheetExpandsWhenScrolledToEdge: false,
                     sheetCornerRadius: radius.panel,
                     contentStyle: sheetContent,
-                    headerShown: false,
+                    headerShown: true,
                   }}
                 />
-                <Stack.Screen name="dictation/[section]" options={{ title: "", headerStyle: { backgroundColor: colors.plain as string }, headerShadowVisible: false }} />
-                <Stack.Screen name="dictation" options={{ headerStyle: { backgroundColor: colors.plain as string }, title: pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" }), headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
-                <Stack.Screen name="sign-in" options={{ title: pick({ zh: "登录", en: "Sign in", ja: "サインイン" }), headerStyle: { backgroundColor: colors.plain as string }, headerShadowVisible: false }} />
-                <Stack.Screen name="account" options={{ title: pick({ zh: "设置", en: "Settings", ja: "設定" }), headerStyle: { backgroundColor: colors.plain as string }, headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
+                <Stack.Screen name="dictation/[section]" options={{ title: "", headerStyle: { backgroundColor: colors.background as string }, headerShadowVisible: false }} />
+                <Stack.Screen name="dictation" options={{ headerStyle: { backgroundColor: colors.background as string }, title: pick({ zh: "离线听写", en: "Offline dictation", ja: "オフライン音声入力" }), headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
+                <Stack.Screen name="sign-in" options={{ title: pick({ zh: "登录", en: "Sign in", ja: "サインイン" }), headerStyle: { backgroundColor: colors.background as string }, headerShadowVisible: false }} />
+                <Stack.Screen name="account" options={{ title: pick({ zh: "设置", en: "Settings", ja: "設定" }), headerStyle: { backgroundColor: colors.background as string }, headerLargeTitleEnabled: false, headerTransparent: false, headerShadowVisible: false }} />
                 <Stack.Screen
                   name="connect"
                   options={{

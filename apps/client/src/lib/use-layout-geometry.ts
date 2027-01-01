@@ -62,7 +62,7 @@ export function useLayoutGeometry() {
   const [graceExpiredFor, setGraceExpiredFor] = useState<string | null>(null);
   const revision = `${frame.generation}:${frame.width}x${frame.height}`;
   const exact = matchingLayoutMetrics(reported, frame, revision);
-  const canHoldGrace = !exact && graceExpiredFor !== revision && isTransientMetricsCompatible(reported, frame);
+  const canHoldGrace = !exact && graceExpiredFor !== revision && reported !== null;
 
   useEffect(() => {
     if (!canHoldGrace) return;
@@ -88,6 +88,11 @@ export function useLayoutGeometry() {
     }
   }, [frame, revision]);
 
+  // Keep the previous frame and its regions together across a fold, not a
+  // hybrid of the new dimensions and the previous orientation's hinge.
+  if (canHoldGrace && !isTransientMetricsCompatible(reported, frame)) {
+    return { frame: { ...frame, width: reported.width, height: reported.height }, revision, onLayout, onMetrics, metrics: reported, pending: true };
+  }
   const resolved = resolveLayoutMetrics(reported, frame, revision, canHoldGrace);
   return { frame, revision, onLayout, onMetrics, metrics: resolved.metrics, pending: resolved.pending };
 }

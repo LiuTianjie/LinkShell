@@ -6,7 +6,7 @@ import {
   type LumaStorageAdapter,
 } from "@nickname4th/luma-eye/react-native";
 import { ErrorReporter, formatCrashSummary, type ErrorReportContext } from "@linkshell/client-core";
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 import { AppState, Platform } from "react-native";
 
 export { scrubTelemetryPayload, scrubTelemetryString } from "@linkshell/client-core";
@@ -20,7 +20,7 @@ interface MobileObservabilityEnv {
   NODE_ENV?: string;
 }
 
-interface ExpoKVStoreLike {
+interface KVStoreLike {
   getItemSync?: (key: string) => string | null;
   setItemSync?: (key: string, value: string) => void;
   removeItemSync?: (key: string) => unknown;
@@ -32,7 +32,7 @@ interface ExpoKVStoreLike {
 interface InitMobileObservabilityOptions {
   env?: MobileObservabilityEnv;
   storage?: LumaStorageAdapter;
-  kvStore?: ExpoKVStoreLike;
+  kvStore?: KVStoreLike;
   initSdk?: typeof initLumaEyeRN;
   errorUtils?: ErrorUtilsLike | null;
 }
@@ -41,12 +41,8 @@ const STORAGE_PREFIX = "luma-eye:";
 
 const reporter = new ErrorReporter<LumaEyeRNClient>();
 
-/**
- * Wraps `expo-sqlite/kv-store` as a `LumaStorageAdapter` without requiring `react-native-mmkv`.
- * Prefers synchronous KV methods when present, falls back to async methods, and isolates SQLite
- * failures behind a safe in-memory fallback so telemetry storage never throws.
- */
-export function createExpoKVStorage(store: ExpoKVStoreLike = Storage): LumaStorageAdapter {
+/** Telemetry must keep working even if persistent storage is temporarily unavailable. */
+export function createTelemetryStorage(store: KVStoreLike = Storage): LumaStorageAdapter {
   const memoryFallback = new Map<string, string>();
   const prefix = (key: string) => `${STORAGE_PREFIX}${key}`;
 
@@ -72,7 +68,7 @@ export function createExpoKVStorage(store: ExpoKVStoreLike = Storage): LumaStora
         try {
           store.setItemSync(namespaced, value);
         } catch {
-          // Keep in-memory fallback on SQLite write error.
+          // Keep in-memory fallback on MMKV write error.
         }
         return;
       }
@@ -144,7 +140,7 @@ export function initObservability(
         project: env.EXPO_PUBLIC_LUMA_EYE_PROJECT?.trim() || "linkshell-mobile",
         env: env.NODE_ENV === "development" ? "development" : "production",
         release: env.EXPO_PUBLIC_APP_VERSION?.trim() || env.EXPO_PUBLIC_GIT_SHA?.trim() || "dev",
-        storage: options.storage ?? createExpoKVStorage(options.kvStore),
+        storage: options.storage ?? createTelemetryStorage(options.kvStore),
         // Keep raw SDK auto-capture disabled so every error flows through `scrubTelemetryPayload`.
         autoErrors: false,
         autoAppState: true,

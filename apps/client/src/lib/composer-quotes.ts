@@ -69,6 +69,7 @@ export function createComposerQuotes(storage?: QuotesStorage, mintId: () => stri
 
   return createStore<{
     entries: Record<string, ComposerQuoteItem[]>;
+    changedKey?: string;
     read: (key: string) => ComposerQuoteItem[];
     add: (key: string, rawText: string, source?: string) => ComposerQuoteItem | undefined;
     remove: (key: string, id: string) => void;
@@ -85,7 +86,7 @@ export function createComposerQuotes(storage?: QuotesStorage, mintId: () => stri
       const entries = { ...get().entries };
       delete entries[key];
       if (next.length > 0) entries[key] = next;
-      set({ entries });
+      set({ entries, changedKey: key });
       persist(entries);
     },
     add: (key, rawText, source) => {

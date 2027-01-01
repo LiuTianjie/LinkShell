@@ -75,7 +75,7 @@ vi.mock("react-native", () => ({
   Alert: { alert: harness.alert },
 }));
 
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: { getItemSync: () => null, setItemSync: vi.fn(), removeItemSync: vi.fn() },
 }));
 

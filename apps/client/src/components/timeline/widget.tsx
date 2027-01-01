@@ -98,7 +98,7 @@ export const TranscriptWidgetView = memo(function TranscriptWidgetView({ widget 
               md={widget.type === "mcp" ? "extension" : "code"} size={17} color={colors.secondaryLabel} />}
           <Text numberOfLines={1} style={[type.subhead, { fontWeight: "500", color: colors.label, flexShrink: 1 }]}>{name}</Text>
           {failed || busy ? <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{action}</Text> :
-            <Icon sf={page ? "chevron.up" : "chevron.down"} md={page ? "expand_less" : "expand_more"} size={13} color={colors.secondaryLabel} />}
+            <Icon sf={page ? "chevron.up" : "chevron.down"} md={page ? "expand_less" : "expand_more"} size={12} color={colors.quaternaryLabel} weight="semibold" />}
         </Pressable>
         {page ? <Text numberOfLines={1} style={[type.caption, { color: colors.label, opacity: 0.65 }]}>{copy.localLabel}</Text> : null}
         {page ? <Pressable accessibilityRole="button" accessibilityLabel={copy.fullscreen} onPress={() => setLarge(true)}

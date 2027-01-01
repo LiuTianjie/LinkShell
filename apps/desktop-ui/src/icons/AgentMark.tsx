@@ -81,6 +81,7 @@ function adaptAgentGlyphMarkup(
 
 interface AgentMarkProps {
   agent: string;
+  modelVendor?: string;
   size?: DesktopIconSize | number;
   className?: string;
   variant?: "glyph" | "tile";
@@ -94,6 +95,7 @@ interface AgentMarkProps {
  */
 export function AgentMark({
   agent,
+  modelVendor,
   size = "md",
   className,
   variant = "glyph",
@@ -145,6 +147,7 @@ export function AgentMark({
       <span
         aria-hidden="true"
         data-agent={normalized}
+        data-model-vendor={modelVendor}
         className={classes}
         style={{
           display: "inline-flex",
@@ -178,6 +181,7 @@ export function AgentMark({
     <span
       aria-hidden="true"
       data-agent={normalized}
+      data-model-vendor={modelVendor}
       data-variant={variant}
       className={classes}
       style={{

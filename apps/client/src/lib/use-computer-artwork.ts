@@ -1,4 +1,4 @@
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 import { useEffect, useState } from "react";
 import type { HostLink } from "@linkshell/client-core";
 import { useClient, useConnection } from "./client";
@@ -18,9 +18,9 @@ function remember(id: string, uri: string): void {
 function fromHost(id: string, link: HostLink): Promise<string | undefined> {
   const previous = inflight.get(link);
   if (previous?.id === id) return previous.read;
-  const read = link.call("machine.artwork", { id }).then(async ({ webp }) => {
+  const read = link.call("machine.artwork", { id }).then(({ webp }) => {
     if (!webp) return undefined;
-    await Storage.setItemAsync(`computer-art:${id}`, webp).catch(() => {});
+    try { Storage.setItemSync(`computer-art:${id}`, webp); } catch {}
     return webp;
   }).finally(() => { if (inflight.get(link)?.read === read) inflight.delete(link); });
   inflight.set(link, { id, read });
@@ -45,7 +45,9 @@ export function useComputerArtwork(id?: string): string | undefined {
     let current = true;
     void (async () => {
       // Shared by the three views, survives an offline switch, and doesn't bulk up every settings write.
-      const data = await Storage.getItemAsync(`computer-art:${id}`).catch(() => null) ?? (selected ? await fromHost(id, link) : undefined);
+      let saved: string | null = null;
+      try { saved = Storage.getItemSync(`computer-art:${id}`); } catch {}
+      const data = saved ?? (selected ? await fromHost(id, link) : undefined);
       if (current && data) {
         const uri = `data:image/webp;base64,${data}`;
         remember(id, uri);

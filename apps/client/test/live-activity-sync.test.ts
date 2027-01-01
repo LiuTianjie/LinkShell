@@ -66,7 +66,7 @@ vi.mock("react", () => ({
   useRef: <T>(initial: T) => harness.useRef(initial),
   useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
 }));
-vi.mock("expo-sqlite/kv-store", () => ({ default: { getItemSync: () => null } }));
+vi.mock("@/lib/storage", () => ({ default: { getItemSync: () => null } }));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
   AppState: {

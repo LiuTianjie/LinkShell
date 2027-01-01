@@ -46,9 +46,8 @@ function screenGestureEnabled(params: { fullscreen: boolean; pictureReady: boole
 }
 
 /**
- * The computer's screen, live: the host's viewer page and H.264 stream,
- * opened through the encrypted forwarder like a port preview. The page has
- * the gestures and the toolbar (they come with the host); this screen gives it
+ * The app bundles the viewer's gestures and toolbar. The computer supplies
+ * the screen stream through the encrypted connection. This screen gives the viewer
  * what a page can't take: the whole display, its orientation, room above the
  * keyboard and word of whether it is up, the phone's clipboard, and a place to
  * keep the user's own shortcuts.

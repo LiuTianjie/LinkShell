@@ -1,4 +1,4 @@
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 import { Appearance } from "react-native";
 import { create } from "zustand";
 

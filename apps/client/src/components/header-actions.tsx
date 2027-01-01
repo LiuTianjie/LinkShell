@@ -14,6 +14,9 @@ type Glyph = Pick<IconProps, "sf" | "md">;
 
 export interface HeaderMenuItem {
   title: string;
+  /** The matching button can move between the pane toolbar and its overflow menu. */
+  toolbarKey?: "screen" | "changes" | "preview" | "terminal" | "outline" | "agents" | "mcp" | "files";
+  checked?: boolean;
   /** A line under the title, for an action whose name alone doesn't say what it does. */
   subtitle?: string;
   icon: Glyph;

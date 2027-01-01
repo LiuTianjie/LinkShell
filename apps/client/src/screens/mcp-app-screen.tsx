@@ -2,7 +2,7 @@ import { mcpAppKey, resolveMcpApp, widgetCopy } from "@linkshell/client-core";
 import type { ContentBlock, McpApp } from "@linkshell/wire";
 import { Stack, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Linking, Pressable, ScrollView, useColorScheme, View } from "react-native";
+import { Alert, Linking, Pressable, ScrollView, StyleSheet, useColorScheme, View } from "react-native";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import { usePageInsets } from "@/components/adaptive-page";
 import { Text } from "@/components/fixed-text";
@@ -25,7 +25,7 @@ import {
   type AppHostContext,
 } from "@/lib/mcp-app";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { listLayout, radius, type } from "@/theme/type";
 
 interface LoadedMcpPage {
   key: string;
@@ -405,26 +405,30 @@ function McpDirectory({ id, initialAppKey, link }: {
             <LoadingState label={pick({ zh: "正在加载 MCP 应用…", en: "Loading MCP App...", ja: "読み込み中…" })} />
           </ScrollableState>
         ) : !selectedApp && apps.length > 0 ? (
-          <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12 }}>
-            <Text style={[type.subhead, { color: colors.secondaryLabel, marginBottom: 8 }]}>
+          <ScrollView contentContainerStyle={{ paddingHorizontal: listLayout.inset, paddingTop: 12 }}>
+            <Text style={[type.footnote, { color: colors.secondaryLabel, marginBottom: 4 }]}>
               {selectedKey === undefined
                 ? pick({ zh: "选择应用后将运行它的入口工具", en: "Select an app to run its entry tool", ja: "アプリを選ぶと起動ツールが実行されます" })
                 : widgetCopy[locale].unavailable}
             </Text>
-            {apps.map(app => (
-              <Pressable key={mcpAppKey(app)} accessibilityRole="button" onPress={() => {
-                haptics.selection();
-                setSelectedKey(mcpAppKey(app));
-              }} style={({ pressed }) => ({
-                paddingVertical: 12, gap: 4, opacity: pressed ? 0.6 : 1,
-                borderBottomWidth: 0.5, borderBottomColor: colors.separator,
-              })}>
-                <Text style={[type.body, { color: colors.label }]}>{mcpAppTitle(app)}</Text>
-                <Text style={[type.caption, { color: colors.secondaryLabel }]}>
-                  {[app.server, app.connector, app.tool].filter(Boolean).join(" · ")}
-                </Text>
-              </Pressable>
-            ))}
+            {apps.map((app, index) => {
+              const name = mcpAppTitle(app);
+              // Where it comes from, for telling two apps of one name apart; a connector's id says nothing to a person.
+              const source = [app.server, app.tool].filter((part) => part && part !== name).join(" · ");
+              return (
+                <Pressable key={mcpAppKey(app)} accessibilityRole="button" accessibilityLabel={name} onPress={() => {
+                  haptics.selection();
+                  setSelectedKey(mcpAppKey(app));
+                }} style={({ pressed }) => ({
+                  minHeight: 52, justifyContent: "center", paddingVertical: 10, gap: 2, backgroundColor: pressed ? colors.fill : "transparent",
+                  borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth, borderTopColor: colors.fill,
+                })}>
+                  <Text numberOfLines={1} style={[type.callout, { color: colors.label }]}>{name}</Text>
+                  {app.description ? <Text numberOfLines={2} style={[type.footnote, { color: colors.secondaryLabel }]}>{app.description}</Text> : null}
+                  {source ? <Text numberOfLines={1} ellipsizeMode="middle" style={[type.caption, { color: colors.tertiaryLabel }]}>{source}</Text> : null}
+                </Pressable>
+              );
+            })}
           </ScrollView>
         ) : !selectedApp && selectedKey !== undefined ? (
           <ScrollableState>

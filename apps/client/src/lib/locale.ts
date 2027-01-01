@@ -11,7 +11,7 @@ import {
   type LocalePreference,
   type LocaleStorage,
 } from "@linkshell/client-core";
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 import { actionErrorText } from "./action-error";
 import { pickLocaleText, registerLocaleSource, type LocalizedTriplet } from "./locale-text";
 import { useCallback, useSyncExternalStore } from "react";
@@ -35,7 +35,7 @@ type LanguageModule = { preferredLanguages?: () => unknown };
 /**
  * The system's first language from `link-layout` (iOS `Locale.preferredLanguages`, Android's
  * system `LocaleList`). Read off `globalThis.expo.modules` rather than through the module's JS so
- * this file stays free of React Native for the tests; expo-sqlite above has installed them by now.
+ * this file stays free of React Native for the tests.
  */
 function nativePreferredLanguage(): string | undefined {
   try {

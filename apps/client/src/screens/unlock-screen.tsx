@@ -11,7 +11,7 @@ import { useClient, useConnection } from "@/lib/client";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { haptics } from "@/lib/haptics";
 import { colors } from "@/theme/colors";
-import { type, radius } from "@/theme/type";
+import { listLayout, radius, type } from "@/theme/type";
 
 /** Asks for the current computer's access password (its status is `locked`). */
 export function UnlockScreen() {
@@ -49,21 +49,24 @@ export function UnlockScreen() {
   };
 
   return (
-    <KeyboardAwareScrollView contentInsetAdjustmentBehavior="never" style={{ flex: 1, backgroundColor: colors.sheet }} contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 16, paddingBottom: insets.bottom + 24, gap: 14 }} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" bottomOffset={20}>
+    <KeyboardAwareScrollView contentInsetAdjustmentBehavior="never" style={{ flex: 1, backgroundColor: colors.sheet }} contentContainerStyle={{ paddingHorizontal: listLayout.inset, paddingTop: 16, paddingBottom: insets.bottom + 24, gap: 14 }} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" bottomOffset={20}>
       <SheetHeader title={pick({ zh: "访问密码", en: "Access Password", ja: "アクセスパスワード" })} actions={[{ key: "unlock", label: busy ? pick({ zh: "正在解锁", en: "Unlocking", ja: "解除中" }) : pick({ zh: "解锁", en: "Unlock", ja: "解除" }), icon: { sf: "lock.open", md: "lock_open" }, onPress: () => void submit(), disabled: !password || busy || status !== "locked", prominent: true }]} />
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 4 }}>
-        <Icon sf="lock.fill" md="lock" size={16} color={colors.secondaryLabel} />
+      <View style={{ flexDirection: "row", gap: listLayout.gap }}>
+        {/* As tall as the first line, so the lock sits on it when the sentence wraps. */}
+        <View style={{ width: listLayout.icon, height: type.subhead.lineHeight, alignItems: "center", justifyContent: "center" }}>
+          <Icon sf="lock.fill" md="lock" size={16} color={colors.secondaryLabel} />
+        </View>
         <Text style={[type.subhead, { flex: 1, color: colors.secondaryLabel }]}>{pick({ zh: `${name} 设置了访问密码，输入后继续。`, en: `${name} has an access password. Enter it to continue.`, ja: `${name} にはアクセスパスワードがあります。入力して続行してください。` })}</Text>
       </View>
-      <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.card, borderCurve: "continuous", paddingHorizontal: 16, borderWidth: error ? 1 : 0, borderColor: colors.danger }}>
+      <View style={{ backgroundColor: colors.sheetCard, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 16, borderWidth: error ? 1 : 0, borderColor: colors.danger }}>
         <TextInput value={password} onChangeText={(text) => { setPassword(text); setError(""); }} autoFocus secureTextEntry
           textContentType="password" autoComplete="current-password" autoCapitalize="none" autoCorrect={false}
           accessibilityLabel={pick({ zh: "访问密码", en: "Access password", ja: "アクセスパスワード" })} placeholder={pick({ zh: "访问密码", en: "Access password", ja: "アクセスパスワード" })} placeholderTextColor={colors.placeholder as string}
           returnKeyType="go" onSubmitEditing={() => void submit()} maxLength={128} editable={!busy}
-          style={[type.body, { fontSize: 17, minHeight: 52, color: colors.label, paddingVertical: 13 }]} />
+          style={[type.body, { minHeight: 50, color: colors.label, paddingVertical: 13 }]} />
       </View>
-      {error ? <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.danger, paddingHorizontal: 4 }]}>{error}</Text> : null}
-      <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "密码在那台电脑上设置。解锁后这台手机会记住 7 天，期间重新连接不用再输。", en: "The password is set on that computer. Once unlocked, this phone remembers it for 7 days, so reconnecting won't ask again.", ja: "パスワードはそのコンピュータで設定します。解除後 7 日間はこのスマホが記憶するため、再接続時に再入力は不要です。" })}</Text>
+      {error ? <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.danger }]}>{error}</Text> : null}
+      <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{pick({ zh: "密码在那台电脑上设置。解锁后这台手机会记住 7 天，期间重新连接不用再输。", en: "The password is set on that computer. Once unlocked, this phone remembers it for 7 days, so reconnecting won't ask again.", ja: "パスワードはそのコンピュータで設定します。解除後 7 日間はこのスマホが記憶するため、再接続時に再入力は不要です。" })}</Text>
     </KeyboardAwareScrollView>
   );
 }

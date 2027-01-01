@@ -5,7 +5,8 @@ import { PressableFeedback, PressedWash } from "./pressable-feedback";
 import { Text } from "@/components/fixed-text";
 import { useActionsFor, useClientFor } from "@/lib/client";
 import { needsUserInput, permissionChoices, sessionTitle, type PermissionChoice } from "@/lib/describe";
-import { baseName, relativeTime } from "@/lib/format";
+import { RelativeTime } from "./relative-time";
+import { baseName } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { describeActionError, useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
@@ -25,14 +26,12 @@ export const NeedCard = memo(function NeedCard({
   computerKey,
   computerName,
   position = "only",
-  now,
   onPress,
 }: {
   session: SessionSummary;
   computerKey?: string;
   computerName?: string;
   position?: RowPosition;
-  now: number;
   onPress?: () => void;
 }) {
   const { respond } = useActionsFor(computerKey);
@@ -123,7 +122,7 @@ export const NeedCard = memo(function NeedCard({
                 numberOfLines={1}
                 style={[type.footnote, { maxWidth: "30%", color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}
               >
-                {relativeTime(session.updatedAt, now)}
+                <RelativeTime at={session.updatedAt} />
               </Text>
             </View>
 

@@ -5,7 +5,7 @@ import { computerIllustrationKind, computerProfile, computerDescription } from "
 import type { Computer, SavedComputerProfile } from "../src/lib/computers";
 
 const mocks = vi.hoisted(() => ({ value: "{}", write: vi.fn(), subscribe: vi.fn(), updateComputerName: vi.fn() }));
-vi.mock("expo-sqlite/kv-store", () => ({ default: {
+vi.mock("@/lib/storage", () => ({ default: {
   getItemSync: () => mocks.value,
   setItemSync: (_key: string, value: string) => { mocks.write(value); mocks.value = value; },
 } }));

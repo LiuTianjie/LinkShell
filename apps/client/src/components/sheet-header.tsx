@@ -139,7 +139,7 @@ export function SheetHeader({
       {Platform.OS === "ios" ? (
         <>
           <Stack.Toolbar placement="left">
-            <Stack.Toolbar.Button icon="xmark" accessibilityLabel={t("common.close")} onPress={onClose}>
+            <Stack.Toolbar.Button icon="xmark" tintColor={colors.label} accessibilityLabel={t("common.close")} onPress={onClose}>
               {t("common.close")}
             </Stack.Toolbar.Button>
           </Stack.Toolbar>

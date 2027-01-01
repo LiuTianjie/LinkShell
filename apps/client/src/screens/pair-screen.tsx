@@ -19,7 +19,7 @@ import { pickLocaleText, type Locale } from "@/lib/locale-text";
 import { Segmented } from "@/components/segmented";
 import { SheetHeader } from "@/components/sheet-header";
 import { colors } from "@/theme/colors";
-import { mono, type, radius } from "@/theme/type";
+import { listLayout, mono, radius, type } from "@/theme/type";
 
 function hostOf(url: string): string {
   try {
@@ -60,7 +60,7 @@ export function PairScreen() {
   const parentWidth = useContentWidth();
   const [viewport, setViewport] = useState<{ width: number; height: number } | null>(null);
   // A form sheet can be much shorter than the physical screen after rotation.
-  const cameraSize = Math.max(1, Math.min((viewport?.width ?? parentWidth) - 32, 320, Math.max(150, (viewport?.height ?? 500) * 0.45)));
+  const cameraSize = Math.max(1, Math.min((viewport?.width ?? parentWidth) - 2 * listLayout.inset, 320, Math.max(150, (viewport?.height ?? 500) * 0.45)));
   const [permission, requestPermission] = useCameraPermissions();
   const [mode, setMode] = useState<"scan" | "code">("code");
   const [code, setCode] = useState("");
@@ -144,9 +144,9 @@ export function PairScreen() {
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         style={{ flex: 1 }}
-        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: insets.bottom + 24, gap: 14 }}
+        contentContainerStyle={{ paddingHorizontal: listLayout.inset, paddingTop: 10, paddingBottom: insets.bottom + 24, gap: 14 }}
       >
-        <Text style={[type.subhead, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>
+        <Text style={[type.subhead, { color: colors.secondaryLabel }]}>
           {pick({ zh: "在电脑终端运行 ", en: "In a terminal on your computer, run ", ja: "コンピュータのターミナルで " })}
           <Text selectable style={{ fontFamily: mono, color: colors.label }}>linkshell pair</Text>
           {pick({ zh: "，获取二维码和六位配对码。", en: " to get a QR code and a six-digit pairing code.", ja: " を実行し、QR コードと6桁のペアリングコードを取得します。" })}
@@ -228,7 +228,7 @@ export function PairScreen() {
               </>
             ) : (
               <View style={{ alignItems: "center", gap: 12, paddingHorizontal: 24, paddingVertical: 14 }}>
-                <Icon sf="qrcode.viewfinder" md="qr_code_scanner" size={36} color={colors.accent} />
+                <Icon sf="qrcode.viewfinder" md="qr_code_scanner" size={30} color={colors.secondaryLabel} />
                 <Text style={[type.subhead, { color: colors.secondaryLabel, textAlign: "center" }]}>
                   {permission && !permission.canAskAgain ? pick({ zh: "相机权限被关闭了，请在系统设置里打开", en: "Camera access is off. Turn it on in Settings.", ja: "カメラへのアクセスがオフです。設定でオンにしてください" }) : pick({ zh: "扫码需要使用相机", en: "Scanning needs the camera", ja: "スキャンにはカメラが必要です" })}
                 </Text>
@@ -265,6 +265,7 @@ export function PairScreen() {
                 textAlign: "center",
                 color: colors.label,
                 backgroundColor: colors.sheetCard,
+                minHeight: 50,
                 borderRadius: radius.control,
                 borderCurve: "continuous",
                 paddingVertical: 14,
@@ -281,11 +282,11 @@ export function PairScreen() {
                 keyboardType="url"
                 placeholder="wss://gateway.example.com"
                 placeholderTextColor={colors.placeholder as string}
-                style={[type.subhead, { fontFamily: mono, color: colors.label, backgroundColor: colors.sheetCard, borderRadius: radius.control, paddingHorizontal: 12, paddingVertical: 10 }]}
+                style={[type.subhead, { fontFamily: mono, minHeight: 50, color: colors.label, backgroundColor: colors.sheetCard, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 16, paddingVertical: 13 }]}
               />
             ) : (
-              <Pressable onPress={() => setEditingGateway(true)} accessibilityRole="button" accessibilityLabel={pick({ zh: "更改配对网关", en: "Change pairing gateway", ja: "ペアリング用ゲートウェイを変更" })} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", minHeight: 44, gap: 6, paddingHorizontal: 4, paddingVertical: 10 }}>
-                <Text style={[type.footnote, { flexShrink: 1, color: colors.tertiaryLabel }]}>{pick({ zh: `网关 ${hostOf(gateway)}`, en: `Gateway ${hostOf(gateway)}`, ja: `ゲートウェイ ${hostOf(gateway)}` })}</Text>
+              <Pressable onPress={() => setEditingGateway(true)} accessibilityRole="button" accessibilityLabel={pick({ zh: "更改配对网关", en: "Change pairing gateway", ja: "ペアリング用ゲートウェイを変更" })} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", minHeight: 44, gap: 6, paddingVertical: 10 }}>
+                <Text style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel }]}>{pick({ zh: `网关 ${hostOf(gateway)}`, en: `Gateway ${hostOf(gateway)}`, ja: `ゲートウェイ ${hostOf(gateway)}` })}</Text>
                 <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>{pick({ zh: "更改", en: "Change", ja: "変更" })}</Text>
               </Pressable>
             )}
@@ -301,8 +302,10 @@ export function PairScreen() {
           </View>
         ) : null}
         {error ? (
-          <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", gap: 8, padding: 12, borderRadius: radius.control, backgroundColor: colors.dangerSoft }}>
-            <Icon sf="exclamationmark.triangle.fill" md="warning" size={15} color={colors.danger} />
+          <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", gap: 8, paddingHorizontal: 16, paddingVertical: 12, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.dangerSoft }}>
+            <View style={{ height: type.subhead.lineHeight, justifyContent: "center" }}>
+              <Icon sf="exclamationmark.circle.fill" md="error" size={15} color={colors.danger} />
+            </View>
             <Text style={[type.subhead, { flex: 1, color: colors.label }]}>{error}</Text>
           </View>
         ) : null}
@@ -313,8 +316,11 @@ export function PairScreen() {
           accessibilityLabel={pick({ zh: "通过局域网直接连接电脑", en: "Connect directly over LAN", ja: "LAN で直接接続" })}
           style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", minHeight: 44, gap: 6, paddingVertical: 10 }}
         >
-          <Icon sf="wifi" md="wifi" size={13} color={colors.secondaryLabel} />
-          <Text style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel, textAlign: "center" }]}>{pick({ zh: "在同一个局域网里？直接连接", en: "On the same LAN? Connect directly", ja: "同じ LAN にいますか？直接接続" })}</Text>
+          {/* The question is a caption; the words that act are the accent. */}
+          <Text style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel, textAlign: "center" }]}>
+            {pick({ zh: "在同一个局域网里？", en: "On the same LAN? ", ja: "同じ LAN にいますか？" })}
+            <Text style={{ color: colors.accent, fontWeight: "600" }}>{pick({ zh: "直接连接", en: "Connect directly", ja: "直接接続" })}</Text>
+          </Text>
         </Pressable>
       </KeyboardAwareScrollView>
     </View>

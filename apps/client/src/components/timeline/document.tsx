@@ -36,7 +36,7 @@ export function DocumentQuote({ text, source }: { text: string; source: string }
             onPress={() => setExpandedFor(expanded ? undefined : text)}>
             <Text style={[type.footnote, { color: colors.label }]}>{expanded ? words.closeSections : words.section}</Text>
             <Icon sf={expanded ? "chevron.up" : "chevron.down"} md={expanded ? "expand_less" : "expand_more"}
-              size={12} color={colors.secondaryLabel} />
+              size={12} color={colors.quaternaryLabel} weight="semibold" />
           </Pressable>
         ) : null}
       </View>

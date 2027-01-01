@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ComputerHomeInput } from "../src/lib/all-computers-home";
 
 const saved = new Map<string, string>();
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: {
     getItemSync: (key: string) => saved.get(key) ?? null,
     setItemSync: (key: string, value: string) => saved.set(key, value),

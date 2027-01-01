@@ -1,9 +1,9 @@
 import { subagentDisplay } from "@linkshell/client-core";
-import type { SubagentInfo } from "@linkshell/wire";
+import type { BackgroundTask, SubagentInfo } from "@linkshell/wire";
 import { router, useLocalSearchParams } from "expo-router";
 import { useIsFocused } from "expo-router/react-navigation";
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { ScrollView, StyleSheet, View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { ScrollView, StyleSheet, View, type ColorValue } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { AdaptiveGrid, usePageInsets } from "@/components/adaptive-page";
 import { SheetHeader } from "@/components/sheet-header";
@@ -12,7 +12,8 @@ import { PressableFeedback } from "@/components/pressable-feedback";
 import { EmptyState, LoadingState } from "@/components/state-views";
 import { StatusDot } from "@/components/status";
 import { SubagentGlyph } from "@/components/subagent-glyph";
-import { TaskList } from "@/components/background-tasks";
+import { taskStatus } from "@/components/background-tasks";
+import { SectionHeader } from "@/components/section-header";
 import { SwarmLiveBar } from "@/components/swarm/swarm-banner";
 import { WorkflowCardContent } from "@/components/workflow";
 import { useActions, useClient } from "@/lib/client";
@@ -22,7 +23,7 @@ import { useLocale } from "@/lib/locale";
 import { useNow } from "@/lib/use-now";
 import { useSwarmProbe } from "@/lib/use-swarm";
 import { colors } from "@/theme/colors";
-import { type } from "@/theme/type";
+import { listLayout, type } from "@/theme/type";
 
 /** Its own once-a-second clock, so a running sub-agent re-renders only this text, not the whole list. */
 function RunningFor({ startedAt }: { startedAt: number }) {
@@ -30,6 +31,49 @@ function RunningFor({ startedAt }: { startedAt: number }) {
   const { pick } = useLocale();
   const elapsed = duration(now - startedAt);
   return <>{pick({ zh: `已运行 ${elapsed}`, en: `Running ${elapsed}`, ja: `実行中 ${elapsed}` })}</>;
+}
+
+const TEXT_EDGE = listLayout.icon + listLayout.gap;
+/** Finished tasks shown before the rest fold behind a button, when nothing runs. */
+const SHOWN_ENDED = 5;
+
+/**
+ * The one row of this sheet, for a task and for a sub-agent alike: a mark in the icon column on
+ * the title's first line, the title, what it is about, then its state. The hairline starts at
+ * the text.
+ */
+function ListRow({ leading, indent = 0, title, detail, state, stateColor = colors.secondaryLabel, live, last, onPress, accessibilityLabel, accessibilityHint }: {
+  leading: ReactNode;
+  indent?: number;
+  title: string;
+  detail?: string;
+  state: ReactNode;
+  stateColor?: ColorValue;
+  live: boolean;
+  last: boolean;
+  onPress: () => void;
+  accessibilityLabel: string;
+  accessibilityHint?: string;
+}) {
+  return (
+    <PressableFeedback onPress={onPress} accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityHint={accessibilityHint}>
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: listLayout.gap, paddingVertical: 12, paddingLeft: indent }}>
+        <View style={{ width: listLayout.icon, height: type.subhead.lineHeight, alignItems: "center", justifyContent: "center" }}>{leading}</View>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text numberOfLines={2} style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>{title}</Text>
+          {detail ? <Text numberOfLines={2} style={[type.footnote, { color: colors.secondaryLabel }]}>{detail}</Text> : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+            {live ? <StatusDot /> : null}
+            <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: live ? colors.running : stateColor, fontVariant: ["tabular-nums"] }]}>{state}</Text>
+          </View>
+        </View>
+        <View style={{ height: type.subhead.lineHeight, justifyContent: "center" }}>
+          <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.quaternaryLabel} weight="semibold" />
+        </View>
+      </View>
+      {last ? null : <View style={{ position: "absolute", left: indent + TEXT_EDGE, right: 0, bottom: 0, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />}
+    </PressableFeedback>
+  );
 }
 
 const Row = memo(function Row({ sessionId, entry, depth, last, now, onOpen }: { sessionId: string; entry: SubagentInfo; depth: number; last: boolean; now: number; onOpen: (entry: SubagentInfo) => void }) {
@@ -43,54 +87,64 @@ const Row = memo(function Row({ sessionId, entry, depth, last, now, onOpen }: { 
   const onPress = useCallback(() => onOpen(entry), [onOpen, entry]);
   const { title: primaryTitle, role: roleTag } = subagentDisplay({ name: entry.name, agentType: entry.agentType, task: entry.task }, locale);
   const secondaryTask = entry.task && entry.task.trim().split("\n", 1)[0]?.trim() !== primaryTitle ? entry.task : undefined;
-  const indent = Math.min(depth, 4) * 14;
   return (
-    <PressableFeedback
+    <ListRow
+      leading={<SubagentGlyph sessionId={sessionId} toolCallId={entry.toolCallId} size={listLayout.icon} />}
+      indent={Math.min(depth, 4) * 14}
+      title={depth > 0 ? `↳ ${primaryTitle}` : primaryTitle}
+      detail={secondaryTask}
+      // A sub-agent that failed is said plainly, unlike a single step of its work.
+      stateColor={failed ? colors.danger : colors.secondaryLabel}
+      state={<>{roleTag ? <Text style={{ color: colors.secondaryLabel }}>{roleTag} · </Text> : null}{state}</>}
+      live={entry.running}
+      last={last}
       onPress={onPress}
-      accessibilityRole="button"
       accessibilityLabel={[primaryTitle, secondaryTask, entry.running ? t("session.running") : outcome].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
       accessibilityHint={pick({ zh: "查看这个子智能体的全部过程", en: "Shows everything this subagent did", ja: "このサブエージェントの全過程を表示" })}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 4 + indent }}>
-        <SubagentGlyph sessionId={sessionId} toolCallId={entry.toolCallId} size={depth > 0 ? 26 : 32} />
-        <View
-          style={{
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingVertical: 11,
-            paddingRight: 4,
-            borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
-            borderBottomColor: colors.fill,
-          }}
-        >
-          <View style={{ flex: 1, gap: 2 }}>
-            <Text numberOfLines={2} style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>
-              {depth > 0 ? `↳ ${primaryTitle}` : primaryTitle}
-            </Text>
-            {secondaryTask ? (
-              <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel }]}>
-                {secondaryTask}
-              </Text>
-            ) : null}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              {entry.running ? <StatusDot /> : null}
-              <Text
-                numberOfLines={1}
-                style={[type.footnote, { flex: 1, color: entry.running ? colors.running : failed ? colors.danger : colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}
-              >
-                {roleTag ? <Text style={{ color: colors.secondaryLabel }}>{roleTag} · </Text> : null}
-                {state}
-              </Text>
-            </View>
-          </View>
-          <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
-        </View>
-      </View>
-    </PressableFeedback>
+    />
   );
 });
+
+/** Background tasks: the running ones, then the finished ones, which fold away when there are many. */
+function Tasks({ sessionId, tasks }: { sessionId: string; tasks: BackgroundTask[] }) {
+  const [open, setOpen] = useState(false);
+  const { pick } = useLocale();
+  const now = useNow(tasks.some((task) => task.state === "running") ? 1000 : 30_000);
+  const live = tasks.filter((task) => task.state === "running");
+  const ended = tasks.filter((task) => task.state !== "running");
+  // Without running ones the newest few stay in view: a long session leaves thousands of finished commands.
+  const keep = live.length > 0 ? 0 : SHOWN_ENDED;
+  const foldable = ended.length > Math.max(keep, 1);
+  const hidden = ended.length - keep;
+  const shown = [...live, ...(!foldable || open ? ended : ended.slice(0, keep))];
+  return (
+    <View>
+      {shown.map((task, index) => (
+        <ListRow
+          key={task.id}
+          leading={<Icon sf="terminal" md="terminal" size={18} color={colors.secondaryLabel} />}
+          title={task.title}
+          detail={task.summary}
+          // A command that failed is a neutral record, as a failed step is in the conversation.
+          state={`${task.kind === "monitor" ? "Monitor" : "Shell"} · ${taskStatus[task.state]} · ${duration(Math.max(0, (task.endedAt ?? now) - task.startedAt))}`}
+          live={task.state === "running"}
+          last={index === shown.length - 1 && !foldable}
+          onPress={() => router.push({ pathname: "/session/[id]/task/[task]", params: { id: sessionId, task: task.id } })}
+          accessibilityLabel={`${task.title}${pick({ zh: "，", en: ", ", ja: "、" })}${taskStatus[task.state]}`}
+        />
+      ))}
+      {foldable ? (
+        <PressableFeedback feedback="button" onPress={() => setOpen(!open)} accessibilityRole="button" accessibilityState={{ expanded: open }}
+          style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: TEXT_EDGE }}>
+          <Text style={[type.subhead, { flexShrink: 1, color: colors.accent }]}>{open
+            ? pick({ zh: `收起其他 ${hidden} 个任务`, en: `Hide ${hidden} other tasks`, ja: `他の ${hidden} 件を閉じる` })
+            : pick({ zh: `查看其他 ${hidden} 个任务`, en: `Show ${hidden} other tasks`, ja: `他の ${hidden} 件を表示` })}</Text>
+          <Icon sf={open ? "chevron.up" : "chevron.down"} md={open ? "expand_less" : "expand_more"} size={12} color={colors.quaternaryLabel} weight="semibold" />
+        </PressableFeedback>
+      ) : null}
+    </View>
+  );
+}
 
 /**
  * The session's sub-agents, newest first: the ones still working and the ones
@@ -177,21 +231,27 @@ export function SubagentsScreen() {
   return (
     <View style={{ flex: 1 }}>
       <SheetHeader title={tasks.length ? pick({ zh: "后台任务与 Agent", en: "Tasks & Agents", ja: "タスクとサブエージェント" }) : runs.length ? pick({ zh: "Agent 与工作流", en: "Agents & Workflows", ja: "サブエージェントとワークフロー" }) : pick({ zh: "子智能体", en: "Subagents", ja: "サブエージェント" })} />
-      {list?.length || runs.length ? (
-        <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 20, paddingTop: 12, paddingBottom: 8 }]}>
-          {[list?.length ? pick({ zh: `${list.length} 个子智能体`, en: `${list.length} subagent${list.length === 1 ? "" : "s"}`, ja: `サブエージェント ${list.length} 件` }) : undefined, runs.length ? pick({ zh: `${runs.length} 个工作流`, en: `${runs.length} workflow${runs.length === 1 ? "" : "s"}`, ja: `ワークフロー ${runs.length} 件` }) : undefined].filter(Boolean).join(" · ")}
-        </Text>
-      ) : null}
       {/* Wrapped: a sheet stretches a scroll view that's a direct child of the screen over the whole sheet. */}
       <View style={{ flex: 1, overflow: "hidden" }}>
-        <ScrollView contentInsetAdjustmentBehavior="never" style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 4, paddingBottom: insets.bottom + 24 }}>
+        <ScrollView contentInsetAdjustmentBehavior="never" style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: listLayout.inset, paddingBottom: insets.bottom + 24 }}>
           {swarm ? (
-            <View style={{ marginBottom: 12 }}>
+            <View style={{ marginTop: 12 }}>
               <SwarmLiveBar sessionId={id} swarm={swarm} insetHorizontal={0} />
             </View>
           ) : null}
-          {tasks.length ? <TaskList sessionId={id} tasks={tasks} /> : null}
-          {runs.length ? <View style={{ marginBottom: list?.length ? 16 : 0 }}><AdaptiveGrid>{runs.map((record) => <WorkflowCardContent key={record.toolCallId} record={record} sessionId={id} />)}</AdaptiveGrid></View> : null}
+          {/* Each group under its own title, with how many it holds. */}
+          {tasks.length ? (
+            <View>
+              <SectionHeader title={pick({ zh: "后台任务", en: "Background Tasks", ja: "バックグラウンドタスク" })} count={tasks.length} />
+              <Tasks sessionId={id} tasks={tasks} />
+            </View>
+          ) : null}
+          {runs.length ? (
+            <View>
+              <SectionHeader title={pick({ zh: "工作流", en: "Workflows", ja: "ワークフロー" })} count={runs.length} />
+              <View style={{ paddingTop: 4 }}><AdaptiveGrid>{runs.map((record) => <WorkflowCardContent key={record.toolCallId} record={record} sessionId={id} />)}</AdaptiveGrid></View>
+            </View>
+          ) : null}
           {!list ? (
             error ? (
               <EmptyState icon={{ sf: "exclamationmark.triangle", md: "warning" }} title={pick({ zh: "读取失败", en: "Couldn't load", ja: "読み込めませんでした" })} message={error} />
@@ -202,6 +262,7 @@ export function SubagentsScreen() {
             runs.length || tasks.length ? null : <EmptyState icon={{ sf: "square.stack.3d.up", md: "layers" }} title={pick({ zh: "这个会话没有子智能体", en: "No subagents in this session", ja: "このセッションにサブエージェントはいません" })} message={pick({ zh: "Agent 把任务分给子智能体后，会列在这里。", en: "When the agent hands work to subagents, they appear here.", ja: "Agent がサブエージェントに作業を任せると、ここに表示されます。" })} />
           ) : (
             <View>
+              <SectionHeader title={pick({ zh: "子智能体", en: "Subagents", ja: "サブエージェント" })} count={list.length} />
               {list.map(({ entry, depth }, index) => (
                 <Row key={entry.toolCallId} sessionId={id} entry={entry} depth={depth} last={index === list.length - 1} now={now} onOpen={open} />
               ))}

@@ -25,7 +25,8 @@ export function TabHeading({ title, count, search, children }: {
   children?: ReactNode;
 }) {
   return (
-    <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", marginRight: -6 }}>
+    // A 20 pt glyph in a 44 pt target: pulling the row 12 pt out puts the glyph's edge, not the target's, on the page margin.
+    <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", marginRight: -12 }}>
       <View style={{ flex: 1, minWidth: 0 }}>
         {search ?? (
           <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
@@ -42,7 +43,7 @@ export function TabHeading({ title, count, search, children }: {
 export function TabActionIcon({ icon }: Pick<PageAction, "icon">) {
   return (
     <View style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
-      <Icon {...icon} size={20} weight="medium" color={colors.label} />
+      <Icon {...icon} size={20} weight="semibold" color={colors.label} />
     </View>
   );
 }
@@ -92,7 +93,7 @@ function PageActionButton({ action }: { action: PageAction }) {
 }
 
 /** A search field in the page's own style (tab pages have no native search bar). */
-export function PageSearch({ value, onChangeText, placeholder, action, compact = false, autoFocus = false }: { value: string; onChangeText: (text: string) => void; placeholder: string; action?: PageAction; compact?: boolean; autoFocus?: boolean }) {
+export function PageSearch({ value, onChangeText, placeholder, action, compact = false, autoFocus = false, accessibilityLabel }: { value: string; onChangeText: (text: string) => void; placeholder: string; action?: PageAction; compact?: boolean; autoFocus?: boolean; accessibilityLabel?: string }) {
   const { fontScale } = useWindowDimensions();
   const minHeight = compact ? Math.max(36, Math.ceil(18 * fontScale) + 12) : Math.max(44, Math.ceil(20 * fontScale) + 14);
   return (
@@ -113,6 +114,7 @@ export function PageSearch({ value, onChangeText, placeholder, action, compact =
       <Icon sf="magnifyingglass" md="search" size={15} color={colors.secondaryLabel} />
       <TextInput
         autoFocus={autoFocus}
+        accessibilityLabel={accessibilityLabel ?? placeholder}
         value={value}
         onChangeText={onChangeText}
         placeholder={placeholder}

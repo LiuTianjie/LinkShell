@@ -5,7 +5,7 @@ import type { Computer } from "../src/lib/computers";
 import type { LanDiscoveryBridge } from "../src/lib/lan-discovery";
 
 vi.stubGlobal("__DEV__", false);
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: { getItemSync: () => null, setItemSync: vi.fn() },
 }));
 vi.mock("react-native", () => ({ Platform: { OS: "ios" }, AppState: { currentState: "active", addEventListener: vi.fn() } }));

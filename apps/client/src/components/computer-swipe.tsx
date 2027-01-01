@@ -2,7 +2,8 @@ import { useRef, type ReactNode } from "react";
 import { Alert, Pressable, View, type ColorValue } from "react-native";
 import { Icon } from "./icon";
 import ReanimatedSwipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
-import { ListSwipeAction, swipeContentGutter } from "@/components/list-swipe-action";
+import { ListSwipeAction, swipeBleed } from "@/components/list-swipe-action";
+import { listLayout } from "@/theme/type";
 import { GatewayUnreachable, useComputers, type Computer } from "@/lib/computers";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
@@ -70,6 +71,8 @@ export function ComputerSwipe({ computer, name, enabled, editing, inset, backgro
 }) {
   const { pick } = useLocale();
   const swipe = useRef<SwipeableMethods>(null);
+  // In a sheet the rows are inset cards; on the tab they sit on the page margin and swipe to the screen edge.
+  const bleed = swipeBleed(inset ? 0 : listLayout.inset);
   if (!enabled) return <>{children(undefined)}</>;
   const remove = () => {
     haptics.selection();
@@ -94,10 +97,10 @@ export function ComputerSwipe({ computer, name, enabled, editing, inset, backgro
       rightThreshold={40}
       overshootRight={false}
       dragOffsetFromRightEdge={12}
-      childrenContainerStyle={[{ backgroundColor: background }, !inset && swipeContentGutter]}
+      containerStyle={bleed.containerStyle}
+      childrenContainerStyle={[{ backgroundColor: background }, bleed.childrenContainerStyle]}
       renderRightActions={() => (
         <ListSwipeAction
-          gutter={inset ? undefined : "left"}
           onPress={remove}
           sf="trash"
           md="delete"

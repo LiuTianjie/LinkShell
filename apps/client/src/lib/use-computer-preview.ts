@@ -1,6 +1,6 @@
 import { ComputerPreviewSubscription } from "@linkshell/client-core";
 import type { PreviewFrameInfo } from "@linkshell/wire";
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 import { Buffer } from "buffer";
 import { createContext, use, useCallback, useEffect, useState } from "react";
 import { AppState } from "react-native";

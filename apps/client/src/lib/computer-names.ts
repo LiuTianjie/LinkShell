@@ -1,4 +1,4 @@
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 import { create } from "zustand";
 import type { HostLink } from "@linkshell/client-core";
 import type { MachineInfo } from "@linkshell/wire";

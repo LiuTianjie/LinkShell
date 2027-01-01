@@ -52,12 +52,10 @@ function extractViewedSessionId(pathname: string | undefined): string | undefine
 export function NotificationActionSync() {
   const navigation = useRootNavigationState();
   const pathname = usePathname();
-  const { computer, link } = useConnection();
+  const { computer, link, store } = useConnection();
   const status = useConnectionStatus();
   const actions = useActions();
-  const sessions = useClient((s) => s.sessions);
   const sessionsSynced = useClient((s) => s.sessionsSynced);
-  const views = useClient((s) => s.views);
   const [queue, setQueue] = useState<QueuedNotificationAction[]>([]);
 
   // Tell iOS LocalApprovalNotifications which session is currently onscreen so it suppresses
@@ -80,8 +78,7 @@ export function NotificationActionSync() {
     sessionsSynced,
     link,
     actions,
-    sessions,
-    views,
+    store,
   });
   stateRef.current = {
     computerKey: computer.key,
@@ -89,8 +86,7 @@ export function NotificationActionSync() {
     sessionsSynced,
     link,
     actions,
-    sessions,
-    views,
+    store,
   };
 
   useEffect(() => {
@@ -168,7 +164,9 @@ export function NotificationActionSync() {
       if (ready.length > 0) {
         setQueue(waiting);
         for (const { action } of ready) {
-          void dispatchNotificationAction(action, stateRef.current);
+          const current = stateRef.current;
+          const { sessions, views } = current.store.getState();
+          void dispatchNotificationAction(action, { ...current, sessions, views });
         }
       }
     } else if (status !== "online") {

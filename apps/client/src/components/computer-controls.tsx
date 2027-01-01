@@ -1,16 +1,11 @@
-import { router } from "expo-router";
-import { Pressable, View } from "react-native";
-import { Text } from "./fixed-text";
-import { Icon, type IconProps } from "./icon";
+import { type IconProps } from "./icon";
 import { useClient, useConnection } from "@/lib/client";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { computerDescription, computerProfile } from "@/lib/computer-profile";
 import { useComputers } from "@/lib/computers";
 import { useLocale } from "@/lib/locale";
 import { haptics } from "@/lib/haptics";
-import { colors } from "@/theme/colors";
 import { SettingsRow } from "./settings-list";
-import { type } from "@/theme/type";
 
 export function useComputerPresentation() {
   const { computer } = useConnection();
@@ -25,50 +20,24 @@ export function useComputerPresentation() {
     : computer.kind === "relay"
       ? t("connection.gatewayRelay")
       : t("connection.lanDirect");
+  // "MacBook Pro (14-inch, Nov 2023)" joined to the system name wraps mid-phrase on a narrow
+  // screen. The family stays on the line every list shows; size and generation get their own.
+  const family = profile.hardwareModel?.family;
+  const product = profile.hardwareModel?.productName;
+  const modelDetail = !product || product === family
+    ? undefined
+    : family && product.startsWith(`${family} (`) && product.endsWith(")")
+      ? product.slice(family.length + 2, -1)
+      : product;
   return {
     computer,
     machine,
     profile,
     name: computerDisplayName(computer, names),
-    description: computerDescription(profile, locale, true),
+    description: computerDescription(profile, locale),
+    modelDetail,
     transport,
   };
-}
-
-export function ComputerSheetHeading({ title }: { title: string }) {
-  const { t } = useLocale();
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingTop: 14 }}>
-      <Text accessibilityRole="header" style={[type.title, { flex: 1, color: colors.label }]}>
-        {title}
-      </Text>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={t("common.close")}
-        onPress={() => router.back()}
-        style={({ pressed }) => ({
-          width: 44,
-          height: 44,
-          alignItems: "center",
-          justifyContent: "center",
-          opacity: pressed ? 0.6 : 1,
-        })}
-      >
-        <View
-          style={{
-            width: 32,
-            height: 32,
-            borderRadius: 16,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: colors.fill,
-          }}
-        >
-          <Icon sf="xmark" md="close" size={16} color={colors.label} />
-        </View>
-      </Pressable>
-    </View>
-  );
 }
 
 export function ComputerAction({

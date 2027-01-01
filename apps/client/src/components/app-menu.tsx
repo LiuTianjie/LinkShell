@@ -36,8 +36,7 @@ export interface FloatingMenuHandle {
 /**
  * The floating card opened by the caller (a row's own long press), for
  * children that handle their own touches — wrapping them in another Pressable
- * would never see the long press. On iOS too: a UIMenu wrapped round a row
- * takes its taps, and a Link's context menu hid the row from VoiceOver.
+ * would never see the long press.
  */
 export function OwnedFloatingMenu({ handle, ...props }: Omit<AppMenuProps, "shouldOpenOnLongPress"> & { handle: Ref<FloatingMenuHandle> }) {
   return <FloatingMenu {...props} handle={handle} />;
@@ -87,6 +86,9 @@ interface Anchor {
 
 const AnimatedBlur = Animated.createAnimatedComponent(BlurView);
 const CARD_MIN = 232;
+const CARD_MAX = 272;
+/** How far the lifted copy of a row reaches past the row, so its rounded plate has room round the content. */
+const PREVIEW_OUTSET = 8;
 const GUTTER = 12;
 
 function FloatingMenu({
@@ -202,8 +204,11 @@ function MenuPopup({ anchor, previewBackground, title, actions, children, onPres
   const safeRight = window.width - insets.right - GUTTER;
   const safeTop = insets.top + GUTTER;
   const safeBottom = window.height - insets.bottom - GUTTER;
-  const width = Math.max(0, Math.min(safeRight - safeLeft, Math.max(CARD_MIN, Math.min(anchor.width, 320))));
-  const left = Math.max(safeLeft, Math.min(anchor.x, safeRight - width));
+  const width = Math.max(0, Math.min(safeRight - safeLeft, Math.max(CARD_MIN, Math.min(anchor.width, CARD_MAX))));
+  // Under a full-width row the card hangs from the row's trailing edge, where the thumb is and where
+  // the row's own right edge gives it something to line up with; under a small button it starts at the button.
+  const trailing = anchor.width > width;
+  const left = Math.max(safeLeft, Math.min(trailing ? anchor.x + anchor.width - width : anchor.x, safeRight - width));
   const anchorTop = Math.max(safeTop, Math.min(anchor.y, safeBottom));
   const anchorBottom = Math.max(safeTop, Math.min(anchor.y + anchor.height, safeBottom));
   const below = Math.max(0, safeBottom - anchorBottom - 6);
@@ -226,10 +231,8 @@ function MenuPopup({ anchor, previewBackground, title, actions, children, onPres
       { scale: 0.95 + progress.value * 0.05 },
     ],
   }));
-  const lift = useAnimatedStyle(() => ({
-    opacity: progress.value,
-    transform: [{ scale: reduced || !previewBackground ? 1 : 1 - progress.value * 0.012 }],
-  }));
+  // The lifted row fades in where it is: nothing in the app scales on press.
+  const lift = useAnimatedStyle(() => ({ opacity: progress.value }));
   const heightLimit = floating ? safeBottom - safeTop : maxHeight;
 
   return (
@@ -282,14 +285,15 @@ function MenuPopup({ anchor, previewBackground, title, actions, children, onPres
                 </Text>
               </View>
             ) : null}
-            <ScrollView bounces={false} showsVerticalScrollIndicator={false} style={{ maxHeight: Math.max(0, heightLimit - (stack.length > 1 || level.title ? headerHeight : 0)) }} contentContainerStyle={{ paddingVertical: 6 }}>
+            <ScrollView bounces={false} showsVerticalScrollIndicator={false} style={{ maxHeight: Math.max(0, heightLimit - (stack.length > 1 || level.title ? headerHeight : 0)) }} contentContainerStyle={{ paddingVertical: 4 }}>
               {level.actions.map((action, index) => {
                 const disabled = action.attributes?.disabled === true;
                 const destructive = action.attributes?.destructive === true;
                 const checked = action.state === "on";
                 return (
+                  <View key={action.id ?? index}>
+                  {index > 0 ? <View style={{ height: StyleSheet.hairlineWidth, marginLeft: 16, backgroundColor: colors.separator }} /> : null}
                   <Pressable
-                    key={action.id ?? index}
                     disabled={disabled}
                     accessibilityRole="menuitem"
                     accessibilityState={{ disabled, selected: checked }}
@@ -324,7 +328,7 @@ function MenuPopup({ anchor, previewBackground, title, actions, children, onPres
                       ) : null}
                     </View>
                     {action.subactions?.length ? (
-                      <Icon sf="chevron.right" md="chevron_right" size={16} color={colors.tertiaryLabel} />
+                      <Icon sf="chevron.right" md="chevron_right" size={13} weight="semibold" color={colors.quaternaryLabel} />
                     ) : checked ? (
                       <Icon sf="checkmark" md="check" size={18} color={colors.accent} weight="semibold" />
                     ) : action.image && Platform.OS === "ios" ? (
@@ -332,6 +336,7 @@ function MenuPopup({ anchor, previewBackground, title, actions, children, onPres
                       <Icon sf={action.image as never} md="circle" size={17} color={destructive ? colors.danger : colors.label} />
                     ) : null}
                   </Pressable>
+                  </View>
                 );
               })}
             </ScrollView>
@@ -345,7 +350,9 @@ function MenuPopup({ anchor, previewBackground, title, actions, children, onPres
             accessibilityElementsHidden
             style={[lift, {
               backgroundColor: previewBackground,
-              position: "absolute", left: anchor.x, top: anchor.y, width: anchor.width, height: anchor.height,
+              // A hairline short of the row's height: the row's own divider stays behind.
+              position: "absolute", left: anchor.x - PREVIEW_OUTSET, top: anchor.y, width: anchor.width + PREVIEW_OUTSET * 2, height: anchor.height - StyleSheet.hairlineWidth,
+              paddingHorizontal: PREVIEW_OUTSET,
               borderRadius: radius.control, borderCurve: "continuous", overflow: "hidden",
             }]}
           >

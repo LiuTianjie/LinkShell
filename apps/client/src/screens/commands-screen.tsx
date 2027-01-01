@@ -1,10 +1,12 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { useMemo, useState } from "react";
-import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
-import { Text, TextInput } from "@/components/fixed-text";
+import { Alert, ScrollView, StyleSheet, View } from "react-native";
+import { Text } from "@/components/fixed-text";
 import { usePageInsets } from "@/components/adaptive-page";
 import { SheetHeader } from "@/components/sheet-header";
-import { Icon } from "@/components/icon";
+import { PageSearch } from "@/components/page-header";
+import { PressableFeedback } from "@/components/pressable-feedback";
+import { EmptyState } from "@/components/state-views";
 import { useSessionCommands } from "@/lib/use-session-commands";
 import { useComposerDraft } from "@/lib/use-composer-draft";
 import { useActions, useClient, useSessionSubscription } from "@/lib/client";
@@ -12,7 +14,7 @@ import { commandDetail, matchCommands, type Command } from "@/lib/commands";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
-import { mono, type, radius } from "@/theme/type";
+import { listLayout, mono, type } from "@/theme/type";
 
 /**
  * The agent's slash commands, searchable: the common ones first (compact,
@@ -52,34 +54,11 @@ export function CommandsScreen() {
           if (delivery === "failed") Alert.alert(text({ zh: "刷新失败", en: "Refresh failed", ja: "更新に失敗しました" }), text({ zh: "请在会话中查看原因后重试", en: "Check the session for the reason, then try again.", ja: "セッションで原因を確認してから再試行してください。" }));
         }).finally(() => setRefreshing(false));
       } }] : []} />
-      {commands.length > 0 || query ? <View style={{ paddingHorizontal: 16, paddingTop: 12 }}>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            minHeight: 44,
-            paddingHorizontal: 12,
-            borderRadius: radius.control,
-            borderCurve: "continuous",
-            backgroundColor: colors.fill,
-          }}
-        >
-          <Icon sf="magnifyingglass" md="search" size={15} color={colors.secondaryLabel} />
-          <TextInput
-            accessibilityLabel={text({ zh: "搜索命令", en: "Search commands", ja: "コマンドを検索" })}
-            value={query}
-            onChangeText={setQuery}
-            placeholder={text({ zh: "搜索命令", en: "Search commands", ja: "コマンドを検索" })}
-            placeholderTextColor={colors.placeholder as string}
-            autoCapitalize="none"
-            autoCorrect={false}
-            returnKeyType="search"
-            clearButtonMode="while-editing"
-            style={[type.callout, { flex: 1, color: colors.label, minHeight: 44, paddingVertical: 8 }]}
-          />
+      {commands.length > 0 || query ? (
+        <View style={{ paddingHorizontal: listLayout.inset, paddingTop: 8 }}>
+          <PageSearch value={query} onChangeText={setQuery} placeholder={text({ zh: "搜索命令", en: "Search commands", ja: "コマンドを検索" })} />
         </View>
-      </View> : null}
+      ) : null}
       {/* Wrapped: a sheet stretches a scroll view that's a direct child of the screen over the whole sheet. */}
       <View style={{ flex: 1, overflow: "hidden" }}>
         <ScrollView
@@ -88,34 +67,27 @@ export function CommandsScreen() {
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
-          contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 24 }}
+          contentContainerStyle={{ flexGrow: 1, paddingHorizontal: listLayout.inset, paddingTop: 8, paddingBottom: insets.bottom + 24 }}
         >
           {shown.length === 0 ? (
-            <Text style={[type.subhead, { color: colors.tertiaryLabel, textAlign: "center", marginTop: 28 }]}>
-              {commands.length === 0
-                ? text({ zh: "这个 Agent 还没有报告可用的命令", en: "This agent hasn't reported any commands yet", ja: "この Agent はまだコマンドを報告していません" })
-                : text({ zh: `没有找到「${query.trim()}」`, en: `Nothing found for “${query.trim()}”`, ja: `「${query.trim()}」は見つかりません` })}
-            </Text>
+            <View style={{ flex: 1, justifyContent: "center" }}>
+              {commands.length === 0 ? (
+                <EmptyState icon={{ sf: "command", md: "keyboard_command_key" }} title={text({ zh: "这个 Agent 还没有报告可用的命令", en: "This agent hasn't reported any commands yet", ja: "この Agent はまだコマンドを報告していません" })} />
+              ) : (
+                <EmptyState icon={{ sf: "magnifyingglass", md: "search" }} title={text({ zh: `没有找到「${query.trim()}」`, en: `Nothing found for “${query.trim()}”`, ja: `「${query.trim()}」は見つかりません` })} />
+              )}
+            </View>
           ) : (
             <View>
               {shown.map((command, index) => {
                 const detail = commandDetail(command, locale);
                 return (
-                  <Pressable
+                  <PressableFeedback
                     key={command.name}
                     onPress={() => pick(command)}
                     accessibilityRole="button"
                     accessibilityLabel={`/${command.name}${detail ? `${text({ zh: "，", en: ", ", ja: "、" })}${detail}` : ""}`}
-                    style={({ pressed }) => ({
-                      minHeight: 46,
-                      justifyContent: "center",
-                      gap: 1,
-                      paddingHorizontal: 4,
-                      paddingVertical: 9,
-                      backgroundColor: pressed ? colors.fill : undefined,
-                      borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth,
-                      borderTopColor: colors.fill,
-                    })}
+                    style={{ minHeight: 52, justifyContent: "center", gap: 2, paddingVertical: 10 }}
                   >
                     <Text numberOfLines={1} style={{ fontFamily: mono, fontSize: 15, lineHeight: 20, color: colors.label, fontWeight: "600" }}>
                       /{command.name}
@@ -126,7 +98,8 @@ export function CommandsScreen() {
                         {detail}
                       </Text>
                     ) : null}
-                  </Pressable>
+                    {index === shown.length - 1 ? null : <View style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />}
+                  </PressableFeedback>
                 );
               })}
             </View>

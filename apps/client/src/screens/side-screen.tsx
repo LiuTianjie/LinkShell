@@ -7,6 +7,7 @@ import Animated, { useReducedMotion } from "react-native-reanimated";
 import { usePageInsets } from "@/components/adaptive-page";
 import { AppMenu } from "@/components/app-menu";
 import { RoundButton } from "@/components/composer";
+import { COMPOSER_BOTTOM_GAP, COMPOSER_BOTTOM_PADDING, COMPOSER_BUTTON_SIZE } from "@/lib/composer-layout";
 import { Text, TextInput } from "@/components/fixed-text";
 import { Glass } from "@/components/glass";
 import { Icon } from "@/components/icon";
@@ -63,10 +64,10 @@ export function SideScreen() {
  * A sheet on a phone; beside the conversation, as a workspace panel, where
  * the screen has room for both (an unfolded iPhone Duo, an iPad).
  */
-export function SideContent({ sessionId: id, initialSide: initial, embedded = false }: { sessionId: string; initialSide?: string; embedded?: boolean }) {
-  useSessionSubscription(id);
+export function SideContent({ sessionId: id, initialSide: initial, embedded = false, active = true }: { active?: boolean; sessionId: string; initialSide?: string; embedded?: boolean }) {
+  useSessionSubscription(id, active);
   const session = useClient((state) => state.sessions[id]);
-  const sides = useClient((state) => state.sides[id] ?? NO_SIDES);
+  const sides = useClient((state) => active ? state.sides[id] ?? NO_SIDES : NO_SIDES);
   const online = useClient((state) => state.status === "online");
   const actions = useActions();
   const { locale, pick } = useLocale();
@@ -80,7 +81,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
   // A passage picked in a reply goes with the next question.
   const [quote, setQuote] = useState<string>();
   const input = useRef<TextInput>(null);
-  const picked = useSideQuotes((state) => state.quotes[id]);
+  const picked = useSideQuotes((state) => active ? state.quotes[id] : undefined);
   const [busy, setBusy] = useState(false);
   const [atEnd, setAtEnd] = useState(true);
   const following = useRef(true);
@@ -91,8 +92,8 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
 
   // What the computer has open, on arrival and after every reconnect.
   useEffect(() => {
-    if (online) void actions.loadSides(id).catch(() => {});
-  }, [online, actions, id]);
+    if (active && online) void actions.loadSides(id).catch(() => {});
+  }, [active, online, actions, id]);
   // Picked in a reply (this sheet just opened for it, or the panel was already open): a new conversation about it.
   useEffect(() => {
     if (picked === undefined) return;
@@ -171,7 +172,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
         {/* Avoid double-layered tabs when embedded inside SessionTools: use a single compact dropdown picker instead of a second horizontal tab strip. */}
         {sides.length > 0 ? (
           embedded ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fill }}>
               <AppMenu
                 title={pick({ zh: "切换旁支对话", en: "Switch side chat", ja: "サイド会話を切り替え" })}
                 shouldOpenOnLongPress={false}
@@ -194,7 +195,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
                 <View
                   accessibilityRole="button"
                   accessibilityLabel={pick({ zh: "切换旁支对话", en: "Switch side chat", ja: "サイド会話を切り替え" })}
-                  style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, minHeight: 34, paddingHorizontal: 10, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.fill }}
+                  style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32, paddingHorizontal: 12, borderRadius: 16, borderCurve: "continuous", backgroundColor: colors.fill }}
                 >
                   {current?.running ? <StatusDot /> : null}
                   <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.label, fontWeight: "600" }]}>
@@ -205,19 +206,19 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
                   <Text style={[type.caption2, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
                     ({sides.length})
                   </Text>
-                  <Icon sf="chevron.up.chevron.down" md="unfold_more" size={11} color={colors.tertiaryLabel} />
+                  <Icon sf="chevron.up.chevron.down" md="unfold_more" size={11} weight="semibold" color={colors.quaternaryLabel} />
                 </View>
               </AppMenu>
               <Pressable
                 onPress={() => { haptics.selection(); setSideId(NEW); }}
                 accessibilityRole="button"
                 accessibilityLabel={pick({ zh: "新的旁支", en: "New side chat", ja: "新しいサイド会話" })}
-                hitSlop={4}
-                style={({ pressed }) => ({ width: 34, height: 34, borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.fill, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
+                hitSlop={6}
+                style={({ pressed }) => ({ width: 32, height: 32, borderRadius: 16, backgroundColor: pressed ? colors.fill : "transparent", alignItems: "center", justifyContent: "center" })}
               >
-                <Icon sf="plus" md="add" size={15} color={colors.label} />
+                <Icon sf="plus" md="add" size={16} color={colors.secondaryLabel} />
               </Pressable>
-              <Pressable onPress={close} disabled={!current} accessibilityRole="button" accessibilityLabel={pick({ zh: "结束这个旁支", en: "End side chat", ja: "サイド会話を終了" })} accessibilityState={{ disabled: !current }} hitSlop={4} style={({ pressed }) => ({ width: 34, height: 34, alignItems: "center", justifyContent: "center", opacity: !current ? 0.3 : pressed ? 0.6 : 1 })}>
+              <Pressable onPress={close} disabled={!current} accessibilityRole="button" accessibilityLabel={pick({ zh: "结束这个旁支", en: "End side chat", ja: "サイド会話を終了" })} accessibilityState={{ disabled: !current }} hitSlop={6} style={({ pressed }) => ({ width: 32, height: 32, borderRadius: 16, backgroundColor: pressed ? colors.fill : "transparent", alignItems: "center", justifyContent: "center", opacity: !current ? 0.35 : 1 })}>
                 <Icon sf="xmark.bin" md="delete" size={16} color={colors.secondaryLabel} />
               </Pressable>
             </View>
@@ -257,7 +258,7 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
               }}
             >
               {!current ? (
-                <Intro agentName={look.name} how={howItAnswers(session?.agent ?? "", look.name, locale)} quoting={!!quote} disabled={!online || busy} onAsk={(question) => void ask(question, false)} />
+                <Intro centered={embedded} agentName={look.name} how={howItAnswers(session?.agent ?? "", look.name, locale)} quoting={!!quote} disabled={!online || busy} onAsk={(question) => void ask(question, false)} />
               ) : (
                 current.messages.map((message, index) => (
                   <SideMessageView key={message.id} message={message} answering={current.running && index === current.messages.length - 1} />
@@ -276,9 +277,9 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
           ) : null}
         </View>
         {/* The keyboard covers the home indicator; a hardware keyboard (no height) does not. A panel stops above the screen's edge; its send button lines up with the conversation's. */}
-        <View style={{ paddingHorizontal: 12, paddingTop: 8, paddingBottom: embedded ? 18 : keyboardHeight > insets.bottom ? 8 : Math.max(insets.bottom, 8) + 4, gap: 6 }}>
+        <View style={{ paddingHorizontal: embedded ? 10 : 12, paddingTop: 8, paddingBottom: embedded ? COMPOSER_BOTTOM_GAP : keyboardHeight > insets.bottom ? 8 : Math.max(insets.bottom, 8) + 4, gap: 6 }}>
           {!online ? <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 8 }]}>{pick({ zh: "电脑离线，连上后才能提问。", en: "The computer is offline. You can ask once it reconnects.", ja: "コンピュータがオフラインです。接続後に質問できます。" })}</Text> : null}
-          <View style={{ padding: 6, paddingLeft: 4, borderRadius: radius.panel, borderCurve: "continuous", backgroundColor: colors.sheetCard }}>
+          <InputSurface embedded={embedded}>
           {quote ? (
             <View style={{ paddingHorizontal: 4, paddingTop: 2, paddingBottom: 4 }}>
               <QuoteCard text={quote} variant="composer" maxLines={3} onRemove={() => setQuote(undefined)} />
@@ -299,30 +300,47 @@ export function SideContent({ sessionId: id, initialSide: initial, embedded = fa
               submitBehavior="newline"
               style={[type.callout, { flex: 1, minWidth: 0, minHeight: 44, maxHeight: 160, paddingHorizontal: 10, paddingTop: 11, paddingBottom: 9, color: colors.label }]}
             />
+            {/* In the pane the button sits where the conversation's send button does: centred on the last line. */}
+            <View style={embedded ? { marginBottom: (44 - COMPOSER_BUTTON_SIZE) / 2 } : undefined}>
             {running && current ? (
               <RoundButton label={pick({ zh: "停止回答", en: "Stop answering", ja: "回答を停止" })} tone="stop" onPress={() => void actions.cancelSide(id, current.sideId).catch(() => {})} />
             ) : (
               <RoundButton label={current ? pick({ zh: "接着问", en: "Follow up", ja: "続けて質問" }) : pick({ zh: "提问", en: "Ask", ja: "質問" })} tone="send" busy={busy} disabled={!online || !draft.trim()} onPress={() => void ask(draft, true)} />
             )}
+            </View>
           </View>
-          </View>
+          </InputSurface>
         </View>
       </KeyboardAvoidingView>
     </>
   );
 }
 
-/** Before the first question: what a side conversation is, and a few to start with. */
-function Intro({ agentName, how, quoting, disabled, onAsk }: { agentName: string; how: string; quoting: boolean; disabled: boolean; onAsk: (question: string) => void }) {
+/**
+ * The question field. Beside the conversation it is the composer's glass panel with the same
+ * padding, so the two fields end on one line; in the sheet it stays the sheet's card.
+ */
+function InputSurface({ embedded, children }: { embedded: boolean; children: React.ReactNode }) {
+  if (embedded) return <Glass style={{ borderRadius: radius.panel, paddingTop: 4, paddingBottom: COMPOSER_BOTTOM_PADDING, paddingHorizontal: 8 }}>{children}</Glass>;
+  return <View style={{ padding: 6, paddingLeft: 4, borderRadius: radius.panel, borderCurve: "continuous", backgroundColor: colors.sheetCard }}>{children}</View>;
+}
+
+/**
+ * Before the first question: what a side conversation is, and a few to start with. In the sheet
+ * it rests on the field; in a pane as tall as the screen it is centred, as the conversation's own intro is.
+ */
+function Intro({ agentName, how, quoting, disabled, centered, onAsk }: { agentName: string; how: string; quoting: boolean; disabled: boolean; centered: boolean; onAsk: (question: string) => void }) {
   const { pick } = useLocale();
+  const align = centered ? ({ textAlign: "center" } as const) : null;
   return (
-    <View style={{ flex: 1, justifyContent: "flex-end", gap: 14, paddingBottom: 4 }}>
-      <View style={{ gap: 4 }}>
-        <Text style={[type.headline, { color: colors.label }]}>{quoting ? pick({ zh: `问 ${agentName} 这一段，不打断会话`, en: `Ask ${agentName} about this, without interrupting`, ja: `この部分を ${agentName} に質問（セッションは中断しません）` }) : pick({ zh: `问 ${agentName} 一句，不打断会话`, en: `Ask ${agentName} something, without interrupting`, ja: `${agentName} に質問（セッションは中断しません）` })}</Text>
-        <Text style={[type.subhead, { color: colors.secondaryLabel }]}>{pick({ zh: "问答不进入会话。", en: "Side chats stay out of the session. ", ja: "質問と回答はセッションに入りません。" })}{how}</Text>
+    <View style={centered ? { flex: 1, justifyContent: "center", alignItems: "center", gap: 14, paddingHorizontal: 12 } : { flex: 1, justifyContent: "flex-end", gap: 14, paddingBottom: 4 }}>
+      {centered ? <Icon sf="bubble.left.and.text.bubble.right" md="forum" size={30} color={colors.secondaryLabel} /> : null}
+      <View style={[{ gap: 4 }, centered ? { alignItems: "center", maxWidth: 340 } : null]}>
+        <Text style={[type.headline, { color: colors.label }, align]}>{quoting ? pick({ zh: `问 ${agentName} 这一段，不打断会话`, en: `Ask ${agentName} about this, without interrupting`, ja: `この部分を ${agentName} に質問（セッションは中断しません）` }) : pick({ zh: `问 ${agentName} 一句，不打断会话`, en: `Ask ${agentName} something, without interrupting`, ja: `${agentName} に質問（セッションは中断しません）` })}</Text>
+        <Text style={[type.subhead, { color: colors.secondaryLabel }, align]}>{pick({ zh: "问答不进入会话。", en: "Side chats stay out of the session. ", ja: "質問と回答はセッションに入りません。" })}{how}</Text>
       </View>
       {/* Wrapped side by side: a short question needn't take a line of its own. */}
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, justifyContent: centered ? "center" : "flex-start" }}>
         {(quoting ? QUOTE_SUGGESTIONS : SUGGESTIONS).map((copy) => pick(copy)).map((question) => (
           <Pressable
             key={question}

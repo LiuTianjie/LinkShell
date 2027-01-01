@@ -12,7 +12,7 @@ import { pickLocaleText, type Locale } from "@/lib/locale-text";
 import { TranscriptWidgetView } from "./widget";
 import { TranscriptDocument } from "./document";
 import { useTranscript } from "./context";
-import { useClient } from "@/lib/client";
+import { sessionByAppId, useClient } from "@/lib/client";
 import { Markdown } from "../markdown";
 import { OptionPreview } from "../option-preview";
 import { DiffStat } from "@/components/diff-stat";
@@ -209,6 +209,23 @@ export function DiffView({
 
 /** Width of the glyph column; bodies indent to the text after it. */
 export const GLYPH = 18;
+/** Every folding line of work (a call, a run of steps, a turn's work, a thought) is this tall; the slop makes the target 44. */
+export const ROW_HEIGHT = 28;
+export const ROW_SLOP = { top: 8, bottom: 8 } as const;
+
+/** The row's glyph, its left edge on the reading edge the message text starts from. */
+export function RowGlyph({ children }: { children: React.ReactNode }) {
+  return <View style={{ width: GLYPH, height: ROW_HEIGHT, alignItems: "flex-start", justifyContent: "center" }}>{children}</View>;
+}
+
+/** The disclosure arrow at the row's trailing edge: it turns down when the row is open. */
+export function RowChevron({ open }: { open: boolean }) {
+  return (
+    <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}>
+      <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.quaternaryLabel} weight="semibold" />
+    </View>
+  );
+}
 
 function StatusGlyph({ outcome, waiting }: { outcome: ToolOutcome; waiting: boolean }) {
   const { pick } = useLocale();
@@ -336,7 +353,7 @@ const SESSION_STATES = {
 function SessionCard({ item }: { item: ToolItem }) {
   const { pick, locale } = useLocale();
   const started = startedSession(item, locale);
-  const target = useClient((state) => (started.appId ? Object.values(state.sessions).find((session) => session.appId === started.appId) : undefined));
+  const target = useClient((state) => (sessionByAppId(state.sessions, started.appId)));
   const stateText = pick(SESSION_STATES[started.state]);
   return (
     <Pressable
@@ -354,7 +371,7 @@ function SessionCard({ item }: { item: ToolItem }) {
         <Text numberOfLines={1} style={[type.subhead, { color: colors.label, fontWeight: "500" }]}>{started.title}</Text>
         <Text style={[type.caption, { color: started.state === "failed" ? colors.danger : colors.tertiaryLabel }]}>{stateText}</Text>
       </View>
-      {target ? <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" /> : null}
+      {target ? <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.quaternaryLabel} weight="semibold" /> : null}
     </Pressable>
   );
 }
@@ -413,25 +430,22 @@ function ToolRow({ item }: { item: ToolItem }) {
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
         accessibilityLabel={`${described.verb}${described.subject}${described.suffix ?? ""}`}
-        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 28, opacity: pressed ? 0.6 : 1 })}
+        hitSlop={ROW_SLOP}
+        style={({ pressed }) => ({ flexDirection: "row", alignItems: "flex-start", gap: 8, minHeight: ROW_HEIGHT, opacity: pressed ? 0.6 : 1 })}
       >
         {/* A bare glyph, not a tile: a run of tool calls should read as lines, not a stack of boxes. */}
-        <View style={{ width: GLYPH, alignItems: "center" }}>
-          <Icon {...described.glyph} size={14} color={tone} weight="medium" />
-        </View>
-        <Text numberOfLines={emphasis ? 3 : 1} style={[type.subhead, { flex: 1, color: colors.secondaryLabel }, emphasis && { fontWeight: "600" }]}>
-          {described.verb ? <Text style={{ color: running ? colors.label : colors.secondaryLabel }}>{described.verb}</Text> : null}
-          <Text
-            style={
-              described.code
-                ? { fontFamily: mono, fontSize: 13, color: colors.label }
-                : { color: colors.label, fontWeight: "500" }
-            }
-          >
+        <RowGlyph>
+          <Icon {...described.glyph} size={14} color={tone} />
+        </RowGlyph>
+        {/* Quieter than the reply it sits beside: only a call at work takes the label colour. */}
+        <Text numberOfLines={emphasis ? 3 : 1} style={[type.subhead, { flex: 1, paddingVertical: 4, color: running ? colors.label : colors.secondaryLabel }, emphasis && { fontWeight: "600" }]}>
+          {described.verb}
+          <Text style={described.code ? { fontFamily: mono, fontSize: 13 } : { fontWeight: "500" }}>
             {described.subject}
           </Text>
-          {described.suffix ? <Text style={{ color: colors.secondaryLabel }}>{described.suffix}</Text> : null}
+          {described.suffix}
         </Text>
+        <View style={{ minHeight: ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: 8 }}>
         {added || removed ? (
           <Text style={[type.footnote, { fontVariant: ["tabular-nums"], fontWeight: "600" }]}>
             <DiffStat added={added} removed={removed} />
@@ -444,11 +458,8 @@ function ToolRow({ item }: { item: ToolItem }) {
           <Text style={[type.footnote, { color: colors.tertiaryLabel }]}>{duration(item.endedTs - item.ts)}</Text>
         ) : null}
         {exitCode === undefined ? <StatusGlyph outcome={outcome} waiting={waiting} /> : null}
-        {hasBody && !running ? (
-          <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}>
-            <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
-          </View>
-        ) : null}
+        {hasBody && !running ? <RowChevron open={open} /> : null}
+        </View>
       </Pressable>
 
       {widget?.type === "mcp" ? <TranscriptWidgetView key={JSON.stringify([item.id, widget.server, widget.connector, widget.uri])} widget={widget} /> : null}

@@ -1,10 +1,14 @@
 import type { SessionSummary, WorktreeEntry } from "@linkshell/wire";
-import { groupProjects, hasHostFeature, projectLocation, sameProjectDirectory } from "@linkshell/client-core";
-import { router, Stack, useIsFocused, useLocalSearchParams } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
-import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { groupProjects, hasHostFeature, projectLocation, sameProjectDirectory, type ProjectGroup } from "@linkshell/client-core";
+import { router, useIsFocused, useLocalSearchParams } from "expo-router";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Alert, Pressable, FlatList, StyleSheet, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { BranchTag } from "@/components/branch-tag";
+import { Icon } from "@/components/icon";
+import { NEW_SESSION } from "@/components/new-session-action";
+import { TabAction, TabHeading } from "@/components/page-header";
+import { SectionHeader } from "@/components/section-header";
 import { SessionRow } from "@/components/session-row";
 import { TerminalRow } from "@/components/terminal-row";
 import { useTerminals } from "@/lib/terminals";
@@ -16,12 +20,48 @@ import { haptics } from "@/lib/haptics";
 import { baseName, shortPath } from "@/lib/format";
 import { describeActionError, useLocale } from "@/lib/locale";
 import { currentLocale, pickLocaleText, type Locale } from "@/lib/locale-text";
-import { useNow } from "@/lib/use-now";
+import { useNavChrome } from "@/lib/use-nav-chrome";
+import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
+import { branchLabel } from "@/lib/worktree";
 import { colors } from "@/theme/colors";
-import { type } from "@/theme/type";
+import { listLayout, type } from "@/theme/type";
 import { useFloatingTabInset } from "@/components/floating-tabs";
-import { HeaderActions } from "@/components/header-actions";
+import { HeaderActions, type HeaderAction } from "@/components/header-actions";
 import { useContentWidth } from "@/lib/content-width";
+
+/** A session row: two lines and its padding. */
+const ROW_HEIGHT = 68;
+/** What stands above and below the list on a wide screen: the bars, the heading and the path. */
+const PAGE_CHROME = 190;
+/** One column of sessions reads like the archive and the Computers tab: no wider than this. */
+const COLUMN_MAX = 720;
+const TEXT_EDGE = listLayout.icon + listLayout.gap;
+
+/**
+ * Where an entry sits in a list of one or two columns, filled row by row so the newest stay on
+ * top: its cell, and whether a hairline follows it (none under the last row of each column).
+ */
+function gridCell(index: number, count: number, columns: 1 | 2) {
+  const lastRow = count - (columns === 2 && count % 2 === 0 ? 2 : 1);
+  return {
+    divided: index < lastRow,
+    // Each column keeps the page margin on both sides, so its hairlines stop short of the other's text.
+    style: columns === 1 ? { width: "100%" } as const
+      : index % 2 === 0 ? { width: "50%", paddingRight: listLayout.inset } as const
+        : { width: "50%", paddingLeft: listLayout.inset } as const,
+  };
+}
+
+/**
+ * Whether paging the computer's session list can still bring sessions of this project. The list
+ * is paged for the whole computer, so its cursor says nothing about one project; the computer's
+ * own count of the project's sessions does, once those started after it counted are left out.
+ */
+function hasEarlierSessions(counted: ProjectGroup | undefined, loaded: SessionSummary[]): boolean {
+  // Not among the projects the computer listed: nothing to compare with, so keep offering.
+  if (!counted) return true;
+  return counted.sessionCount > loaded.filter((session) => session.createdAt <= counted.lastActiveAt).length;
+}
 
 interface WorktreeEntryPresentation {
   state: "clean" | "dirty" | "unknown";
@@ -68,7 +108,6 @@ export function worktreeEntryPresentation(
  * them, and a way to remove them. Nothing when there are none.
  */
 function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCount: number }) {
-  const stacked = useContentWidth() < 480;
   const { locale, pick } = useLocale();
   const { listWorktrees, removeWorktree } = useActions();
   const online = useClient((state) => state.status === "online");
@@ -141,53 +180,55 @@ function UnusedWorktrees({ source, sessionCount }: { source: string; sessionCoun
   };
 
   return (
-    <View style={{ gap: 6, marginTop: 4 }}>
-      <Text style={[type.footnote, { color: colors.tertiaryLabel, paddingHorizontal: 4 }]}>{pick({ zh: "未使用的 worktree", en: "Unused worktrees", ja: "未使用の worktree" })}</Text>
-      <View style={{ paddingLeft: 4 }}>
-        {worktrees.map((entry, index) => {
-          const presentation = worktreeEntryPresentation(entry, triStateSupported, locale);
-          return (
-            <View
-              key={entry.path}
-              style={{
-                flexDirection: stacked ? "column" : "row",
-                alignItems: stacked ? "stretch" : "center",
-                gap: 8,
-                minHeight: 44,
-                paddingVertical: stacked ? 10 : 0,
-                paddingRight: 8,
-                opacity: removing === entry.path ? 0.4 : 1,
-                borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth,
-                borderTopColor: colors.separator,
-              }}
-            >
-              <BranchTag branch={entry.branch} font={type.subhead} max={26} color={colors.label} />
-              <Text numberOfLines={stacked ? 2 : 1} style={[type.footnote, { flex: stacked ? undefined : 1, color: presentation.warning ? colors.waiting : colors.secondaryLabel }]}>
-                {presentation.label}
-              </Text>
+    <View>
+      <SectionHeader title={pick({ zh: "未使用的 worktree", en: "Unused worktrees", ja: "未使用の worktree" })} />
+      {worktrees.map((entry, index) => {
+        const presentation = worktreeEntryPresentation(entry, triStateSupported, locale);
+        return (
+          <View key={entry.path} style={{ opacity: removing === entry.path ? 0.4 : 1 }}>
+            {index > 0 ? <View style={{ height: StyleSheet.hairlineWidth, marginLeft: TEXT_EDGE, backgroundColor: colors.fill }} /> : null}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: listLayout.gap, minHeight: 52, paddingVertical: 10 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: listLayout.gap }}>
+                  <View style={{ width: listLayout.icon, alignItems: "center" }}>
+                    <Icon sf="arrow.triangle.branch" md="fork_right" size={17} color={colors.secondaryLabel} />
+                  </View>
+                  <Text numberOfLines={1} ellipsizeMode="middle" style={[type.callout, { flex: 1, minWidth: 0, color: colors.label }]}>
+                    {branchLabel(entry.branch, 48)}
+                  </Text>
+                </View>
+                {presentation.label ? (
+                  <Text style={[type.footnote, { paddingLeft: TEXT_EDGE, color: presentation.warning ? colors.waiting : colors.secondaryLabel }]}>
+                    {presentation.label}
+                  </Text>
+                ) : null}
+              </View>
               <Pressable
                 onPress={() => remove(entry)}
+                disabled={removing === entry.path}
                 accessibilityRole="button"
                 accessibilityLabel={pick({ zh: `删除 worktree ${entry.branch}`, en: `Delete worktree ${entry.branch}`, ja: `worktree ${entry.branch} を削除` })}
-                hitSlop={8}
-                style={({ pressed }) => ({ alignSelf: stacked ? "flex-end" : undefined, paddingHorizontal: 8, paddingVertical: 8, opacity: pressed ? 0.6 : 1 })}
+                // The word ends on the page margin, as the times above do; the target reaches past it.
+                hitSlop={{ top: 4, bottom: 4, left: 4, right: listLayout.inset }}
+                style={({ pressed }) => ({ minHeight: 44, paddingLeft: 12, justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
               >
                 <Text style={[type.subhead, { color: colors.danger }]}>{pick({ zh: "删除", en: "Delete", ja: "削除" })}</Text>
               </Pressable>
             </View>
-          );
-        })}
-      </View>
+          </View>
+        );
+      })}
     </View>
   );
 }
 
 export function ProjectDetailScreen() {
   const contentWidth = useContentWidth();
+  const { height } = useWindowDimensions();
   const wide = contentWidth >= 768;
-  const entryWidth = wide ? (contentWidth - 48) / 2 : "100%";
+  const chrome = useNavChrome();
   const tabInset = useFloatingTabInset();
-  const { t, pick } = useLocale();
+  const { t, pick, locale } = useLocale();
   const { cwd, computerKey, generated: generatedParam } = useLocalSearchParams<{ cwd: string; computerKey?: string; generated?: string }>();
   const focused = useIsFocused();
   const discovery = useComputerDiscovery();
@@ -209,7 +250,6 @@ export function ProjectDetailScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const generated = generatedParam === "1";
   const group = useMemo(() => groupProjects(projects, Object.values(sessionsById)).find((project) => sameProjectDirectory(project.cwd, cwd) && project.generated === generated), [projects, sessionsById, cwd, generated]);
-  const now = useNow();
   const branch = group?.branch;
   const { terminals } = useTerminals();
   useEffect(() => {
@@ -239,71 +279,127 @@ export function ProjectDetailScreen() {
     ].sort((a, b) => b.at - a.at);
   }, [group, sessionsById, terminals, cwd, generated]);
 
-  if (!hasTarget) return <><Stack.Screen options={{ title: t("nav.projects") }} />{
-    discovery === "loading" || (discovery === "failed" && recovering) ? <LoadingState label={t("welcome.restoringComputers")} />
+  // What the computer itself listed, before the sessions loaded here are added to the count.
+  const counted = useMemo(() => groupProjects(projects).find((project) => sameProjectDirectory(project.cwd, cwd ?? "") && project.generated === generated), [projects, cwd, generated]);
+  const earlier = nextBefore !== undefined && hasEarlierSessions(counted, group?.sessions ?? []);
+
+  const openNew = useCallback(() => router.push({ pathname: "/new", params: generated ? {} : { cwd } }), [cwd, generated]);
+  // The label follows the app's language.
+  const actions = useMemo<HeaderAction[]>(() => [{ kind: "button", key: NEW_SESSION.key, icon: NEW_SESSION.icon, label: NEW_SESSION.label, onPress: openNew }],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [openNew, locale]);
+
+  // Nothing of the project to list yet: say why under its name, where the list will be.
+  const pending: ReactNode = !hasTarget
+    ? discovery === "loading" || (discovery === "failed" && recovering) ? <LoadingState label={t("welcome.restoringComputers")} />
       : discovery === "failed" || discovery === "refused" ? <EmptyState icon={{ sf: "wifi.exclamationmark", md: "wifi_off" }} title={t("welcome.cannotLoadComputers")} action={{ title: t("connection.reconnect"), onPress: retryComputerDiscovery }} />
         : <EmptyState icon={{ sf: "laptopcomputer", md: "computer" }} title={pick({ zh: "这台电脑已不在列表中", en: "This computer is no longer listed", ja: "このコンピュータは一覧にありません" })} message={pick({ zh: "连接电脑后，可重新打开它的项目。", en: "Connect to the computer to open its projects again.", ja: "コンピュータに接続すると、プロジェクトを再び開けます。" })} action={{ title: pick({ zh: "查看电脑", en: "Computers", ja: "コンピュータ" }), onPress: () => router.push("/computers") }} />
-  }</>;
-  if (matchingComputer && status === "locked") return <><Stack.Screen options={{ title: t("nav.projects") }} /><EmptyState icon={{ sf: "lock", md: "lock" }} title={pick({ zh: "这台电脑需要访问密码", en: "This computer needs its access password", ja: "このコンピュータにはパスワードが必要です" })} action={{ title: pick({ zh: "输入访问密码", en: "Enter Password", ja: "パスワードを入力" }), onPress: () => router.push("/unlock") }} /></>;
-  if (!matchingComputer || !loaded) return <><Stack.Screen options={{ title: t("nav.projects") }} />{matchingComputer && sessionsError && displayStatus !== "connecting" ? <EmptyState icon={{ sf: "exclamationmark.circle", md: "error" }} title={pick({ zh: "未能读取项目", en: "Couldn't load projects", ja: "プロジェクトを読み込めませんでした" })} message={sessionsError} action={{ title: t("common.retry"), onPress: () => void refresh() }} /> : matchingComputer && unreachable(displayStatus) ? <WaitingForComputer what={pick({ zh: "这个项目的会话", en: "this project's sessions", ja: "このプロジェクトのセッション" })} /> : <LoadingState label={pick({ zh: "正在读取项目…", en: "Loading projects…", ja: "プロジェクトを読み込み中…" })} />}</>;
+    : matchingComputer && status === "locked" ? <EmptyState icon={{ sf: "lock", md: "lock" }} title={pick({ zh: "这台电脑需要访问密码", en: "This computer needs its access password", ja: "このコンピュータにはパスワードが必要です" })} action={{ title: pick({ zh: "输入访问密码", en: "Enter Password", ja: "パスワードを入力" }), onPress: () => router.push("/unlock") }} />
+      : !matchingComputer || !loaded
+        ? matchingComputer && sessionsError && displayStatus !== "connecting" ? <EmptyState icon={{ sf: "exclamationmark.circle", md: "error" }} title={pick({ zh: "未能读取项目", en: "Couldn't load projects", ja: "プロジェクトを読み込めませんでした" })} message={sessionsError} action={{ title: t("common.retry"), onPress: () => void refresh() }} />
+          : matchingComputer && unreachable(displayStatus) ? <WaitingForComputer what={pick({ zh: "这个项目的会话", en: "this project's sessions", ja: "このプロジェクトのセッション" })} />
+            : <LoadingState label={pick({ zh: "正在读取项目…", en: "Loading projects…", ja: "プロジェクトを読み込み中…" })} />
+        : null;
+  const ready = pending === null;
+
+  // Two columns only once one can't show the list without scrolling: a short list split in two
+  // leaves half the page empty, with the times hanging mid-screen.
+  const columns = ready && wide && entries.length > Math.max(1, Math.floor((height - PAGE_CHROME) / ROW_HEIGHT)) ? 2 : 1;
+
+  const rows = useMemo(() => {
+    const result: (typeof entries)[] = [];
+    if (ready) {
+      for (let i = 0; i < entries.length; i += columns) result.push(entries.slice(i, i + columns));
+    }
+    return result;
+  }, [ready, entries, columns]);
 
   return (
     <>
-      <Stack.Screen options={{ title: group?.name ?? (generated ? "Codex Chats" : baseName(cwd ?? "")) }} />
-      <HeaderActions
-        actions={[
-          {
-            kind: "button",
-            key: "new",
-            icon: { sf: "plus", md: "add" },
-            label: pick({ zh: "在这个项目里新建会话", en: "New session in this project", ja: "このプロジェクトで新規セッション" }),
-            onPress: () => router.push({ pathname: "/new", params: generated ? {} : { cwd } }),
-          },
-        ]}
-      />
-      <ScrollView
-        contentInsetAdjustmentBehavior="automatic"
-        style={{ flex: 1, backgroundColor: colors.background }}
-        contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 + tabInset, paddingTop: 8, gap: 12 }}
-      >
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
-          <Text selectable numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel }]}>
-            {generated ? pick({ zh: "Codex 自动创建的会话目录，按最近活动汇总", en: "Folders Codex created for chats, by recent activity", ja: "Codex が自動作成したセッションフォルダ（最近の活動順）" }) : shortPath(cwd ?? "")}
-          </Text>
-          {branch ? (
-            <View style={{ flexShrink: 1, maxWidth: "100%" }}>
-              <BranchTag branch={branch} font={type.footnote} max={20} />
-            </View>
-          ) : null}
-        </View>
-        {entries.length === 0 ? (
-          <EmptyState
-            icon={{ sf: "bubble.left.and.bubble.right", md: "forum" }}
-            title={pick({ zh: "这个项目还没有会话", en: "No sessions in this project yet", ja: "このプロジェクトにはまだセッションがありません" })}
-            action={{ title: pick({ zh: "新建会话", en: "New Session", ja: "新規セッション" }), onPress: () => router.push({ pathname: "/new", params: generated ? {} : { cwd } }) }}
-          />
-        ) : (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: wide ? 16 : 0 }}>
-            {entries.map((entry, index) => {
-              const position = wide || entries.length === 1 ? "only" : index === 0 ? "first" : index === entries.length - 1 ? "last" : "middle";
+      {/* The bar keeps the way back and nothing else: the name and the actions are in the page, as on the tabs. */}
+      {ready && !chrome.inlineControls ? <HeaderActions actions={actions} /> : null}
+      <FlatList
+        data={rows}
+        keyExtractor={(row) => row[0]!.key}
+        renderItem={({ item, index }) => (
+          <View style={{ flexDirection: "row" }}>
+            {item.map((entry, offset) => {
+              const cell = gridCell(index * columns + offset, entries.length, columns);
+              const position = cell.divided ? "middle" : "last";
               return (
-                <View key={entry.key} style={{ width: entryWidth, minWidth: 0 }}>
+                <View key={entry.key} style={[cell.style, { minWidth: 0 }]}>
                   {"session" in entry ? (
-                    <SessionRow session={entry.session} showProject={false} now={now} position={position} />
+                    <SessionRow session={entry.session} showProject={false} position={position} />
                   ) : (
-                    <TerminalRow terminal={entry.terminal} showProject={false} now={now} position={position} />
+                    <TerminalRow terminal={entry.terminal} showProject={false} position={position} />
                   )}
                 </View>
               );
             })}
           </View>
         )}
-        {nextBefore !== undefined ? <Pressable accessibilityRole="button" disabled={loadingMore || offline} onPress={() => {
-          setLoadingMore(true);
-          void loadMoreSessions().catch((error: unknown) => Alert.alert(pick({ zh: "加载失败", en: "Couldn't load", ja: "読み込みに失敗しました" }), describeActionError(error))).finally(() => setLoadingMore(false));
-        }} style={{ paddingVertical: 14, alignItems: "center", opacity: loadingMore || offline ? 0.5 : 1 }}><Text style={[type.subhead, { color: colors.accent }]}>{loadingMore ? pick({ zh: "正在加载…", en: "Loading…", ja: "読み込み中…" }) : pick({ zh: "加载更早的会话", en: "Load earlier sessions", ja: "以前のセッションを読み込む" })}</Text></Pressable> : null}
-        {!generated ? <UnusedWorktrees source={cwd ?? ""} sessionCount={entries.length} /> : null}
-      </ScrollView>
+        contentInsetAdjustmentBehavior="automatic"
+        style={{ flex: 1, backgroundColor: colors.background }}
+        contentContainerStyle={{
+          // Starts where the Projects tab's list starts, so the title does not jump sideways on push.
+          width: "100%", maxWidth: columns === 1 ? COLUMN_MAX : undefined, alignSelf: "flex-start",
+          paddingHorizontal: listLayout.inset, paddingTop: 8, paddingBottom: 32 + tabInset,
+        }}
+        ListHeaderComponent={
+          <View style={{ gap: 2, paddingBottom: 12 }}>
+            <TabHeading title={group?.name ?? (generated ? "Codex Chats" : baseName(cwd ?? ""))}>
+              {ready && chrome.inlineControls ? <TabAction icon={NEW_SESSION.icon} label={NEW_SESSION.label} onPress={openNew} /> : null}
+            </TabHeading>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 2 }}>
+              {generated ? (
+                <Text style={[type.footnote, { flexShrink: 1, color: colors.secondaryLabel }]}>
+                  {pick({ zh: "Codex 自动创建的会话目录，按最近活动汇总", en: "Folders Codex created for chats, by recent activity", ja: "Codex が自動作成したセッションフォルダ（最近の活動順）" })}
+                </Text>
+              ) : (
+                <Text selectable numberOfLines={1} ellipsizeMode="middle" style={[type.footnote, { flexShrink: 1, color: colors.tertiaryLabel }]}>
+                  {shortPath(cwd ?? "")}
+                </Text>
+              )}
+              {branch ? (
+                <View style={{ flexShrink: 1, maxWidth: "100%" }}>
+                  <BranchTag branch={branch} font={type.footnote} max={20} />
+                </View>
+              ) : null}
+            </View>
+          </View>
+        }
+        ListEmptyComponent={pending ?? (
+          <EmptyState
+            icon={{ sf: "bubble.left.and.bubble.right", md: "forum" }}
+            title={pick({ zh: "这个项目还没有会话", en: "No sessions in this project yet", ja: "このプロジェクトにはまだセッションがありません" })}
+            action={{ title: pick({ zh: "新建会话", en: "New Session", ja: "新規セッション" }), onPress: openNew }}
+          />
+        )}
+        ListFooterComponent={ready ? (
+          <>
+            {earlier ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ disabled: loadingMore || offline, busy: loadingMore }}
+                disabled={loadingMore || offline}
+                onPress={() => {
+                  setLoadingMore(true);
+                  void loadMoreSessions().catch((error: unknown) => Alert.alert(pick({ zh: "加载失败", en: "Couldn't load", ja: "読み込みに失敗しました" }), describeActionError(error))).finally(() => setLoadingMore(false));
+                }}
+                style={({ pressed }) => ({ alignSelf: "center", minHeight: 44, paddingHorizontal: 16, marginTop: 4, justifyContent: "center", opacity: loadingMore || offline ? 0.5 : pressed ? 0.6 : 1 })}
+              >
+                <Text style={[type.subhead, { color: colors.accent }]}>{loadingMore ? pick({ zh: "正在加载…", en: "Loading…", ja: "読み込み中…" }) : pick({ zh: "加载更早的会话", en: "Load earlier sessions", ja: "以前のセッションを読み込む" })}</Text>
+              </Pressable>
+            ) : null}
+            {!generated ? (
+              // Beside a two-column list it continues the first column instead of spanning both.
+              <View style={gridCell(0, 1, columns).style}>
+                <UnusedWorktrees source={cwd ?? ""} sessionCount={entries.length} />
+              </View>
+            ) : null}
+          </>
+        ) : null}
+      />
     </>
   );
 }

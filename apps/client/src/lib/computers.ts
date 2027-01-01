@@ -1,5 +1,5 @@
 import { reportedComputerProfile } from "./computer-profile";
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 import { Platform } from "react-native";
 import * as Device from "expo-device";
 import { create } from "zustand";

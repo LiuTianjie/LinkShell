@@ -294,10 +294,14 @@ export interface ClientSnapshot {
   projects: ProjectSummary[];
   /** Cached session timelines ordered oldest -> newest so LRU order survives restarts. */
   views: SessionView[];
+  /** Older LRU slots left on disk until their session is opened. */
+  deferredViewIds?: string[];
   savedAt: number;
 }
 
 export interface SnapshotStorage {
+  loadHead?(key: string): ClientSnapshot | undefined;
+  loadView?(key: string, sessionId: string): SessionView | undefined;
   load(key: string): ClientSnapshot | undefined | null | Promise<ClientSnapshot | undefined | null>;
   save(key: string, snapshot: ClientSnapshot): void;
   clear?(key: string): void;
@@ -346,6 +350,18 @@ function describeError(error: unknown): string {
   return String(error);
 }
 
+function mergeCachedView(raw: SessionView, existing?: SessionView): SessionView {
+  if (existing && existing.lastSeq > raw.lastSeq) return existing;
+  let merged = sanitizeViewForSnapshot(raw);
+  // An outbox restore can precede a deferred view read.
+  for (const item of existing?.items ?? []) {
+    if (item.kind === "user" && (item.pending || item.failed) && merged.index[item.id] === undefined) {
+      merged = restoreLocalMessage(merged, item);
+    }
+  }
+  return merged;
+}
+
 /** Strips unconfirmed/failed local user bubbles so `outboxStorage` stays their single source of truth. */
 function sanitizeViewForSnapshot(view: SessionView): SessionView {
   const hasLocalUser = view.items.some(
@@ -380,6 +396,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
   const replaying = new Map<string, { events: SessionEvent[]; seqs: Map<number, number>; startSeq?: number }>();
   // Closed session views kept warm for quick switching, ordered oldest -> most recently closed.
   const closedViews = new Set<string>();
+  const deferredViews = new Set<string>();
   const maxClosedViews = Math.max(0, options.maxClosedViews ?? 12);
   const earlierRequests = new Map<string, symbol>();
   const cancelEarlier = (sessionId: string) => {
@@ -598,6 +615,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
   function forget(sessionId: string): void {
     replaying.delete(sessionId);
     closedViews.delete(sessionId);
+    deferredViews.delete(sessionId);
     earlierRequests.delete(sessionId);
     forgetSessionImages(sessionId);
     store.setState((state) => {
@@ -841,9 +859,18 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       openSession(sessionId) {
         if (get().open[sessionId]) return;
         closedViews.delete(sessionId);
+        let view = get().views[sessionId];
+        if (deferredViews.delete(sessionId) && get().status !== "locked") {
+          try {
+            const cached = options.snapshotStorage?.loadView?.(snapshotKey, sessionId);
+            if (cached?.sessionId === sessionId) view = mergeCachedView(cached, view);
+          } catch {
+            // A damaged slot must not stop the host subscription.
+          }
+        }
         set((state) => ({
           open: { ...state.open, [sessionId]: true },
-          views: state.views[sessionId] ? state.views : { ...state.views, [sessionId]: emptyView(sessionId) },
+          views: view && view === state.views[sessionId] ? state.views : { ...state.views, [sessionId]: view ?? emptyView(sessionId) },
         }));
         void link.subscribe(sessionId, () => get().views[sessionId]?.lastSeq ?? 0).then((summary) => {
           if (summary) subscribed(summary);
@@ -870,6 +897,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
               if (closedViews.size <= maxClosedViews) break;
               if (open[candidate] || outboxSessions.has(candidate) || state.promptProgress[candidate]) continue;
               closedViews.delete(candidate);
+              deferredViews.delete(candidate);
               if (candidate in views) {
                 if (views === state.views) views = { ...state.views };
                 delete views[candidate];
@@ -1250,6 +1278,13 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         const loading = link.call("sessions.image", { sessionId, uri }).then(
           (image) => {
             const dataUri = `data:${image.mimeType};base64,${image.data}`;
+            // Ignore completions after eviction or lock. Mobile owns a shared
+            // LRU across computers and needs only in-flight deduplication here.
+            if (images.get(key) !== loading) return dataUri;
+            if (options.imageCacheChars === 0) {
+              images.delete(key);
+              return dataUri;
+            }
             imageSizes.set(key, dataUri.length);
             imageChars += dataUri.length;
             const limit = options.imageCacheChars ?? 24 * 1024 * 1024;
@@ -1260,7 +1295,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
             return dataUri;
           },
           (error: unknown) => {
-            forgetImage(key);
+            if (images.get(key) === loading) forgetImage(key);
             throw error;
           },
         );
@@ -1630,7 +1665,12 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         }
       }
       const views: SessionView[] = [];
-      for (const id of orderedIds) {
+      const deferredViewIds: string[] = [];
+      for (const id of orderedIds.slice(-maxPersistedViews)) {
+        if (deferredViews.has(id)) {
+          deferredViewIds.push(id);
+          continue;
+        }
         const view = state.views[id];
         if (!view) continue;
         const clean = sanitizeViewForSnapshot(view);
@@ -1642,7 +1682,8 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
         ...(state.sessionsNextBefore !== undefined ? { sessionsNextBefore: state.sessionsNextBefore } : {}),
         ...(state.sessionsNextBeforeId !== undefined ? { sessionsNextBeforeId: state.sessionsNextBeforeId } : {}),
         projects: state.projects.slice(0, 100),
-        views: views.slice(-maxPersistedViews),
+        views,
+        ...(deferredViewIds.length ? { deferredViewIds } : {}),
         savedAt: Date.now(),
       };
     };
@@ -1699,21 +1740,15 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
             }
           }
           const views: Record<string, SessionView> = { ...state.views };
+          for (const id of snap.deferredViewIds ?? []) {
+            if (!id || state.open[id]) continue;
+            deferredViews.add(id);
+            closedViews.add(id);
+          }
           for (const rawView of Array.isArray(snap.views) ? snap.views : []) {
             if (!rawView?.sessionId || !Array.isArray(rawView.items)) continue;
-            const clean = sanitizeViewForSnapshot(rawView);
-            const existing = views[clean.sessionId];
-            if (existing && existing.lastSeq > clean.lastSeq) continue;
-            // Preserve any unsent local outbox bubbles that hydrated ahead of an async snapshot load.
-            let merged = clean;
-            if (existing) {
-              for (const item of existing.items) {
-                if (item.kind === "user" && (item.pending || item.failed) && merged.index[item.id] === undefined) {
-                  merged = restoreLocalMessage(merged, item);
-                }
-              }
-            }
-            views[clean.sessionId] = merged;
+            const clean = mergeCachedView(rawView, views[rawView.sessionId]);
+            views[clean.sessionId] = clean;
             if (!state.open[clean.sessionId]) {
               closedViews.delete(clean.sessionId);
               closedViews.add(clean.sessionId);
@@ -1723,6 +1758,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
             const oldest = closedViews.values().next().value as string | undefined;
             if (!oldest) break;
             closedViews.delete(oldest);
+            deferredViews.delete(oldest);
             if (!state.open[oldest]) delete views[oldest];
           }
           const machine = state.machine ?? (snap.machine && !snap.machine.locked ? snap.machine : undefined);
@@ -1743,7 +1779,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
     };
 
     try {
-      const loaded = storage.load(snapshotKey);
+      const loaded = storage.loadHead && storage.loadView ? storage.loadHead(snapshotKey) : storage.load(snapshotKey);
       if (loaded && typeof (loaded as Promise<ClientSnapshot | undefined | null>).then === "function") {
         void (loaded as Promise<ClientSnapshot | undefined | null>).then(hydrateSnapshot, () => {});
       } else {
@@ -1833,6 +1869,7 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
       }
       snapshotDirty = false;
       closedViews.clear();
+      deferredViews.clear();
       clearAllImages();
       queuedContent.clear();
       outboxPositions.clear();

@@ -112,7 +112,7 @@ function useImage(block: ImageBlock | AudioBlock): LoadedImage {
       markImageRequested(key);
       const task = reference && sessionId && connection
         ? connection.store.getState().loadImage(sessionId, reference).then((uri) => {
-            resolvedUris.set(key, uri);
+            if (!cancelled) resolvedUris.set(key, uri);
             return uri;
           })
         : hostFile && connection
@@ -675,7 +675,7 @@ export const LinkChip = memo(function LinkChip({ block, onBubble = false }: { bl
   const icon = skill
     ? ({ sf: "wand.and.stars", md: "auto_fix_high" } as const)
     : block.kind === "agent"
-      ? ({ sf: "square.stack.3d.up", md: "layers" } as const)
+      ? ({ sf: "person.2", md: "group" } as const)
       : linkIcon(block.uri);
   const tint = skill ? colors.accent : colors.secondaryLabel;
   const { pick } = useLocale();

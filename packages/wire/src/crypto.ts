@@ -503,7 +503,10 @@ const encoder = { encode: utf8 };
 // ── encoding (no Buffer / atob in every runtime) ─────────────────────
 
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-const B64_INDEX = new Map([...B64].map((ch, i) => [ch, i]));
+const B64_INDEX = new Int8Array(128).fill(-1);
+for (let i = 0; i < B64.length; i++) B64_INDEX[B64.charCodeAt(i)] = i;
+B64_INDEX[43] = 62;
+B64_INDEX[47] = 63;
 
 /** Unpadded base64url. */
 export function toBase64(bytes: Uint8Array): string {
@@ -531,14 +534,13 @@ export function fromBase64(text: string): Uint8Array {
     const buf = BufferCtor.from(normalized, "base64url");
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   }
-  const clean = stripped.replace(/\+/g, "-").replace(/\//g, "_");
-  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
+  const out = new Uint8Array(Math.floor((stripped.length * 3) / 4));
   let bits = 0;
   let value = 0;
   let index = 0;
-  for (const ch of clean) {
-    const digit = B64_INDEX.get(ch);
-    if (digit === undefined) throw new Error("invalid base64");
+  for (let i = 0; i < stripped.length; i++) {
+    const digit = B64_INDEX[stripped.charCodeAt(i)];
+    if (digit === undefined || digit < 0) throw new Error("invalid base64");
     value = (value << 6) | digit;
     bits += 6;
     if (bits >= 8) {
@@ -774,6 +776,13 @@ function iv12ForCounter(counter: number): Uint8Array {
   return iv;
 }
 
+/** Optional platform ChaCha20-Poly1305 with UTF-8 and unpadded base64url framing.
+ * Authentication errors must throw. Counters and subkey derivation stay here. */
+export interface ChannelCodec {
+  seal(key: Uint8Array, iv: Uint8Array, text: string): string;
+  open(key: Uint8Array, iv: Uint8Array, frame: string): string;
+}
+
 /**
  * One direction-keyed, ordered, encrypted stream of text frames. Frames that
  * fail to authenticate or arrive out of order are rejected.
@@ -788,10 +797,14 @@ export class SecureChannel {
   private sendSubkey?: Uint8Array;
   private recvSubkey?: Uint8Array;
 
-  constructor(private readonly keys: ChannelKeys) {}
+  constructor(private readonly keys: ChannelKeys, private readonly codec?: ChannelCodec) {}
 
   seal(text: string): string {
     const counter = ++this.sent;
+    if (this.codec) {
+      this.sendSubkey ??= hchacha20(this.keys.send, ZERO_NONCE_PREFIX_16);
+      return `${counter}.${this.codec.seal(this.sendSubkey, iv12ForCounter(counter), text)}`;
+    }
     const plain = encoder.encode(text);
     const nc = getNodeCrypto();
     if (nc) {
@@ -808,7 +821,15 @@ export class SecureChannel {
     if (dot <= 0) throw new Error("replayed or out-of-order frame");
     const counter = Number(frame.slice(0, dot));
     if (!Number.isSafeInteger(counter) || counter <= this.received) throw new Error("replayed or out-of-order frame");
-    const ciphertextWithTag = fromBase64(frame.slice(dot + 1));
+    const payload = frame.slice(dot + 1);
+    if (this.codec) {
+      if (!/^[A-Za-z0-9_-]+$/.test(payload)) throw new Error("invalid channel frame");
+      this.recvSubkey ??= hchacha20(this.keys.receive, ZERO_NONCE_PREFIX_16);
+      const text = this.codec.open(this.recvSubkey, iv12ForCounter(counter), payload);
+      this.received = counter;
+      return text;
+    }
+    const ciphertextWithTag = fromBase64(payload);
     const nc = getNodeCrypto();
     const plain = nc
       ? opensslChaChaDecrypt(

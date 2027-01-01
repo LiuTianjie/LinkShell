@@ -95,6 +95,7 @@ export function PreviewContent({
   secure = false,
   sessionId,
   embedded = false,
+  active: visible = true,
 }: {
   port: number;
   initialTitle?: string;
@@ -102,6 +103,7 @@ export function PreviewContent({
   secure?: boolean;
   sessionId?: string;
   embedded?: boolean;
+  active?: boolean;
 }) {
   const { streams } = useConnection();
   const actions = useActions();
@@ -131,6 +133,7 @@ export function PreviewContent({
   const [sendingErrors, setSendingErrors] = useState(false);
 
   useEffect(() => {
+    if (!visible) return;
     let active: Forward | undefined;
     let cancelled = false;
     forwardPort(streams, port)
@@ -138,15 +141,20 @@ export function PreviewContent({
         if (cancelled) started.stop();
         else {
           active = started;
+          setFailure(null);
           setForward(started);
         }
       })
-      .catch((reason: unknown) => !cancelled && setFailure(reason instanceof Error ? reason.message : String(reason)));
+      .catch((reason: unknown) => {
+        if (cancelled) return;
+        setForward(null);
+        setFailure(reason instanceof Error ? reason.message : String(reason));
+      });
     return () => {
       cancelled = true;
       active?.stop();
     };
-  }, [streams, port, connectionAttempt]);
+  }, [streams, port, connectionAttempt, visible]);
 
   // Only the path belongs to the message. Always pin the origin to the local forward.
   const path = target.startsWith("/") ? target : `/${target}`;
@@ -165,13 +173,13 @@ export function PreviewContent({
   };
 
   useEffect(() => {
-    if (!fullscreen) return;
+    if (!visible || !fullscreen) return;
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
       setFullscreen(false);
       return true;
     });
     return () => sub.remove();
-  }, [fullscreen]);
+  }, [fullscreen, visible]);
   // Android's back goes back in the page first, as a browser's does, and leaves the preview after that.
   const canGoBack = !!nav?.canGoBack;
   useEffect(() => {
@@ -186,9 +194,9 @@ export function PreviewContent({
   const linkStatus = useClient((state) => state.status);
   const failed = !!failure;
   useEffect(() => {
-    if (linkStatus === "online" && failed) retry();
+    if (visible && linkStatus === "online" && failed) retry();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only the link coming back retries; a failure while online waits for the button.
-  }, [linkStatus]);
+  }, [linkStatus, visible]);
 
   const retry = () => {
     setFailure(null);

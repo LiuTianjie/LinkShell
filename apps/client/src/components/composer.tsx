@@ -22,7 +22,7 @@ import {
   type DraftAttachment,
 } from "@/lib/composer-drafts";
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ActivityIndicator, Alert, Pressable, ScrollView, View, type LayoutChangeEvent } from "react-native";
+import { ActivityIndicator, Alert, Platform, Pressable, ScrollView, View, type LayoutChangeEvent } from "react-native";
 import { Text, TextInput } from "@/components/fixed-text";
 import { KeyboardAwareScrollView, useKeyboardState, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
 import { useContentHeight } from "@/lib/content-height";
@@ -192,7 +192,7 @@ function blockedReason(
     };
   }
   if (!props.online) {
-    // Prompts sent while connecting or offline persist to SQLite outbox and transmit automatically on reconnect.
+    // Prompts sent while connecting or offline persist to MMKV outbox and transmit automatically on reconnect.
     if (props.connecting) return null;
     return {
       title: pick({ zh: "电脑离线，消息将暂存待重连发送", en: "Offline — messages queue until reconnected", ja: "オフライン — 再接続後に自動送信されます" }),
@@ -238,8 +238,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const measuredInputHeight = inputHeight ?? (compact ? 56 : 100);
   const cardsHeight = composerCardsHeight(viewport.available, measuredInputHeight, bottomInset, keyboardHeight);
   const cardsScroll = useRef<KeyboardAwareScrollViewRef>(null);
-  const { text, setText, attachments, setAttachments } = useComposerDraft(props.sessionId);
-  const { quotes, removeQuote, setQuotes, clearQuotes } = useComposerQuotes(props.sessionId);
+  const { draftKey, text, readDraft, setText, attachments, setAttachments } = useComposerDraft(props.sessionId);
+  const { quotes, removeQuote, setQuotes } = useComposerQuotes(props.sessionId);
   const reduced = useReducedMotion();
   const [selectionEnd, setSelectionEnd] = useState<number | undefined>(undefined);
   const focused = useIsFocused();
@@ -428,10 +428,14 @@ export const Composer = memo(function Composer(props: ComposerProps) {
 
   const sendWithText = async (overrideText?: string) => {
     if (sendingRef.current) return;
-    const rawText = overrideText ?? text;
+    // The final keyboard edit or dictation result may already be in the draft
+    // while the send button still holds the previous render's text.
+    const draft = readDraft();
+    const rawText = overrideText ?? draft.text;
+    const field = input.current;
     const remember = overrideText === undefined ? voice.prepareEdit(rawText) : undefined;
     const body = rawText.trim();
-    const currentAttachments = attachments;
+    const currentAttachments = draft.attachments;
     const currentQuotes = quotes;
     const canSend = body.length > 0 || currentAttachments.length > 0 || currentQuotes.length > 0;
     if (!canSend || inputDisabled) return;
@@ -439,6 +443,15 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     sendingRef.current = true;
     setSending(true);
     let clearedInput = false;
+    const clearSubmittedDraft = () => {
+      // Uploads and desktop confirmation can finish after the next edit.
+      if (rawText && readDraft().text === rawText) {
+        if (Platform.OS === "ios" && field && input.current === field) field.clear();
+        setText("");
+      }
+      if (currentAttachments.length) setAttachments((current) => current.filter((entry) => !currentAttachments.includes(entry)));
+      if (currentQuotes.length) setQuotes((current) => current.filter((entry) => !currentQuotes.includes(entry)));
+    };
     try {
       const inputs = currentAttachments.map(draftAttachmentToInput);
       if (attachmentsNeedUpload(inputs, props.agentInfo?.capabilities)) {
@@ -472,11 +485,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       pendingSubmissionRef.current = submission;
       const deferClear = multiClientDesktop;
       if (!deferClear) {
-        // Also for a message sent by voice: its words are already in the input, and left there a
-        // second tap on send would say them again.
-        setText((current) => current === text ? "" : current);
-        setAttachments((current) => current.filter((entry) => !currentAttachments.includes(entry)));
-        clearQuotes();
+        clearSubmittedDraft();
         clearedInput = true;
       }
       if (!props.online) {
@@ -503,11 +512,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       if (delivery !== "failed") {
         for (const item of currentAttachments) item.source?.dispose();
         remember?.();
-        if (deferClear) {
-          setText((current) => current === text ? "" : current);
-          setAttachments((current) => current.filter((entry) => !currentAttachments.includes(entry)));
-          clearQuotes();
-        }
+        if (deferClear) clearSubmittedDraft();
         setExternalLockFallback(null);
         pendingSubmissionRef.current = undefined;
         uploadCacheRef.current.clear();
@@ -626,7 +631,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       : pick({ zh: "先处理上面的请求，消息会排在它后面", en: "Answer the request above first; messages queue behind it", ja: "先に上のリクエストに応答してください。メッセージはその後に送信されます" })
     : turnActive
       ? pick({ zh: `排队一条消息，${name} 忙完这一轮就发`, en: `Queue a message for ${name}…`, ja: `${name} の次のターンに予約送信…` })
-      : t("composer.placeholder");
+      // One line at phone widths: the desktop's sentence wrapped to two and held the field 114 pt tall at rest.
+      : pick({ zh: "发消息，/ 命令，@ 文件", en: "Message, / commands, @ files", ja: "メッセージ、/ コマンド、@ ファイル" });
 
   const order = { model: 0, model_config: 1, effort: 2, mode: 3, other: 4 } as const;
   const configShown = config
@@ -1051,6 +1057,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                   </Pressable>
                 ) : null}
                 <TextInput
+                  key={draftKey}
                   ref={input}
                   value={displayText}
                   selection={voice.recording ? { start: displayText.length, end: displayText.length } : undefined}
@@ -1632,7 +1639,7 @@ function ConfigPillMenu({
       {/* One mode mark at most, so the model's words keep room; the label names every mode. */}
       {liveMode && !planToggleOn && !planMark ? <StatusDot /> : null}
       {planMark ? <Icon sf="list.bullet.clipboard" md="checklist" size={13} color={colors.accent} /> : null}
-      {risky ? <Icon sf="exclamationmark.shield.fill" md="gpp_maybe" size={14} color={colors.waiting} /> : null}
+      {risky ? <Icon sf="exclamationmark.shield.fill" md="gpp_maybe" size={14} color={colors.secondaryLabel} /> : null}
       {on.map((option) => (
         <Icon key={option.id} sf={option.id === "plan" ? "list.bullet.clipboard" : "bolt.fill"} md={option.id === "plan" ? "checklist" : "bolt"} size={13} color={colors.accent} />
       ))}

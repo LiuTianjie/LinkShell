@@ -12,6 +12,7 @@ import { useClient, useConnection, useConnectionStatus } from "@/lib/client";
 import { useComputers } from "@/lib/computers";
 import { useLocale } from "@/lib/locale";
 import { useSystemLocaleRefresh } from "@/lib/system-locale-refresh";
+import { homeListLiveSignature } from "@/lib/session-list-signature";
 import { buildAndroidStatusPayload, mergeLiveViewsIntoSessions, useNativeAppLanguage } from "@/lib/session-attention";
 import { useTerminals } from "@/lib/terminals";
 
@@ -26,14 +27,17 @@ function displayComputerName(computer: ReturnType<typeof useConnection>["compute
  * on Android without requiring external push SDKs. Never active on iOS.
  */
 export function AndroidAttentionSync() {
-  const { computer, link } = useConnection();
+  const { computer, link, store } = useConnection();
   const status = useConnectionStatus();
   const { pick, locale, preference } = useLocale();
   useNativeAppLanguage(locale, preference === "system");
   useSystemLocaleRefresh(preference === "system");
   const sessionsById = useClient((s) => s.sessions);
   const sessionsLoaded = useClient((s) => s.sessionsLoaded);
-  const views = useClient((s) => s.views);
+  const live = useClient((s) => homeListLiveSignature(s.sessions, s.views, s.promptProgress));
+  // Read the latest view when its notification fields change, ignoring token deltas.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const views = useMemo(() => store.getState().views, [store, live, sessionsById]);
   const progress = useClient((s) => s.promptProgress);
   const { terminals, loaded: terminalsLoaded } = useTerminals();
 

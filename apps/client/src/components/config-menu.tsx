@@ -99,7 +99,7 @@ export function ConfigMenu({
         <Text numberOfLines={1} style={[type.subhead, { color: risky ? colors.waiting : colors.secondaryLabel, maxWidth: 170 }]}>
           {option.category === "model" ? modelChipLabel(option, locale) : valueLabel(option, option.current, locale)}
         </Text>
-        <Icon sf="chevron.up.chevron.down" md="unfold_more" size={11} color={colors.tertiaryLabel} weight="semibold" />
+        <Icon sf="chevron.up.chevron.down" md="unfold_more" size={12} color={colors.quaternaryLabel} weight="semibold" />
       </View>
     </AppMenu>
   );

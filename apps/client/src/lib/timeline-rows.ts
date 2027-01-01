@@ -1,4 +1,5 @@
 import {
+  unchangedTimelinePrefix,
   cardsAtTurnEnd,
   foldTurnTimeline,
   isHiddenItem,
@@ -209,14 +210,7 @@ export function buildRowsCached(
         prevLastRow.item === prevTail;
 
       if (isThoughtChunk || isAgentChunk || isVisibleThought) {
-        let prefixSame = true;
-        for (let i = len - 2; i >= 0; i -= 1) {
-          if (prev.items[i] !== all[i]) {
-            prefixSame = false;
-            break;
-          }
-        }
-        if (prefixSame) {
+        if (unchangedTimelinePrefix(prev.items, all, len - 1)) {
           if (isThoughtChunk) {
             return { ...prev, items: all };
           }
@@ -230,6 +224,28 @@ export function buildRowsCached(
     }
   }
   const rows = buildRows(all, now, open, seams, turnActive, options);
+  // Folding may change a whole turn. Still share unrelated rows with the
+  // previous list, including folded runs whose underlying items did not move.
+  if (prev) {
+    const same = (a: readonly unknown[], b: readonly unknown[]) =>
+      a.length === b.length && a.every((value, i) => value === b[i]);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      const old = prev.rows[i];
+      if (!old || old.key !== row.key || old.type !== row.type) continue;
+      if (row.type === "time" || old.type === "time") {
+        if (row.type === "time" && old.type === "time" && old.label === row.label) rows[i] = old;
+        continue;
+      }
+      if (row.gap !== old.gap) continue;
+      if (row.type === "item" && old.type === "item" && row.item === old.item &&
+          row.last === old.last && row.nested === old.nested) rows[i] = old;
+      if (row.type === "steps" && old.type === "steps" && row.open === old.open &&
+          row.nested === old.nested && same(row.steps, old.steps)) rows[i] = old;
+      if (row.type === "work" && old.type === "work" && row.open === old.open &&
+          row.durationMs === old.durationMs && same(row.items, old.items) && same(row.steps, old.steps)) rows[i] = old;
+    }
+  }
   return {
     items: all,
     open,
@@ -319,14 +335,8 @@ export function deriveSessionItemsCached(
         nextTail.kind === prevTail.kind &&
         nextTail.id === prevTail.id
       ) {
-        let prefixSame = true;
-        for (let i = len - 2; i >= 0; i -= 1) {
-          if (prev.items[i] !== items[i]) {
-            prefixSame = false;
-            break;
-          }
-        }
-        if (prefixSame) {
+        if (unchangedTimelinePrefix(prev.items, items, len - 1)) {
+          if (prev.timelineItems === prev.items) return { ...prev, items, timelineItems: items };
           let tailOutIdx = -1;
           for (let i = prev.timelineItems.length - 1; i >= 0; i -= 1) {
             if (prev.timelineItems[i] === prevTail) {

@@ -15,21 +15,25 @@ function found(words: string[], texts: (string | undefined)[]): boolean {
   return words.every((word) => text.includes(word));
 }
 
+const sessionText = new WeakMap<SessionSummary, { locale: string; text: string }>();
+
 /**
  * By its title, the last thing said in it, its project (the whole path, so a
  * folder above it finds it too), the branch it works on, its agent, and any extra
  * context (such as the computer's display name in All-Computers view).
  */
 export function sessionMatches(session: SessionSummary, words: string[], extraTexts?: (string | undefined)[]): boolean {
-  return found(words, [
-    sessionTitle(session),
-    session.preview && plainPreview(session.preview),
-    // A session in a worktree belongs to the project the worktree was made from.
-    session.worktree?.source ?? session.cwd,
-    session.worktree?.branch,
-    agentLook(session.agent).name,
-    ...(extraTexts ?? []),
-  ]);
+  const locale = currentLocale();
+  let cached = sessionText.get(session);
+  if (cached?.locale !== locale) {
+    const text = [sessionTitle(session), session.preview && plainPreview(session.preview),
+      session.worktree?.source ?? session.cwd, session.worktree?.branch, agentLook(session.agent).name]
+      .filter(Boolean).join("\n").toLowerCase();
+    sessionText.set(session, cached = { locale, text });
+  }
+  const extra = extraTexts?.join("\n").toLowerCase();
+  const text = cached.text;
+  return words.every((word) => text.includes(word) || extra?.includes(word));
 }
 
 /** By the command it was started with, what runs in it now, its directory, and optional extra context. */

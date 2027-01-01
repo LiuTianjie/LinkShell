@@ -3,7 +3,7 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, AppState, Platform, Pressable, useColorScheme, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { ActivityIndicator, AppState, Platform, Pressable, useColorScheme, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "@/components/fixed-text";
 import type { SharedValue } from "react-native-reanimated";
 import { buildRowsCached, visible, type Row, type RowBuildCache } from "@/lib/timeline-rows";
@@ -18,6 +18,7 @@ import { Transcript } from "./context";
 import { GLYPH, ToolCall } from "./tool-call";
 import { RowBoundary } from "./row-boundary";
 import { FloatingComputerUse } from "../computer-use-preview";
+import { TopFade } from "../top-fade";
 import { computerUseTopInset } from "@/lib/computer-use";
 import type { TurnActivityState } from "@/lib/turn-activity";
 import { TurnActivity } from "./turn-activity";
@@ -103,7 +104,14 @@ interface TimelineProps {
   anchorEnd?: boolean;
   /** Push rows shorter than the screen down to the bottom, against a composer. Defaults to `anchorEnd`. */
   alignEnd?: boolean;
+  /** The height of a transparent bar over the list's top: rows are covered under it and fade out just below. */
+  topFade?: number;
 }
+
+/** How far below the bar the rows fade in. */
+const TOP_FADE_TAIL = 20;
+/** The rule an opened fold's steps hang from runs under the middle of its glyph, which sits on the reading edge. */
+const NESTED = { marginLeft: 6, paddingLeft: GLYPH + 8 - 6 - 1.5, borderLeftWidth: 1.5 } as const;
 
 export interface TimelineRef {
   scrollToEnd: (params?: Parameters<LegendListRef["scrollToEnd"]>[0]) => void;
@@ -114,11 +122,12 @@ export interface TimelineRef {
 }
 
 export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline(
-  { items, agent, mode, turnBreaks, turnDurations, computerPreview = false, previewHeaderConsumed = false, planId, turnActive, activity, composerInset, keyboardOffset, onFailedMessage, onScroll, header, earlier, anchorEnd = true, alignEnd = anchorEnd },
+  { items, agent, mode, turnBreaks, turnDurations, computerPreview = false, previewHeaderConsumed = false, planId, turnActive, activity, composerInset, keyboardOffset, onFailedMessage, onScroll, header, earlier, anchorEnd = true, alignEnd = anchorEnd, topFade },
   ref,
 ) {
   const headerHeight = useHeaderHeight();
   const scheme = useColorScheme();
+  const lastInset = useRef<number | null>(null);
   const [previewInset, setPreviewInset] = useState<number | null>(null);
   const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
   const toggle = useCallback((key: string) => {
@@ -302,6 +311,23 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       void list.current?.scrollToEnd({ animated: false });
     }
   }, [anchorEnd]);
+  // A column that gets narrower or wider (a pane opening beside it, a fold, a rotation) wraps every
+  // row again: the end moves and the offset doesn't. A list that was at its end goes back there as
+  // the rows are measured again; one the reader had scrolled away stays where they left it.
+  const width = useRef(0);
+  const repin = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const onLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const next = Math.round(event.nativeEvent.layout.width);
+      const previous = width.current;
+      width.current = next;
+      if (!previous || previous === next) return;
+      repin.current.forEach(clearTimeout);
+      repin.current = [80, 400].map((ms) => setTimeout(toEnd, ms));
+    },
+    [toEnd],
+  );
+  useEffect(() => () => repin.current.forEach(clearTimeout), []);
   // Until that first settling is over, where the list is says nothing about where the user is.
   const settled = useRef(false);
   useEffect(() => {
@@ -315,16 +341,9 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   const tailItem = visibleItems[visibleItems.length - 1];
   const activePlanId = turnActive ? planId : undefined;
   const liveNoticeId = turnActive && tailItem?.kind === "notice" ? tailItem.id : undefined;
-  const tailSignature = useMemo(() => {
-    if (!tailItem) return "";
-    if (tailItem.kind === "agent" || tailItem.kind === "thought") {
-      return `${tailItem.id}:${tailItem.text.length}:${tailItem.streaming ? 1 : 0}`;
-    }
-    if (tailItem.kind === "tool") {
-      return `${tailItem.id}:${tailItem.status}:${tailItem.output?.length ?? 0}`;
-    }
-    return `${tailItem.id}:${tailItem.kind}`;
-  }, [tailItem]);
+  // LegendList follows content-size changes. A second scroll for every
+  // token competes with that native anchor and interrupts drag gestures.
+  const tailSignature = tailItem?.id;
   const prevTailSignature = useRef(tailSignature);
   const prevTurnActive = useRef(turnActive);
   useEffect(() => {
@@ -422,7 +441,10 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const { contentOffset, contentSize, layoutMeasurement, contentInset } = event.nativeEvent;
       // Use the list's resolved inset: embedded conversations don't have a native header to clear.
-      if (contentInset) setPreviewInset(Math.max(0, contentInset.top));
+      if (contentInset && lastInset.current !== Math.max(0, contentInset.top)) {
+        lastInset.current = Math.max(0, contentInset.top);
+        setPreviewInset(lastInset.current);
+      }
       const fromEnd = contentSize.height + (contentInset?.bottom ?? 0) - (contentOffset.y + layoutMeasurement.height);
       // Android: opening a menu (a Modal over the screen) throws the list to its
       // top, as it did before there was earlier history to load. Nobody scrolled:
@@ -497,7 +519,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
         if (row.nested) {
           return (
             <View style={{ paddingHorizontal: 16, width: "100%", maxWidth: 820, alignSelf: "center" }}>
-              <View style={{ marginLeft: GLYPH / 2, paddingLeft: GLYPH / 2 + 4, paddingTop: row.gap, borderLeftWidth: 1.5, borderLeftColor: colors.separator }}>{summary}</View>
+              <View style={[NESTED, { paddingTop: row.gap, borderLeftColor: colors.separator }]}>{summary}</View>
             </View>
           );
         }
@@ -547,7 +569,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       if (row.nested) {
         return (
           <View style={{ paddingHorizontal: 16, width: "100%", maxWidth: 820, alignSelf: "center" }}>
-            <View style={{ marginLeft: GLYPH / 2, paddingLeft: GLYPH / 2 + 4, paddingTop: row.gap, borderLeftWidth: 1.5, borderLeftColor: colors.separator }}>{content}</View>
+            <View style={[NESTED, { paddingTop: row.gap, borderLeftColor: colors.separator }]}>{content}</View>
           </View>
         );
       }
@@ -577,7 +599,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
   );
 
   return (
-    <View style={{ flex: 1 }}>
+    <View onLayout={onLayout} style={{ flex: 1 }}>
     <Transcript.Provider value={adapter}>
     <KeyboardAwareLegendList
       ref={list}
@@ -650,6 +672,7 @@ export const Timeline = forwardRef<TimelineRef, TimelineProps>(function Timeline
       style={{ flex: 1 }}
     />
     </Transcript.Provider>
+    {topFade ? <TopFade height={topFade + TOP_FADE_TAIL} solid={topFade / (topFade + TOP_FADE_TAIL)} /> : null}
     {computerPreview ? <FloatingComputerUse top={computerUseTopInset(Platform.OS, headerHeight, previewInset, previewHeaderConsumed)} /> : null}
     </View>
   );

@@ -1,7 +1,8 @@
-import Storage from "expo-sqlite/kv-store";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { PanResponder, StyleSheet, View } from "react-native";
-import Animated, { useAnimatedStyle, useReducedMotion, useSharedValue, withSpring } from "react-native-reanimated";
+import Storage from "@/lib/storage";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import { StyleSheet, View } from "react-native";
+import Animated, { runOnJS, useAnimatedStyle, useReducedMotion, useSharedValue, withSpring } from "react-native-reanimated";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
@@ -108,77 +109,54 @@ export function PadPaneResizer({
   onReset: () => void;
 }) {
   const { pick } = useLocale();
-  const [dragging, setDragging] = useState(false);
   const reduced = useReducedMotion();
   const guideOffset = useSharedValue(0);
   const dragProgress = useSharedValue(0);
-  const lastTapRef = useRef(0);
-  const dragActiveRef = useRef(false);
-  const prevWorkspaceWidthRef = useRef(workspaceWidth);
-  const stateRef = useRef({ toolWidth, minToolWidth, maxToolWidth, workspaceWidth, onCommit, onReset, reduced });
-  stateRef.current = { toolWidth, minToolWidth, maxToolWidth, workspaceWidth, onCommit, onReset, reduced };
-
-  // Abort an active drag if the window rotates or resizes mid-gesture so we never commit stale coordinates.
-  useEffect(() => {
-    if (prevWorkspaceWidthRef.current === workspaceWidth) return;
-    prevWorkspaceWidthRef.current = workspaceWidth;
-    if (dragActiveRef.current) {
-      dragActiveRef.current = false;
-      setDragging(false);
-      guideOffset.value = 0;
-      dragProgress.value = 0;
-    }
-  }, [workspaceWidth, guideOffset, dragProgress]);
-
+  const activeWidth = useSharedValue(0);
   const direction = side === "left" ? 1 : -1;
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_event, gesture) => Math.abs(gesture.dx) > 2,
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: () => {
-        haptics.selection();
-        dragActiveRef.current = true;
-        guideOffset.value = 0;
-        dragProgress.value = stateRef.current.reduced ? 1 : withSpring(1, PAD_SPRING_SNAPPY);
-        setDragging(true);
-      },
-      onPanResponderMove: (_event, gesture) => {
-        if (!dragActiveRef.current) return;
-        const { toolWidth: start, minToolWidth: min, maxToolWidth: max } = stateRef.current;
-        const target = Math.min(max, Math.max(min, start + direction * gesture.dx));
-        guideOffset.value = direction * (target - start);
-      },
-      onPanResponderRelease: (_event, gesture) => {
-        if (!dragActiveRef.current) return;
-        dragActiveRef.current = false;
-        const { toolWidth: start, minToolWidth: min, maxToolWidth: max, workspaceWidth: total, onCommit: commit, onReset: reset, reduced: reduce } = stateRef.current;
-        setDragging(false);
-        guideOffset.value = 0;
-        dragProgress.value = reduce ? 0 : withSpring(0, PAD_SPRING_SNAPPY);
-        if (Math.abs(gesture.dx) < 4) {
-          const now = Date.now();
-          if (now - lastTapRef.current < 320) {
-            lastTapRef.current = 0;
-            haptics.medium();
-            reset();
-          } else {
-            lastTapRef.current = now;
-          }
-          return;
-        }
-        const nextWidth = Math.round(Math.min(max, Math.max(min, start + direction * gesture.dx)));
-        haptics.selection();
-        commit(nextWidth, total);
-      },
-      onPanResponderTerminate: () => {
-        dragActiveRef.current = false;
-        setDragging(false);
-        guideOffset.value = 0;
-        dragProgress.value = stateRef.current.reduced ? 0 : withSpring(0, PAD_SPRING_SNAPPY);
-      },
-    }),
-  ).current;
+  const current = useRef({ workspaceWidth, onCommit, onReset });
+  current.current = { workspaceWidth, onCommit, onReset };
+
+  useEffect(() => {
+    activeWidth.value = 0;
+    guideOffset.value = 0;
+    dragProgress.value = 0;
+  }, [workspaceWidth, side, activeWidth, guideOffset, dragProgress]);
+
+  const commit = useCallback((width: number, total: number) => {
+    if (total !== current.current.workspaceWidth) return;
+    haptics.selection();
+    current.current.onCommit(width, total);
+  }, []);
+  const reset = useCallback(() => {
+    haptics.medium();
+    current.current.onReset();
+  }, []);
+  const pan = Gesture.Pan().minDistance(4).maxPointers(1)
+    .onStart(() => {
+      activeWidth.value = workspaceWidth;
+      dragProgress.value = reduced ? 1 : withSpring(1, PAD_SPRING_SNAPPY);
+      runOnJS(haptics.selection)();
+    })
+    .onUpdate(({ translationX }) => {
+      if (!activeWidth.value || activeWidth.value !== workspaceWidth) return;
+      const target = Math.min(maxToolWidth, Math.max(minToolWidth, toolWidth + direction * translationX));
+      guideOffset.value = direction * (target - toolWidth);
+    })
+    .onEnd(({ translationX }, success) => {
+      if (!success || !activeWidth.value || activeWidth.value !== workspaceWidth) return;
+      const width = Math.round(Math.min(maxToolWidth, Math.max(minToolWidth, toolWidth + direction * translationX)));
+      if (width !== toolWidth) runOnJS(commit)(width, workspaceWidth);
+    })
+    .onFinalize(() => {
+      activeWidth.value = 0;
+      guideOffset.value = 0;
+      dragProgress.value = reduced ? 0 : withSpring(0, PAD_SPRING_SNAPPY);
+    });
+  const doubleTap = Gesture.Tap().numberOfTaps(2).maxDelay(320)
+    .onEnd((_event, success) => {
+      if (success) runOnJS(reset)();
+    });
 
   const guideStyle = useAnimatedStyle(() => ({
     opacity: dragProgress.value,
@@ -214,76 +192,77 @@ export function PadPaneResizer({
           guideStyle,
         ]}
       />
-      <View
-        {...panResponder.panHandlers}
-        accessible
-        accessibilityRole="adjustable"
-        accessibilityLabel={side === "left" ? pick({
-          zh: "调整会话栏宽度，双击恢复默认",
-          en: "Resize sessions, double tap to reset",
-          ja: "セッション欄の幅を調整、ダブルタップでリセット",
-        }) : pick({
-          zh: "调整右侧栏宽度，双击恢复默认",
-          en: "Resize right pane, double tap to reset",
-          ja: "右ペインの幅を調整、ダブルタップでリセット",
-        })}
-        accessibilityValue={{ min: minToolWidth, max: maxToolWidth, now: toolWidth }}
-        accessibilityActions={[
-          { name: "increment" },
-          { name: "decrement" },
-        ]}
-        onAccessibilityAction={(event) => {
-          const { actionName } = event.nativeEvent;
-          if (actionName === "increment") {
-            const nextWidth = Math.min(maxToolWidth, toolWidth + ACCESSIBILITY_STEP);
-            if (nextWidth !== toolWidth) {
-              haptics.selection();
-              onCommit(nextWidth, workspaceWidth);
-            }
-          } else if (actionName === "decrement") {
-            const nextWidth = Math.max(minToolWidth, toolWidth - ACCESSIBILITY_STEP);
-            if (nextWidth !== toolWidth) {
-              haptics.selection();
-              onCommit(nextWidth, workspaceWidth);
-            }
-          }
-        }}
-        style={{
-          position: "absolute",
-          top,
-          left,
-          width: 24,
-          height,
-          alignItems: "center",
-          justifyContent: "center",
-          zIndex: 20,
-        }}
-      >
-        <Animated.View
-          style={[
-            {
-              width: 3,
-              height: 36,
-              borderRadius: 2,
-              overflow: "hidden",
-              borderWidth: dragging ? 0 : StyleSheet.hairlineWidth,
-              borderColor: dragging ? "transparent" : colors.fill,
-              backgroundColor: colors.fillStrong,
-            },
-            gripStyle,
+      <GestureDetector gesture={Gesture.Race(pan, doubleTap)}>
+        <View
+          accessible
+          accessibilityRole="adjustable"
+          accessibilityLabel={side === "left" ? pick({
+            zh: "调整会话栏宽度，双击恢复默认",
+            en: "Resize sessions, double tap to reset",
+            ja: "セッション欄の幅を調整、ダブルタップでリセット",
+          }) : pick({
+            zh: "调整右侧栏宽度，双击恢复默认",
+            en: "Resize right pane, double tap to reset",
+            ja: "右ペインの幅を調整、ダブルタップでリセット",
+          })}
+          accessibilityValue={{ min: minToolWidth, max: maxToolWidth, now: toolWidth }}
+          accessibilityActions={[
+            { name: "increment" },
+            { name: "decrement" },
           ]}
+          onAccessibilityAction={(event) => {
+            const { actionName } = event.nativeEvent;
+            if (actionName === "increment") {
+              const nextWidth = Math.min(maxToolWidth, toolWidth + ACCESSIBILITY_STEP);
+              if (nextWidth !== toolWidth) {
+                haptics.selection();
+                onCommit(nextWidth, workspaceWidth);
+              }
+            } else if (actionName === "decrement") {
+              const nextWidth = Math.max(minToolWidth, toolWidth - ACCESSIBILITY_STEP);
+              if (nextWidth !== toolWidth) {
+                haptics.selection();
+                onCommit(nextWidth, workspaceWidth);
+              }
+            }
+          }}
+          style={{
+            position: "absolute",
+            top,
+            left,
+            width: 24,
+            height,
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 20,
+          }}
         >
           <Animated.View
             style={[
-              StyleSheet.absoluteFill,
               {
-                backgroundColor: colors.accent,
+                width: 3,
+                height: 36,
+                borderRadius: 2,
+                overflow: "hidden",
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: colors.fill,
+                backgroundColor: colors.fillStrong,
               },
-              gripAccentStyle,
+              gripStyle,
             ]}
-          />
-        </Animated.View>
-      </View>
+          >
+            <Animated.View
+              style={[
+                StyleSheet.absoluteFill,
+                {
+                  backgroundColor: colors.accent,
+                },
+                gripAccentStyle,
+              ]}
+            />
+          </Animated.View>
+        </View>
+      </GestureDetector>
     </>
   );
 }

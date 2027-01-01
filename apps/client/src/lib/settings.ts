@@ -1,4 +1,4 @@
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 
 /** The development default: a host started with `linkshell host --dev-port 7878` on this Mac. */
 export const DEFAULT_HOST_URL = process.env.EXPO_PUBLIC_LINKSHELL_HOST ?? "ws://127.0.0.1:7878";

@@ -26,7 +26,9 @@ import { useNativeLanDiscovery } from "@/lib/lan-discovery-native";
 import { useLocale } from "@/lib/locale";
 import { SheetHeader } from "@/components/sheet-header";
 import { colors } from "@/theme/colors";
-import { mono, radius, type } from "@/theme/type";
+import { groupTitle, listLayout, mono, radius, type } from "@/theme/type";
+
+const TEXT_EDGE = listLayout.icon + listLayout.gap;
 
 const HOST_COMMAND = "linkshell host --daemon";
 
@@ -149,23 +151,12 @@ export function ConnectScreen() {
     <KeyboardAwareScrollView
       contentInsetAdjustmentBehavior="never"
       style={{ flex: 1 }}
-      contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 16, paddingBottom: insets.bottom + 24, gap: 18 }}
+      contentContainerStyle={{ paddingHorizontal: listLayout.inset, paddingTop: 16, paddingBottom: insets.bottom + 24, gap: 20 }}
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="on-drag"
       bottomOffset={20}
     >
-      <SheetHeader
-        title={t("connection.lanDirect")}
-        actions={[
-          {
-            key: "connect",
-            label: changed ? t("common.save") : t("connection.reconnect"),
-            icon: { sf: "link", md: "link" },
-            onPress: connect,
-            prominent: true,
-          },
-        ]}
-      />
+      <SheetHeader title={t("connection.lanDirect")} />
 
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <LinkDot health={online ? "online" : status === "connecting" ? "connecting" : detail ? "error" : "offline"} />
@@ -179,7 +170,7 @@ export function ConnectScreen() {
       </View>
 
       <View style={{ gap: 8 }}>
-        <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+        <Text accessibilityRole="header" style={[groupTitle, { color: colors.label }]}>
           {pick({
             zh: throughGateway ? `当前电脑的局域网直连地址（${computer.machine.name}）` : "电脑局域网地址",
             en: throughGateway ? `LAN fast-path address (${computer.machine.name})` : "Computer LAN Address",
@@ -202,11 +193,12 @@ export function ConnectScreen() {
           style={{
             fontFamily: mono,
             fontSize: 15,
+            minHeight: 50,
             color: colors.label,
-            backgroundColor: colors.fill,
+            backgroundColor: colors.sheetCard,
             borderRadius: radius.control,
             borderCurve: "continuous",
-            paddingHorizontal: 14,
+            paddingHorizontal: 16,
             paddingVertical: 13,
             borderWidth: invalid ? 1 : 0,
             borderColor: colors.danger,
@@ -221,7 +213,7 @@ export function ConnectScreen() {
             })}
           </Text>
         ) : (
-          <Text style={[type.caption, { color: colors.tertiaryLabel }]}>
+          <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
             {throughGateway
               ? pick({
                   zh: "同一 Wi-Fi 下优先直连，离开后自动切换到加密网关。",
@@ -245,11 +237,10 @@ export function ConnectScreen() {
               alignItems: "center",
               justifyContent: "space-between",
               gap: 12,
-              paddingHorizontal: 4,
-              paddingVertical: 10,
+              minHeight: 52,
             }}
           >
-            <View style={{ flex: 1, gap: 2 }}>
+            <View style={{ flex: 1, gap: 3 }}>
               <Text style={[type.callout, { color: colors.label }]}>
                 {pick({
                   zh: "加密局域网连接",
@@ -257,7 +248,7 @@ export function ConnectScreen() {
                   ja: "LAN エンドツーエンド暗号化トンネル",
                 })}
               </Text>
-              <Text style={[type.caption, { color: colors.secondaryLabel }]}>
+              <Text style={[type.footnote, { color: colors.secondaryLabel }]}>
                 {pick({
                   zh: "复用配对密钥在局域网校验身份并全程加密（裸开发端口请保持关闭）",
                   en: "Verify host identity & encrypt LAN frames (keep off for plain --dev-port)",
@@ -291,9 +282,12 @@ export function ConnectScreen() {
         </View>
       ) : null}
 
+      {/* The sheet's one primary action, in words: the header would draw it as a glyph alone. */}
+      <Button title={changed ? t("common.save") : t("connection.reconnect")} variant="primary" size="large" onPress={connect} />
+
       {discoverySupported || lanHosts.length > 0 ? (
-        <View style={{ gap: 8 }}>
-          <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+        <View style={{ gap: 4 }}>
+          <Text accessibilityRole="header" style={[groupTitle, { color: colors.label }]}>
             {pick({ zh: "局域网发现的电脑", en: "Discovered on LAN", ja: "LAN 上のコンピュータ" })}
           </Text>
           {lanHosts.length > 0 ? (
@@ -303,15 +297,16 @@ export function ConnectScreen() {
                 if (!discoveredUrl) return null;
                 const matched = allComputers.find((item) => Boolean(matchLanHostToComputer(host, item)));
                 const isCurrent = matched?.key === computer.key;
-                const badge = isCurrent
+                // Said once, before the address: a tag beside every name made three styles of one fact.
+                const known = isCurrent
                   ? pick({ zh: "当前电脑", en: "Current", ja: "現在の端末" })
                   : matched
                     ? pick({ zh: "已添加", en: "Saved", ja: "保存済み" })
-                    : pick({ zh: "局域网新主机", en: "New Host", ja: "新規" });
+                    : "";
                 return (
                   <View key={`${discoveredUrl}-${host.machineId ?? host.fingerprint ?? host.name}`}>
                     {index > 0 ? (
-                      <View style={{ marginLeft: 30, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
+                      <View style={{ marginLeft: TEXT_EDGE, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
                     ) : null}
                     <Pressable
                       accessibilityRole="button"
@@ -319,33 +314,24 @@ export function ConnectScreen() {
                       style={({ pressed }) => ({
                         flexDirection: "row",
                         alignItems: "center",
-                        gap: 10,
-                        paddingHorizontal: 4,
-                        paddingVertical: 11,
+                        gap: listLayout.gap,
+                        minHeight: 52,
+                        paddingVertical: 10,
                         backgroundColor: pressed ? colors.fill : "transparent",
                       })}
                     >
-                      <Icon sf="wifi" md="wifi" size={16} color={colors.accent} />
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <Text numberOfLines={1} style={[type.callout, { color: colors.label, flexShrink: 1 }]}>
+                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: listLayout.gap }}>
+                          <View style={{ width: listLayout.icon, alignItems: "center" }}>
+                            <Icon sf="wifi" md="wifi" size={17} color={colors.secondaryLabel} />
+                          </View>
+                          <Text numberOfLines={1} style={[type.callout, { flex: 1, minWidth: 0, color: colors.label }]}>
                             {lanHostDisplayName(host)}
                           </Text>
-                          <View
-                            style={{
-                              paddingHorizontal: 6,
-                              paddingVertical: 2,
-                              borderRadius: radius.chip,
-                              backgroundColor: isCurrent ? colors.accentSoft : colors.fill,
-                            }}
-                          >
-                            <Text numberOfLines={1} style={[type.caption, { color: isCurrent ? colors.accent : colors.secondaryLabel }]}>
-                              {badge}
-                            </Text>
-                          </View>
                         </View>
-                        <Text numberOfLines={1} style={[type.caption, { fontFamily: mono, color: colors.secondaryLabel }]}>
-                          {discoveredUrl}
+                        <Text numberOfLines={1} ellipsizeMode="middle" style={[type.footnote, { paddingLeft: TEXT_EDGE, color: colors.tertiaryLabel }]}>
+                          {known ? <Text style={{ color: colors.secondaryLabel }}>{`${known} · `}</Text> : null}
+                          <Text style={{ fontFamily: mono }}>{discoveredUrl}</Text>
                         </Text>
                       </View>
                       <Text style={[type.subhead, { color: colors.accent, fontWeight: "600" }]}>
@@ -359,17 +345,11 @@ export function ConnectScreen() {
               })}
             </View>
           ) : (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                paddingHorizontal: 4,
-                paddingVertical: 12,
-              }}
-            >
-              <Icon sf="dot.radiowaves.left.and.right" md="wifi_tethering" size={16} color={colors.secondaryLabel} />
-              <Text style={[type.caption, { color: colors.secondaryLabel, flex: 1 }]}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: listLayout.gap, minHeight: 52 }}>
+              <View style={{ width: listLayout.icon, alignItems: "center" }}>
+                <Icon sf="dot.radiowaves.left.and.right" md="wifi_tethering" size={17} color={colors.secondaryLabel} />
+              </View>
+              <Text style={[type.footnote, { color: colors.secondaryLabel, flex: 1 }]}>
                 {pick({
                   zh: "正在搜索同一 Wi-Fi 下的电脑（mDNS）…",
                   en: "Searching for LinkShell hosts on this Wi-Fi (mDNS)...",

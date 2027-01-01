@@ -12,6 +12,9 @@ import { Text, TextInput } from "./fixed-text";
 import { ModelManager } from "./model-manager";
 import { SettingsDivider, SettingsMenu, SettingsRow, SettingsSection } from "./settings-list";
 
+// The settings home's content width (account-screen.tsx): its pages keep the same column on an iPad.
+const FORM = { width: "100%", maxWidth: 560, alignSelf: "center" } as const;
+
 const terms = (source: string) => source.split(/[\n,，]/).map((word) => word.trim()).filter(Boolean);
 
 export function DictationSettings() {
@@ -43,7 +46,7 @@ export function DictationSettings() {
   if (models) return (
     <>
       <Stack.Screen options={{ title: modelTitle, headerRight: () => null }} />
-      <ModelManager prefs={prefs} onSave={update} />
+      <View style={FORM}><ModelManager prefs={prefs} onSave={update} /></View>
     </>
   );
   if (section === "vocabulary") {
@@ -64,6 +67,7 @@ export function DictationSettings() {
             <Text style={[type.callout, { color: dirty ? colors.accent : colors.tertiaryLabel }]}>{pick({ zh: "保存", en: "Save", ja: "保存" })}</Text>
           </Pressable>
         ) }} />
+        <View style={FORM}>
         <TextInput value={vocabulary} onChangeText={setVocabulary} accessibilityLabel={words}
           autoCorrect={false} autoCapitalize="none" multiline maxLength={320} textAlignVertical="top"
           placeholder={pick({ zh: "LinkShell\nReact Native\n林克秀 => LinkShell", en: "LinkShell\nReact Native\nlink shell => LinkShell", ja: "LinkShell\nReact Native\nリンクシェル => LinkShell" })} placeholderTextColor={colors.tertiaryLabel}
@@ -77,6 +81,7 @@ export function DictationSettings() {
           })}</Text>
           <Text style={[type.footnote, { color: lines.length > 20 ? colors.danger : colors.secondaryLabel }]}>{lines.length} / 20</Text>
         </View>
+        </View>
       </>
     );
   }
@@ -85,6 +90,7 @@ export function DictationSettings() {
     return (
       <>
         <Stack.Screen options={{ title: memory, headerRight: () => null }} />
+        <View style={FORM}>
         {prefs.learned.map((word) => (
           <View key={word}>
             <SettingsRow title={word} accessory={
@@ -100,6 +106,7 @@ export function DictationSettings() {
             { text: t("common.cancel"), style: "cancel" },
             { text: clear, style: "destructive", onPress: () => update({ learned: [] }) },
           ])} /> : <Text style={[type.callout, { color: colors.secondaryLabel }]}>{pick({ zh: "还没有记住的词", en: "No learned words yet", ja: "学習した単語はありません" })}</Text>}
+        </View>
       </>
     );
   }
@@ -110,7 +117,7 @@ export function DictationSettings() {
     : !checked ? undefined : installedLanguages(ready).length ? modelSize(installedBytes(ready))
     : pick({ zh: "未下载", en: "Not downloaded", ja: "未ダウンロード" });
   return (
-    <View style={{ gap: 28 }}>
+    <View style={[FORM, { gap: 28 }]}>
       <SettingsSection title={pick({ zh: "语音识别", en: "Speech recognition", ja: "音声認識" })}
         footer={pick({ zh: "下载模型后，录音只在本机转写。", en: "After downloading a model, audio is transcribed on this device.", ja: "ダウンロード後、音声は端末内だけで処理されます。" })}>
         <SettingsRow icon={{ sf: "waveform", md: "graphic_eq" }} title={modelTitle} value={modelValue} onPress={() => open("models")} />

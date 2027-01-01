@@ -1,18 +1,23 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { errorCode } from "@/lib/action-error";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, useColorScheme, View, type ColorValue } from "react-native";
+import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
-import type { Locale, TimelineItem } from "@linkshell/client-core";
+import { unchangedTimelinePrefix, type Locale, type TimelineItem } from "@linkshell/client-core";
 import type { GitDiffFileStatus } from "@linkshell/wire";
 import { usePageInsets } from "@/components/adaptive-page";
-import { AppMenu } from "@/components/app-menu";
+import { AppMenu, OwnedFloatingMenu, type FloatingMenuHandle } from "@/components/app-menu";
+import { BranchTag } from "@/components/branch-tag";
 import { Button } from "@/components/button";
 import { ConnectionBanner } from "@/components/connection-banner";
 import { Text, TextInput } from "@/components/fixed-text";
 import { Glass } from "@/components/glass";
 import { Icon } from "@/components/icon";
-import { EmptyState } from "@/components/state-views";
+import { ScopeControl } from "@/components/list-controls";
+import { PressableFeedback, PressedWash } from "@/components/pressable-feedback";
+import { Segmented } from "@/components/segmented";
+import { EmptyState, LoadingState } from "@/components/state-views";
 import { DiffView } from "@/components/timeline/tool-call";
 import { useActions, useClient, useConnection, useConnectionStatus } from "@/lib/client";
 import { applyLineCommentEdit, gitDiffFileToChange } from "@/lib/coding-ux";
@@ -21,9 +26,11 @@ import { baseName, shortPath } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
 import { useLocale, type I18nKey } from "@/lib/locale";
 import { AnimatedChevron } from "@/lib/motion";
-import { DiffStat } from "@/components/diff-stat";
+import { DiffStatLabel } from "@/components/diff-stat";
+import brandColors from "@/theme/brand-colors.json";
 import { colors } from "@/theme/colors";
-import { mono, type, radius } from "@/theme/type";
+import { listLayout, mono, type, radius } from "@/theme/type";
+import { fileGlyph } from "./files-screen";
 
 interface DiffReviewComment {
   key: string;
@@ -84,7 +91,20 @@ function collectSessionEdits(items: readonly TimelineItem[]): FileEntry[] {
 }
 
 function useItems(id: string, enabled: boolean) {
-  return useClient((state) => (enabled ? state.views[id]?.items : undefined)) ?? EMPTY_ITEMS;
+  const select = useMemo(() => {
+    let previous = EMPTY_ITEMS;
+    let relevant = previous;
+    return (items: TimelineItem[]) => {
+      if (items === previous) return relevant;
+      const n = items.length;
+      const tail = items[n - 1];
+      if (previous.length !== n || !tail || (tail.kind !== "agent" && tail.kind !== "thought") ||
+          previous[n - 1]?.kind !== tail.kind || !unchangedTimelinePrefix(previous, items, n - 1)) relevant = items;
+      previous = items;
+      return relevant;
+    };
+  }, []);
+  return useClient((state) => select((enabled && state.views[id]?.items) || EMPTY_ITEMS));
 }
 
 function relativePath(path: string, cwd?: string): string {
@@ -103,10 +123,90 @@ function gitStatusKey(status: GitDiffFileStatus | undefined, kind: FileChange["k
   return null;
 }
 
-function FileRow({
+/** A changed file's lines shown at most; the rest is said under them. */
+const MAX_DIFF_LINES = 400;
+/** What one character of the diff's 12 pt monospace advances, and the padding each side of a line. */
+const DIFF_ADVANCE = 7.23;
+const DIFF_PADDING = 10;
+const EDGE_FADE = 24;
+
+/** The widest line in columns; a CJK character takes most of two. */
+function widestLine(lines: readonly string[]): number {
+  let widest = 0;
+  for (const line of lines.slice(0, MAX_DIFF_LINES)) {
+    let columns = 2;
+    const end = Math.min(line.length, 400);
+    for (let index = 1; index < end; index++) columns += line.charCodeAt(index) > 0x2e7f ? 1.7 : 1;
+    if (columns > widest) widest = columns;
+  }
+  return widest;
+}
+
+/**
+ * One edit's diff. Long lines scroll sideways inside the block; where they run past its right
+ * edge they fade out instead of being cut through a character, which is what says there is more.
+ * The fade is laid over the shared diff from here, so it cannot follow the scroll: it is only as
+ * wide as two characters and a line's end still reads through it.
+ */
+function DiffBlock({
+  change,
+  lineComments,
+  onPressLine,
+}: {
+  change: FileChange;
+  lineComments: Record<number, string>;
+  onPressLine: (lineIndex: number, lineText: string) => void;
+}) {
+  const dark = useColorScheme() === "dark";
+  const [width, setWidth] = useState(0);
+  const widest = useMemo(() => widestLine(change.lines), [change.lines]);
+  const overflows = width > 0 && DIFF_PADDING * 2 + widest * DIFF_ADVANCE > width + 4;
+  // An SVG stop needs a plain colour: the code surface's own, for this appearance.
+  const surface = brandColors.code[dark ? 1 : 0];
+  return (
+    <View
+      onLayout={(event) => {
+        const next = Math.round(event.nativeEvent.layout.width);
+        setWidth((current) => (current === next ? current : next));
+      }}
+    >
+      <DiffView change={change} maxLines={MAX_DIFF_LINES} lineComments={lineComments} onPressLine={onPressLine} />
+      {overflows ? (
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            top: 0,
+            bottom: 0,
+            right: 0,
+            width: EDGE_FADE,
+            borderTopRightRadius: radius.control,
+            borderBottomRightRadius: radius.control,
+            borderCurve: "continuous",
+            overflow: "hidden",
+          }}
+        >
+          <Svg width="100%" height="100%">
+            <Defs>
+              <LinearGradient id="diff-edge" x1="0" y1="0" x2="1" y2="0">
+                <Stop offset="0" stopColor={surface} stopOpacity={0} />
+                <Stop offset="1" stopColor={surface} stopOpacity={1} />
+              </LinearGradient>
+            </Defs>
+            <Rect width="100%" height="100%" fill="url(#diff-edge)" />
+          </Svg>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const FileRow = memo(function FileRow({
   entry,
   first,
+  last,
   cwd,
+  surface,
   canRevert,
   reverting,
   commentsByKey,
@@ -115,97 +215,107 @@ function FileRow({
 }: {
   entry: FileEntry;
   first: boolean;
+  last: boolean;
   cwd?: string;
+  /** What the list is drawn on, for the row lifted by its menu. */
+  surface: ColorValue;
   canRevert: boolean;
   reverting: boolean;
   commentsByKey: Record<string, DiffReviewComment>;
-  onSelectLine: (editIndex: number, lineIndex: number, lineText: string) => void;
-  onRevert: () => void;
+  onSelectLine: (path: string, editIndex: number, lineIndex: number, lineText: string) => void;
+  onRevert: (path: string) => void;
 }) {
   const { t, pick } = useLocale();
+  const menu = useRef<FloatingMenuHandle>(null);
   const [open, setOpen] = useState(first);
-  const badgeKey = gitStatusKey(entry.gitStatus, entry.kind);
-  const badgeLabel = badgeKey ? t(badgeKey) : null;
-  const fileCommentCount = Object.values(commentsByKey).filter((c) => c.filePath === entry.path).length;
-  return (
-    <View style={{ borderTopWidth: first ? 0 : 0.5, borderTopColor: colors.separator }}>
-      <Pressable
-        onPress={() => {
-          haptics.selection();
-          setOpen((value) => !value);
-        }}
-        accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
-        style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 12, paddingHorizontal: 14 }}
-      >
-        <Icon sf="doc.text" md="description" size={18} color={colors.secondaryLabel} />
-        <View style={{ flex: 1, gap: 2 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text numberOfLines={1} style={[type.subhead, { color: colors.label, fontWeight: "600", flexShrink: 1 }]}>
-              {baseName(entry.path)}
+  const name = baseName(entry.path);
+  const relative = relativePath(entry.path, cwd);
+  const cut = Math.max(relative.lastIndexOf("/"), relative.lastIndexOf("\\"));
+  // The name is on the line above: the second line says only where the file is.
+  const directory = cut > 0 ? relative.slice(0, cut) : "";
+  const statusKey = gitStatusKey(entry.gitStatus, entry.kind);
+  // Nearly every file in a diff is "modified": only what differs from that is worth a word.
+  const status = statusKey && statusKey !== "changes.statusModified" ? t(statusKey) : "";
+  const commentCount = Object.values(commentsByKey).filter((c) => c.filePath === entry.path).length;
+  const header = (
+    <PressableFeedback
+      onPress={() => {
+        haptics.selection();
+        setOpen((value) => !value);
+      }}
+      onLongPress={canRevert ? () => menu.current?.open() : undefined}
+      disabled={reverting}
+      accessibilityRole="button"
+      accessibilityState={{ expanded: open, busy: reverting }}
+      accessibilityLabel={[
+        name,
+        status,
+        directory,
+        commentCount ? t("changes.reviewCount", { count: commentCount }) : "",
+      ].filter(Boolean).join(pick({ zh: "，", en: ", ", ja: "、" }))}
+      accessibilityActions={canRevert ? [{ name: "revert", label: t("changes.revertFile") }] : undefined}
+      onAccessibilityAction={(event) => {
+        if (event.nativeEvent.actionName === "revert") onRevert(entry.path);
+      }}
+    >
+      {({ pressed }) => (
+        <View style={{ minHeight: 52, justifyContent: "center", paddingVertical: 10, gap: 3, opacity: reverting ? 0.45 : 1 }}>
+          <PressedWash pressed={pressed} />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: listLayout.gap }}>
+            <View style={{ width: listLayout.icon, alignItems: "center" }}>
+              <Icon {...fileGlyph(name)} size={18} color={colors.secondaryLabel} />
+            </View>
+            <Text numberOfLines={1} ellipsizeMode="middle" style={[type.subhead, { flex: 1, minWidth: 0, color: colors.label, fontWeight: "600" }]}>
+              {name}
             </Text>
-            {badgeLabel ? (
-              <Text
-                numberOfLines={1}
-                style={[
-                  type.caption,
-                  {
-                    color: entry.kind === "add" ? colors.ok : entry.kind === "delete" ? colors.danger : colors.secondaryLabel,
-                    fontWeight: "600",
-                    flexShrink: 0,
-                  },
-                ]}
-              >
-                {badgeLabel}
-              </Text>
-            ) : null}
-            {fileCommentCount > 0 ? (
-              <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.chip, backgroundColor: colors.accentSoft }}>
-                <Text numberOfLines={1} style={[type.caption2, { color: colors.accent, fontWeight: "600" }]}>
-                  {t("changes.reviewCount", { count: fileCommentCount })}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-          <Text numberOfLines={1} style={[type.caption, { color: colors.tertiaryLabel }]}>
-            {relativePath(entry.path, cwd)}
-          </Text>
-        </View>
-        <Text style={[type.footnote, { fontVariant: ["tabular-nums"], fontWeight: "600", flexShrink: 0 }]}>
-          <DiffStat added={entry.added} removed={entry.removed} />
-        </Text>
-        <AnimatedChevron open={open} size={12} color={colors.tertiaryLabel} />
-      </Pressable>
-      {open ? (
-        <View style={{ paddingHorizontal: 10, paddingBottom: 12, gap: 8 }}>
-          {/* Revert lives here, not in the header row: beside the stat and chevron it left the file name no room on a narrow phone. */}
-          {canRevert ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("changes.revertFile")}
-              disabled={reverting}
-              hitSlop={6}
-              onPress={onRevert}
-              style={({ pressed }) => ({
-                alignSelf: "flex-end",
-                minHeight: 28,
-                justifyContent: "center",
-                paddingHorizontal: 12,
-                paddingVertical: 4,
-                borderRadius: 999,
-                backgroundColor: colors.fill,
-                opacity: reverting ? 0.45 : pressed ? 0.6 : 1,
-              })}
-            >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              {commentCount > 0 ? (
+                // Comments waiting to be sent are something to act on, so they take the accent; no chip.
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                  <Icon sf="text.bubble" md="comment" size={13} color={colors.accent} />
+                  <Text style={[type.footnote, { color: colors.accent, fontWeight: "600", fontVariant: ["tabular-nums"] }]}>{commentCount}</Text>
+                </View>
+              ) : null}
+              <DiffStatLabel added={entry.added} removed={entry.removed} />
               {reverting ? (
-                <ActivityIndicator size="small" color={colors.danger} />
+                <ActivityIndicator size="small" color={colors.secondaryLabel} />
               ) : (
-                <Text numberOfLines={1} style={[type.caption, { color: colors.danger, fontWeight: "600" }]}>{t("changes.revertFile")}</Text>
+                <AnimatedChevron open={open} size={12} color={colors.quaternaryLabel} />
               )}
-            </Pressable>
+            </View>
+          </View>
+          {status || directory ? (
+            <Text numberOfLines={1} ellipsizeMode="middle" style={[type.footnote, { paddingLeft: listLayout.icon + listLayout.gap, color: colors.tertiaryLabel }]}>
+              {status ? <Text style={{ color: colors.secondaryLabel, fontWeight: "500" }}>{status}</Text> : null}
+              {status && directory ? <Text style={{ color: colors.quaternaryLabel }}>{" · "}</Text> : null}
+              {directory}
+            </Text>
           ) : null}
+        </View>
+      )}
+    </PressableFeedback>
+  );
+  return (
+    <View>
+      {canRevert ? (
+        // Discarding a file's changes is rare and cannot be undone: it is in the row's own menu
+        // (held down, as a file's rename and delete are), not a red button under every file.
+        <OwnedFloatingMenu
+          handle={menu}
+          previewBackground={surface}
+          title={relative}
+          actions={[{ id: "revert", title: t("changes.revertFile"), image: "arrow.uturn.backward", attributes: { destructive: true } }]}
+          onPressAction={({ nativeEvent }) => {
+            if (nativeEvent.event === "revert") onRevert(entry.path);
+          }}
+        >
+          {header}
+        </OwnedFloatingMenu>
+      ) : header}
+      {open ? (
+        <View style={{ paddingBottom: 12, gap: 8 }}>
           {entry.binary ? (
-            <Text style={[type.footnote, { color: colors.secondaryLabel, paddingHorizontal: 6, paddingVertical: 8 }]}>
+            <Text style={[type.footnote, { color: colors.secondaryLabel, paddingLeft: listLayout.icon + listLayout.gap }]}>
               {t("changes.binaryFile")}
             </Text>
           ) : (
@@ -219,7 +329,7 @@ function FileRow({
               return (
                 <View key={editIndex} style={{ gap: 4 }}>
                   {entry.edits.length > 1 ? (
-                    <Text style={[type.caption, { color: colors.secondaryLabel, paddingHorizontal: 4 }]}>
+                    <Text style={[type.caption, { color: colors.secondaryLabel }]}>
                       {pick({
                         zh: `第 ${editIndex + 1} 次修改`,
                         en: `Edit #${editIndex + 1}`,
@@ -227,11 +337,10 @@ function FileRow({
                       })}
                     </Text>
                   ) : null}
-                  <DiffView
+                  <DiffBlock
                     change={edit}
-                    maxLines={400}
                     lineComments={lineComments}
-                    onPressLine={(lineIndex, lineText) => onSelectLine(editIndex, lineIndex, lineText)}
+                    onPressLine={(lineIndex, lineText) => onSelectLine(entry.path, editIndex, lineIndex, lineText)}
                   />
                 </View>
               );
@@ -239,9 +348,12 @@ function FileRow({
           )}
         </View>
       ) : null}
+      {last ? null : (
+        <View style={{ position: "absolute", left: listLayout.icon + listLayout.gap, right: 0, bottom: 0, height: StyleSheet.hairlineWidth, backgroundColor: colors.fill }} />
+      )}
     </View>
   );
-}
+});
 
 export function ChangesScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -528,12 +640,12 @@ export function ChangesContent({
 
   const commentList = useMemo(() => Object.values(commentsByKey), [commentsByKey]);
 
-  const openLineEditor = (filePath: string, editIndex: number, lineIndex: number, lineCode: string) => {
+  const openLineEditor = useCallback((filePath: string, editIndex: number, lineIndex: number, lineCode: string) => {
     const key = `${filePath}:${editIndex}:${lineIndex}`;
     const existing = commentsByKey[key]?.comment ?? "";
     setEditingTarget({ key, filePath, editIndex, lineIndex, lineCode });
     setDraftComment(existing);
-  };
+  }, [commentsByKey]);
 
   const saveLineComment = (overrideText?: string) => {
     if (!editingTarget) return;
@@ -544,7 +656,7 @@ export function ChangesContent({
     setDraftComment("");
   };
 
-  const confirmRevertFile = (filePath: string) => {
+  const confirmRevertFile = useCallback((filePath: string) => {
     if (!cwd || !online || revertingPath) return;
     const displayPath = relativePath(filePath, cwd);
     Alert.alert(
@@ -575,7 +687,7 @@ export function ChangesContent({
         },
       ],
     );
-  };
+  }, [cwd, online, revertingPath, t, link, loadGitDiff, pick]);
 
   const dispatchWrapUpAction = async (kind: "commit" | "tests") => {
     if (!online || wrapUpBusy) return;
@@ -630,205 +742,197 @@ export function ChangesContent({
     }
   };
 
+  const surface = embedded ? colors.plain : colors.background;
+  const sourceLabel = mode === "git" && gitSupported ? t("changes.gitWorkingTree") : t("changes.sessionEdits");
+  const reviewing = commentList.length > 0;
+  const working = committingNative || pushingNative || wrapUpBusy !== null;
+
+  // One action is a button: committing when there is something to commit, else what comes next.
+  // Everything else is in the menu beside it, so the row is the same height at any width.
+  const canCommit = online && Boolean(cwd && gitSupported) && (gitFiles.length > 0 || files.length > 0);
+  const canPush = online && Boolean(cwd && gitSupported) && gitPushSupported;
+  const canAsk = online && (files.length > 0 || sessionFiles.length > 0);
+  const primary: "commit" | "ask" | "push" | null = canCommit ? "commit" : canAsk ? "ask" : canPush ? "push" : null;
+  const menuActions = [
+    ...(canPush && primary !== "push" ? [{ id: "push", title: pick({ zh: "推送", en: "Push", ja: "プッシュ" }), image: "arrow.up" }] : []),
+    ...(canAsk && primary !== "ask" ? [{ id: "ask", title: t("changes.askCommitPr"), image: "arrow.triangle.pull" }] : []),
+    ...(canAsk ? [{ id: "tests", title: t("changes.askRunTests"), image: "checkmark.circle" }] : []),
+    ...(online && mode === "git" && gitSupported ? [{ id: "refresh", title: t("common.refresh"), image: "arrow.clockwise" }] : []),
+  ].map((action) => ({ ...action, attributes: { disabled: working && action.id !== "refresh" } }));
+  const runMenuAction = (id: string) => {
+    if (id === "push") void runNativePush();
+    else if (id === "ask") void dispatchWrapUpAction("commit");
+    else if (id === "tests") void dispatchWrapUpAction("tests");
+    else if (id === "refresh") void loadGitDiff();
+  };
+  // Work started from the menu has no button of its own to spin.
+  const quietBusy =
+    (gitLoading && files.length > 0) ||
+    (pushingNative && primary !== "push") ||
+    wrapUpBusy === "tests" ||
+    (wrapUpBusy === "commit" && primary !== "ask");
+  const actionBar = primary || menuActions.length > 0 ? (
+    <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0, marginRight: menuActions.length > 0 ? -(44 - MORE_GLYPH) / 2 : 0 }}>
+      {quietBusy ? <ActivityIndicator size="small" color={colors.secondaryLabel} style={{ marginRight: 10 }} /> : null}
+      {primary === "commit" ? (
+        <Button
+          title={pick({ zh: "提交", en: "Commit", ja: "コミット" })}
+          // With comments waiting, sending them is the next step: the bar below holds the one filled button.
+          variant={reviewing ? "tonal" : "primary"}
+          size="small"
+          disabled={working}
+          onPress={openNativeCommitModal}
+        />
+      ) : primary === "ask" ? (
+        <Button
+          title={t("changes.askCommitPr")}
+          variant={reviewing ? "tonal" : "primary"}
+          size="small"
+          busy={wrapUpBusy === "commit"}
+          disabled={working}
+          onPress={() => void dispatchWrapUpAction("commit")}
+        />
+      ) : primary === "push" ? (
+        <Button
+          title={pick({ zh: "推送", en: "Push", ja: "プッシュ" })}
+          variant="tonal"
+          size="small"
+          busy={pushingNative}
+          disabled={working}
+          onPress={() => void runNativePush()}
+        />
+      ) : null}
+      {menuActions.length > 0 ? (
+        <AppMenu
+          shouldOpenOnLongPress={false}
+          onOpenMenu={() => haptics.selection()}
+          actions={menuActions}
+          onPressAction={({ nativeEvent }) => runMenuAction(nativeEvent.event)}
+        >
+          <View
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel={pick({ zh: "更多操作", en: "More actions", ja: "その他の操作" })}
+            style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
+          >
+            <Icon sf="ellipsis" md="more_horiz" size={MORE_GLYPH} color={colors.secondaryLabel} />
+          </View>
+        </AppMenu>
+      ) : null}
+    </View>
+  ) : null;
+
+  const branch = mode === "git" && gitSupported ? gitBranch : undefined;
+  const summary = branch || files.length > 0 ? (
+    // The branch, how many files and the total wrap as words do: a long branch name takes its own line.
+    <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 2 }}>
+      {branch ? <BranchTag branch={branch} font={type.footnote} max={24} /> : null}
+      {files.length > 0 ? (
+        <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
+          {pick({
+            zh: `${files.length} 个文件`,
+            en: `${files.length} file${files.length === 1 ? "" : "s"}`,
+            ja: `${files.length} ファイル`,
+          })}
+        </Text>
+      ) : null}
+      <DiffStatLabel added={added} removed={removed} />
+    </View>
+  ) : null;
+
+  const sourceMenu = gitSupported ? (
+    <AppMenu
+      title={t("changes.title")}
+      shouldOpenOnLongPress={false}
+      onOpenMenu={() => haptics.selection()}
+      actions={[
+        { id: "git", title: t("changes.gitWorkingTree"), state: mode === "git" ? "on" : "off" },
+        { id: "session", title: t("changes.sessionEdits"), state: mode === "session" ? "on" : "off" },
+      ]}
+      onPressAction={({ nativeEvent }) => setMode(nativeEvent.event as DiffSourceMode)}
+    >
+      <View accessible accessibilityRole="button" accessibilityLabel={sourceLabel} style={{ minHeight: 44, justifyContent: "center" }}>
+        <ScopeControl label={sourceLabel} />
+      </View>
+    </AppMenu>
+  ) : null;
+
   return (
-    <View style={{ flex: 1, backgroundColor: colors.background }}>
+    <View style={{ flex: 1, backgroundColor: surface }}>
       <ScrollView
         contentInsetAdjustmentBehavior={embedded ? "never" : "automatic"}
         style={{ flex: 1 }}
         contentContainerStyle={{
-          padding: 16,
-          paddingBottom: (commentList.length > 0 ? 96 : 24) + (embedded ? 0 : insets.bottom),
-          gap: 12,
+          paddingHorizontal: listLayout.inset,
+          paddingTop: embedded ? 4 : 8,
+          paddingBottom: (reviewing ? 96 : 24) + (embedded ? 0 : insets.bottom),
         }}
       >
         <ConnectionBanner />
-        {/* Mode Switcher: dropdown menu when embedded inside SessionTools (prevents double-layer tabs), single segmented pill standalone. */}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          {embedded ? (
-            <AppMenu
-              title={t("changes.title")}
-              shouldOpenOnLongPress={false}
-              onOpenMenu={() => haptics.selection()}
-              actions={[
-                {
-                  id: "git",
-                  title: t("changes.gitWorkingTree"),
-                  state: mode === "git" ? "on" : "off",
-                  attributes: { disabled: !gitSupported },
-                },
-                {
-                  id: "session",
-                  title: t("changes.sessionEdits"),
-                  state: mode === "session" ? "on" : "off",
-                },
-              ]}
-              onPressAction={({ nativeEvent }) => setMode(nativeEvent.event as DiffSourceMode)}
-            >
-              <View
-                accessibilityRole="button"
-                accessibilityLabel={mode === "git" ? t("changes.gitWorkingTree") : t("changes.sessionEdits")}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  minHeight: 34,
-                  paddingHorizontal: 11,
-                  borderRadius: radius.control,
-                  borderCurve: "continuous",
-                  backgroundColor: colors.fill,
-                }}
-              >
-                <Icon sf="line.3.horizontal.decrease" md="filter_list" size={13} color={colors.secondaryLabel} />
-                <Text numberOfLines={1} style={[type.footnote, { color: colors.label, fontWeight: "600" }]}>
-                  {mode === "git" ? t("changes.gitWorkingTree") : t("changes.sessionEdits")}
-                </Text>
-                <Icon sf="chevron.up.chevron.down" md="unfold_more" size={11} color={colors.tertiaryLabel} />
-              </View>
-            </AppMenu>
-          ) : (
-            <View style={{ flexDirection: "row", flexShrink: 1, minWidth: 0, backgroundColor: colors.fill, borderRadius: 999, padding: 3, gap: 2 }}>
-              {([
-                { key: "git" as const, label: t("changes.gitWorkingTree"), disabled: !gitSupported },
-                { key: "session" as const, label: t("changes.sessionEdits"), disabled: false },
-              ]).map((tab) => {
-                const tabActive = mode === tab.key;
-                return (
-                  <Pressable
-                    key={tab.key}
-                    disabled={tab.disabled}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: tabActive, disabled: tab.disabled }}
-                    onPress={() => {
-                      haptics.selection();
-                      setMode(tab.key);
-                    }}
-                    style={{
-                      flexShrink: 1,
-                      minWidth: 0,
-                      paddingHorizontal: 12,
-                      paddingVertical: 6,
-                      borderRadius: 999,
-                      backgroundColor: tabActive ? colors.card : "transparent",
-                      opacity: tab.disabled ? 0.45 : 1,
-                    }}
-                  >
-                    <Text numberOfLines={1} style={[type.footnote, { color: tabActive ? colors.label : colors.secondaryLabel, fontWeight: tabActive ? "600" : "500" }]}>
-                      {tab.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+        {/* Under the pane's own tabs a second strip of tabs would be one too many: the source is a menu there. */}
+        {embedded ? (
+          sourceMenu || summary || actionBar ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 44 }}>
+              {sourceMenu ? <View style={{ flex: 1, minWidth: 0, alignItems: "flex-start" }}>{sourceMenu}</View> : summary ?? <View style={{ flex: 1 }} />}
+              {actionBar}
             </View>
-          )}
-          {mode === "git" ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("common.refresh")}
-              onPress={() => void loadGitDiff()}
-              style={({ pressed }) => ({
-                width: 34,
-                height: 34,
-                flexShrink: 0,
-                borderRadius: 17,
-                backgroundColor: colors.fill,
-                alignItems: "center",
-                justifyContent: "center",
-                opacity: pressed ? 0.6 : 1,
-              })}
-            >
-              {gitLoading ? (
-                <ActivityIndicator size="small" color={colors.secondaryLabel} />
-              ) : (
-                <Icon sf="arrow.clockwise" md="refresh" size={15} color={colors.secondaryLabel} />
-              )}
-            </Pressable>
-          ) : null}
-        </View>
-
-        {/* 1-Tap Native Git Commit / Push + Optional Agent Wrap-Up Actions Bar */}
-        {online && (Boolean(cwd && gitSupported) || files.length > 0 || sessionFiles.length > 0) ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            {cwd && gitSupported && (gitFiles.length > 0 || files.length > 0) ? (
-              <Button
-                title={pick({ zh: "直接提交", en: "Commit", ja: "コミット" })}
-                variant="primary"
-                size="small"
-                icon={{ sf: "checkmark.seal", md: "commit" }}
-                disabled={committingNative || pushingNative || wrapUpBusy !== null}
-                onPress={openNativeCommitModal}
-              />
-            ) : null}
-            {cwd && gitSupported && gitPushSupported ? (
-              <Button
-                title={pick({ zh: "推送", en: "Push", ja: "プッシュ" })}
-                variant="tonal"
-                size="small"
-                icon={{ sf: "arrow.up.circle", md: "publish" }}
-                busy={pushingNative}
-                disabled={committingNative || pushingNative || wrapUpBusy !== null}
-                onPress={() => void runNativePush()}
-              />
-            ) : null}
-            {files.length > 0 || sessionFiles.length > 0 ? (
-              <>
-                <Button
-                  title={t("changes.askCommitPr")}
-                  variant={cwd && gitSupported ? "tonal" : "primary"}
-                  size="small"
-                  icon={{ sf: "arrow.triangle.pull", md: "commit" }}
-                  busy={wrapUpBusy === "commit"}
-                  disabled={wrapUpBusy !== null || committingNative || pushingNative}
-                  onPress={() => void dispatchWrapUpAction("commit")}
+          ) : null
+        ) : (
+          <>
+            {gitSupported ? (
+              <View style={{ paddingBottom: 8 }}>
+                <Segmented
+                  label={t("changes.title")}
+                  value={mode}
+                  onChange={setMode}
+                  options={[
+                    { value: "git" as const, label: t("changes.gitWorkingTree") },
+                    { value: "session" as const, label: t("changes.sessionEdits") },
+                  ]}
                 />
-                <Button
-                  title={t("changes.askRunTests")}
-                  variant="tonal"
-                  size="small"
-                  icon={{ sf: "checkmark.circle", md: "fact_check" }}
-                  busy={wrapUpBusy === "tests"}
-                  disabled={wrapUpBusy !== null || committingNative || pushingNative}
-                  onPress={() => void dispatchWrapUpAction("tests")}
-                />
-              </>
+              </View>
             ) : null}
-          </View>
-        ) : null}
+            {summary || actionBar ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 44 }}>
+                <View style={{ flex: 1, minWidth: 0 }}>{summary}</View>
+                {actionBar}
+              </View>
+            ) : null}
+          </>
+        )}
+        {embedded && sourceMenu && summary ? <View style={{ flexDirection: "row", paddingBottom: 6 }}>{summary}</View> : null}
 
         {gitShipNotice ? (
           <View
             style={{
               flexDirection: "row",
               alignItems: "center",
-              justifyContent: "space-between",
               gap: 8,
-              backgroundColor: colors.accentSoft,
+              marginVertical: 6,
+              minHeight: 44,
+              paddingLeft: 12,
+              backgroundColor: colors.fill,
               borderRadius: radius.control,
               borderCurve: "continuous",
-              paddingHorizontal: 12,
-              paddingVertical: 8,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
-              <Icon sf="checkmark.circle.fill" md="check_circle" size={15} color={colors.accent} />
-              <Text numberOfLines={2} style={[type.footnote, { color: colors.label, fontWeight: "600", flex: 1 }]}>
-                {gitShipNotice}
-              </Text>
-            </View>
+            <Icon sf="checkmark.circle.fill" md="check_circle" size={16} color={colors.ok} />
+            <Text accessibilityLiveRegion="polite" numberOfLines={2} style={[type.footnote, { flex: 1, color: colors.label, fontWeight: "500", paddingVertical: 6 }]}>
+              {gitShipNotice}
+            </Text>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={t("common.cancel")}
-              hitSlop={8}
+              accessibilityLabel={t("common.close")}
               onPress={() => setGitShipNotice(null)}
+              style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
             >
-              <Icon sf="xmark" md="close" size={13} color={colors.secondaryLabel} />
+              <Icon sf="xmark" md="close" size={13} color={colors.secondaryLabel} weight="semibold" />
             </Pressable>
           </View>
         ) : null}
 
         {gitLoading && files.length === 0 ? (
-          <View style={{ paddingVertical: 40, alignItems: "center" }}>
-            <ActivityIndicator color={colors.secondaryLabel} />
-          </View>
+          <LoadingState />
         ) : files.length === 0 ? (
           <EmptyState
             icon={{ sf: "doc.text.magnifyingglass", md: "difference" }}
@@ -837,38 +941,30 @@ export function ChangesContent({
           />
         ) : (
           <>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6, paddingHorizontal: 4 }}>
-              <Text style={[type.subhead, { color: colors.secondaryLabel }]}>
-                {mode === "git" && gitBranch ? `${gitBranch} · ` : ""}
-                {pick({
-                  zh: `${files.length} 个文件`,
-                  en: `${files.length} file${files.length === 1 ? "" : "s"}`,
-                  ja: `${files.length} ファイル`,
-                })}
-                {added || removed ? " · " : ""}
-                <Text style={{ fontWeight: "600" }}>
-                  <DiffStat added={added} removed={removed} />
-                </Text>
-              </Text>
-              <Text style={[type.caption, { color: colors.tertiaryLabel }]}>{t("changes.addComment")}</Text>
-            </View>
             {mode === "git" && gitTruncated ? (
-              <Text style={[type.caption, { color: colors.waiting, paddingHorizontal: 4 }]}>{t("changes.truncated")}</Text>
+              // A fact about the list, not something waiting for an answer: no amber.
+              <Text style={[type.footnote, { color: colors.secondaryLabel, paddingBottom: 4 }]}>{t("changes.truncated")}</Text>
             ) : null}
+            {reviewing ? null : (
+              // Said as a sentence so it cannot be taken for a button; gone once a comment shows how it works.
+              <Text style={[type.footnote, { color: colors.secondaryLabel, paddingBottom: 4 }]}>
+                {pick({ zh: "点按代码行可以添加批注，再一起发给 Agent。", en: "Tap a line to comment, then send the comments to the agent together.", ja: "行をタップしてコメントを付け、まとめて Agent に送れます。" })}
+              </Text>
+            )}
             <View>
               {files.map((entry, index) => (
                 <FileRow
                   key={`${mode}:${entry.path}`}
                   entry={entry}
                   first={index === 0}
+                  last={index === files.length - 1}
                   cwd={cwd}
+                  surface={surface}
                   canRevert={mode === "git" && online && Boolean(cwd)}
                   reverting={revertingPath === entry.path}
                   commentsByKey={commentsByKey}
-                  onSelectLine={(editIndex, lineIndex, lineText) =>
-                    openLineEditor(entry.path, editIndex, lineIndex, lineText)
-                  }
-                  onRevert={() => confirmRevertFile(entry.path)}
+                  onSelectLine={openLineEditor}
+                  onRevert={confirmRevertFile}
                 />
               ))}
             </View>
@@ -876,15 +972,15 @@ export function ChangesContent({
         )}
       </ScrollView>
 
-      {commentList.length > 0 ? (
-        <View style={{ position: "absolute", left: 16, right: 16, bottom: embedded ? 16 : Math.max(20, insets.bottom + 12) }}>
-          <Glass style={{ borderRadius: radius.panel, paddingHorizontal: 14, paddingVertical: 10, flexDirection: "row", alignItems: "center", gap: 10 }}>
+      {reviewing ? (
+        <View style={{ position: "absolute", left: listLayout.inset, right: listLayout.inset, bottom: embedded ? 16 : Math.max(20, insets.bottom + 12) }}>
+          <Glass style={{ borderRadius: radius.panel, paddingLeft: 16, paddingRight: 10, paddingVertical: 8, flexDirection: "row", alignItems: "center", gap: 6 }}>
             {/* No separate count text: the submit title already carries it, and a third flexible item stacked one character per line at 320pt. */}
-            <Icon sf="text.bubble.fill" md="comment" size={16} color={colors.accent} />
+            <Icon sf="text.bubble" md="comment" size={17} color={colors.accent} />
             <View style={{ flex: 1 }} />
             <Button
               title={pick({ zh: "清空", en: "Clear", ja: "クリア" })}
-              variant="tonal"
+              variant="plain"
               size="small"
               onPress={() => {
                 haptics.selection();
@@ -911,32 +1007,13 @@ export function ChangesContent({
         animationType="fade"
         onRequestClose={() => setEditingTarget(null)}
       >
-        <KeyboardAvoidingView
-          behavior="padding"
-          style={{
-            flex: 1,
-            backgroundColor: colors.scrim,
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 20,
-          }}
-        >
+        <KeyboardAvoidingView behavior="padding" style={dialogBackdrop}>
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setEditingTarget(null)} />
-          <Pressable
-            onPress={() => {}}
-            style={{
-              width: "100%",
-              maxWidth: 380,
-              backgroundColor: colors.card,
-              borderRadius: radius.panel,
-              padding: 18,
-              gap: 12,
-            }}
-          >
-            <Text style={[type.headline, { color: colors.label }]}>{t("changes.addComment")}</Text>
+          <Pressable onPress={() => {}} style={[dialogCard, { maxWidth: 380 }]}>
+            <Text accessibilityRole="header" style={[type.headline, { color: colors.label }]}>{t("changes.addComment")}</Text>
             {editingTarget ? (
-              <View style={{ backgroundColor: colors.code, borderRadius: radius.control, padding: 8 }}>
-                <Text numberOfLines={2} style={{ fontFamily: mono, fontSize: 12, color: colors.codeText }}>
+              <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", paddingHorizontal: 10, paddingVertical: 8 }}>
+                <Text numberOfLines={2} style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText }}>
                   {editingTarget.lineCode}
                 </Text>
               </View>
@@ -948,21 +1025,13 @@ export function ChangesContent({
               placeholderTextColor={colors.placeholder as string}
               multiline
               autoFocus
-              style={{
-                fontSize: type.subhead.fontSize,
-                color: colors.label,
-                backgroundColor: colors.fill,
-                borderRadius: radius.control,
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-                minHeight: 72,
-              }}
+              style={dialogField}
             />
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
               {editingTarget && commentsByKey[editingTarget.key] ? (
                 <Button
                   title={pick({ zh: "删除批注", en: "Delete", ja: "削除" })}
-                  variant="tonal"
+                  variant="destructive"
                   size="small"
                   onPress={() => saveLineComment("")}
                 />
@@ -985,43 +1054,21 @@ export function ChangesContent({
           if (!committingNative) setCommitModalOpen(false);
         }}
       >
-        <KeyboardAvoidingView
-          behavior="padding"
-          style={{
-            flex: 1,
-            backgroundColor: colors.scrim,
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 20,
-          }}
-        >
+        <KeyboardAvoidingView behavior="padding" style={dialogBackdrop}>
           <Pressable
             style={StyleSheet.absoluteFill}
             onPress={() => {
               if (!committingNative) setCommitModalOpen(false);
             }}
           />
-          <Pressable
-            onPress={() => {}}
-            style={{
-              width: "100%",
-              maxWidth: 400,
-              backgroundColor: colors.card,
-              borderRadius: radius.panel,
-              borderCurve: "continuous",
-              padding: 18,
-              gap: 12,
-            }}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <Text style={[type.headline, { color: colors.label, flex: 1 }]}>
+          <Pressable onPress={() => {}} style={[dialogCard, { maxWidth: 400 }]}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Text accessibilityRole="header" style={[type.headline, { color: colors.label, flex: 1 }]}>
                 {pick({ zh: "提交 Git 改动", en: "Commit Changes", ja: "変更をコミット" })}
               </Text>
               {gitBranch ? (
-                <View style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.chip, backgroundColor: colors.fill }}>
-                  <Text numberOfLines={1} style={[type.caption, { color: colors.secondaryLabel, fontFamily: mono }]}>
-                    {gitBranch}
-                  </Text>
+                <View style={{ flexShrink: 1, maxWidth: "50%" }}>
+                  <BranchTag branch={gitBranch} font={type.footnote} max={20} />
                 </View>
               ) : null}
             </View>
@@ -1029,31 +1076,18 @@ export function ChangesContent({
             <TextInput
               value={commitMessageDraft}
               onChangeText={setCommitMessageDraft}
-              placeholder={pick({
-                zh: "输入提交说明",
-                en: "Commit message (runs git commit directly)",
-                ja: "コミットメッセージを入力",
-              })}
+              placeholder={pick({ zh: "输入提交说明", en: "Commit message", ja: "コミットメッセージを入力" })}
               placeholderTextColor={colors.placeholder as string}
               editable={!committingNative}
               multiline
               autoFocus
-              style={{
-                fontSize: type.subhead.fontSize,
-                color: colors.label,
-                backgroundColor: colors.fill,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-                minHeight: 72,
-              }}
+              style={dialogField}
             />
 
             {gitFiles.length > 1 ? (
-              <View style={{ gap: 6 }}>
+              <View style={{ gap: 4 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                  <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+                  <Text style={[type.footnote, { color: colors.secondaryLabel, fontWeight: "500", fontVariant: ["tabular-nums"] }]}>
                     {pick({
                       zh: `包含文件（${selectedCommitFiles.length}/${gitFiles.length}）`,
                       en: `Files (${selectedCommitFiles.length}/${gitFiles.length})`,
@@ -1063,7 +1097,7 @@ export function ChangesContent({
                   <Pressable
                     accessibilityRole="button"
                     disabled={committingNative}
-                    hitSlop={6}
+                    hitSlop={{ top: 13, bottom: 13, left: 12, right: 12 }}
                     onPress={() => {
                       haptics.selection();
                       if (allGitCommitSelected) {
@@ -1074,8 +1108,9 @@ export function ChangesContent({
                         setUncheckedCommitPaths({});
                       }
                     }}
+                    style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
                   >
-                    <Text style={[type.caption, { color: colors.accent, fontWeight: "600" }]}>
+                    <Text style={[type.footnote, { color: colors.accent, fontWeight: "600" }]}>
                       {allGitCommitSelected
                         ? pick({ zh: "取消全选", en: "Deselect all", ja: "すべて解除" })
                         : pick({ zh: "全选", en: "Select all", ja: "すべて選択" })}
@@ -1083,8 +1118,7 @@ export function ChangesContent({
                   </Pressable>
                 </View>
                 <ScrollView
-                  style={{ maxHeight: 140, backgroundColor: colors.fill, borderRadius: radius.control }}
-                  contentContainerStyle={{ paddingVertical: 4 }}
+                  style={{ maxHeight: 176, backgroundColor: colors.fill, borderRadius: radius.control, borderCurve: "continuous" }}
                 >
                   {gitFiles.map((file) => {
                     const checked = !uncheckedCommitPaths[file.path];
@@ -1095,26 +1129,13 @@ export function ChangesContent({
                         accessibilityState={{ checked }}
                         disabled={committingNative}
                         onPress={() => toggleCommitFilePath(file.path)}
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 8,
-                          paddingHorizontal: 10,
-                          paddingVertical: 6,
-                        }}
+                        style={{ flexDirection: "row", alignItems: "center", gap: 10, minHeight: 44, paddingHorizontal: 12 }}
                       >
-                        <Icon
-                          sf={checked ? "checkmark.circle.fill" : "circle"}
-                          md={checked ? "check_box" : "check_box_outline_blank"}
-                          size={16}
-                          color={checked ? colors.accent : colors.tertiaryLabel}
-                        />
-                        <Text numberOfLines={1} style={[type.caption, { color: colors.label, flex: 1 }]}>
+                        <Check checked={checked} />
+                        <Text numberOfLines={1} ellipsizeMode="middle" style={[type.footnote, { color: colors.label, flex: 1 }]}>
                           {relativePath(file.path, cwd)}
                         </Text>
-                        <Text style={[type.caption2, { fontVariant: ["tabular-nums"] }]}>
-                          <DiffStat added={file.added} removed={file.removed} />
-                        </Text>
+                        <DiffStatLabel added={file.added} removed={file.removed} />
                       </Pressable>
                     );
                   })}
@@ -1131,25 +1152,11 @@ export function ChangesContent({
                   haptics.selection();
                   setCommitAndPush((prev) => !prev);
                 }}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 8,
-                  paddingVertical: 4,
-                }}
+                style={{ flexDirection: "row", alignItems: "center", gap: 10, minHeight: 44 }}
               >
-                <Icon
-                  sf={commitAndPush ? "checkmark.square.fill" : "square"}
-                  md={commitAndPush ? "check_box" : "check_box_outline_blank"}
-                  size={18}
-                  color={commitAndPush ? colors.accent : colors.secondaryLabel}
-                />
-                <Text style={[type.footnote, { color: colors.label, fontWeight: "500" }]}>
-                  {pick({
-                    zh: "提交后立即推送到远端 (git push)",
-                    en: "Push to remote after commit (git push)",
-                    ja: "コミット後にリモートへプッシュ (git push)",
-                  })}
+                <Check checked={commitAndPush} />
+                <Text style={[type.subhead, { color: colors.label, flex: 1 }]}>
+                  {pick({ zh: "提交后推送到远端", en: "Push to the remote after committing", ja: "コミット後にリモートへプッシュ" })}
                 </Text>
               </Pressable>
             ) : null}
@@ -1185,3 +1192,40 @@ export function ChangesContent({
     </View>
   );
 }
+
+/** The trailing menu's glyph: in a 44 pt target, its edge on the page margin. */
+const MORE_GLYPH = 19;
+
+/** One tick mark for every choice in the commit dialog: a file to include, and pushing afterwards. */
+function Check({ checked }: { checked: boolean }) {
+  return (
+    <Icon
+      sf={checked ? "checkmark.circle.fill" : "circle"}
+      md={checked ? "check_circle" : "radio_button_unchecked"}
+      size={19}
+      color={checked ? colors.accent : colors.secondaryLabel}
+    />
+  );
+}
+
+const dialogBackdrop = { flex: 1, backgroundColor: colors.scrim, alignItems: "center", justifyContent: "center", padding: listLayout.inset } as const;
+
+const dialogCard = {
+  width: "100%",
+  backgroundColor: colors.card,
+  borderRadius: radius.panel,
+  borderCurve: "continuous",
+  padding: listLayout.inset,
+  gap: 12,
+} as const;
+
+const dialogField = {
+  ...type.subhead,
+  color: colors.label,
+  backgroundColor: colors.fill,
+  borderRadius: radius.control,
+  borderCurve: "continuous",
+  paddingHorizontal: 12,
+  paddingVertical: 10,
+  minHeight: 72,
+} as const;

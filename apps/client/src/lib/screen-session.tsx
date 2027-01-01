@@ -1,6 +1,6 @@
 import { createContext, use, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { describeActionError, mt } from "@/lib/locale";
-import { localText, pickLocaleText, type Locale } from "@/lib/locale-text";
+import { currentLocale, localText, pickLocaleText, type Locale } from "@/lib/locale-text";
 import { Alert, AppState, Dimensions, Linking, PermissionsAndroid, Platform, View, type AppStateStatus, type LayoutChangeEvent } from "react-native";
 import Animated from "react-native-reanimated";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
@@ -12,6 +12,8 @@ import { ScreenConnectionLoadingOverlay } from "@/components/screen-connection-l
 import { nativeScreenAvailable, type NativeScreenPath, type ScreenState } from "../../modules/link-screen";
 import { useAccount } from "./account";
 import { useActions, useClient, useConnection, useStreamPath } from "./client";
+// Only the standalone page renderer is bundled, never the Node host or its server.
+import { viewerPage } from "../../../../packages/host/src/screen-viewer";
 import { forwardPort, type Forward } from "./preview";
 import {
   advanceScreenConnectStage,
@@ -195,8 +197,10 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
   const { link, streams, computer } = useConnection();
   const actions = useActions();
   const status = useClient((state) => state.status);
-  const live = useClient((state) => state.live);
-  const liveActive = isLiveSessionActive(live);
+  const platform = useClient((state) => state.machine?.platform);
+  const liveActive = useClient((state) => isLiveSessionActive(state.live));
+  const liveMode = useClient((state) => state.live.mode);
+  const liveEpoch = useClient((state) => state.live.epoch);
   const liveActiveRef = useRef(liveActive);
   liveActiveRef.current = liveActive;
   const [liveVoiceMode, setLiveVoiceMode] = useState<LiveVoiceMode>("handsfree");
@@ -607,7 +611,15 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       // Native UDP carries all video/input/audio on its own encrypted UDP + TURN transport; keeping
       // its tiny `/stream` signaling socket on the gateway RPC tunnel prevents unrelated WebRTC
       // direct-data-channel drops from tearing down an otherwise healthy native screen session.
-      const forward = await forwardPort(streams, port, { direct: playback === "standard" });
+      // Serve the controls from this app at the same loopback origin as /stream.
+      // The native WebKit bridge checks that origin, including the port.
+      const forward = await forwardPort(streams, port, {
+        direct: playback === "standard",
+        screen: {
+          token,
+          html: viewerPage(platform === "win32" || platform === "linux" ? platform : "darwin", currentLocale(), { appManagedLoading: true }),
+        },
+      });
       if (!lease.isCurrent(generation)) { forward.stop(); return; }
       const targetDisplay = displays.some((entry) => entry.index === desired.current.display) ? desired.current.display! : displays[0]?.index ?? 0;
       const target = { active: true, display: targetDisplay, width: desired.current.width, maxFps: 120 };
@@ -638,7 +650,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     }).catch((reason: unknown) => {
       if (lease.isCurrent(generation)) setFailure(describeActionError(reason));
     });
-  }, [snapshot.active, snapshot.resource, snapshot.generation, failure, foreground, status, path, playback, link, streams, computer.kind, accountId, lease, advanceStage]);
+  }, [snapshot.active, snapshot.resource, snapshot.generation, failure, foreground, status, path, playback, link, streams, computer.kind, platform, accountId, lease, advanceStage]);
 
   const viewer = snapshot.resource?.link === link && snapshot.resource.accountId === accountId ? snapshot.resource : null;
   const active = snapshot.active && foreground && status === "online";
@@ -914,7 +926,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       >
         {/* Keep the receiver's full frame so clipping never changes video or pointer coordinates. */}
         <Animated.View style={[{ position: "absolute", left: -clipLeft, top: -clipTop, width: viewport?.width ?? 1, height: viewport?.height ?? 1, backgroundColor: "#000000" }, presentation?.keyboardLift]}>
-          {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} mic={liveActive ? false : micEnabled} micAutoSwitch={micAutoSwitch} micInstallToken={micInstallToken} liveVoice={liveActive} liveMode={live.mode} liveVoiceMode={liveVoiceMode} liveTalking={liveTalking} liveBargeInToken={liveBargeInToken} liveSpeechEndToken={liveSpeechEndToken} liveOverlayEpoch={live.epoch} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
+          {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} mic={liveActive ? false : micEnabled} micAutoSwitch={micAutoSwitch} micInstallToken={micInstallToken} liveVoice={liveActive} liveMode={liveMode} liveVoiceMode={liveVoiceMode} liveTalking={liveTalking} liveBargeInToken={liveBargeInToken} liveSpeechEndToken={liveSpeechEndToken} liveOverlayEpoch={liveEpoch} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
           <ScreenConnectionLoadingOverlay
             active={showLoading}
             fadeOut={overlay.fadeOutOnHide}

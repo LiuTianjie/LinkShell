@@ -168,7 +168,8 @@ export function useMultiTerminals(
       for (const [key, entry] of subs.entries()) {
         next[key] = terminalStores.get(entry.link)?.snapshot ?? EMPTY_SNAPSHOT;
       }
-      setSnapshots(next);
+      setSnapshots((prev) => Object.keys(prev).length === Object.keys(next).length &&
+        Object.keys(next).every((key) => prev[key] === next[key]) ? prev : next);
     };
 
     const desiredKeys = new Set(Object.keys(connections));

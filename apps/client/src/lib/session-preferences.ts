@@ -1,5 +1,5 @@
 import { createSessionPreferences } from "@linkshell/client-core";
-import Storage from "expo-sqlite/kv-store";
+import Storage from "@/lib/storage";
 
 export const sessionPreferences = createSessionPreferences({
   getItem: (key) => Storage.getItemSync(key),

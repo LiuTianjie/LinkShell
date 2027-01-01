@@ -12,7 +12,6 @@ import { colors } from "@/theme/colors";
 import { radius, type } from "@/theme/type";
 import type { FloatingTab } from "../floating-tabs";
 import { Icon } from "../icon";
-import { sidebarControls } from "./pad-sidebar-controls";
 import { PAD_SPRING_SNAPPY, PadActiveBounce, PadSpringPressable } from "./pad-motion";
 
 /** Minimum window width where iPad uses the vertical left navigation rail instead of a bottom bar. */
@@ -22,12 +21,11 @@ const PAD_BOTTOM_BAR_HEIGHT = 54;
 
 interface PadTabsLayout {
   rail: boolean;
-  tabs: FloatingTab[];
 }
 
 const PadTabsContext = createContext<PadTabsLayout | null>(null);
 
-/** Wide iPad navigation, integrated into the sidebar on Home. */
+/** True while the window is wide enough for the vertical rail, which then stays on every tab. */
 export function usePadRail(): boolean {
   return use(PadTabsContext)?.rail === true;
 }
@@ -37,8 +35,8 @@ export function useHasPadTabs(): boolean {
   return use(PadTabsContext) !== null;
 }
 
-const RailTabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTab; rail: boolean; compact?: boolean }>(function RailTabButton(
-  { tab, rail, compact = false, isFocused, onPress, onLongPress, style: _style, ...props },
+const RailTabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTab; rail: boolean }>(function RailTabButton(
+  { tab, rail, isFocused, onPress, onLongPress, style: _style, ...props },
   ref,
 ) {
   const { pick } = useLocale();
@@ -65,23 +63,17 @@ const RailTabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTa
         accessibilityRole="tab"
         accessibilityState={{ selected: isFocused }}
         accessibilityLabel={a11yLabel}
-        hitSlop={compact ? 4 : undefined}
-        style={compact ? [sidebarControls.button, isFocused && sidebarControls.active] : {
-          width: 44,
-          height: 44,
-          alignItems: "center",
-          justifyContent: "center",
-        }}
+        style={RAIL_BUTTON}
       >
         <PadActiveBounce active={Boolean(isFocused)}>
           <View>
-            <Icon {...icon} size={compact ? 15 : 22} color={tint} weight={isFocused && !compact ? "semibold" : "regular"} />
+            <Icon {...icon} size={22} color={tint} weight={isFocused ? "semibold" : undefined} />
             {tab.badge ? (
               <View
                 style={{
                   position: "absolute",
-                  top: compact ? -11 : -5,
-                  right: compact ? -10 : -9,
+                  top: -5,
+                  right: -9,
                   minWidth: 16,
                   height: 16,
                   paddingHorizontal: 4,
@@ -123,7 +115,7 @@ const RailTabButton = forwardRef<RNView, TabTriggerSlotProps & { tab: FloatingTa
       })}
     >
       <View>
-        <Icon {...icon} size={21} color={tint} weight={isFocused ? "semibold" : "regular"} />
+        <Icon {...icon} size={21} color={tint} weight={isFocused ? "semibold" : undefined} />
         {tab.badge ? (
           <View
             style={{
@@ -162,45 +154,11 @@ const RailFocusReporter = forwardRef<
   return <RailTabButton ref={ref} {...props} />;
 });
 
-/** Reuse the registered tab actions so badges, focus and navigation history stay in sync. */
-export function PadSidebarNavigation() {
-  const layout = use(PadTabsContext);
-  const insets = useSafeAreaInsets();
-  const { t } = useLocale();
-  if (!layout?.rail) return null;
-  return (
-    <View style={{
-      flexDirection: "row", alignItems: "center", justifyContent: "space-between",
-      paddingHorizontal: 8, paddingTop: 8, paddingBottom: Math.max(8, insets.bottom),
-      borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.fill,
-    }}>
-      <PadSpringPressable
-        accessibilityRole="button"
-        accessibilityLabel={t("nav.settings")}
-        onPress={() => {
-          haptics.selection();
-          router.push("/account");
-        }}
-        hitSlop={4}
-        style={sidebarControls.button}
-      >
-        <Icon sf="gearshape" md="settings" size={15} color={colors.secondaryLabel} />
-      </PadSpringPressable>
-      <View style={sidebarControls.group}>
-        {layout.tabs.map((tab) => (
-          <TabTrigger key={tab.name} name={tab.name} asChild>
-            <RailTabButton tab={tab} rail compact />
-          </TabTrigger>
-        ))}
-      </View>
-    </View>
-  );
-}
-
 const RAIL_SLOT_PITCH = 50;
+const RAIL_BUTTON = { width: 44, height: 44, alignItems: "center", justifyContent: "center" } as const;
 
 /**
- * iPad top-level navigation: uses a slim vertical left rail on regular/landscape widths so the
+ * iPad top-level navigation: a slim vertical left rail on regular/landscape widths, on every tab, so the
  * scarce vertical axis stays dedicated to content, and falls back to a compact bottom bar in
  * narrow Slide Over / Split View windows without remounting the tab slot.
  */
@@ -210,9 +168,8 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
   const { t } = useLocale();
   const reduced = useReducedMotion();
   const rail = width >= PAD_RAIL_BREAKPOINT;
-  const layout = useMemo<PadTabsLayout>(() => ({ rail, tabs }), [rail, tabs]);
+  const layout = useMemo<PadTabsLayout>(() => ({ rail }), [rail]);
   const [focused, setFocused] = useState(0);
-  const integrated = rail && tabs[focused]?.name === "(home)";
   const pillY = useSharedValue(0);
   const railPaddingTop = Math.max(8, insets.top + 6);
 
@@ -233,7 +190,6 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
           style={
             rail
               ? {
-                  display: integrated ? "none" : "flex",
                   flexDirection: "column",
                   justifyContent: "flex-start",
                   alignItems: "center",
@@ -242,9 +198,10 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
                   paddingLeft: insets.left,
                   paddingTop: railPaddingTop,
                   paddingBottom: Math.max(12, insets.bottom),
-                  backgroundColor: colors.background,
+                  // Raised in dark, where the page and the conversation are both black; the page's own grey in light.
+                  backgroundColor: colors.inset,
                   borderRightWidth: StyleSheet.hairlineWidth,
-                  borderRightColor: colors.separator,
+                  borderRightColor: colors.fill,
                 }
               : {
                   flexDirection: "row",
@@ -256,7 +213,7 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
                   paddingRight: Math.max(8, insets.right),
                   backgroundColor: colors.card,
                   borderTopWidth: StyleSheet.hairlineWidth,
-                  borderTopColor: colors.separator,
+                  borderTopColor: colors.fill,
                 }
           }
         >
@@ -291,27 +248,9 @@ export function PadTabs({ tabs }: { tabs: FloatingTab[] }) {
                 haptics.selection();
                 router.push("/account");
               }}
-              hitSlop={4}
-              style={{
-                marginTop: "auto",
-                width: 44,
-                height: 44,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
+              style={[RAIL_BUTTON, { marginTop: "auto" }]}
             >
-              <View
-                style={{
-                  width: 34,
-                  height: 34,
-                  borderRadius: 17,
-                  backgroundColor: colors.fill,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Icon sf="gearshape" md="settings" size={16} color={colors.secondaryLabel} />
-              </View>
+              <Icon sf="gearshape" md="settings" size={22} color={colors.secondaryLabel} />
             </PadSpringPressable>
           ) : null}
         </TabList>

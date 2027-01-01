@@ -1,14 +1,14 @@
 import type { AsyncQuestion, ContentBlock, QuestionAnswer, SessionConfigOption } from "@linkshell/wire";
 import { ComputerPreviewVisible, setComputerPreviewMode, useComputerPreview } from "@/lib/use-computer-preview";
-import { transcriptAdapter, transcriptCopy, type TranscriptMode, answeredQuestions, liveTurnMode, shownQueue, workflowIsLive, type TimelineItem } from "@linkshell/client-core";
+import { transcriptAdapter, transcriptCopy, type TranscriptMode, answeredQuestions, liveTurnMode, shownQueue, workflowIsLive, unchangedTimelinePrefix, type ClientState, type SessionView, type TimelineItem } from "@linkshell/client-core";
 import * as Clipboard from "expo-clipboard";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { confirmDelete, renameSession, toggleArchived } from "@/lib/session-actions";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Alert, AppState, type NativeScrollEvent, type NativeSyntheticEvent, Platform, Pressable, useColorScheme, View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Alert, AppState, type NativeScrollEvent, type NativeSyntheticEvent, Platform, Pressable, StyleSheet, useColorScheme, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { useKeyboardState, useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
-import Animated, { useAnimatedStyle, useReducedMotion, useSharedValue } from "react-native-reanimated";
+import Animated, { useAnimatedStyle, useReducedMotion, useSharedValue, type SharedValue } from "react-native-reanimated";
 import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { speakNativeText, stopNativeSpeaking } from "../../modules/link-layout";
@@ -16,7 +16,7 @@ import { AgentTile } from "@/components/agent-tile";
 import { PadSessionHeader, type SessionPaneHeaderConfig } from "@/components/pad";
 import { AsyncQuestionCard } from "@/components/async-question-card";
 import { Composer } from "@/components/composer";
-import { ConnectionBanner } from "@/components/connection-banner";
+import { useConnectionBanner } from "@/components/connection-banner";
 import { SessionNotices } from "@/components/session-notices";
 import { SessionOutlineSheet } from "@/components/session-outline-sheet";
 import { AgentInteractions } from "./acp-screen";
@@ -49,12 +49,13 @@ import { BranchTag } from "@/components/branch-tag";
 import { branchOf, useGitInfo } from "@/lib/worktree";
 import { agentLook, tierCopy } from "@/theme/agents";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { listLayout, radius, type } from "@/theme/type";
 import { HeaderActions, useHeaderTitleWidth, type HeaderAction, type HeaderMenuItem } from "@/components/header-actions";
 import { LiveWorkflowsBar } from "@/components/workflow";
 import { deriveSessionItemsCached, type SessionDerivedCache } from "@/lib/timeline-rows";
 import { SessionWorkspace, useSessionWorkspace, type Panel } from "@/components/session-workspace";
 import { AdaptivePage, usePageInsets } from "@/components/adaptive-page";
+import { hasSideToolbar } from "@/lib/home-layout";
 import { useSessionFoldLayout } from "@/lib/session-fold-layout";
 import { useIPadKeyboard } from "@/lib/use-ipad-keyboard";
 import { COMPOSER_BOTTOM_GAP, COMPOSER_BOTTOM_PADDING, JUMP_TO_LATEST_HEIGHT, nextAtEnd } from "@/lib/composer-layout";
@@ -66,6 +67,10 @@ import { fadeEntering, fadeExiting } from "@/lib/motion";
 import { showToast } from "@/lib/toast";
 import { GoalCard } from "@/components/goal-card";
 import { turnActivity } from "@/lib/turn-activity";
+
+/** The outline is a list of turns, not a search; sub-agents are workers, not the Projects tab's stack. */
+const OUTLINE_GLYPH = { sf: "list.bullet.indent", md: "toc" } as const;
+const AGENTS_GLYPH = { sf: "person.2", md: "group" } as const;
 
 const NO_ITEMS: TimelineItem[] = [];
 const EMPTY_CONFIG: SessionConfigOption[] = [];
@@ -127,8 +132,31 @@ function HeaderTitle({
       </View>
     </View>
   );
-  if (Platform.OS !== "ios") return <View style={{ maxWidth }}>{content}</View>;
-  return <Glass style={{ borderRadius: 22, paddingLeft: 6, paddingRight: 14, paddingVertical: 5, maxWidth }}>{content}</Glass>;
+  return <View style={{ maxWidth }}>{content}</View>;
+}
+
+/** Sessions that have shown changes keep 改动 in the bar for this run: a shorter page of history must not swap the button back. */
+const reviewable = new Set<string>();
+
+/** Rows fade out over this much before they reach the floating pieces at the bottom. */
+const BOTTOM_FADE = 12;
+const BOTTOM_FADE_STEPS = 6;
+
+/**
+ * What is under and between the composer and its cards: the page, so a row scrolled there is not read
+ * through the gaps or below the input. Strips of the page colour instead of a gradient: the colour is
+ * the system's own and differs on an elevated iPad window, which a gradient's fixed stops would miss.
+ */
+function BottomBacking({ height }: { height: SharedValue<number> }) {
+  const frame = useAnimatedStyle(() => ({ height: height.get() + BOTTOM_FADE }));
+  return (
+    <Animated.View pointerEvents="none" style={[{ position: "absolute", left: 0, right: 0, bottom: 0 }, frame]}>
+      {Array.from({ length: BOTTOM_FADE_STEPS }, (_, index) => (
+        <View key={index} style={{ height: BOTTOM_FADE / BOTTOM_FADE_STEPS, backgroundColor: colors.plain, opacity: (index + 1) / (BOTTOM_FADE_STEPS + 1) }} />
+      ))}
+      <View style={{ flex: 1, backgroundColor: colors.plain }} />
+    </Animated.View>
+  );
 }
 
 export function SessionScreen() {
@@ -177,9 +205,72 @@ export function SessionScreen() {
   );
 }
 
-export function SessionContent({
+// Only the timeline consumes the growing reply. Completion, changes elsewhere
+// in the transcript and all other view fields still reach the screen immediately.
+function replyChunkOnly(before: SessionView, after: SessionView): boolean {
+  const n = before.items.length;
+  const a = before.items[n - 1];
+  const b = after.items[n - 1];
+  if (after.items.length !== n || a?.kind !== "agent" || b?.kind !== "agent" ||
+      !a.streaming || !b.streaming || a.id !== b.id || a.phase !== b.phase ||
+      a.proposedPlan !== b.proposedPlan || a.attachments !== b.attachments ||
+      a.questions !== b.questions || !unchangedTimelinePrefix(before.items, after.items, n - 1)) return false;
+  const keys = Object.keys(before) as (keyof SessionView)[];
+  return keys.length === Object.keys(after).length &&
+    keys.every((k) => k === "lastSeq" || k === "items" || before[k] === after[k]);
+}
+
+function sessionProjection(id: string, active: boolean, outline: boolean) {
+  let previous: SessionView | undefined;
+  let shell: SessionView | undefined;
+  let derived: SessionDerivedCache | null = null;
+  function read(state: ClientState) {
+    const view = state.views[id];
+    if (!active && previous && view && state.status !== "locked") return;
+    if (view !== previous) {
+      if (!previous || !view || outline || !replyChunkOnly(previous, view)) shell = view;
+      previous = view;
+    }
+  }
+  return {
+    view(state: ClientState) {
+      read(state);
+      return shell;
+    },
+    derived(state: ClientState) {
+      read(state);
+      derived = deriveSessionItemsCached(derived, previous?.items ?? NO_ITEMS, previous?.turnBreaks, state.workflows[id], state.subagents[id]);
+      return derived;
+    },
+  };
+}
+
+function SessionTimeline({ projection, ...props }: Omit<React.ComponentProps<typeof Timeline>, "items"> & {
+  projection: ReturnType<typeof sessionProjection>;
+}) {
+  const items = useClient((state) => projection.derived(state).timelineItems);
+  return <Timeline {...props} items={items} />;
+}
+
+const SessionNavigation = memo(function SessionNavigation({ navigationTitle, ...title }: React.ComponentProps<typeof HeaderTitle> & {
+  navigationTitle?: string;
+}) {
+  useColorScheme();
+  return <Stack.Screen options={{
+    scrollEdgeEffects: { top: "hidden" },
+    ...(Platform.OS === "ios" ? headerBarMaterial()
+      : { headerTransparent: false, headerStyle: { backgroundColor: colors.plain as string }, headerShadowVisible: false }),
+    headerTintColor: colors.label as string,
+    title: navigationTitle ?? title.title,
+    headerTitle: Platform.OS === "ios" ? undefined : () => <HeaderTitle {...title} />,
+  }} />;
+});
+
+export const SessionContent = memo(function SessionContent({
   sessionId: id,
   embedded = false,
+  active = true,
+  showConnectionBanner = true,
   navigation = !embedded,
   toolbarActions = [],
   suppressChangesAction = false,
@@ -195,6 +286,9 @@ export function SessionContent({
 }: {
   sessionId: string;
   embedded?: boolean;
+  active?: boolean;
+  /** A visible single-computer sidebar already presents the same connection actions. */
+  showConnectionBanner?: boolean;
   navigation?: boolean;
   navigationTitle?: string;
   consumedBottomInset?: number;
@@ -217,7 +311,11 @@ export function SessionContent({
   const { locale, speechLocale, t, pick } = useLocale();
   const reduced = useReducedMotion();
   const summary = useClient((state) => state.sessions[id]);
-  const view = useClient((state) => state.views[id]);
+  const focused = useIsFocused() && active;
+  const { computer, link, store } = useConnection();
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const projection = useMemo(() => sessionProjection(id, focused, outlineOpen), [id, focused, outlineOpen]);
+  const view = useClient(projection.view);
   const sessionsSynced = useClient((state) => state.sessionsSynced);
   const ready = useClient((state) => !!state.ready[id]);
   const online = useClient((state) => state.status === "online");
@@ -277,8 +375,7 @@ export function SessionContent({
   const hasDraft = useHasComposerDraft(id);
   const insets = usePageInsets();
   const systemInsets = useSafeAreaInsets();
-  const focused = useIsFocused();
-  const { computer, link } = useConnection();
+
   const composerActions = useMemo(
     () => ({
       quote: (quotedText: string, source?: string) => {
@@ -317,13 +414,15 @@ export function SessionContent({
   const openSwarm = useCallback(() => openSwarmBoard(id), [id]);
   const hasComputerPreviewRef = useRef(false);
   const previewModeRef = useRef<"shown" | "collapsed" | "hidden">("shown");
-  const ipadKeyboard = useIPadKeyboard(focused);
+  const sideToolbar = Platform.OS === "ios" && !Platform.isPad && hasSideToolbar(systemInsets);
+  // Duo's split keyboard can cover a pane without a matching phone keyboard translation.
+  const ipadKeyboard = useIPadKeyboard(focused, sideToolbar);
   const keyboardHeight = useKeyboardState((state) => state.height);
   const reservedBottom = folded?.bottomReserved ?? consumedBottomInset;
   // On iPhone the glass can extend into the home indicator area. Only lift
   // the controls by the space their inner padding and keyboard gap don't cover.
   const controlClearance = Platform.OS === "ios" && !Platform.isPad ? COMPOSER_BOTTOM_GAP + COMPOSER_BOTTOM_PADDING : 0;
-  const safeBottom = Math.max(insets.bottom, systemInsets.bottom);
+  const safeBottom = sideToolbar ? 0 : Math.max(insets.bottom, systemInsets.bottom);
   const bottomInset = ipadKeyboard.enabled && ipadKeyboard.overlap > 0
     ? 0
     : Math.max(0, safeBottom - reservedBottom - controlClearance);
@@ -338,7 +437,16 @@ export function SessionContent({
   }, [keyboardTranslation, keyboardProgress, keyboardOffset, stickyEnabled]);
   const composerInset = useSharedValue(0);
   const headerHeight = useHeaderHeight();
-  const headerConsumed = embedded || workspace?.headerConsumed === true;
+  const connectionBanner = useConnectionBanner();
+  const topInset = embedded || workspace?.headerConsumed ? 0 : headerHeight;
+  // Keep the row outside the scroll view. It consumes the transparent bar's inset
+  // and its own height, leaving the timeline, preview and composer the same bounds.
+  const banner = showConnectionBanner && connectionBanner ? (
+    <View style={{ width: "100%", maxWidth: 820, alignSelf: "center", paddingHorizontal: 16, paddingTop: topInset }}>
+      {connectionBanner}
+    </View>
+  ) : null;
+  const headerConsumed = embedded || workspace?.headerConsumed === true || !!banner;
   const introFrame = useAnimatedStyle(() => ({ bottom: composerInset.get(), paddingTop: headerConsumed ? 0 : headerHeight }));
   const listRef = useRef<TimelineRef>(null);
   const [atEnd, setAtEnd] = useState(true);
@@ -348,25 +456,18 @@ export function SessionContent({
     if (initialQuickVoice) setQuickVoicePending(true);
   }, [initialQuickVoice]);
 
-  const [outlineOpen, setOutlineOpen] = useState(false);
   const [ttsEnabled, setTtsState] = useState(() => isCommuterTtsEnabled());
 
-  useSessionSubscription(id);
+  useSessionSubscription(id, !embedded || active);
   useEffect(() => {
     if (ready && focused) void actions.loadSubagents(id).catch(() => {});
   }, [actions, id, ready, focused, subagentsTotal, subagentsRunning]);
 
   const items = view?.items ?? NO_ITEMS;
-  const turnBreaks = view?.turnBreaks;
-  const derivedCacheRef = useRef<SessionDerivedCache | null>(null);
-  const derived = useMemo(() => {
-    const next = deriveSessionItemsCached(derivedCacheRef.current, items, turnBreaks, workflows, subagents);
-    derivedCacheRef.current = next;
-    return next;
-  }, [items, turnBreaks, workflows, subagents]);
+  const derived = projection.derived(store.getState());
   const { timelineItems, answeredUserSig, openBox, changeCount, started: hasStarted } = derived;
-  const timelineItemsRef = useRef(timelineItems);
-  timelineItemsRef.current = timelineItems;
+  const readTimeline = useRef(() => timelineItems);
+  readTimeline.current = () => projection.derived(store.getState()).timelineItems;
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const answeredMap = useMemo(() => {
@@ -409,6 +510,7 @@ export function SessionContent({
   }), [openBox, actions, id, pick]);
 
   const hasEarlier = (view?.startSeq ?? 0) > 0;
+  const started = hasEarlier || hasStarted;
   const earlier = useMemo(
     () => (hasEarlier ? { loading: loadingEarlier, paused: !focused || !ready || !online, load: () => actions.loadEarlier(id) } : undefined),
     [hasEarlier, loadingEarlier, focused, ready, online, actions, id],
@@ -478,7 +580,7 @@ export function SessionContent({
         const latestSummary = summaryRef.current;
         if (!latestSummary) return;
         const currentTitle = sessionTitle(viewTitleRef.current ? { title: viewTitleRef.current } : latestSummary);
-        const summarySpeech = summarizeTurnForSpeech(timelineItemsRef.current, localeRef.current, currentTitle);
+        const summarySpeech = summarizeTurnForSpeech(readTimeline.current(), localeRef.current, currentTitle);
         ttsSpokeRef.current = true;
         void speakNativeText(summarySpeech, speechLocaleRef.current);
       }, 80);
@@ -679,147 +781,114 @@ export function SessionContent({
 
   const [transcriptMode, setTranscriptMode] = useState<TranscriptMode>("normal");
   const transcriptModes = transcriptAdapter(summary?.agent).modes;
+  const goalShown = Boolean(view?.goal);
+  const openTerminal = useCallback(() => {
+    if (paneOpenTerminal) {
+      paneOpenTerminal();
+      return;
+    }
+    if (!summaryCwd) return;
+    void link
+      .call("terminals.create", { cwd: summaryCwd })
+      .then(({ terminal: created }) => {
+        rememberTerminalOrigin(computer.key, created.id, id);
+        router.push({ pathname: "/terminal/[id]", params: { id: created.id, computerKey: computer.key } });
+      })
+      .catch((error: unknown) => {
+        Alert.alert(
+          pick({ zh: "打开终端失败", en: "Failed to open terminal", ja: "ターミナルを開けませんでした" }),
+          describeActionError(error),
+        );
+      });
+  }, [paneOpenTerminal, summaryCwd, link, computer.key, id, pick]);
+  // Three groups, in the order they are reached for: what to look at, what to do with the session,
+  // and its housekeeping behind one row. The iPad header reads `section` and `toolbarKey` from these.
   const moreMenuItems = useMemo<HeaderMenuItem[]>(() => {
     if (!summaryCwd || summaryNativeId === undefined) return EMPTY_MENU_ITEMS;
-    return [
-      ...(transcriptModes.length > 1 ? [{
-        section: "view",
-        title: transcriptCopy(locale).view,
-        subtitle: transcriptCopy(locale)[transcriptMode],
-        icon: { sf: "text.alignleft", md: "subject" } as const,
-        children: transcriptModes.map(mode => ({
-          title: transcriptCopy(locale)[mode],
-          icon: mode === transcriptMode ? { sf: "checkmark", md: "check" } as const : { sf: "text.alignleft", md: "subject" } as const,
-          onPress: () => setTranscriptMode(mode),
-        })),
-      }] : []),
-      ...(canAskQuote
-        ? [
-            {
-              section: "ask",
-              title: sideCount
-                ? pick({ zh: `旁支对话（${sideCount}）`, en: `Side Chat (${sideCount})`, ja: `サイド会話 (${sideCount})` })
-                : pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" }),
-              subtitle: pick({ zh: "问一句，不打断这一轮", en: "Ask without interrupting", ja: "現在のターンを止めずに質問" }),
-              icon: { sf: "bubble.left.and.text.bubble.right", md: "forum" } as const,
-              onPress: () => openSide(),
-            },
-          ]
-        : []),
-      ...(hasGoalAction
-        ? [
-            {
-              section: "ask",
-              title: pick({ zh: "持续目标", en: "Session Goal", ja: "継続ゴール" }),
-              icon: { sf: "target", md: "flag" } as const,
-              onPress: () => router.push({ pathname: "/session/[id]/goal", params: { id } }),
-            },
-          ]
-        : []),
+    const copied = (value: string) => {
+      void Clipboard.setStringAsync(value);
+      haptics.success();
+      showToast({ id: "session-copy", message: t("common.copied"), tone: "ok", durationMs: 1600 });
+    };
+    const viewTitle = transcriptCopy(locale).view;
+    const manage: HeaderMenuItem[] = [
       {
-        section: "steer",
-        title: t("session.ttsReadAloud"),
-        subtitle: ttsEnabled ? t("session.ttsEnabled") : t("session.ttsDisabled"),
-        icon: ttsEnabled
-          ? ({ sf: "speaker.wave.2.fill", md: "volume_up" } as const)
-          : ({ sf: "speaker.slash", md: "volume_off" } as const),
-        onPress: toggleCommuterTts,
-      },
-      {
-        section: "steer",
-        title: t("nav.settings"),
-        icon: { sf: "slider.horizontal.3", md: "tune" },
-        onPress: () => router.push({ pathname: "/session/[id]/settings", params: { id } }),
-      },
-      ...(canFork
-        ? [
-            {
-              section: "steer",
-              title: pick({ zh: "分叉会话", en: "Fork Session", ja: "セッションをフォーク" }),
-              icon: { sf: "arrow.triangle.branch", md: "fork_right" } as const,
-              onPress: () => askFork(),
-            },
-          ]
-        : []),
-      ...(canRelease
-        ? [
-            {
-              section: "steer",
-              title: pick({ zh: "交还电脑", en: "Hand back to computer", ja: "PC へ操作を戻す" }),
-              icon: { sf: "laptopcomputer", md: "laptop_mac" } as const,
-              onPress: () =>
-                void guard(
-                  () => actions.release(id),
-                  pick({ zh: "交还失败", en: "Release failed", ja: "切り替えに失敗しました" }),
-                ),
-            },
-          ]
-        : []),
-      {
-        section: "look",
-        title: t("session.outline"),
-        icon: { sf: "magnifyingglass", md: "search" },
-        onPress: openOutline,
-      },
-      ...(hasSubagents
-        ? [
-            {
-              section: "look",
-              title: subagentsLabel,
-              icon: { sf: "square.stack.3d.up", md: "layers" } as const,
-              onPress: () => router.push({ pathname: "/session/[id]/agents", params: { id } }),
-            },
-          ]
-        : []),
-      ...(hasSwarm
-        ? [
-            {
-              section: "look",
-              title: swarmLive
-                ? pick({ zh: "Swarm 看板（进行中）", en: "Swarm Board (Live)", ja: "Swarm ボード（実行中）" })
-                : pick({ zh: "Swarm 看板", en: "Swarm Board", ja: "Swarm ボード" }),
-              icon: { sf: "hexagon", md: "hub" } as const,
-              onPress: openSwarm,
-            },
-          ]
-        : []),
-      {
-        section: "look",
-        title: t("nav.changes"),
-        icon: { sf: "plus.forwardslash.minus", md: "difference" },
-        onPress: openChanges,
-      },
-      {
-        section: "look",
-        title: t("nav.screen"),
-        icon: { sf: "desktopcomputer", md: "desktop_windows" },
-        onPress: openScreen,
-      },
-      {
-        section: "look",
-        title: pick({ zh: "打开终端", en: "Open Terminal", ja: "ターミナルを開く" }),
-        icon: { sf: "terminal", md: "terminal" },
+        title: pick({ zh: "重命名", en: "Rename", ja: "名前を変更" }),
+        icon: { sf: "pencil", md: "edit" },
         onPress: () => {
-          if (paneOpenTerminal) {
-            paneOpenTerminal();
-            return;
-          }
-          void link
-            .call("terminals.create", { cwd: summaryCwd })
-            .then(({ terminal: created }) => {
-              rememberTerminalOrigin(computer.key, created.id, id);
-              router.push({ pathname: "/terminal/[id]", params: { id: created.id, computerKey: computer.key } });
-            })
-            .catch((error: unknown) => {
-              Alert.alert(
-                pick({ zh: "打开终端失败", en: "Failed to open terminal", ja: "ターミナルを開けませんでした" }),
-                describeActionError(error),
-              );
-            });
+          if (summaryRef.current) renameSession(summaryRef.current);
         },
       },
       {
+        title: summaryArchived ? pick({ zh: "取消归档", en: "Unarchive", ja: "アーカイブ解除" }) : pick({ zh: "归档", en: "Archive", ja: "アーカイブ" }),
+        icon: summaryArchived ? { sf: "tray.and.arrow.up", md: "unarchive" } : { sf: "archivebox", md: "archive" },
+        onPress: () => {
+          const current = summaryRef.current;
+          if (!current) return;
+          void toggleArchived(current, actions).then((done) => {
+            if (done && !current.archived) leaveSession();
+          });
+        },
+      },
+      {
+        title: pick({ zh: "复制会话 ID", en: "Copy Session ID", ja: "セッション ID をコピー" }),
+        icon: { sf: "number", md: "tag" },
+        onPress: () => copied(summaryNativeId),
+      },
+      {
+        title: pick({ zh: "复制项目路径", en: "Copy Project Path", ja: "プロジェクトパスをコピー" }),
+        icon: { sf: "folder", md: "folder" },
+        onPress: () => copied(summaryCwd),
+      },
+      {
+        title: pick({ zh: "删除", en: "Delete", ja: "削除" }),
+        icon: { sf: "trash", md: "delete" },
+        destructive: true,
+        onPress: () => {
+          if (summaryRef.current) confirmDelete(summaryRef.current, actions, leaveSession);
+        },
+      },
+    ];
+    return [
+      ...(started
+        ? [{ section: "look", toolbarKey: "outline" as const, title: t("session.outline"), icon: OUTLINE_GLYPH, onPress: openOutline }]
+        : []),
+      { section: "look", toolbarKey: "changes", title: t("nav.changes"), icon: { sf: "plus.forwardslash.minus", md: "difference" }, onPress: openChanges },
+      ...(hasSubagents
+        ? [{
+            section: "look",
+            toolbarKey: "agents" as const,
+            title: subagentsLabel,
+            icon: AGENTS_GLYPH,
+            onPress: () => router.push({ pathname: "/session/[id]/agents", params: { id } }),
+          }]
+        : []),
+      ...(hasSwarm
+        ? [{
+            section: "look",
+            title: swarmLive
+              ? pick({ zh: "Swarm 看板（进行中）", en: "Swarm Board (Live)", ja: "Swarm ボード（実行中）" })
+              : pick({ zh: "Swarm 看板", en: "Swarm Board", ja: "Swarm ボード" }),
+            icon: { sf: "hexagon", md: "hub" } as const,
+            onPress: openSwarm,
+          }]
+        : []),
+      ...(showMcpEntry
+        ? [{
+            section: "look",
+            toolbarKey: "mcp" as const,
+            title: mcpAppsCount > 0
+              ? pick({ zh: `MCP 应用（${mcpAppsCount}）`, en: `MCP Apps (${mcpAppsCount})`, ja: `MCP アプリ (${mcpAppsCount})` })
+              : pick({ zh: "MCP 应用", en: "MCP Apps", ja: "MCP アプリ" }),
+            icon: { sf: "puzzlepiece.extension", md: "extension" } as const,
+            onPress: () => router.push({ pathname: "/session/[id]/mcp", params: { id } }),
+          }]
+        : []),
+      { section: "look", toolbarKey: "screen", title: t("nav.screen"), icon: { sf: "desktopcomputer", md: "desktop_windows" }, onPress: openScreen },
+      { section: "look", toolbarKey: "terminal", title: t("nav.terminals"), icon: { sf: "terminal", md: "terminal" }, onPress: openTerminal },
+      {
         section: "look",
+        toolbarKey: "preview",
         title: t("nav.ports"),
         icon: { sf: "globe", md: "language" },
         onPress: () => {
@@ -831,78 +900,87 @@ export function SessionContent({
       },
       {
         section: "look",
+        toolbarKey: "files",
         title: t("nav.files"),
         icon: { sf: "folder", md: "folder_open" },
-        onPress: () =>
-          paneOpenFiles
-            ? paneOpenFiles()
-            : router.push({ pathname: "/files", params: { path: summaryCwd } }),
+        onPress: () => (paneOpenFiles ? paneOpenFiles() : router.push({ pathname: "/files", params: { path: summaryCwd } })),
       },
-      ...(showMcpEntry
-        ? [
-            {
-              section: "look",
-              title: mcpAppsCount > 0
-                ? pick({ zh: `MCP 应用（${mcpAppsCount}）`, en: `MCP Apps (${mcpAppsCount})`, ja: `MCP アプリ (${mcpAppsCount})` })
-                : pick({ zh: "MCP 应用", en: "MCP Apps", ja: "MCP アプリ" }),
-              icon: { sf: "puzzlepiece.extension", md: "extension" } as const,
-              onPress: () => router.push({ pathname: "/session/[id]/mcp", params: { id } }),
-            },
-          ]
+      ...(transcriptModes.length > 1
+        ? [{
+            section: "look",
+            title: viewTitle,
+            icon: { sf: "text.alignleft", md: "subject" } as const,
+            children: transcriptModes.map((mode) => ({
+              title: transcriptCopy(locale)[mode],
+              flatTitle: `${viewTitle} · ${transcriptCopy(locale)[mode]}`,
+              checked: mode === transcriptMode,
+              icon: mode === transcriptMode ? ({ sf: "checkmark", md: "check" } as const) : ({ sf: "text.alignleft", md: "subject" } as const),
+              onPress: () => setTranscriptMode(mode),
+            })),
+          }]
+        : []),
+      ...(canAskQuote
+        ? [{
+            section: "steer",
+            title: sideCount
+              ? pick({ zh: `旁支对话（${sideCount}）`, en: `Side Chat (${sideCount})`, ja: `サイド会話 (${sideCount})` })
+              : pick({ zh: "旁支对话", en: "Side Chat", ja: "サイド会話" }),
+            subtitle: pick({ zh: "问一句，不打断这一轮", en: "Ask without interrupting", ja: "現在のターンを止めずに質問" }),
+            icon: { sf: "bubble.left.and.text.bubble.right", md: "forum" } as const,
+            onPress: () => openSide(),
+          }]
+        : []),
+      // With a goal set its card sits above the composer and opens the same page.
+      ...(hasGoalAction && !goalShown
+        ? [{
+            section: "steer",
+            title: pick({ zh: "持续目标", en: "Session Goal", ja: "継続ゴール" }),
+            icon: { sf: "target", md: "flag" } as const,
+            onPress: () => router.push({ pathname: "/session/[id]/goal", params: { id } }),
+          }]
+        : []),
+      ...(canFork
+        ? [{
+            section: "steer",
+            title: pick({ zh: "分叉会话", en: "Fork Session", ja: "セッションをフォーク" }),
+            icon: { sf: "arrow.triangle.branch", md: "fork_right" } as const,
+            onPress: () => askFork(),
+          }]
+        : []),
+      ...(canRelease
+        ? [{
+            section: "steer",
+            title: pick({ zh: "交还电脑", en: "Hand back to computer", ja: "PC へ操作を戻す" }),
+            icon: { sf: "laptopcomputer", md: "laptop_mac" } as const,
+            onPress: () =>
+              void guard(
+                () => actions.release(id),
+                pick({ zh: "交还失败", en: "Release failed", ja: "切り替えに失敗しました" }),
+              ),
+          }]
         : []),
       {
-        section: "keep",
-        title: t("session.rename"),
-        icon: { sf: "pencil", md: "edit" },
-        onPress: () => {
-          if (summaryRef.current) renameSession(summaryRef.current);
-        },
+        section: "steer",
+        // The title is what a tap does, so the state needs no second line.
+        title: ttsEnabled
+          ? pick({ zh: "关闭语音播报", en: "Turn Off Read Aloud", ja: "読み上げをオフ" })
+          : pick({ zh: "开启语音播报", en: "Turn On Read Aloud", ja: "読み上げをオン" }),
+        checked: ttsEnabled,
+        icon: ttsEnabled ? ({ sf: "speaker.slash", md: "volume_off" } as const) : ({ sf: "speaker.wave.2", md: "volume_up" } as const),
+        onPress: toggleCommuterTts,
+      },
+      {
+        section: "steer",
+        title: pick({ zh: "会话设置", en: "Session Settings", ja: "セッション設定" }),
+        icon: { sf: "slider.horizontal.3", md: "tune" },
+        onPress: () => router.push({ pathname: "/session/[id]/settings", params: { id } }),
       },
       {
         section: "keep",
-        title: summaryArchived ? t("session.restore") : t("session.archive"),
-        icon: summaryArchived
-          ? { sf: "tray.and.arrow.up", md: "unarchive" }
-          : { sf: "archivebox", md: "archive" },
-        onPress: () => {
-          const current = summaryRef.current;
-          if (!current) return;
-          void toggleArchived(current, actions).then((done) => {
-            if (done && !current.archived) leaveSession();
-          });
-        },
-      },
-      {
-        section: "keep",
-        title: t("common.copy"),
-        icon: { sf: "doc.on.doc", md: "content_copy" },
-        children: [
-          {
-            title: "Session ID",
-            icon: { sf: "number", md: "tag" },
-            onPress: () => {
-              void Clipboard.setStringAsync(summaryNativeId);
-              haptics.success();
-            },
-          },
-          {
-            title: pick({ zh: "项目路径", en: "Project Path", ja: "プロジェクトパス" }),
-            icon: { sf: "folder", md: "folder" },
-            onPress: () => {
-              void Clipboard.setStringAsync(summaryCwd);
-              haptics.success();
-            },
-          },
-        ],
-      },
-      {
-        section: "keep",
-        title: t("session.delete"),
-        icon: { sf: "trash", md: "delete" },
-        destructive: true,
-        onPress: () => {
-          if (summaryRef.current) confirmDelete(summaryRef.current, actions, leaveSession);
-        },
+        title: pick({ zh: "管理会话", en: "Manage Session", ja: "セッションを管理" }),
+        icon: { sf: "ellipsis.circle", md: "more_horiz" },
+        // Android lists a submenu in place: each row already says what it does.
+        children: manage.map((item) => ({ ...item, flatTitle: item.title })),
       },
     ];
   }, [
@@ -912,11 +990,13 @@ export function SessionContent({
     summaryCwd,
     summaryNativeId,
     summaryArchived,
+    started,
     canAskQuote,
     sideCount,
     pick,
     openSide,
     hasGoalAction,
+    goalShown,
     id,
     t,
     ttsEnabled,
@@ -934,14 +1014,44 @@ export function SessionContent({
     openSwarm,
     openChanges,
     openScreen,
-    paneOpenTerminal,
-    computer.key,
-    link,
+    openTerminal,
     paneOpenFiles,
     showMcpEntry,
     mcpAppsCount,
     leaveSession,
   ]);
+
+  // The bar holds one tool beside ⋯, so the title keeps its place: the changes once there are some
+  // to review, the outline until then. Everything else is in the menu, which leaves out the one shown.
+  const reviewKey = `${computer.key}:${id}`;
+  if (changeCount > 0) reviewable.add(reviewKey);
+  const hostKeys = toolbarActions.map((action) => action.key).join("\0");
+  const barTool = useMemo<HeaderAction | undefined>(() => {
+    const taken = new Set(hostKeys.split("\0"));
+    if ((changeCount > 0 || reviewable.has(reviewKey)) && !suppressChangesAction && !taken.has("changes")) {
+      return { kind: "button", key: "changes", icon: { sf: "plus.forwardslash.minus", md: "difference" }, label: t("nav.changes"), onPress: openChanges };
+    }
+    if (started && !taken.has("outline")) {
+      return { kind: "button", key: "outline", icon: OUTLINE_GLYPH, label: t("session.outline"), onPress: () => { haptics.selection(); openOutline(); } };
+    }
+    return undefined;
+  }, [changeCount, reviewKey, suppressChangesAction, hostKeys, started, t, openChanges, openOutline]);
+  const barToolKey = barTool?.key;
+  const headerActions = useMemo<HeaderAction[]>(
+    () => [
+      ...toolbarActions,
+      ...(barTool ? [barTool] : []),
+      {
+        kind: "menu",
+        key: "more",
+        icon: { sf: "ellipsis", md: "more_vert" },
+        label: pick({ zh: "更多", en: "More", ja: "その他" }),
+        items: moreMenuItems.filter((item) => !item.toolbarKey || item.toolbarKey !== barToolKey),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `hostKeys` stands for the host's actions, which are a new array each render.
+    [hostKeys, barTool, barToolKey, moreMenuItems, pick],
+  );
 
   const queue = useMemo(() => shownQueue(summary?.queue, queueing), [summary?.queue, queueing]);
 
@@ -1058,7 +1168,7 @@ export function SessionContent({
             <AsyncQuestionCard sessionId={id} questions={summaryAsyncQuestions} agentName={look.name} disabled={!online} />
           ) : null}
           {viewGoal ? <GoalCard sessionId={id} goal={viewGoal} /> : null}
-          {swarm?.live ? <SwarmLiveBar sessionId={id} swarm={swarm} /> : null}
+          {swarm?.live ? <SwarmLiveBar sessionId={id} swarm={swarm} insetHorizontal={0} /> : null}
           {tasksRunning > 0 || subagentsRunning > 0 || hasLiveWorkflow ? (
             <LiveWorkflowsBar sessionId={id} subagentsRunning={subagentsRunning} />
           ) : null}
@@ -1071,9 +1181,7 @@ export function SessionContent({
     return (
       <View style={{ flex: 1, backgroundColor: colors.plain }}>
         {navigation ? <Stack.Screen options={{ title: "" }} /> : null}
-        <View style={{ paddingHorizontal: 16, paddingTop: headerConsumed ? 4 : headerHeight + 4 }}>
-          <ConnectionBanner />
-        </View>
+        {banner ?? <View style={{ height: topInset }} />}
         <ScrollableState>
           {linkStatus === "locked" ? (
             <LockedComputer />
@@ -1111,7 +1219,6 @@ export function SessionContent({
   // skeleton; out of reach, say so instead of offering to "start" a conversation that has one.
   const awaiting = !ready && !wasReady.current && !cachedAtOpen && hasHistory;
   const loading = awaiting && (online || connecting);
-  const started = hasEarlier || hasStarted;
   const starterPrompts = [
     { label: t("composer.quickSummarize"), prompt: t("composer.quickSummarizePrompt") },
     { label: t("composer.quickRunTests"), prompt: t("composer.quickRunTestsPrompt") },
@@ -1127,7 +1234,7 @@ export function SessionContent({
 
   const intro =
     awaiting || started || hasDraft || view?.goal ? null : (
-      <View style={{ alignItems: "center", gap: 12, paddingHorizontal: 28 }}>
+      <View style={{ alignItems: "center", gap: 12, paddingHorizontal: listLayout.inset }}>
         <AgentTile agent={summary.agent} size={56} />
         <View style={{ alignItems: "center", gap: 4 }}>
           <Text style={[type.headline, { color: colors.label }]}>{look.name}</Text>
@@ -1155,8 +1262,7 @@ export function SessionContent({
                 style={({ pressed }) => ({
                   paddingHorizontal: 13,
                   paddingVertical: 7,
-                  borderRadius: radius.card,
-                  borderCurve: "continuous",
+                  borderRadius: 999,
                   backgroundColor: pressed ? colors.fillStrong : colors.fill,
                 })}
               >
@@ -1189,6 +1295,7 @@ export function SessionContent({
           onOpenScreen={openScreen}
         />
       ) : null}
+      {banner}
       <ContentHeight value={contentHeight}>
         <View onLayout={(event) => { const next = Math.round(event.nativeEvent.layout.height); if (next > 0) setContentHeight((prev) => (prev === next ? prev : next)); }} style={{ flex: 1, backgroundColor: colors.plain }}>
           <ComputerPreviewVisible value={false}>
@@ -1199,89 +1306,17 @@ export function SessionContent({
           </ComputerPreviewVisible>
           {!navigation ? null : (
             <>
-              <Stack.Screen
-                options={{
-                  scrollEdgeEffects: { top: "soft" },
-                  ...(Platform.OS === "ios"
-                    ? headerBarMaterial()
-                    : { headerTransparent: false, headerStyle: { backgroundColor: colors.plain as string }, headerShadowVisible: false }),
-                  title: navigationTitle ?? sessionTitle(view?.title ? { title: view.title } : summary),
-                  headerTitle:
-                    Platform.OS === "ios"
-                      ? undefined
-                      : () => (
-                          <HeaderTitle
-                            agent={summary.agent}
-                            title={sessionTitle(view?.title ? { title: view.title } : summary)}
-                            subtitle={subtitle}
-                            branch={branch}
-                            ownBranch={!!summary.worktree}
-                            live={turnActive}
-                            actions={(started ? 1 : 0) + (hasSubagents ? 1 : 0) + (changeCount > 0 ? 1 : 0) + (hasMcpToolbar ? 1 : 0) + 1}
-                          />
-                        ),
-                }}
+              <SessionNavigation
+                navigationTitle={navigationTitle}
+                agent={summary.agent}
+                title={sessionTitle(view?.title ? { title: view.title } : summary)}
+                subtitle={subtitle}
+                branch={branch}
+                ownBranch={!!summary.worktree}
+                live={online && turnActive}
+                actions={headerActions.length}
               />
-              <HeaderActions
-                actions={[
-                  ...toolbarActions,
-                  ...(started && !toolbarActions.some((action) => action.key === "outline")
-                    ? [
-                        {
-                          kind: "button" as const,
-                          key: "outline",
-                          icon: { sf: "magnifyingglass", md: "search" } as const,
-                          label: t("session.outline"),
-                          onPress: () => {
-                            haptics.selection();
-                            setOutlineOpen(true);
-                          },
-                        },
-                      ]
-                    : []),
-                  ...(changeCount > 0 && !suppressChangesAction && !toolbarActions.some((action) => action.key === "changes")
-                    ? [
-                        {
-                          kind: "button" as const,
-                          key: "changes",
-                          icon: { sf: "plus.forwardslash.minus", md: "difference" } as const,
-                          label: `${t("nav.changes")} (${changeCount})`,
-                          onPress: openChanges,
-                        },
-                      ]
-                    : []),
-                  ...(hasMcpToolbar
-                    ? [
-                        {
-                          kind: "button" as const,
-                          key: "mcp",
-                          icon: { sf: "puzzlepiece.extension", md: "extension" } as const,
-                          label: pick({ zh: `MCP 应用 (${mcpAppsCount})`, en: `MCP Apps (${mcpAppsCount})`, ja: `MCP アプリ (${mcpAppsCount})` }),
-                          onPress: () => router.push({ pathname: "/session/[id]/mcp", params: { id } }),
-                        },
-                      ]
-                    : []),
-                  ...(hasSubagents
-                    ? [
-                        {
-                          kind: "button" as const,
-                          key: "subagents",
-                          icon: { sf: "square.stack.3d.up", md: "layers" } as const,
-                          label: subagentsLabel,
-                          live: subagentsRunning > 0 || tasksRunning > 0,
-                          onPress: () => router.push({ pathname: "/session/[id]/agents", params: { id } }),
-                        },
-                      ]
-                    : []),
-                  {
-                    kind: "menu",
-                    key: "more",
-                    icon: { sf: "ellipsis", md: "more_vert" },
-                    label: pick({ zh: "更多", en: "More", ja: "その他" }),
-                    items: moreMenuItems,
-                  },
-                ]}
-              />
+              <HeaderActions actions={headerActions} />
             </>
           )}
 
@@ -1294,11 +1329,11 @@ export function SessionContent({
                     <TimelineSide.Provider value={askAboutQuote}>
                       <TimelineWaiting.Provider value={waitingCalls}>
                         <TimelineWrapUp.Provider value={wrapUp}>
-                          <Timeline
+                          <SessionTimeline
+                            projection={projection}
                             computerPreview
                             previewHeaderConsumed={headerConsumed}
                             ref={listRef}
-                            items={timelineItems}
                             turnBreaks={view?.turnBreaks}
                             agent={summary.agent}
                             mode={transcriptMode}
@@ -1311,6 +1346,7 @@ export function SessionContent({
                             onFailedMessage={onFailedMessage}
                             onScroll={onScroll}
                             earlier={earlier}
+                            topFade={Platform.OS === "ios" && navigation && !headerConsumed ? headerHeight : undefined}
                           />
                         </TimelineWrapUp.Provider>
                       </TimelineWaiting.Provider>
@@ -1333,14 +1369,9 @@ export function SessionContent({
               {linkStatus === "locked" ? <LockedComputer /> : <WaitingForComputer what={pick({ zh: "这段对话", en: "this conversation", ja: "この会話" })} />}
             </Animated.View>
           ) : null}
-          <View pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, paddingHorizontal: 16, top: headerConsumed ? 4 : headerHeight + 4, zIndex: 10, alignItems: "center" }}>
-            <View pointerEvents="box-none" style={{ width: "100%", maxWidth: 788 }}>
-              <ConnectionBanner />
-            </View>
-          </View>
           {forking ? (
             <View style={{ position: "absolute", inset: 0, alignItems: "center", justifyContent: "center" }} accessibilityViewIsModal>
-              <Glass style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 18, paddingVertical: 13, borderRadius: 22 }}>
+              <Glass style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 18, paddingVertical: 13, borderRadius: radius.card }}>
                 <ActivityIndicator color={colors.secondaryLabel} />
                 <Text style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>
                   {pick({ zh: "正在分叉…", en: "Forking session…", ja: "フォーク中…" })}
@@ -1350,37 +1381,39 @@ export function SessionContent({
           ) : null}
 
           <Animated.View pointerEvents="box-none" style={[{ position: "absolute", left: 0, right: 0, bottom: 0 }, composerKeyboardStyle]}>
-            {!atEnd && items.length > 0 ? (() => {
-              const jumpLabel = pick({ zh: "回到底部", en: "Jump to bottom", ja: "最新へ移動" });
-              return (
-                <Animated.View
-                  entering={fadeEntering(reduced)}
-                  exiting={fadeExiting(reduced)}
-                  pointerEvents="box-none"
-                  style={{ alignItems: "center", paddingBottom: 4 }}
+            <BottomBacking height={composerInset} />
+            {!atEnd && items.length > 0 ? (
+              // On the composer's trailing edge, clear of the column being read.
+              <Animated.View
+                entering={fadeEntering(reduced)}
+                exiting={fadeExiting(reduced)}
+                pointerEvents="box-none"
+                style={{ width: "100%", maxWidth: 820, alignSelf: "center", alignItems: "flex-end", paddingRight: 6 }}
+              >
+                <Pressable
+                  onPress={scrollToEnd}
+                  accessibilityRole="button"
+                  accessibilityLabel={pick({ zh: "回到底部", en: "Jump to bottom", ja: "最新へ移動" })}
+                  style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
                 >
-                  <Pressable
-                    onPress={scrollToEnd}
-                    accessibilityRole="button"
-                    accessibilityLabel={jumpLabel}
-                    hitSlop={8}
+                  <View
+                    style={{
+                      width: 36,
+                      height: 36,
+                      borderRadius: 18,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: colors.cardRaised,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: colors.separator,
+                      boxShadow: "0 2px 8px rgba(0,0,0,0.14)",
+                    }}
                   >
-                    <Glass
-                      interactive
-                      style={{
-                        width: 36,
-                        height: 36,
-                        borderRadius: 18,
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
-                      <Icon sf="arrow.down" md="arrow_downward" size={16} color={colors.label} weight="medium" />
-                    </Glass>
-                  </Pressable>
-                </Animated.View>
-              );
-            })() : null}
+                    <Icon sf="arrow.down" md="arrow_downward" size={15} color={colors.label} weight="semibold" />
+                  </View>
+                </Pressable>
+              </Animated.View>
+            ) : null}
             <View onLayout={(event) => composerInset.set(event.nativeEvent.layout.height)} style={{ width: "100%", maxWidth: 820, alignSelf: "center" }}>
               <Composer
                 sessionId={id}
@@ -1434,4 +1467,4 @@ export function SessionContent({
       </ContentHeight>
     </View>
   );
-}
+});

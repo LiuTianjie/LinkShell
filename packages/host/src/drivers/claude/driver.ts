@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { RpcError, questionReplies, type AsyncQuestion, type ContentBlock, type MethodResult, type SessionConfigOption, type SessionState, type SessionUpdate } from "@linkshell/wire";
 import { trackChild } from "../../children.js";
 import { AcpDriver, inOrder } from "../acp/driver.js";
-import { shellProfileFingerprint } from "../provider-config.js";
+import { configEpochHash, shellProfileFingerprint } from "../provider-config.js";
 import { AcpItemTracker, modelOption, toConfigOptions, toHistory, type SourcedConfigOption } from "../acp/mapper.js";
 import { parseClaudeAuthStatus, runStatusCommand } from "../auth.js";
 import type { AttachContext, DesktopLaunch, DesktopLaunchContext, DiscoveredSession, ForkOptions, HistoryItem, LaunchSpec, NativeSessionAvailability, SessionLineage, SideOutput, SideRequest } from "../types.js";
@@ -27,7 +27,7 @@ import {
   serializeLaunchPolicy,
   type ClaudeLaunchPolicy,
 } from "./launch-policy.js";
-import { modelArgument, processEnv, routingFrom, type ClaudeRouting } from "./routing.js";
+import { CLAUDE_PROVIDER_KEYS, modelArgument, processEnv, routingFrom, type ClaudeRouting } from "./routing.js";
 import { ClaudeTasks } from "./tasks.js";
 import { stopTaskGroup } from "./task-process.js";
 import { ClaudeActivity } from "./activity.js";
@@ -325,8 +325,10 @@ export class ClaudeDriver extends AcpDriver {
 
   private readonly modes = new Map<string, Mode>();
   private readonly unwrittenSessions = new Set<string>();
-  /** Sessions whose prior model choice predates a provider/settings switch and should adopt the new provider default. */
+  /** Sessions whose prior model choice predates a provider switch and should adopt the new provider default. */
   private readonly providerResetSessions = new Set<string>();
+  private accountState?: { stamp: string; fingerprint: string };
+  private providerIdentity?: string;
   private readonly desktopResumes = new Map<string, Promise<void>>();
   private readonly tails = new Map<string, TranscriptTail>();
   private readonly tasks = new Map<string, ClaudeTasks>();
@@ -451,6 +453,7 @@ export class ClaudeDriver extends AcpDriver {
   }
 
   override async start(host: import("../types.js").DriverHost) {
+    this.providerIdentity = this.currentProviderIdentity();
     if (!this.adapterMissing) return super.start(host);
     this.host = host;
     const version = await this.detectVersion();
@@ -855,32 +858,56 @@ export class ClaudeDriver extends AcpDriver {
     return trimmed || homedir();
   }
 
+  // Claude rewrites .claude.json during ordinary turns (project history,
+  // usage, profile refreshes). Only an account change should invalidate ACP.
+  private accountFingerprint(env: NodeJS.ProcessEnv): string {
+    const path = claudeGlobalStatePath(this.configDir, env);
+    const stamp = fileStamp(path);
+    if (this.accountState?.stamp === stamp) return this.accountState.fingerprint;
+    try {
+      const state = stamp === "-" ? {} : JSON.parse(readFileSync(path, "utf8"));
+      const fingerprint = configEpochHash(JSON.stringify([
+        state.oauthAccount?.accountUuid, state.oauthAccount?.organizationUuid, state.primaryApiKey,
+      ]));
+      this.accountState = { stamp, fingerprint };
+      return fingerprint;
+    } catch {
+      // Retry an incomplete write instead of treating it as a sign-out.
+      return this.accountState?.fingerprint ?? "";
+    }
+  }
+
+  // Reload edited settings as before, but discard model choices only if the
+  // account or API changed. Never persist or log the credential values.
+  private currentProviderIdentity(): string | undefined {
+    const env = this.env;
+    const route = (source?: NodeJS.ProcessEnv) => CLAUDE_PROVIDER_KEYS.map((name) => source?.[name] || null);
+    try {
+      const settings = [join(this.configDir, "settings.json"), join(this.configDir, "settings.local.json"), managedSettingsPath()]
+        .map((path) => {
+          const config = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+          return [config.apiKeyHelper, route(config.env)];
+        });
+      return configEpochHash(JSON.stringify([this.accountFingerprint(env), route(env), settings]));
+    } catch {
+      return undefined;
+    }
+  }
+
   protected override providerConfigFingerprint(): string {
     const env = this.env;
     return [
       fileStamp(join(this.configDir, "settings.json")),
       fileStamp(join(this.configDir, "settings.local.json")),
-      fileStamp(claudeGlobalStatePath(this.configDir, env)),
+      this.accountFingerprint(env),
       fileStamp(managedSettingsPath()),
       shellProfileFingerprint(env),
     ].join("|");
   }
 
-  protected override async resetManagedConnectionForConfigChange(cwd?: string): Promise<void> {
-    this.optionsCache.clear();
-    this.template = undefined;
-    this.clearCachedModels();
-    // Clear stale holder routes whose terminal/desktop process already exited so they cannot
-    // keep pinning an existing conversation to the old provider after switching via CC Switch.
-    for (const nativeId of [...this.routes.keys()]) {
-      if (!(await this.hasLiveDesktopHolder(nativeId))) {
-        this.routes.delete(nativeId);
-      }
-    }
-    // Mark active/watched sessions so old transcript models & pre-switch pendingConfig.model
-    // are not re-applied onto the new provider on resume.
-    const affectedIds = new Set<string>([...this.sessions.keys(), ...this.tails.keys()]);
-    for (const nativeId of affectedIds) {
+  // An old transcript or queued model shouldn't override the new API's default.
+  private resetProviderModels(): void {
+    for (const nativeId of new Set([...this.sessions.keys(), ...this.tails.keys()])) {
       this.providerResetSessions.add(nativeId);
       const pending = this.pendingConfig(nativeId);
       if (pending.model !== undefined) {
@@ -895,6 +922,23 @@ export class ClaudeDriver extends AcpDriver {
         this.observed.set(nativeId, nextObs);
       }
     }
+  }
+
+  protected override async resetManagedConnectionForConfigChange(cwd?: string): Promise<void> {
+    this.optionsCache.clear();
+    this.template = undefined;
+    this.clearCachedModels();
+    // Clear stale holder routes whose terminal/desktop process already exited so they cannot
+    // keep pinning an existing conversation to the old provider after switching via CC Switch.
+    for (const nativeId of [...this.routes.keys()]) {
+      if (!(await this.hasLiveDesktopHolder(nativeId))) {
+        this.routes.delete(nativeId);
+      }
+    }
+    const identity = this.currentProviderIdentity();
+    const switched = identity !== undefined && this.providerIdentity !== undefined && identity !== this.providerIdentity;
+    if (identity !== undefined) this.providerIdentity = identity;
+    if (switched) this.resetProviderModels();
     const toRefresh: Array<{ nativeId: string; cwd: string }> = [];
     for (const [nativeId, state] of this.sessions) {
       if (this.modes.get(nativeId) !== "remote") continue;
@@ -934,7 +978,7 @@ export class ClaudeDriver extends AcpDriver {
       cliPath ? fileStamp(cliPath) : "-",
       fileStamp(join(this.configDir, "settings.json")),
       fileStamp(join(this.configDir, "settings.local.json")),
-      fileStamp(claudeGlobalStatePath(this.configDir, env)),
+      this.accountFingerprint(env),
       fileStamp(managedSettingsPath()),
       fileStamp(join(cwd, ".claude", "settings.json")),
       fileStamp(join(cwd, ".claude", "settings.local.json")),
@@ -1028,7 +1072,7 @@ export class ClaudeDriver extends AcpDriver {
 
   /**
    * Claude's live model and config list: probes `session/options` whenever
-   * Claude's settings, global state cache or binary changed (or after a short
+   * Claude's settings, account or binary changed (or after a short
    * TTL for server-side model rollouts), falling back to the persisted cache
    * only on older adapters without `session/options`.
    */
@@ -2113,7 +2157,7 @@ export class ClaudeDriver extends AcpDriver {
       for (const nativeId of this.backgroundAgents.keys()) this.settleLostAgents(nativeId);
       for (const nativeId of [...this.waiting.keys()]) await this.sendWaiting(nativeId).catch(() => {});
       for (const nativeId of this.modes.keys()) await this.reconcileDesktopWriter(nativeId);
-      // Pick up settings.json / .claude.json / shell env / CLI changes for attached sessions automatically.
+      // Pick up settings, account, shell env and CLI changes for attached sessions automatically.
       const configReload = this.maybeReloadForProviderConfig();
       if (configReload) await configReload;
       const staleDirs = new Set<string>();
@@ -2299,6 +2343,12 @@ export class ClaudeDriver extends AcpDriver {
       await super.cancel(nativeId).catch(() => {});
       const deadline = Date.now() + 5000;
       while (state.turnActive && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // ACP-streamed replies are filtered out of the transcript tail. Before
+    // detach clears config, retain the actual selection for a same-API resume.
+    const model = state?.config.find((option) => option.category === "model")?.current;
+    if (model && !this.providerResetSessions.has(nativeId)) {
+      this.observed.set(nativeId, { ...this.observed.get(nativeId), model });
     }
     await super.detach(nativeId);
     this.endTranscriptStream(nativeId);

@@ -30,8 +30,13 @@ function brand(name: BrandName): ColorValue {
 
 const nativeColors = {
   label: system(Color.ios.label, "label", "#101014"),
-  secondaryLabel: system(Color.ios.secondaryLabel, "secondaryLabel", "#4f505b"),
-  tertiaryLabel: system(Color.ios.tertiaryLabel, "tertiaryLabel", "#696a76"),
+  // Text a person reads keeps 4.5:1 on the page and on cards in both appearances. The system's
+  // secondary and tertiary labels are 3.3:1 and 1.7:1 on the grouped background: fine for a
+  // chevron, too faint for a summary line or a timestamp.
+  secondaryLabel: brand("secondaryLabel"),
+  tertiaryLabel: brand("tertiaryLabel"),
+  /** Decoration only (chevrons, drag handles, dividers between words): never text that carries information. */
+  quaternaryLabel: brand("quaternaryLabel"),
   placeholder: system(Color.ios.placeholderText, "placeholder", "#9394a0"),
   separator: system(Color.ios.separator, "separator", "#d9d9e0"),
 

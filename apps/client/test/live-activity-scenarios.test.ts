@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import type { SessionSummary, TerminalInfo } from "@linkshell/wire";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
-vi.mock("expo-sqlite/kv-store", () => ({ default: { getItemSync: () => null, setItemSync: vi.fn() } }));
+vi.mock("@/lib/storage", () => ({ default: { getItemSync: () => null, setItemSync: vi.fn() } }));
 vi.mock("react-native", () => ({ Platform: { OS: "ios" }, AppState: { addEventListener: vi.fn() } }));
 vi.mock("../src/lib/client", () => ({ useConnection: vi.fn() }));
 vi.mock("../modules/link-layout", () => ({ setNativeShortcutItems: vi.fn(), syncNativeLiveActivity: vi.fn() }));

@@ -1,3 +1,4 @@
+import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { describe, expect, it } from "vitest";
 import {
   channelKeys,
@@ -26,6 +27,24 @@ function handshake() {
 }
 
 describe("crypto", () => {
+  it("interoperates with a platform codec and advances the cursor only after authentication", () => {
+    const { deviceKeys, machineKeys } = handshake();
+    const device = new SecureChannel(deviceKeys, {
+      seal: (key, iv, text) => toBase64(chacha20poly1305(key, iv).encrypt(new TextEncoder().encode(text))),
+      open: (key, iv, payload) => new TextDecoder().decode(chacha20poly1305(key, iv).decrypt(fromBase64(payload))),
+    });
+    const host = new SecureChannel(machineKeys);
+    for (const text of ["", "通道 👋", "x".repeat(65536)]) {
+      expect(host.open(device.seal(text))).toBe(text);
+      const frame = host.seal(text);
+      const i = frame.indexOf(".") + 1;
+      const bad = frame.slice(0, i) + (frame[i] === "A" ? "B" : "A") + frame.slice(i + 1);
+      expect(() => device.open(bad)).toThrow();
+      expect(device.open(frame)).toBe(text);
+      expect(() => device.open(frame)).toThrow(/replayed/);
+    }
+  });
+
   it("round-trips base64url", () => {
     for (const length of [0, 1, 2, 3, 31, 32, 33, 100]) {
       const bytes = randomBytes(length);

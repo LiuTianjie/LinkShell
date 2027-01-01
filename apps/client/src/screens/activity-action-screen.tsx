@@ -11,7 +11,6 @@ import { isLiveActivityActionCurrent } from "@/lib/live-activity-actions";
 import { localText } from "@/lib/locale-text";
 import { activityEntries, activityRoute, activityDetailStack, type ActivityFilter, type ActivityRoute } from "@/lib/live-activity-navigation";
 import { useTerminals } from "@/lib/terminals";
-import { useNow } from "@/lib/use-now";
 import { Text } from "@/components/fixed-text";
 import { SessionRow, positionOf } from "@/components/session-row";
 import { TerminalRow } from "@/components/terminal-row";
@@ -162,7 +161,7 @@ function ActivitySelection(params: ActivityRoute) {
     }
     if (!selection || !online) return;
     // Fail fast ONLY once the current online connection has synced `sessions.list` from the host
-    // (never against a cold-start local SQLite snapshot where a brand-new desktop session is absent).
+    // (never against a cold-start local MMKV snapshot where a brand-new desktop session is absent).
     if (sessionsSynced && !session && !ready) {
       started.current = true;
       setError(localText({ zh: "该会话已不存在，无法提交操作。", en: "This session no longer exists, so the action can't be submitted.", ja: "このセッションは存在しないため、操作を送信できません。" }));
@@ -231,7 +230,6 @@ function ActivityTaskList({ initialFilter }: { initialFilter: ActivityFilter }) 
     const timer = setTimeout(() => setTimedOut(true), 20_000);
     return () => clearTimeout(timer);
   }, [loading, attempt]);
-  const now = useNow();
   const entries = activityEntries(Object.values(sessions), terminals, filter);
   return <View style={{ flex: 1, backgroundColor: colors.background }}>
     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ padding: 16, gap: 8 }}>
@@ -249,8 +247,8 @@ function ActivityTaskList({ initialFilter }: { initialFilter: ActivityFilter }) 
       ? <EmptyState icon={{ sf: "checkmark.circle", md: "check_circle_outline" }} title={filter === "completed" ? localText({ zh: "还没有已完成的任务", en: "No completed tasks yet", ja: "完了したタスクはまだありません" }) : localText({ zh: "这里的任务已处理完", en: "All caught up", ja: "すべて対応済みです" })} message={localText({ zh: "可以切换分类，或返回首页查看所有会话。", en: "Switch the filter, or go home to see all sessions.", ja: "絞り込みを切り替えるか、ホームですべてのセッションを確認できます。" })} action={{ title: localText({ zh: "返回首页", en: "Go Home", ja: "ホームへ" }), onPress: () => router.replace("/") }} />
       : <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 32 }}>
         {entries.map((entry, index) => entry.kind === "session"
-          ? <SessionRow key={entry.session.id} session={entry.session} now={now} position={positionOf(index, entries.length)} />
-          : <TerminalRow key={entry.terminal.id} terminal={entry.terminal} now={now} position={positionOf(index, entries.length)} />)}
+          ? <SessionRow key={entry.session.id} session={entry.session} position={positionOf(index, entries.length)} />
+          : <TerminalRow key={entry.terminal.id} terminal={entry.terminal} position={positionOf(index, entries.length)} />)}
       </ScrollView>}
   </View>;
 }

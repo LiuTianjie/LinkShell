@@ -20,6 +20,12 @@ import { useThemePreference } from "@/lib/theme-preference";
 import { colors, palette } from "@/theme/colors";
 import { listLayout, radius, type } from "@/theme/type";
 
+// The width of a form's content on a wide screen: the settings home, its pages and the form sheets share it.
+const FORM_WIDTH = 560;
+const FIELD_INSET = 16;
+const PROVIDER_HEIGHT = 48;
+const SIGN_IN_HEIGHT = 52;
+
 function localizedSignUpUrl(locale: Locale): string {
   return locale === "zh" ? SIGN_UP_URL : SIGN_UP_URL.replace("/zh/register", "/en/register");
 }
@@ -60,10 +66,10 @@ function ProviderButton({ provider, busy, disabled, onPress }: { provider: OAuth
       accessibilityLabel={title}
       accessibilityState={{ disabled, busy }}
       style={({ pressed }) => ({
-        minHeight: 48,
+        minHeight: PROVIDER_HEIGHT,
         paddingHorizontal: 14,
         paddingVertical: 11,
-        borderRadius: 24,
+        borderRadius: PROVIDER_HEIGHT / 2,
         borderCurve: "continuous",
         backgroundColor: background,
         borderWidth: StyleSheet.hairlineWidth,
@@ -167,7 +173,7 @@ function AndroidUpdateRow() {
           ) : downloadUrl ? (
             <Icon sf="arrow.up.right" md="open_in_new" size={14} color={colors.accent} />
           ) : (
-            <Icon sf="chevron.right" md="chevron_right" size={12} color={colors.tertiaryLabel} />
+            <Icon sf="chevron.right" md="chevron_right" size={13} color={colors.quaternaryLabel} weight="semibold" />
           )
         }
         onPress={() => {
@@ -180,7 +186,7 @@ function AndroidUpdateRow() {
 }
 
 export function SignInScreen() {
-  const width = useContentWidth() - 40;
+  const width = useContentWidth() - 2 * listLayout.inset;
   const insets = usePageInsets();
   const account = useAccount((s) => s.session);
   useEffect(() => {
@@ -191,7 +197,8 @@ export function SignInScreen() {
   }, [account]);
   return (
     <KeyboardAwareScrollView keyboardShouldPersistTaps="handled" bottomOffset={24}
-      contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 12, paddingBottom: Math.max(24, insets.bottom) }}>
+      style={{ flex: 1, backgroundColor: colors.background }}
+      contentContainerStyle={{ paddingHorizontal: listLayout.inset, paddingTop: 12, paddingBottom: Math.max(24, insets.bottom) }}>
       <SignInForm width={width} />
     </KeyboardAwareScrollView>
   );
@@ -243,7 +250,7 @@ function SignInForm({ width }: { width: number }) {
     }
   };
 
-  const field = { ...type.body, color: colors.label, paddingHorizontal: 16, paddingVertical: 13, minHeight: 50 };
+  const field = { ...type.body, color: colors.label, paddingHorizontal: FIELD_INSET, paddingVertical: 13, minHeight: 50 };
   return (
     <View style={{ gap: 24 }}>
       <View style={{ alignItems: "center", gap: 12, paddingTop: 8, paddingBottom: 12 }}>
@@ -260,7 +267,8 @@ function SignInForm({ width }: { width: number }) {
         </View>
       </View>
       <View style={{ gap: 12 }}>
-        <View style={{ borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.fillStrong }}>
+        {/* One bounded field for the pair: a bottom rule alone left the text floating 16 pt in from where the rule began. */}
+        <View style={{ borderRadius: radius.control, borderCurve: "continuous", backgroundColor: colors.card, overflow: "hidden" }}>
           <TextInput
             value={email}
             onChangeText={setEmail}
@@ -276,7 +284,7 @@ function SignInForm({ width }: { width: number }) {
             onSubmitEditing={() => passwordRef.current?.focus()}
             style={field}
           />
-          <Separator />
+          <Separator inset={FIELD_INSET} />
           <TextInput
             ref={passwordRef}
             value={password}
@@ -292,7 +300,7 @@ function SignInForm({ width }: { width: number }) {
             style={field}
           />
         </View>
-        {error ? <Text style={[type.footnote, { color: colors.danger, paddingHorizontal: 4 }]}>{error}</Text> : null}
+        {error ? <Text accessibilityLiveRegion="polite" style={[type.footnote, { color: colors.danger }]}>{error}</Text> : null}
         <Pressable
           onPress={() => void submit()}
           disabled={loginDisabled}
@@ -300,10 +308,10 @@ function SignInForm({ width }: { width: number }) {
           accessibilityLabel={pick({ zh: "使用邮箱登录", en: "Sign in with email", ja: "メールでサインイン" })}
           accessibilityState={{ disabled: loginDisabled, busy }}
           style={({ pressed }) => ({
-            minHeight: 52,
+            minHeight: SIGN_IN_HEIGHT,
             paddingHorizontal: 18,
             paddingVertical: 14,
-            borderRadius: 26,
+            borderRadius: SIGN_IN_HEIGHT / 2,
             borderCurve: "continuous",
             backgroundColor: loginDisabled && !busy ? colors.fillStrong : colors.accentFill,
             alignItems: "center",
@@ -331,7 +339,7 @@ function SignInForm({ width }: { width: number }) {
         </Pressable>
       </View>
       <View style={{ gap: 12 }}>
-        <Text style={[type.caption, { color: colors.tertiaryLabel, textAlign: "center" }]}>
+        <Text style={[type.caption, { color: colors.secondaryLabel, textAlign: "center" }]}>
           {pick({ zh: "或使用以下方式登录", en: "Or continue with", ja: "または以下で続行" })}
         </Text>
         <View style={{ flexDirection: providersInline ? "row" : "column", gap: 10 }}>
@@ -359,13 +367,16 @@ function SignInForm({ width }: { width: number }) {
   );
 }
 
+const AVATAR = 52;
+
 function AccountProfile({ userId, email }: { userId: string; email?: string }) {
   const { t, pick } = useLocale();
   const initial = email?.trim().slice(0, 1).toUpperCase();
   return (
-    <View style={{ paddingHorizontal: 16, paddingTop: 18, paddingBottom: 10, gap: 8, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.inset }}>
+    <View style={{ paddingHorizontal: 16, paddingTop: 16, paddingBottom: 6, gap: 6, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.card }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-        <View style={{ width: 52, height: 52, borderRadius: 26, backgroundColor: colors.accentFill, alignItems: "center", justifyContent: "center" }}>
+        {/* The circle is drawn at once, with the glyph until there is a letter: nothing the account loads later changes its box. */}
+        <View style={{ width: AVATAR, height: AVATAR, flexShrink: 0, borderRadius: AVATAR / 2, backgroundColor: colors.accentFill, alignItems: "center", justifyContent: "center" }}>
           {initial ? <Text style={[type.title, { color: colors.onAccent }]}>{initial}</Text>
             : <Icon sf="person.fill" md="person" size={24} color={colors.onAccent} />}
         </View>
@@ -406,8 +417,8 @@ function SignOutSection() {
         )
       }
       style={({ pressed }) => ({
-        minHeight: 52, alignItems: "center", justifyContent: "center",
-        borderRadius: 26, borderCurve: "continuous", backgroundColor: pressed ? colors.fillStrong : colors.fill,
+        minHeight: SIGN_IN_HEIGHT, alignItems: "center", justifyContent: "center",
+        borderRadius: SIGN_IN_HEIGHT / 2, borderCurve: "continuous", backgroundColor: pressed ? colors.fillStrong : colors.fill,
       })}>
       <Text style={[type.callout, { color: colors.danger, fontWeight: "500" }]}>
         {pick({ zh: "退出登录", en: "Sign out", ja: "サインアウト" })}
@@ -424,9 +435,9 @@ export function AccountScreen() {
   return (
     <ScrollView
       contentInsetAdjustmentBehavior="never"
-      style={{ flex: 1, backgroundColor: colors.plain }}
+      style={{ flex: 1, backgroundColor: colors.background }}
       contentContainerStyle={{
-        width: "100%", maxWidth: 560, alignSelf: "center", gap: listLayout.sectionGap,
+        width: "100%", maxWidth: FORM_WIDTH + 2 * listLayout.inset, alignSelf: "center", gap: listLayout.sectionGap,
         paddingHorizontal: listLayout.inset, paddingTop: 16, paddingBottom: Math.max(insets.bottom, 24) + 16,
       }}
     >
@@ -434,13 +445,13 @@ export function AccountScreen() {
         <AccountProfile userId={account.userId} email={account.email} />
       ) : (
         <Pressable accessibilityRole="button" onPress={() => router.push("/sign-in")}
-          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 12, padding: 16, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.inset, opacity: pressed ? 0.6 : 1 })}>
+          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 12, padding: 16, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.card, opacity: pressed ? 0.6 : 1 })}>
           <Image source={require("../../assets/mark.png")} style={{ width: 48, height: 48 }} contentFit="contain" />
           <View style={{ flex: 1, gap: 3 }}>
             <Text style={[type.headline, { color: colors.label }]}>{pick({ zh: "登录 LinkShell", en: "Sign in to LinkShell", ja: "LinkShell にサインイン" })}</Text>
             <Text style={[type.footnote, { color: colors.secondaryLabel }]}>{pick({ zh: "同步同一账号下的电脑", en: "Sync computers on your account", ja: "アカウントの PC を同期" })}</Text>
           </View>
-          <Icon sf="chevron.right" md="chevron_right" size={14} color={colors.tertiaryLabel} weight="semibold" />
+          <Icon sf="chevron.right" md="chevron_right" size={13} color={colors.quaternaryLabel} weight="semibold" />
         </Pressable>
       )}
       <PreferencesSection />

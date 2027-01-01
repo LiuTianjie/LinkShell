@@ -607,7 +607,8 @@ async function toggleMic() {
       tellApp({ type: "micNeedInstall" });
       return;
     }
-    if (typeof popoverOpen === "function" && typeof toggleConnectionPanel === "function" && !popoverOpen(connection)) {
+    if (typeof popoverOpen === "function" && typeof toggleConnectionPanel === "function" &&
+        (!popoverOpen(connection) || connection.classList.contains("clipboard-tools"))) {
       toggleConnectionPanel();
     }
     const panel = $("micpanel");

@@ -52,9 +52,9 @@ export function TurnActivity({ activity, onLayout }: { activity: TurnActivitySta
       accessible
       accessibilityLabel={activity.label}
       accessibilityLiveRegion="polite"
-      style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 18, paddingTop: 18, paddingBottom: 6, minHeight: 44 }}
+      style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 16, paddingTop: 18, paddingBottom: 6, minHeight: 44 }}
     >
-      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ width: 26, height: 20, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4 }}>
+      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ width: 26, height: 20, flexDirection: "row", alignItems: "center", gap: 4 }}>
         {activity.animated ? [0, 1, 2].map((index) => (
           <Animated.View
             key={index}

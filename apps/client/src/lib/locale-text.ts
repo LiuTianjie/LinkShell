@@ -1,7 +1,7 @@
 import type { Locale } from "@linkshell/client-core";
 
 // Kept apart from `locale.ts` so pure modules (and their tests) can translate without loading
-// the locale store, which pulls in expo-sqlite.
+// the locale store, which pulls in MMKV.
 export type { Locale };
 
 export interface LocalizedTriplet {

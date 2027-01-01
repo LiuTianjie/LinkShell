@@ -10,6 +10,7 @@ import { useAccount } from "./account";
 import * as clientModule from "./client";
 import * as computersModule from "./computers";
 import type { Computer } from "./computers";
+import { mobileChannelCodec } from "@/lib/channel-codec";
 import { deviceIdentity } from "./identity";
 import { currentLocale, localText, type Locale } from "./locale-text";
 import { readSecret, writeSecret } from "./secure";
@@ -449,7 +450,7 @@ async function callTransientComputer<
           url: target.url,
           createSocket: (url) =>
             target.machine && relayFor
-              ? new TunnelSocket(relayFor(url), deviceIdentity(), target.machine)
+              ? new TunnelSocket(relayFor(url), deviceIdentity(), target.machine, { codec: mobileChannelCodec() })
               : createSocket(url),
           lazyImages: true,
           heartbeatMs: 0,
@@ -458,7 +459,7 @@ async function callTransientComputer<
         })
       : new HostLink({
           url: target.key,
-          createSocket: () => new TunnelSocket(relayFor!(target.gateway), deviceIdentity(), target.machine),
+          createSocket: () => new TunnelSocket(relayFor!(target.gateway), deviceIdentity(), target.machine, { codec: mobileChannelCodec() }),
           lazyImages: true,
           heartbeatMs: 0,
           requestTimeoutMs: timeoutMs,

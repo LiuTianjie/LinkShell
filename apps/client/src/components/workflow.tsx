@@ -234,19 +234,19 @@ export function LiveWorkflowsBar({ sessionId, subagentsRunning = 0 }: { sessionI
   const { pick } = useLocale();
   const tasksRunning = pick({ zh: `${taskCount} 个后台任务运行中`, en: `${taskCount} background task${taskCount === 1 ? "" : "s"} running`, ja: `バックグラウンドタスク ${taskCount} 件実行中` });
   const subagentsText = pick({ zh: `${subagentsRunning} 个子智能体运行中`, en: `${subagentsRunning} subagent${subagentsRunning === 1 ? "" : "s"} running`, ja: `サブエージェント ${subagentsRunning} 件実行中` });
-  if (taskCount) return <PressableFeedback accessibilityRole="button" accessibilityLabel={tasksRunning} onPress={() => router.push({ pathname: "/session/[id]/agents", params: { id: sessionId } })} outerStyle={{ marginHorizontal: 12, marginBottom: 2 }} style={{ padding: 12, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.inset, flexDirection: "row", alignItems: "center", gap: 10 }}>
+  if (taskCount) return <PressableFeedback accessibilityRole="button" accessibilityLabel={tasksRunning} onPress={() => router.push({ pathname: "/session/[id]/agents", params: { id: sessionId } })} outerStyle={{ marginBottom: 2 }} style={{ padding: 12, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.inset, flexDirection: "row", alignItems: "center", gap: 10 }}>
     <Icon sf="terminal" md="terminal" size={18} color={colors.running} />
     <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.label, fontWeight: "600" }]}>{tasksRunning}{live.length
       ? ` · ${pick({ zh: `${live.length} 个工作流`, en: `${live.length} workflow${live.length === 1 ? "" : "s"}`, ja: `ワークフロー ${live.length} 件` })}`
       : subagentsRunning ? ` · ${pick({ zh: `${subagentsRunning} 个子智能体`, en: `${subagentsRunning} subagent${subagentsRunning === 1 ? "" : "s"}`, ja: `サブエージェント ${subagentsRunning} 件` })}` : ""}</Text>
-    <Icon sf="chevron.right" md="chevron_right" size={13} color={colors.tertiaryLabel} />
+    <Icon sf="chevron.right" md="chevron_right" size={13} weight="semibold" color={colors.quaternaryLabel} />
   </PressableFeedback>;
   if (!live.length) {
     if (!subagentsRunning) return null;
-    return <PressableFeedback accessibilityRole="button" accessibilityLabel={subagentsText} onPress={() => router.push({ pathname: "/session/[id]/agents", params: { id: sessionId } })} outerStyle={{ marginHorizontal: 12, marginBottom: 2 }} style={{ padding: 12, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.inset, flexDirection: "row", alignItems: "center", gap: 10 }}>
-      <Icon sf="square.stack.3d.up" md="layers" size={18} color={colors.running} />
+    return <PressableFeedback accessibilityRole="button" accessibilityLabel={subagentsText} onPress={() => router.push({ pathname: "/session/[id]/agents", params: { id: sessionId } })} outerStyle={{ marginBottom: 2 }} style={{ padding: 12, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.inset, flexDirection: "row", alignItems: "center", gap: 10 }}>
+      <Icon sf="person.2" md="group" size={18} color={colors.running} />
       <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.label, fontWeight: "600" }]}>{subagentsText}</Text>
-      <Icon sf="chevron.right" md="chevron_right" size={13} color={colors.tertiaryLabel} />
+      <Icon sf="chevron.right" md="chevron_right" size={13} weight="semibold" color={colors.quaternaryLabel} />
     </PressableFeedback>;
   }
   const first = live[0]!;
@@ -267,7 +267,7 @@ export function LiveWorkflowsBar({ sessionId, subagentsRunning = 0 }: { sessionI
         ? pick({ zh: `查看 ${live.length} 个进行中的工作流`, en: `View ${live.length} running workflows`, ja: `実行中のワークフロー ${live.length} 件を表示` })
         : pick({ zh: `查看工作流：${first.workflow.name ?? first.task}`, en: `View workflow: ${first.workflow.name ?? first.task}`, ja: `ワークフローを表示：${first.workflow.name ?? first.task}` })}
       onPress={() => live.length === 1 ? openWorkflow(sessionId, first.toolCallId) : router.push({ pathname: "/session/[id]/workflows", params: { id: sessionId } })}
-      outerStyle={{ marginHorizontal: 12, marginBottom: 2 }}
+      outerStyle={{ marginBottom: 2 }}
       style={{ paddingHorizontal: 12, paddingVertical: 10, borderRadius: radius.card, borderCurve: "continuous", backgroundColor: colors.inset, flexDirection: "row", alignItems: "center", gap: 10 }}
     >
       <WorkflowMark state={first.workflow.state} />
@@ -281,7 +281,7 @@ export function LiveWorkflowsBar({ sessionId, subagentsRunning = 0 }: { sessionI
             : [phase, first.workflow.state === "paused" ? pick({ zh: "已暂停", en: "Paused", ja: "一時停止中" }) : activity, pick({ zh: `${counts.completed} 个已完成`, en: `${counts.completed} done`, ja: `${counts.completed} 件完了` })].filter(Boolean).join(" · ")}
         </Text>
       </View>
-      <Icon sf="chevron.right" md="chevron_right" size={13} color={colors.tertiaryLabel} />
+      <Icon sf="chevron.right" md="chevron_right" size={13} weight="semibold" color={colors.quaternaryLabel} />
     </PressableFeedback>
   );
 }

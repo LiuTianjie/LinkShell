@@ -1,19 +1,41 @@
 import { BlurView } from "expo-blur";
 import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable, type GlassViewProps } from "expo-glass-effect";
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { AccessibilityInfo, Platform, StyleSheet, useColorScheme, View, type StyleProp, type ViewStyle } from "react-native";
 import { colors, palette } from "@/theme/colors";
 
 const liquidGlass = isLiquidGlassAvailable() && isGlassEffectAPIAvailable();
 
+let reduce = false;
+const listeners = new Set<() => void>();
+let subscription: ReturnType<typeof AccessibilityInfo.addEventListener> | undefined;
+function subscribeTransparency(notify: () => void) {
+  listeners.add(notify);
+  if (!subscription && Platform.OS === "ios") {
+    let changed = false;
+    const update = (next: boolean) => {
+      changed = true;
+      if (next === reduce) return;
+      reduce = next;
+      for (const listener of listeners) listener();
+    };
+    const current = AccessibilityInfo.addEventListener("reduceTransparencyChanged", update);
+    subscription = current;
+    void AccessibilityInfo.isReduceTransparencyEnabled().then((value) => {
+      if (current === subscription && !changed) update(value);
+    }).catch(() => {});
+  }
+  return () => {
+    listeners.delete(notify);
+    if (!listeners.size) {
+      subscription?.remove();
+      subscription = undefined;
+    }
+  };
+}
+const readTransparency = () => reduce;
 export function useReduceTransparency(): boolean {
-  const [reduce, setReduce] = useState(false);
-  useEffect(() => {
-    void AccessibilityInfo.isReduceTransparencyEnabled().then(setReduce);
-    const subscription = AccessibilityInfo.addEventListener("reduceTransparencyChanged", setReduce);
-    return () => subscription.remove();
-  }, []);
-  return reduce;
+  return useSyncExternalStore(subscribeTransparency, readTransparency, readTransparency);
 }
 
 /**

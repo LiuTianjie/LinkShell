@@ -74,6 +74,12 @@ const MANAGED = "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST";
 /** Proxies follow the API they belong to, but alone don't make a different one. */
 const DECIDES = [...ROUTING_NAMES.filter((name) => !/proxy/i.test(name)), MANAGED];
 
+/** A different default model or a new alias doesn't move existing sessions to another API. */
+export const CLAUDE_PROVIDER_KEYS = [
+  ...DECIDES.filter((name) => !name.includes("MODEL") && name !== "API_TIMEOUT_MS"),
+  "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
 export type ClaudeRouting = Record<string, string>;
 
 /**

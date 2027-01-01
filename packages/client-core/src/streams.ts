@@ -40,7 +40,8 @@ interface StreamHandlers {
 export interface HostStream {
   /** Whether it goes peer to peer (decided when it was opened). */
   readonly direct: boolean;
-  write(bytes: Uint8Array): void;
+  /** Direct writes drain immediately, relayed writes on host acknowledgement. */
+  write(bytes: Uint8Array, onDrain?: () => void): void;
   close(): void;
 }
 
@@ -284,11 +285,12 @@ export class HostStreams {
         let closed = false;
         return {
           direct: true,
-          write: (bytes) => {
+          write: (bytes, onDrain) => {
             if (closed || this.connection !== connection) return;
             for (let offset = 0; offset < bytes.length; offset += DIRECT_CHUNK) {
               connection.send(encodeDirectFrame({ type: "data", stream, data: bytes.subarray(offset, offset + DIRECT_CHUNK) }));
             }
+            onDrain?.();
           },
           close: () => {
             if (closed) return;
@@ -326,9 +328,9 @@ export class HostStreams {
       let closed = false;
       return {
         direct: false,
-        write: (bytes) => {
+        write: (bytes, onDrain) => {
           if (closed) return;
-          void this.link.call("proxy.write", { streamId, data: base64.encode(bytes) }).catch(() => {
+          void this.link.call("proxy.write", { streamId, data: base64.encode(bytes) }).then(() => onDrain?.(), () => {
             if (this.relayed.delete(streamId)) {
               this.rememberClosed(this.closedRelayed, streamId);
               handlers.closed("发送失败");

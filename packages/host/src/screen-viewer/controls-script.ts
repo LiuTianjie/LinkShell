@@ -252,7 +252,7 @@ function popoverOpen(panel) {
 function drawPopover(panel) {
   const motion = popoverMotions.get(panel);
   if (!motion) return;
-  const trigger = $(panel === menu ? "mode" : app ? "clipbar" : "info").getBoundingClientRect();
+  const trigger = $(panel === menu ? "mode" : panel.classList.contains("clipboard-tools") ? "clipbar" : "info").getBoundingClientRect();
   const x = parseFloat(panel.style.left) || 0, y = parseFloat(panel.style.top) || 0;
   const width = panel.offsetWidth, height = panel.offsetHeight;
   const ax = trigger.left + trigger.width / 2, ay = trigger.top + trigger.height / 2;
@@ -539,6 +539,11 @@ function layout() {
   bar.classList.toggle("side", beside);
   const barMaxW = Math.max(1, safe.w - 16);
   const barMaxH = Math.max(1, safe.h - 16);
+  // Eight 44px targets, gaps, padding and the trailing spacer. Move reset zoom
+  // to More when necessary so Info remains directly reachable on a short edge.
+  if (bar.classList.contains("mobile")) {
+    bar.classList.toggle("compact-tools", mode !== "view" && (beside ? barMaxH : barMaxW) < 8 * 46 + 10);
+  }
   bar.style.width = "";
   bar.style.height = "";
   bar.style.maxWidth = barMaxW + "px";
@@ -1604,6 +1609,7 @@ if (app && !nativePicture) {
 /** Connection details are requested separately from the control mode. */
 let statusTimer = 0, statusWas = null;
 async function status() {
+  if (connection.classList.contains("clipboard-tools")) return;
   const line = $("status");
   const put = (text) => {
     if (line.textContent === text) return;

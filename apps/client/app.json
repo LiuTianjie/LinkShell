@@ -81,10 +81,15 @@
         {
           "fonts": [
             "./assets/fonts/LinkShellSymbols.ttf"
-          ]
+          ],
+          "android": {
+            "fonts": [
+              "./node_modules/@expo-google-fonts/material-symbols-rounded/500Medium/MaterialSymbolsRounded_500Medium.ttf",
+              "./node_modules/@expo-google-fonts/material-symbols-rounded/600SemiBold/MaterialSymbolsRounded_600SemiBold.ttf"
+            ]
+          }
         }
       ],
-      "expo-sqlite",
       [
         "expo-media-library",
         {

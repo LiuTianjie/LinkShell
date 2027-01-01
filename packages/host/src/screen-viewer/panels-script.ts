@@ -2,12 +2,17 @@
 export const PANELS_SCRIPT = String.raw`
 const ICON = JSON.parse($("icons").textContent);
 const choices = menu.querySelectorAll(".choice");
-function toggleConnectionPanel() {
+function toggleConnectionPanel(clipboard = false) {
   closeSheet();
-  const wasOpen = popoverOpen(connection);
+  const wasOpen = popoverOpen(connection) && connection.classList.contains("clipboard-tools") === clipboard;
   closeMenu();
-  if (!wasOpen) presentPopover(connection, true);
   if (!wasOpen) {
+    connection.classList.toggle("clipboard-tools", clipboard);
+    $("connheadtext").textContent = clipboard ? L().barClip : L().connTitle;
+    presentPopover(connection, true);
+    connection.scrollTop = 0;
+  }
+  if (!wasOpen && !clipboard) {
     statusWas = null;
     status();
     // One reader at a time, and none for a page nobody sees (closeMenu stops it).
@@ -24,7 +29,7 @@ pressable($("mode"), () => {
   if (!wasOpen) presentPopover(menu, true);
   syncHardwareKeys(false);
 });
-pressable($("clipbar"), toggleConnectionPanel);
+pressable($("clipbar"), () => toggleConnectionPanel(true));
 const audiobarButton = $("audiobar");
 if (audiobarButton) pressable(audiobarButton, () => toggleAudio());
 const micbarButton = $("micbar");
@@ -567,7 +572,7 @@ function applyLang(force) {
     if (span) span.textContent = entry[1];
     choice.setAttribute("aria-label", entry[2]);
   }
-  $("connheadtext").textContent = copy.connTitle;
+  $("connheadtext").textContent = connection.classList.contains("clipboard-tools") ? copy.barClip : copy.connTitle;
   $("closeinfo").setAttribute("aria-label", copy.closeInfo);
   $("widthshead").textContent = copy.widthsTitle;
   const widthAria = (name, w) => copy.wAria.replace("{name}", () => name).replace("{width}", w);
@@ -596,7 +601,7 @@ function applyLang(force) {
   }
   $("privacyhead").textContent = copy.privacyHead;
   $("langhead").textContent = copy.langHead;
-  for (const [id, label] of [["grip", copy.barGrip], ["moretools", copy.barMore], ["mode", copy.barMode], ["keyboard", copy.barKeyboard], ["quick", copy.barQuick], ["clipbar", app ? copy.barClip + " · " + copy.barInfo : copy.barClip], ["fit", copy.barFit], ["info", copy.barInfo], ["full", copy.barFull], ["orb", copy.orbExpand],
+  for (const [id, label] of [["grip", copy.barGrip], ["moretools", copy.barMore], ["mode", copy.barMode], ["keyboard", copy.barKeyboard], ["quick", copy.barQuick], ["clipbar", copy.barClip], ["fit", copy.barFit], ["info", copy.barInfo], ["full", copy.barFull], ["orb", copy.orbExpand],
     ["sheetkeys", copy.barKeyboard], ["sheetclose", copy.close], ["quickkey", copy.barQuick], ["composekey", copy.composeAria], ["hide", copy.hideKeys], ["composeclose", copy.composeClose],
     ["words", copy.wordsAria], ["typing", copy.typingAria], ["shortcut", copy.shortcutAria], ["makerkey", copy.makerKey], ["makername", copy.makerName]]) {
     $(id).setAttribute("aria-label", label);

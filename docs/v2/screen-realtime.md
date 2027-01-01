@@ -48,7 +48,7 @@ flowchart TB
 
 1. 客户端通过已配对设备或同账号身份连接 Host。Gateway 认证双方，Host 再检查设备授权。
 2. `screen.start` 枚举显示器，返回 `{port, token, displays}`。Host 只在 `127.0.0.1` 上提供观看 HTML 和 `/stream` WebSocket；每次 start 生成新的随机 token，旧 URL 不再通过授权。
-3. 手机用 `forwardPort` 在自己的回环地址提供入口，经 `HostStreams` 转到 Host。新流可走通用 DataChannel 或 RPC。Web 客户端通过 `proxy.*` 读取同一页面，装入隔离 iframe，用限于该端口的 WebSocket 桥接转发。
+3. 手机用 `forwardPort` 在自己的回环地址提供入口。App 内置观看页面，校验 token 后在本地响应页面请求，只把 `/stream` 经 `HostStreams` 转到 Host。工具栏和手势随 App 更新。Web 客户端仍通过 `proxy.*` 读取 Host 提供的页面，装入隔离 iframe，用限于该端口的 WebSocket 桥接转发。
 4. 原生接收器或网页播放器请求 `/stream?video=1`。Host 联系 macOS 或 Windows 媒体组件，媒体发送端发 offer，接收端发 answer，双方交换 ICE 候选。
 5. 媒体连接建立后，视频走加密轨道；输入与光标走该连接旁的四条 DataChannel。观看服务 socket 继续负责信令、控制授权状态和生命周期。
 6. 支持会话配置的 Host 和媒体组件 在切换显示器、视频宽度或帧率上限时保留媒体连接，只调整采集。客户端离开屏幕页后暂停采集与输入，最多保留两分钟；期间返回复用同一接收器与连接。断线、后台、换电脑或换账号等情况会释放，详见下节。屏幕由后来的观看者接手，不支持多人同时观看同一服务会话。

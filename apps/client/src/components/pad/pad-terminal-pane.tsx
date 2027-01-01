@@ -2,15 +2,15 @@ import type { TerminalInfo } from "@linkshell/wire";
 import { useCallback } from "react";
 import { Alert, Pressable, StyleSheet, View } from "react-native";
 import { AppMenu } from "@/components/app-menu";
-import { Button } from "@/components/button";
 import { Text } from "@/components/fixed-text";
 import { Icon } from "@/components/icon";
+import { EmptyState } from "@/components/state-views";
 import { useConnection } from "@/lib/client";
 import { haptics } from "@/lib/haptics";
 import { describeActionError, useLocale } from "@/lib/locale";
 import { TerminalContent } from "@/screens/terminal-screen";
 import { colors } from "@/theme/colors";
-import { radius, type } from "@/theme/type";
+import { groupTitle, radius, type } from "@/theme/type";
 import { PadSpringPressable } from "./pad-motion";
 
 /** Dedicated iPad embedded terminal tool pane; never mounted on phones or iPhone Duo. */
@@ -98,7 +98,7 @@ export function PadTerminalPane({
             gap: 6,
             backgroundColor: colors.plain,
             borderBottomWidth: StyleSheet.hairlineWidth,
-            borderBottomColor: colors.separator,
+            borderBottomColor: colors.fill,
           }}
         >
           {/* Avoid double-layer tabs beneath SessionTools: switch multiple terminals via a single compact menu trigger. */}
@@ -137,7 +137,7 @@ export function PadTerminalPane({
                 <Text style={[type.caption2, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
                   {activeIndex + 1}/{cwdTerminals.length}
                 </Text>
-                <Icon sf="chevron.up.chevron.down" md="unfold_more" size={10} color={colors.tertiaryLabel} />
+                <Icon sf="chevron.up.chevron.down" md="unfold_more" size={11} weight="semibold" color={colors.quaternaryLabel} />
               </View>
             </AppMenu>
           ) : (
@@ -183,43 +183,37 @@ export function PadTerminalPane({
   }
 
   return (
-    <View style={{ flex: 1, padding: 20, alignItems: "flex-start", justifyContent: "center", gap: 12 }}>
-      <Icon sf="terminal" md="terminal" size={32} color={colors.secondaryLabel} />
-      <Text style={[type.headline, { color: colors.label }]}>
-        {pick({ zh: "还没有打开的终端", en: "No open terminal", ja: "開いているターミナルがありません" })}
-      </Text>
-      {onCreateTerminal ? (
-        <Button
-          title={pick({ zh: "新建终端", en: "New Terminal", ja: "新しいターミナル" })}
-          size="small"
-          onPress={onCreateTerminal}
-        />
-      ) : null}
+    <View style={{ flex: 1, justifyContent: "center", paddingHorizontal: 16 }}>
+      <EmptyState
+        icon={{ sf: "terminal", md: "terminal" }}
+        title={pick({ zh: "还没有打开的终端", en: "No open terminal", ja: "開いているターミナルがありません" })}
+        action={onCreateTerminal ? { title: pick({ zh: "新建终端", en: "New Terminal", ja: "新しいターミナル" }), onPress: onCreateTerminal } : undefined}
+      />
       {cwdTerminals.length > 0 ? (
-        <View style={{ width: "100%", gap: 6, marginTop: 8 }}>
-          <Text style={[type.caption, { color: colors.secondaryLabel, fontWeight: "600" }]}>
+        <View style={{ width: "100%", maxWidth: 360, alignSelf: "center" }}>
+          <Text style={[groupTitle, { color: colors.label, paddingBottom: 4 }]}>
             {pick({ zh: "当前目录已有的终端", en: "Existing terminals in this directory", ja: "このディレクトリの既存ターミナル" })}
           </Text>
-          {cwdTerminals.map((entry) => (
+          {cwdTerminals.map((entry, index) => (
             <Pressable
               key={entry.id}
               onPress={() => {
                 haptics.selection();
                 select?.(entry.id);
               }}
+              accessibilityRole="button"
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 8,
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-                borderRadius: radius.control,
-                borderCurve: "continuous",
-                backgroundColor: pressed ? colors.fillStrong : colors.card,
+                gap: 10,
+                minHeight: 44,
+                borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth,
+                borderTopColor: colors.fill,
+                opacity: pressed ? 0.6 : 1,
               })}
             >
-              <Icon sf="terminal" md="terminal" size={14} color={colors.secondaryLabel} />
-              <Text numberOfLines={1} style={[type.footnote, { flex: 1, color: colors.label }]}>
+              <Icon sf="terminal" md="terminal" size={15} color={colors.secondaryLabel} />
+              <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.label }]}>
                 {entry.title || entry.command || fallbackLabel}
               </Text>
             </Pressable>

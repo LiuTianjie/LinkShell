@@ -1,18 +1,25 @@
 import { Pressable, View, type ColorValue } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { Icon, type IconProps } from "@/components/icon";
-import { listLayout, type } from "@/theme/type";
+import { type } from "@/theme/type";
 
-// Extend the opaque foreground past the text while dragging, without moving
-// the resting row or reducing its available width. Inset rows already have a gap.
-export const swipeContentGutter = {
-  marginHorizontal: -listLayout.gap,
-  paddingHorizontal: listLayout.gap,
-};
+/**
+ * A swiped row runs to the screen's edges: the swipeable steps out of the list's page margin by
+ * `bleed` and the row's content steps back in, so the row rests where it was, its content is
+ * clipped at the screen edge rather than at the margin, and the actions sit flush against the edge.
+ */
+export function swipeBleed(bleed: number) {
+  return {
+    containerStyle: { marginHorizontal: -bleed },
+    childrenContainerStyle: { paddingHorizontal: bleed },
+  } as const;
+}
 
 // Swipe actions fill a rectangular strip of the row, independent of group position.
+export const SWIPE_ACTION_WIDTH = 84;
+
 export function ListSwipeAction({
-  sf, md, label, accessibilityLabel = label, onPress, backgroundColor, color, compact = false, gutter,
+  sf, md, label, accessibilityLabel = label, onPress, backgroundColor, color, compact = false,
 }: Pick<IconProps, "sf" | "md"> & {
   label: string;
   accessibilityLabel?: string;
@@ -20,15 +27,9 @@ export function ListSwipeAction({
   backgroundColor: ColorValue;
   color: ColorValue;
   compact?: boolean;
-  gutter?: "left" | "right";
 }) {
   return (
-    <View style={{
-      width: 84 - (gutter ? listLayout.gap : 0),
-      marginLeft: gutter === "left" ? listLayout.gap : 0,
-      marginRight: gutter === "right" ? listLayout.gap : 0,
-      backgroundColor,
-    }}>
+    <View style={{ width: SWIPE_ACTION_WIDTH, backgroundColor }}>
       <Pressable
         onPress={onPress}
         accessibilityRole="button"

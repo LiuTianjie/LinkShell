@@ -25,7 +25,7 @@ const mocks = vi.hoisted(() => {
   return { kv, setStringAsync, storage };
 });
 
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: mocks.storage,
 }));
 
@@ -69,7 +69,7 @@ vi.mock("@/theme/type", () => ({
 
 const {
   captureClientError,
-  createExpoKVStorage,
+  createTelemetryStorage,
   initObservability,
   isObservabilityEnabled,
   resetObservabilityForTests,
@@ -206,8 +206,8 @@ describe("mobile client observability and ErrorBoundary", () => {
     }
   });
 
-  it("wraps expo-sqlite/kv-store with sync & async fallback and isolates storage failures", async () => {
-    const syncAdapter = createExpoKVStorage(mocks.storage);
+  it("wraps @/lib/storage with sync & async fallback and isolates storage failures", async () => {
+    const syncAdapter = createTelemetryStorage(mocks.storage);
     syncAdapter.setItem("outbox", "payload-1");
     expect(syncAdapter.getItem("outbox")).toBe("payload-1");
     expect(mocks.kv.get("luma-eye:outbox")).toBe("payload-1");
@@ -216,7 +216,7 @@ describe("mobile client observability and ErrorBoundary", () => {
 
     // Async-only store fallback
     const asyncMap = new Map<string, string>();
-    const asyncAdapter = createExpoKVStorage({
+    const asyncAdapter = createTelemetryStorage({
       getItem: async (k) => asyncMap.get(k) ?? null,
       setItem: async (k, v) => {
         asyncMap.set(k, v);
@@ -231,19 +231,19 @@ describe("mobile client observability and ErrorBoundary", () => {
     expect(await asyncAdapter.getItem("session")).toBeNull();
 
     // Failing sync store degrades cleanly to memory fallback
-    const failingAdapter = createExpoKVStorage({
+    const failingAdapter = createTelemetryStorage({
       getItemSync: () => {
-        throw new Error("sqlite busy");
+        throw new Error("storage busy");
       },
       setItemSync: () => {
-        throw new Error("sqlite busy");
+        throw new Error("storage busy");
       },
     });
     failingAdapter.setItem("k", "v");
     expect(failingAdapter.getItem("k")).toBe("v");
   });
 
-  it("initializes @nickname4th/luma-eye/react-native with expo-sqlite storage and scrubs payloads", () => {
+  it("initializes @nickname4th/luma-eye/react-native with MMKV storage and scrubs payloads", () => {
     const { client, captureError } = createMockRNClient();
     const configs: LumaEyeRNConfig[] = [];
     let registeredHandler: ((error: unknown, isFatal?: boolean) => void) | undefined;

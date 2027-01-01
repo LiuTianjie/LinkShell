@@ -13,8 +13,26 @@ const WEEKDAYS: Record<Locale, readonly string[]> = {
   ja: ["日曜", "月曜", "火曜", "水曜", "木曜", "金曜", "土曜"],
 };
 
-/** "刚刚", "5 分钟前", "14:20", "昨天", "周三", "9月3日", "2025年9月3日" (in the app's language). */
-export function relativeTime(ts: number, now = Date.now()): string {
+type DateForm = (date: Date, thisYear: boolean, locale: Locale) => string;
+
+/** "9/3", and "25/9/3" in another year (English puts the year last: "9/3/25"). */
+const shortDate: DateForm = (date, thisYear, locale) => {
+  const monthDay = `${date.getMonth() + 1}/${date.getDate()}`;
+  if (thisYear) return monthDay;
+  const year = pad(date.getFullYear() % 100);
+  return locale === "en" ? `${monthDay}/${year}` : `${year}/${monthDay}`;
+};
+
+/** "9月3日", "2025年9月3日". */
+const longDate: DateForm = (date, thisYear, locale) => {
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  if (thisYear) return pickLocaleText(locale, { zh: `${month}月${day}日`, en: `${EN_MONTHS[date.getMonth()]} ${day}`, ja: `${month}月${day}日` });
+  const year = date.getFullYear();
+  return pickLocaleText(locale, { zh: `${year}年${month}月${day}日`, en: `${EN_MONTHS[date.getMonth()]} ${day}, ${year}`, ja: `${year}年${month}月${day}日` });
+};
+
+function when(ts: number, now: number, dateForm: DateForm): string {
   const locale = currentLocale();
   const diff = now - ts;
   if (diff < MINUTE) return pickLocaleText(locale, { zh: "刚刚", en: "Just now", ja: "たった今" });
@@ -28,22 +46,25 @@ export function relativeTime(ts: number, now = Date.now()): string {
   if (ts >= startOfToday) return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
   if (ts >= startOfToday - DAY) return pickLocaleText(locale, { zh: "昨天", en: "Yesterday", ja: "昨日" });
   if (ts >= startOfToday - 6 * DAY) return WEEKDAYS[locale][date.getDay()]!;
-  const month = date.getMonth() + 1;
-  const day = date.getDate();
-  if (date.getFullYear() === today.getFullYear()) {
-    return pickLocaleText(locale, { zh: `${month}月${day}日`, en: `${EN_MONTHS[date.getMonth()]} ${day}`, ja: `${month}月${day}日` });
-  }
-  const year = date.getFullYear();
-  return pickLocaleText(locale, { zh: `${year}年${month}月${day}日`, en: `${EN_MONTHS[date.getMonth()]} ${day}, ${year}`, ja: `${year}年${month}月${day}日` });
+  return dateForm(date, date.getFullYear() === today.getFullYear(), locale);
 }
 
-/** "14:20" or "昨天 14:20" — for timeline separators. */
+/**
+ * When something happened, for a list row (in the app's language): "刚刚", "5 分钟前", "14:20",
+ * "昨天", "周三", then the date in digits, "9/3" and "25/9/3". The date shares a row's first line
+ * with its title: "2025年9月3日" took 90 pt of it and cut the title short.
+ */
+export function relativeTime(ts: number, now = Date.now()): string {
+  return when(ts, now, shortDate);
+}
+
+/** "14:20" or "昨天 14:20" — for timeline separators, which have the line to themselves and spell the date out. */
 export function clockTime(ts: number, now = Date.now()): string {
   const date = new Date(ts);
   const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  // Within the hour relativeTime says "just now" / "N min ago"; a separator wants the clock time.
+  // Within the hour the day reads "just now" / "N min ago"; a separator wants the clock time.
   if (now - ts < HOUR) return time;
-  const day = relativeTime(ts, now);
+  const day = when(ts, now, longDate);
   return day.includes(":") ? time : `${day} ${time}`;
 }
 

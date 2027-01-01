@@ -100,7 +100,7 @@ describe("homeListLiveSignature & attentionViewsSignature", () => {
   });
 
   it("homeListLiveSignature stays stable across streaming text chunks and reacts to promptProgress/tool changes", async () => {
-    vi.doMock("expo-sqlite/kv-store", () => ({
+    vi.doMock("@/lib/storage", () => ({
       default: { getItemSync: () => null, setItemSync: vi.fn(), removeItemSync: vi.fn() },
     }));
     vi.doMock("react-native", () => ({

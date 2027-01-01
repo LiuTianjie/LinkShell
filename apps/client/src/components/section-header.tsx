@@ -7,7 +7,7 @@ export function SectionHeader({ title, count, tone, compact = false }: { title: 
   return (
     <View
       accessibilityRole="header"
-      style={{ flexDirection: "row", alignItems: "baseline", gap: 6, paddingHorizontal: compact ? 6 : 0, paddingTop: compact ? 12 : 16, paddingBottom: 4 }}
+      style={{ flexDirection: "row", alignItems: "baseline", gap: 6, paddingHorizontal: compact ? 8 : 0, paddingTop: compact ? 12 : 16, paddingBottom: 4 }}
     >
       <Text style={[groupTitle, { flexShrink: 1, color: tone ?? (compact ? colors.secondaryLabel : colors.label) }]}>{title}</Text>
       {count ? (

@@ -38,7 +38,7 @@ const nativeSocketHarness = vi.hoisted(() => {
   };
 });
 
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: { getItemSync: () => null, setItemSync: vi.fn() },
 }));
 vi.mock("../modules/link-socket/src", () => ({ LinkSocket: nativeSocketHarness.module }));

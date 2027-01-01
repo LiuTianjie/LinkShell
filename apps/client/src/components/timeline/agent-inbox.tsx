@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { Markdown } from "@/components/markdown";
-import { useClient } from "@/lib/client";
+import { sessionByAppId, useClient } from "@/lib/client";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
@@ -20,7 +20,7 @@ export function AgentInbox({ message }: { message: AgentInboxMessage }) {
   const matches = agents?.filter((agent) => agent.name === message.sender) ?? [];
   const call = message.kind === "teammate" && matches.length === 1 ? matches[0]!.toolCallId : undefined;
   // Another session's message names it by the app's own id (the Claude app's local_…): its title now, and a way there.
-  const sender = useClient((state) => message.sessionId ? Object.values(state.sessions).find((session) => session.appId === message.sessionId) : undefined);
+  const sender = useClient((state) => sessionByAppId(state.sessions, message.sessionId));
   const label = inboxLabel(message, sender?.title || undefined);
   return (
     <View style={{ backgroundColor: colors.inset, borderRadius: radius.card, borderCurve: "continuous", padding: 14, gap: 10 }}>
@@ -35,7 +35,7 @@ export function AgentInbox({ message }: { message: AgentInboxMessage }) {
           {/* Grey: a teammate's own colour, mapped onto green / amber / red, read as a state it isn't. */}
           <Icon sf="bubble.left.fill" md="chat_bubble" size={14} color={colors.secondaryLabel} />
           <Text style={[type.footnote, { flex: 1, color: colors.secondaryLabel, fontWeight: "600" }]}>{label}</Text>
-          <Icon sf={expanded ? "chevron.up" : "chevron.down"} md={expanded ? "expand_less" : "expand_more"} size={12} color={colors.tertiaryLabel} />
+          <Icon sf={expanded ? "chevron.up" : "chevron.down"} md={expanded ? "expand_less" : "expand_more"} size={12} color={colors.quaternaryLabel} weight="semibold" />
         </View>
         {message.summary ? <Text numberOfLines={expanded ? undefined : 3} style={[type.subhead, { color: colors.label, fontWeight: "600" }]}>{message.summary}</Text> : null}
       </Pressable>

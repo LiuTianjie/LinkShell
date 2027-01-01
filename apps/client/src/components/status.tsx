@@ -41,7 +41,7 @@ function toneColor(tone: SessionStateTone): ColorValue {
  * or an approval waits on the person even while the agent keeps running; offline and unconfirmed
  * are grey; idle gets no dot (`marked` false).
  */
-export function sessionDot(session: SessionSummary): { marked: boolean; color: ColorValue } {
-  const state = sessionDisplayState(session);
+export function sessionDot(session: SessionSummary, reachable = true): { marked: boolean; color: ColorValue } {
+  const state = sessionDisplayState(session, { reachable });
   return { marked: sessionStateMarked(state), color: toneColor(sessionStateTone(state)) };
 }

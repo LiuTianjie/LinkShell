@@ -2,7 +2,7 @@ import { describeFailures, describeSteps, describeTurnWork, tallySteps } from "@
 import { useTranscript } from "./context";
 import type { Step } from "@/lib/timeline-rows";
 import { memo } from "react";
-import { Pressable, View } from "react-native";
+import { Pressable } from "react-native";
 import { Text } from "@/components/fixed-text";
 import { duration } from "@/lib/format";
 import { haptics } from "@/lib/haptics";
@@ -11,7 +11,7 @@ import { DiffStat } from "@/components/diff-stat";
 import { colors } from "@/theme/colors";
 import { type } from "@/theme/type";
 import { Icon } from "../icon";
-import { GLYPH } from "./tool-call";
+import { ROW_HEIGHT, ROW_SLOP, RowChevron, RowGlyph } from "./tool-call";
 
 /**
  * A run of finished working steps folded into one line. The steps stay one
@@ -35,11 +35,12 @@ export const StepsSummary = memo(function StepsSummary({ steps, open, onToggle }
       accessibilityRole="button"
       accessibilityState={{ expanded: open }}
       accessibilityLabel={`${label}${failures ?? ""}`}
-      style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 28 }}
+      hitSlop={ROW_SLOP}
+      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 8, minHeight: ROW_HEIGHT, opacity: pressed ? 0.6 : 1 })}
     >
-      <View style={{ width: GLYPH, alignItems: "center" }}>
-        <Icon sf="square.stack.3d.up" md="stacks" size={14} color={colors.secondaryLabel} weight="medium" />
-      </View>
+      <RowGlyph>
+        <Icon sf="wrench.and.screwdriver" md="build" size={14} color={colors.secondaryLabel} />
+      </RowGlyph>
       <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.secondaryLabel }]}>
         {label}
         {failures ? <Text style={{ color: t.failedAgents > 0 ? colors.danger : colors.secondaryLabel }}>{failures}</Text> : null}
@@ -51,9 +52,7 @@ export const StepsSummary = memo(function StepsSummary({ steps, open, onToggle }
       ) : elapsed >= 2000 ? (
         <Text style={[type.footnote, { color: colors.tertiaryLabel }]}>{duration(elapsed)}</Text>
       ) : null}
-      <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}>
-        <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
-      </View>
+      <RowChevron open={open} />
     </Pressable>
   );
 }, (before, after) =>
@@ -88,10 +87,14 @@ export const TurnWorkSummary = memo(function TurnWorkSummary({
       accessibilityRole="button"
       accessibilityState={{ expanded: open }}
       accessibilityLabel={`${label}${agentFailureNote ?? ""}`}
-      hitSlop={4}
-      style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 30 }}
+      hitSlop={ROW_SLOP}
+      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 8, minHeight: ROW_HEIGHT, opacity: pressed ? 0.6 : 1 })}
     >
-      <Text numberOfLines={1} style={[type.subhead, { flexShrink: 1, color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
+      {/* The same line as a run of steps: its glyph keeps the text on their edge and the opened steps' rule under it. */}
+      <RowGlyph>
+        <Icon sf="clock" md="schedule" size={14} color={colors.secondaryLabel} />
+      </RowGlyph>
+      <Text numberOfLines={1} style={[type.subhead, { flex: 1, color: colors.secondaryLabel, fontVariant: ["tabular-nums"] }]}>
         {label}
         {agentFailureNote ? <Text style={{ color: colors.danger }}>{agentFailureNote}</Text> : null}
       </Text>
@@ -100,9 +103,7 @@ export const TurnWorkSummary = memo(function TurnWorkSummary({
           <DiffStat added={tally.added} removed={tally.removed} />
         </Text>
       ) : null}
-      <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}>
-        <Icon sf="chevron.right" md="chevron_right" size={11} color={colors.tertiaryLabel} weight="semibold" />
-      </View>
+      <RowChevron open={open} />
     </Pressable>
   );
 }, (before, after) =>

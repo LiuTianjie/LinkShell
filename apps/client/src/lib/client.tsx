@@ -13,6 +13,7 @@ import {
   type ClientSnapshot,
   type StreamPath,
   type ClientActions,
+  sessionNeedsAttention,
   type ClientState,
   type ClientStore,
 } from "@linkshell/client-core";
@@ -28,6 +29,8 @@ import { createSessionSubscriptions } from "./session-subscriptions";
 import { syncComputerName } from "./computer-names";
 import { setAppBackgrounded, useAccount } from "./account";
 import { outboxStorage } from "./outbox-db";
+import { mobileChannelCodec } from "./channel-codec";
+import { homeListLiveSignature } from "./session-list-signature";
 import { snapshotStorage } from "./snapshot-db";
 
 export const FOREGROUND_PROBE_MS = 1500;
@@ -149,12 +152,12 @@ function createConnection(computer: Computer, options?: { syncHostHome?: boolean
               const machine = latest.machine;
               const fallbackGateway = latest.fallbackGateway;
               return new HybridLanGatewaySocket({
-                openLan: () => new TunnelSocket(relayFor(targetUrl), deviceIdentity(), machine),
-                openGateway: () => new TunnelSocket(relayFor(fallbackGateway), deviceIdentity(), machine),
+                openLan: () => new TunnelSocket(relayFor(targetUrl), deviceIdentity(), machine, { codec: mobileChannelCodec() }),
+                openGateway: () => new TunnelSocket(relayFor(fallbackGateway), deviceIdentity(), machine, { codec: mobileChannelCodec() }),
               });
             }
             if (latest.kind === "direct" && latest.machine) {
-              return new TunnelSocket(relayFor(targetUrl), deviceIdentity(), latest.machine);
+              return new TunnelSocket(relayFor(targetUrl), deviceIdentity(), latest.machine, { codec: mobileChannelCodec() });
             }
             return openRawSocket(targetUrl);
           },
@@ -167,7 +170,7 @@ function createConnection(computer: Computer, options?: { syncHostHome?: boolean
           createSocket: () => {
             const latest = readLatestComputer(latestComputerRef);
             const active = latest.kind === "relay" ? latest : computer;
-            const openGateway = () => new TunnelSocket(relayFor(active.gateway), deviceIdentity(), active.machine);
+            const openGateway = () => new TunnelSocket(relayFor(active.gateway), deviceIdentity(), active.machine, { codec: mobileChannelCodec() });
             if (!active.lanUrl) return openGateway();
             const lanUrl = active.lanUrl;
             const lanE2ee = Boolean(active.lanE2ee);
@@ -177,7 +180,7 @@ function createConnection(computer: Computer, options?: { syncHostHome?: boolean
             return new HybridLanGatewaySocket({
               openLan: () =>
                 lanE2ee
-                  ? new TunnelSocket(relayFor(lanUrl), deviceIdentity(), active.machine)
+                  ? new TunnelSocket(relayFor(lanUrl), deviceIdentity(), active.machine, { codec: mobileChannelCodec() })
                   : openRawSocket(lanUrl),
               openGateway,
             });
@@ -191,6 +194,7 @@ function createConnection(computer: Computer, options?: { syncHostHome?: boolean
     newId: randomUUID,
     lazyImages: true,
     streamCoalesceMs: 50,
+    imageCacheChars: 0,
     sessionPreferences,
     ...(computer.key !== NO_COMPUTER_KEY
       ? { outboxStorage, outboxKey: computer.key, snapshotStorage, snapshotKey: computer.key }
@@ -206,7 +210,18 @@ function createConnection(computer: Computer, options?: { syncHostHome?: boolean
   return { key: computer.key, computer, latestComputerRef, url, link, store, streams, subscribeSession };
 }
 
-function startPooledConnection(conn: Connection): PooledConnectionEntry<Connection> {
+// Spread background handshakes over separate frames. Selecting a queued
+// computer starts it immediately, and releasing a pending entry cancels it.
+const pendingStarts = new Set<() => void>();
+function startNextComputer() {
+  const next = pendingStarts.values().next().value;
+  if (!next) return;
+  pendingStarts.delete(next);
+  next();
+  if (pendingStarts.size) requestAnimationFrame(startNextComputer);
+}
+
+function startPooledConnection(conn: Connection, background = false): PooledConnectionEntry<Connection> {
   const unwatchMachine = conn.store.subscribe((state, previous) => {
     if (state.machine === previous.machine) return;
     if (state.machine) {
@@ -217,12 +232,20 @@ function startPooledConnection(conn: Connection): PooledConnectionEntry<Connecti
   const unwatchLocked = conn.link.onStatus((status) => {
     if (status === "locked") clearAttachmentImageCaches(conn.key);
   });
+  const connect = () => conn.store.getState().connect();
   if (conn.key !== NO_COMPUTER_KEY) {
-    conn.store.getState().connect();
+    if (background && typeof requestAnimationFrame === "function") {
+      pendingStarts.add(connect);
+      if (pendingStarts.size === 1) requestAnimationFrame(startNextComputer);
+    } else connect();
   }
   return {
     connection: conn,
+    activate: () => {
+      if (pendingStarts.delete(connect)) connect();
+    },
     close: () => {
+      pendingStarts.delete(connect);
       unwatchMachine();
       unwatchLocked();
       conn.streams.stop();
@@ -238,7 +261,7 @@ function createConnectionPool(): ComputerConnectionPool<Connection, Computer> {
         seeded.latestComputerRef.current = computer;
         return startPooledConnection(seeded);
       }
-      return startPooledConnection(createConnection(computer, { syncHostHome: false }));
+      return startPooledConnection(createConnection(computer, { syncHostHome: false }), true);
     },
     (conn, computer) => {
       conn.latestComputerRef.current = computer;
@@ -367,11 +390,6 @@ export function ClientProvider({ children }: { children: ReactNode }) {
     } else {
       clearRecovering();
     }
-    const unwatchStatus = link.onStatus((status, error) => {
-      if (status === "online" || status === "locked" || status === "stopped" || (status === "reconnecting" && error && !temporaryDisconnect(error))) {
-        clearRecovering();
-      }
-    });
     const unwatchAccount = useAccount.subscribe((state, previous) => {
       if (state.session?.userId === previous.session?.userId) return;
       clearRecovering();
@@ -407,15 +425,30 @@ export function ClientProvider({ children }: { children: ReactNode }) {
       }
     };
     let latestTimer: ReturnType<typeof setTimeout> | undefined;
-    const bgWatchdog = setInterval(() => {
-      if (!hasComputer) return;
+    let bgWatchdog: ReturnType<typeof setInterval> | undefined;
+    const recoverOffline = () => {
       if (AppState.currentState !== "active" && !hasActiveWork()) return;
       const st = store.getState().status;
       if (st !== "online" && st !== "locked" && st !== "stopped") {
         reconnectRelays();
         link.reconnectNow();
       }
-    }, 12_000);
+    };
+    const updateWatchdog = (status: typeof link.status) => {
+      if (!hasComputer || status === "online" || status === "locked" || status === "stopped") {
+        clearInterval(bgWatchdog);
+        bgWatchdog = undefined;
+      } else {
+        bgWatchdog ??= setInterval(recoverOffline, 12_000);
+      }
+    };
+    updateWatchdog(link.status);
+    const unwatchStatus = link.onStatus((status, error) => {
+      updateWatchdog(status);
+      if (status === "online" || status === "locked" || status === "stopped" || (status === "reconnecting" && error && !temporaryDisconnect(error))) {
+        clearRecovering();
+      }
+    });
     let lastAppState: string = AppState.currentState;
     let leftForeground = AppState.currentState === "background";
     setAppBackgrounded(AppState.currentState !== "active");
@@ -605,7 +638,7 @@ export function useConnection() {
   );
   const computer = selected?.key === connection.key ? selected : connection.latestComputerRef.current;
   const url = computer.kind === "direct" ? computer.url : computer.lanUrl ?? computer.gateway;
-  return { url, computer, link: connection.link, streams: connection.streams, setUrl };
+  return { url, computer, store: connection.store, link: connection.link, streams: connection.streams, setUrl };
 }
 
 /** The path streams opened now would take: peer to peer, or through the gateway. */
@@ -744,14 +777,54 @@ export function usePooledComputerStatuses(): Record<string, PooledComputerStatus
   return statuses;
 }
 
-function viewsMetaSignature(state: ClientState): string {
-  const parts: string[] = [];
-  for (const [id, view] of Object.entries(state.views)) {
-    const permId = view.permissions?.[0]?.requestId ?? "";
-    const goal = view.goal ? `${view.goal.status}:${view.goal.objective}` : "";
-    parts.push(`${id}|${view.lastSeq}|${view.title ?? ""}|${view.state}|${view.turnActive ? 1 : 0}|${view.permissions?.length ?? 0}:${permId}|${goal}`);
+const sessionsByApp = new WeakMap<ClientState["sessions"], Map<string, ClientState["sessions"][string]>>();
+export function sessionByAppId(sessions: ClientState["sessions"], id?: string) {
+  if (!id) return undefined;
+  let index = sessionsByApp.get(sessions);
+  if (!index) {
+    index = new Map();
+    for (const session of Object.values(sessions)) {
+      if (session.appId && !index.has(session.appId)) index.set(session.appId, session);
+    }
+    sessionsByApp.set(sessions, index);
   }
-  return parts.join("\n");
+  return index.get(id);
+}
+
+const waitingCounts = new WeakMap<ClientState["sessions"], number>();
+export function waitingCount(sessions: ClientState["sessions"]): number {
+  let count = waitingCounts.get(sessions);
+  if (count !== undefined) return count;
+  count = 0;
+  for (const session of Object.values(sessions)) {
+    if (!session.archived && sessionNeedsAttention(session)) count++;
+  }
+  waitingCounts.set(sessions, count);
+  return count;
+}
+
+type RetainedInterest = "home" | "metadata" | "badge" | "keepAlive";
+
+function subscribeRetained(connection: Connection, interest: RetainedInterest, bump: () => void) {
+  if (interest === "keepAlive") return () => {};
+  const signature = (state: ClientState) => homeListLiveSignature(state.sessions, state.views, state.promptProgress);
+  let live = interest === "home" ? signature(connection.store.getState()) : "";
+  return connection.store.subscribe((next, prev) => {
+    if (interest === "badge") {
+      const badge = (state: ClientState) => state.status === "online" ? waitingCount(state.sessions) : 0;
+      if ((next.sessions !== prev.sessions || next.status !== prev.status) && badge(next) !== badge(prev)) bump();
+      return;
+    }
+    const before = live;
+    if (interest === "home" &&
+        (next.views !== prev.views || next.sessions !== prev.sessions || next.promptProgress !== prev.promptProgress)) {
+      live = signature(next);
+    }
+    if (live !== before || next.status !== prev.status || next.statusDetail !== prev.statusDetail ||
+        next.sessionsLoaded !== prev.sessionsLoaded || next.sessions !== prev.sessions ||
+        next.sessionsError !== prev.sessionsError || next.projects !== prev.projects || next.machine !== prev.machine ||
+        next.sessionsNextBefore !== prev.sessionsNextBefore) bump();
+  });
 }
 
 interface RetainedEntry {
@@ -771,7 +844,7 @@ function releaseAllRetained(map: Map<string, RetainedEntry>): void {
 export interface RetainedComputersState {
   /** Live pooled connections keyed by `computer.key` (includes active connection when present). */
   connections: Record<string, Connection>;
-  /** Cached offline snapshots from SQLite for unreachable computers so their sessions remain readable. */
+  /** Cached offline snapshots from MMKV for unreachable computers so their sessions remain readable. */
   offlineSnapshots: Record<string, ClientSnapshot | undefined>;
   /** Monotonically bumps when any retained computer's sessions/projects/status/machine metadata updates. */
   version: number;
@@ -787,11 +860,12 @@ const EMPTY_OFFLINE_SNAPSHOTS: Record<string, ClientSnapshot | undefined> = {};
  * - Shares one `ComputerConnectionPool` with `ClientProvider`, so tapping any session promotes its
  *   already-online connection in 0ms without reconnecting.
  * - Releases non-selected metadata-only connections while the app is backgrounded to conserve battery.
- * - Supplies cached SQLite snapshots for offline computers (never for locked or signed-out accounts).
+ * - Supplies cached MMKV snapshots for offline computers (never for locked or signed-out accounts).
  */
 export function useRetainedComputers(
   computers: readonly Computer[],
   enabled: boolean,
+  interest: RetainedInterest = "home",
 ): RetainedComputersState {
   const { connection: activeConnection, pool } = useConnectionContext();
   const signedIn = useSyncExternalStore(
@@ -864,7 +938,7 @@ export function useRetainedComputers(
 
     const bump = () => {
       if (!mountedRef.current) return;
-      setState((prev) => ({ connections: { ...prev.connections }, version: prev.version + 1 }));
+      setState((prev) => ({ connections: prev.connections, version: prev.version + 1 }));
     };
 
     for (const [key, computer] of desired.entries()) {
@@ -875,26 +949,7 @@ export function useRetainedComputers(
       } catch {
         continue;
       }
-      let prevViewSig = viewsMetaSignature(acquired.connection.store.getState());
-      const unsub = acquired.connection.store.subscribe((next, prev) => {
-        if (!mountedRef.current) return;
-        const nextViewSig = next.views === prev.views ? prevViewSig : viewsMetaSignature(next);
-        const viewsChanged = nextViewSig !== prevViewSig;
-        prevViewSig = nextViewSig;
-        if (
-          next.status !== prev.status ||
-          next.statusDetail !== prev.statusDetail ||
-          next.sessionsLoaded !== prev.sessionsLoaded ||
-          next.sessions !== prev.sessions ||
-          next.sessionsError !== prev.sessionsError ||
-          next.projects !== prev.projects ||
-          next.machine !== prev.machine ||
-          next.promptProgress !== prev.promptProgress ||
-          viewsChanged
-        ) {
-          bump();
-        }
-      });
+      const unsub = subscribeRetained(acquired.connection, interest, bump);
       retained.set(key, {
         connection: acquired.connection,
         release: acquired.release,
@@ -914,40 +969,21 @@ export function useRetainedComputers(
       nextConnections[activeConnection.key] = activeConnection;
     }
     setState((prev) => ({ connections: nextConnections, version: prev.version + 1 }));
-  }, [computers, enabled, appForeground, signedIn, pool, activeConnection]);
+  }, [computers, enabled, appForeground, signedIn, pool, activeConnection, interest]);
 
   // Also subscribe to activeConnection if it is present in `computers` while not retained (e.g. currently offline selected host).
   useEffect(() => {
     if (!enabled || activeConnection.key === NO_COMPUTER_KEY) return;
     if (retainedRef.current.has(activeConnection.key)) return;
     if (!computers.some((c) => c.key === activeConnection.key)) return;
-    let prevViewSig = viewsMetaSignature(activeConnection.store.getState());
-    return activeConnection.store.subscribe((next, prev) => {
-      if (!mountedRef.current) return;
-      const nextViewSig = next.views === prev.views ? prevViewSig : viewsMetaSignature(next);
-      const viewsChanged = nextViewSig !== prevViewSig;
-      prevViewSig = nextViewSig;
-      if (
-        next.status !== prev.status ||
-        next.statusDetail !== prev.statusDetail ||
-        next.sessionsLoaded !== prev.sessionsLoaded ||
-        next.sessions !== prev.sessions ||
-        next.sessionsError !== prev.sessionsError ||
-        next.projects !== prev.projects ||
-        next.machine !== prev.machine ||
-        next.promptProgress !== prev.promptProgress ||
-        viewsChanged
-      ) {
-        setState((curr) => ({
-          connections: { ...curr.connections, [activeConnection.key]: activeConnection },
-          version: curr.version + 1,
-        }));
-      }
+    if (!appForeground) return;
+    return subscribeRetained(activeConnection, interest, () => {
+      setState((prev) => ({ connections: prev.connections, version: prev.version + 1 }));
     });
-  }, [enabled, activeConnection, computers]);
+  }, [enabled, activeConnection, computers, appForeground, signedIn, interest]);
 
   // Read cached offline snapshots only for computers without a live pooled connection.
-  const offlineKeySignature = enabled
+  const offlineKeySignature = enabled && interest !== "badge" && interest !== "keepAlive"
     ? computers
         .filter((c) => !state.connections[c.key] && !(c.kind === "relay" && (c.machine.locked || (c.machine.via === "account" && !signedIn))))
         .map((c) => c.key)
@@ -959,7 +995,7 @@ export function useRetainedComputers(
     const result: Record<string, ClientSnapshot | undefined> = {};
     for (const key of offlineKeySignature.split("\n")) {
       if (!key) continue;
-      const snap = snapshotStorage.load(key);
+      const snap = snapshotStorage.loadHead(key);
       if (snap && !snap.machine?.locked) {
         result[key] = snap;
       }

@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const kvMap = new Map<string, string>();
 
-vi.mock("expo-sqlite/kv-store", () => ({
+vi.mock("@/lib/storage", () => ({
   default: {
     getItemSync: (key: string) => kvMap.get(key) ?? null,
     setItemSync: (key: string, value: string) => kvMap.set(key, value),
@@ -57,6 +57,9 @@ vi.mock("@/components/fixed-text", () => ({ Text: () => null }));
 vi.mock("@/components/button", () => ({ Button: () => null }));
 vi.mock("@/components/icon", () => ({ Icon: () => null }));
 vi.mock("@/components/pressable-feedback", () => ({ PressableFeedback: () => null }));
+// computer-metrics draws its rows with the shared settings list and the system menu.
+vi.mock("@/components/settings-list", () => ({ SettingsSection: () => null, SettingsRow: () => null, SettingsDivider: () => null }));
+vi.mock("@/components/app-menu", () => ({ AppMenu: () => null }));
 vi.mock("@/components/agent-tile", () => ({ AgentTile: () => null }));
 vi.mock("@/components/segmented", () => ({ Segmented: () => null }));
 vi.mock("@/theme/colors", () => ({ colors: {}, palette: { light: {}, dark: {} } }));

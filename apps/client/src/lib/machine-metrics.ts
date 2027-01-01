@@ -15,7 +15,7 @@ interface MetricsState {
 }
 
 /** The computer tab can stay mounted; only its visible, foreground instance polls. */
-export function useMachineMetrics() {
+export function useMachineMetrics(mode: "full" | "power" | "off" = "full") {
   const { link, computer } = useConnection();
   const status = useClient((state) => state.status);
   const supported = useClient((state) => hasHostFeature(state.machine, "machineMetrics"));
@@ -30,7 +30,7 @@ export function useMachineMetrics() {
   }, []);
   useEffect(() => {
     setState({ computer: computer.key, history: [] });
-    if (!focused || !foreground || status !== "online" || !supported) return;
+    if (mode === "off" || !focused || !foreground || status !== "online" || !supported) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let history: MachineMetrics[] = [];
@@ -38,8 +38,17 @@ export function useMachineMetrics() {
       try {
         const { history: hostHistory, ...metrics } = await link.call("machine.metrics", {}, 10_000);
         if (disposed) return;
-        history = [...(hostHistory ?? history).filter((entry) => entry.sampledAt < metrics.sampledAt && entry.sampledAt > metrics.sampledAt - MACHINE_METRICS_INTERVAL_MS * MACHINE_METRICS_HISTORY_LIMIT), metrics].slice(-MACHINE_METRICS_HISTORY_LIMIT);
-        setState({ computer: computer.key, metrics, history });
+        if (mode === "power") {
+          setState((prev) => {
+            const a = prev.metrics?.power;
+            const b = metrics.power;
+            return a?.percent === b?.percent && a?.charging === b?.charging && a?.onBattery === b?.onBattery
+              ? prev : { computer: computer.key, metrics, history: [] };
+          });
+        } else {
+          history = [...(hostHistory ?? history).filter((entry) => entry.sampledAt < metrics.sampledAt && entry.sampledAt > metrics.sampledAt - MACHINE_METRICS_INTERVAL_MS * MACHINE_METRICS_HISTORY_LIMIT), metrics].slice(-MACHINE_METRICS_HISTORY_LIMIT);
+          setState({ computer: computer.key, metrics, history });
+        }
       } catch (reason) {
         if (disposed) return;
         const unsupported = isFeatureUnsupportedError(reason);
@@ -50,7 +59,7 @@ export function useMachineMetrics() {
     }
     void poll();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [link, computer.key, status, supported, focused, foreground, revision]);
+  }, [link, computer.key, status, supported, focused, foreground, revision, mode]);
   const current = state.computer === computer.key && status === "online";
   return {
     metrics: current && supported ? state.metrics : undefined,

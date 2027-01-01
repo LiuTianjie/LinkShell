@@ -14,4 +14,4 @@ function DictationScreen() {
   );
 }
 
-export default adaptiveScreen(DictationScreen, { maxWidth: 680, surface: "plain" });
+export default adaptiveScreen(DictationScreen, { maxWidth: 680, surface: "background" });
