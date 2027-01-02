@@ -128,11 +128,11 @@ private extension UITextView {
   static func linkshellInstallPasteSwizzle() {
     linkshellSwizzle(
       #selector(UIResponder.canPerformAction(_:withSender:)),
-      #selector(UITextView.linkshell_canPerformAction(_:withSender:))
+      with: #selector(UITextView.linkshell_canPerformAction(_:withSender:))
     )
     linkshellSwizzle(
       #selector(UIResponderStandardEditActions.paste(_:)),
-      #selector(UITextView.linkshell_paste(_:))
+      with: #selector(UITextView.linkshell_paste(_:))
     )
   }
 
