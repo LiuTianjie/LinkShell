@@ -372,4 +372,50 @@ describe("Windows identity verification and tightened legacy bridge matching", (
       }),
     ).toBe(false);
   });
+
+  it("appends host diagnostic logs safely and parses recent macOS .ips crash reports", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ls-diag-test-"));
+    try {
+      daemon.appendHostDiagnosticLog(dir, "[watcher] test diagnostic line");
+      const content = readFileSync(join(dir, "host.log"), "utf8");
+      expect(content).toContain("[watcher] test diagnostic line");
+
+      const reportsDir = join(dir, "DiagnosticReports");
+      mkdirSync(reportsDir, { recursive: true });
+      const ipsPath = join(reportsDir, "node-2027-01-02-120000.ips");
+      writeFileSync(
+        ipsPath,
+        `${JSON.stringify({ app_name: "node" })}\n${JSON.stringify({
+          exception: { type: "EXC_BAD_ACCESS", signal: "SIGBUS" },
+          termination: { signal: "SIGBUS", indicator: "Bus error: 10" },
+        })}`,
+      );
+      const found = daemon.findRecentMacCrashReport({ reportsDir, platform: "darwin", sinceMs: 60_000 });
+      expect(found).toEqual({
+        file: "node-2027-01-02-120000.ips",
+        summary: "SIGBUS / EXC_BAD_ACCESS / Bus error: 10",
+      });
+      expect(daemon.findRecentMacCrashReport({ reportsDir, platform: "linux", sinceMs: 60_000 })).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("scopes readPid(service, customHome) strictly to customHome and never leaks default home host.pid", async () => {
+    const otherHome = mkdtempSync(join(tmpdir(), "ls-other-home-"));
+    const child = spawnFakeHost("setInterval(() => {}, 1000); process.stdout.write('ready');");
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    try {
+      await new Promise<void>((resolve) => child.stdout!.once("data", () => resolve()));
+      // Save live host PID in default test home; querying an unrelated custom home MUST return null!
+      daemon.savePid("host", child.pid!);
+      expect(daemon.readPid("host")).toBe(child.pid);
+      expect(daemon.readPid("host", otherHome)).toBeNull();
+    } finally {
+      child.kill("SIGKILL");
+      await exited;
+      daemon.removePid("host");
+      rmSync(otherHome, { recursive: true, force: true });
+    }
+  });
 });

@@ -386,7 +386,7 @@ export interface UncaughtExceptionPolicyDeps {
 export function createUncaughtExceptionHandler(deps: UncaughtExceptionPolicyDeps): (error: unknown) => void {
   let fatalInProgress = false;
   const exit = deps.exit ?? ((code: number) => process.exit(code));
-  const cleanupPid = deps.cleanupPid ?? (() => daemon.removePid("host"));
+  const cleanupPid = deps.cleanupPid ?? (() => daemon.removePid("host", process.pid, deps.home));
   const forceExitMs = deps.forceExitMs ?? 3_000;
 
   return (error: unknown) => {
@@ -406,7 +406,9 @@ export function createUncaughtExceptionHandler(deps: UncaughtExceptionPolicyDeps
     const forceTimer = setTimeout(() => {
       deps.log(`[host] fatal shutdown timed out after ${forceExitMs}ms; forcing exit(1)`);
       try { cleanupPid(); } catch {}
-      try { daemon.cleanupForcedArtifacts?.("host"); } catch {}
+      if (!deps.cleanupPid) {
+        try { daemon.cleanupForcedArtifacts?.("host", process.pid, deps.home); } catch {}
+      }
       exit(1);
     }, forceExitMs);
     forceTimer.unref();
@@ -454,7 +456,13 @@ export async function runHostForeground(version: string): Promise<void> {
   } catch {
     // Non-fatal: cold-start indicator is advisory.
   }
-  const log = (message: string) => process.stderr.write(`${new Date().toISOString()} ${message}\n`);
+  const log = (message: string) => {
+    try {
+      process.stderr.write(`${new Date().toISOString()} ${message}\n`);
+    } catch {
+      // Never let a transient stderr I/O error crash the host (e.g. inside uncaughtException).
+    }
+  };
   let gracefulStop: (() => Promise<void>) | undefined;
   let shutdownRequested = false;
   let earlyShutdown = false;
@@ -632,7 +640,7 @@ export async function sweepStrayHostsForHome(
   const excluded = new Set<number>([process.pid, ...(options.excludePids ?? [])]);
   const targetPids = new Set<number>();
 
-  const pidFromFile = daemon.readPid("host");
+  const pidFromFile = daemon.readPid("host", home);
   if (pidFromFile && !excluded.has(pidFromFile)) targetPids.add(pidFromFile);
 
   const lockPid = readHostLockPid(home);
@@ -678,6 +686,10 @@ export async function sweepStrayHostsForHome(
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     if (remaining.size > 0) {
+      daemon.appendHostDiagnosticLog(
+        home,
+        `[cli] stray host pid(s) ${[...remaining].join(", ")} did not exit after SIGTERM; escalating to SIGKILL`,
+      );
       for (const pid of remaining) {
         await signalStrayPid(pid, "SIGKILL");
       }
@@ -710,7 +722,7 @@ export async function sweepStrayHostsForHome(
       // Best-effort socket check.
     }
     if (!liveHostRespawned) {
-      const currentPid = daemon.readPid("host");
+      const currentPid = daemon.readPid("host", home);
       const currentLaunchPid = daemon.readHostLaunchState?.(home)?.pid;
       const currentLockPid = readHostLockPid(home);
       const owners = [currentPid, currentLaunchPid, currentLockPid].filter(
@@ -755,10 +767,15 @@ async function startOrJoinHost(env?: NodeJS.ProcessEnv): Promise<string> {
   const home = daemon.linkshellDir();
   const existingPid = daemon.readPid("host");
   if (!daemon.isHostStarting(home, { expectedPid: existingPid })) {
+    let sweptAny = false;
     if (existingPid) {
       await daemon.stopDaemonAndWait("host", 10_000, existingPid).catch(() => undefined);
+      sweptAny = true;
     }
-    await sweepStrayHostsForHome(home, { gracefulTimeoutMs: 6_000 }).catch(() => undefined);
+    const swept = await sweepStrayHostsForHome(home, { gracefulTimeoutMs: 6_000 }).catch(() => ({ stoppedPids: [] }));
+    if (sweptAny || swept.stoppedPids.length > 0) {
+      await host.reapOrphans?.(host.hostPaths(home).runDir, (msg) => daemon.appendHostDiagnosticLog(home, msg)).catch(() => undefined);
+    }
   }
   let spawnedPid: number | undefined;
   let spawnedAt = 0;
@@ -841,6 +858,12 @@ export async function stopHost(): Promise<{ stopped: boolean; managed: boolean }
   }
   const daemonStopped = managedStopped ? false : await daemon.stopDaemonAndWait("host", 12_000).catch(() => false);
   const swept = await sweepStrayHostsForHome(home, { gracefulTimeoutMs: 6_000 }).catch(() => ({ stoppedPids: [] }));
+  if (managedStopped || daemonStopped || swept.stoppedPids.length > 0) {
+    try {
+      const host = await loadHost();
+      await host.reapOrphans?.(host.hostPaths(home).runDir, (msg) => daemon.appendHostDiagnosticLog(home, msg)).catch(() => undefined);
+    } catch {}
+  }
   return {
     stopped: managedStopped || daemonStopped || swept.stoppedPids.length > 0,
     managed: managedStopped,
@@ -892,6 +915,7 @@ export async function restartHost(): Promise<{ managed: boolean; socket: string 
     await daemon.stopDaemonAndWait("host", 12_000, pid);
   }
   await sweepStrayHostsForHome(home, { gracefulTimeoutMs: 6_000 }).catch(() => undefined);
+  await host.reapOrphans?.(host.hostPaths(home).runDir, (msg) => daemon.appendHostDiagnosticLog(home, msg)).catch(() => undefined);
   if (mode.hostMode === "service" && mode.serviceInstalled) {
     const { startManagedHostService } = await import("./service.js");
     const started = await startManagedHostService({ linkshellHome: home, waitTimeoutMs: 25_000 });

@@ -448,6 +448,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
   let hub: SessionHub | undefined;
   let startupMaintenanceTimer: ReturnType<typeof setTimeout> | undefined;
   let maintenanceTimer: ReturnType<typeof setInterval> | undefined;
+  let eventLoopWatchdog: ReturnType<typeof setInterval> | undefined;
   let stopped = false;
   let keepAwake: KeepAwakeManager | undefined;
   let liveActivities: LiveActivityRelay | undefined;
@@ -485,7 +486,14 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
           claudeCommand: options.claudeCommand,
           claudeAdapter: options.claudeAdapter,
         });
-    const hostStore = new HostStore(paths.database);
+    const fullCheckFlag = join(paths.runDir, "db-full-check.flag");
+    let fullIntegrityCheck = false;
+    if (existsSync(fullCheckFlag)) {
+      fullIntegrityCheck = true;
+      try { rmSync(fullCheckFlag, { force: true }); } catch {}
+      log("[store] running full database integrity check requested by self-heal");
+    }
+    const hostStore = new HostStore(paths.database, { log, fullIntegrityCheck });
     store = hostStore;
     const terminalManager = new TerminalManager(env, hostStore);
     terminals = terminalManager;
@@ -510,12 +518,30 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
         const idle = !sessionHub.activeWorkDemand().sessionActive;
         if (idle) sessionHub.compactIdleSessions();
         // Always checkpoint WAL (PASSIVE while active) and prune external blobs even during long sessions.
-        hostStore.runMaintenance(Date.now(), { idle });
+        hostStore.runMaintenance(Date.now(), { idle, budgetMs: 250 });
       } catch (error) {
         log(`[store] periodic maintenance failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }, MAINTENANCE_INTERVAL_MS);
     maintenanceTimer.unref?.();
+
+    // Lightweight main-thread stall detector: records long event-loop blocks (>2s) in host.log
+    // without adding noticeable overhead or keeping the process alive on shutdown.
+    const WATCHDOG_INTERVAL_MS = 2_000;
+    const WATCHDOG_STALL_MS = 2_000;
+    const WATCHDOG_COOLDOWN_MS = 10_000;
+    let watchdogExpectedAt = Date.now() + WATCHDOG_INTERVAL_MS;
+    let lastStallLogAt = 0;
+    eventLoopWatchdog = setInterval(() => {
+      const now = Date.now();
+      const lagMs = now - watchdogExpectedAt;
+      watchdogExpectedAt = now + WATCHDOG_INTERVAL_MS;
+      if (lagMs >= WATCHDOG_STALL_MS && now - lastStallLogAt >= WATCHDOG_COOLDOWN_MS) {
+        lastStallLogAt = now;
+        log(`[host] event loop stalled for ${lagMs}ms`);
+      }
+    }, WATCHDOG_INTERVAL_MS);
+    eventLoopWatchdog.unref?.();
 
     const iceServers = options.iceServers ?? iceServersFromEnv(process.env.LINKSHELL_ICE_SERVERS);
     const machineInfo = (): MachineInfo => ({
@@ -630,7 +656,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       if (stopped || hostStore.isClosed) return;
       try {
         const idle = !sessionHub.activeWorkDemand().sessionActive;
-        hostStore.runMaintenance(Date.now(), { idle });
+        hostStore.runMaintenance(Date.now(), { idle, budgetMs: 200, checkpointMode: "passive" });
       } catch (error) {
         log(`[store] startup maintenance failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -727,6 +753,10 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
             startupMaintenanceTimer = undefined;
           }
           if (maintenanceTimer) clearInterval(maintenanceTimer);
+          if (eventLoopWatchdog) {
+            clearInterval(eventLoopWatchdog);
+            eventLoopWatchdog = undefined;
+          }
           stopWorkListener?.();
           stopDemandListener?.();
           await mdns?.stop();
@@ -750,6 +780,10 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       startupMaintenanceTimer = undefined;
     }
     if (maintenanceTimer) clearInterval(maintenanceTimer);
+    if (eventLoopWatchdog) {
+      clearInterval(eventLoopWatchdog);
+      eventLoopWatchdog = undefined;
+    }
     stopWorkListener?.();
     stopDemandListener?.();
     await mdns?.stop().catch(() => {});

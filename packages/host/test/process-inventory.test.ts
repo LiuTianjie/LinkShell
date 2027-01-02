@@ -635,4 +635,40 @@ describe("resolveShippedApp (#13 #4 version & dev-checkout guard)", () => {
       rmSync(customHome, { recursive: true, force: true });
     }
   });
+
+  it("classifies renamed macOS LinkShell app bundles and --watch-update helpers while excluding Electron Desktop", () => {
+    const home = "/Users/me/.linkshell";
+    const entries: RawProcessEntry[] = [
+      {
+        pid: 601,
+        ppid: 1,
+        commandLine: "/Applications/LinkShell 2.app/Contents/MacOS/LinkShell Desktop",
+        envHome: home,
+      },
+      {
+        pid: 602,
+        ppid: 1,
+        commandLine: "/Applications/LinkShell 2.app/Contents/MacOS/LinkShell --connect /tmp/linkshell-input-100.sock --home /Users/me/.linkshell",
+        envHome: home,
+      },
+      {
+        pid: 603,
+        ppid: 1,
+        commandLine: "/Applications/LinkShell.app/Contents/MacOS/LinkShell --watch-update 999 --home /Users/me/.linkshell",
+        envHome: home,
+      },
+      {
+        pid: 604,
+        ppid: 1,
+        commandLine: "/Applications/LinkShell 2.app/Contents/MacOS/LinkShell --menubar /tmp/linkshell-menubar-601-abcd.sock --home /Users/me/.linkshell",
+        envHome: home,
+      },
+    ];
+    const classified = classifyProcesses(entries, { home, defaultHome: home, platform: "darwin", currentPid: 9999 });
+    const byPid = new Map(classified.map((p) => [p.pid, p]));
+    expect(byPid.has(601)).toBe(false);
+    expect(byPid.get(602)?.kind).toBe("mac-helper");
+    expect(byPid.get(603)?.kind).toBe("mac-helper");
+    expect(byPid.get(604)?.kind).toBe("menubar");
+  });
 });

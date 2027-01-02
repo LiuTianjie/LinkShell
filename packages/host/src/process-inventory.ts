@@ -338,21 +338,21 @@ function classifyKind(
   // 3. Workspace sidecar processes.
   if (/\bdesktop-workspace\b/.test(cmd) && cmd.includes("--assets")) return "sidecar";
 
-  // 4. macOS Swift helper processes (both standalone and unpacked `~/.linkshell/LinkShell.app`).
+  // 4. macOS Swift helper processes (standalone, renamed e.g. `LinkShell 2.app`, and unpacked `~/.linkshell/LinkShell.app`).
   if (cmd.includes("LinkShellFusionStub")) return "mac-fusion";
-  if (cmd.includes("LinkShell.app/Contents/MacOS/LinkShell")) {
-    // Distinguish `LinkShell Desktop` (Electron main/renderer) from the Swift main binary `LinkShell`.
-    if (!cmd.includes("LinkShell.app/Contents/MacOS/LinkShell Desktop")) {
-      if (/(?:^|\s)--menubar(?:\s|=|$)/.test(cmd)) return "menubar";
-      if (/(?:^|\s)--fusion-(?:local|remote)(?:\s|=|$)/.test(cmd)) return "mac-fusion";
-      if (
-        /(?:^|\s)--(?:connect|desktop-media|setup|guide-permission|dashboard|dashboard-preview|fusion-connect|status|mic-status|mic-install|mic-uninstall|dry-run)(?:\s|=|$)/.test(
-          cmd,
-        ) ||
-        /LinkShell\.app\/Contents\/MacOS\/LinkShell["']?\s+\d+(?:\s|$)/.test(cmd)
-      ) {
-        return "mac-helper";
-      }
+  const isMacLinkShellSwift =
+    /LinkShell[^/\r\n"']*\.app\/Contents\/MacOS\/LinkShell(?=$|[\s"'])/i.test(cmd) &&
+    !/LinkShell[^/\r\n"']*\.app\/Contents\/MacOS\/LinkShell Desktop(?=$|[\s"'])/i.test(cmd);
+  if (isMacLinkShellSwift) {
+    if (/(?:^|\s)--menubar(?:\s|=|$)/.test(cmd)) return "menubar";
+    if (/(?:^|\s)--fusion-(?:local|remote)(?:\s|=|$)/.test(cmd)) return "mac-fusion";
+    if (
+      /(?:^|\s)--(?:connect|desktop-media|setup|guide-permission|dashboard|dashboard-preview|fusion-connect|status|mic-status|mic-install|mic-uninstall|dry-run|watch-update)(?:\s|=|$)/.test(
+        cmd,
+      ) ||
+      /LinkShell[^/\r\n"']*\.app\/Contents\/MacOS\/LinkShell["']?\s+\d+(?:\s|$)/i.test(cmd)
+    ) {
+      return "mac-helper";
     }
   }
 

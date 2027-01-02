@@ -19,9 +19,13 @@ export interface HostLiveState {
   accessPassword?: boolean;
 }
 
+export type HostDisconnectReason = "heartbeat-timeout" | "socket-close" | "socket-error";
+
 export interface HostWatcherCallbacks {
   onStateChange(): void;
   onPairingDone(device: { id: string; name: string }): void;
+  onOnline?(): void;
+  onDisconnect?(detail: { reason: HostDisconnectReason; wasOnline: boolean }): void;
 }
 
 /**
@@ -45,6 +49,7 @@ export class HostControlWatcher {
   private pendingAccess?: boolean;
   private pendingAccessDone = false;
   private seq = 0;
+  private pendingDisconnectReason?: HostDisconnectReason;
 
   constructor(
     private readonly target: string,
@@ -130,6 +135,7 @@ export class HostControlWatcher {
       this.pendingPingId = pingId;
       this.heartbeatDeadline = setTimeout(() => {
         if (this.socket === sock && this.pendingPingId === pingId) {
+          this.pendingDisconnectReason = "heartbeat-timeout";
           this.stopHeartbeat();
           sock.terminate();
         }
@@ -172,13 +178,18 @@ export class HostControlWatcher {
 
     const onDisconnect = () => {
       if (this.socket !== sock) return;
+      const reason = this.pendingDisconnectReason ?? "socket-close";
+      this.pendingDisconnectReason = undefined;
       this.socket = undefined;
       this.upstreams.delete(sock);
       this.stopHeartbeat();
       const wasOnline = this.live !== undefined;
       this.live = undefined;
       this.resetPending();
-      if (wasOnline) this.callbacks.onStateChange();
+      if (wasOnline) {
+        this.callbacks.onDisconnect?.({ reason, wasOnline });
+        this.callbacks.onStateChange();
+      }
       if (!this.active) return;
       const delay = BACKOFF_MS[Math.min(this.attempt++, BACKOFF_MS.length - 1)]!;
       clearTimeout(this.retryTimer);
@@ -201,7 +212,10 @@ export class HostControlWatcher {
     });
 
     sock.on("error", () => {
-      if (this.socket === sock) sock.terminate();
+      if (this.socket === sock) {
+        this.pendingDisconnectReason ??= "socket-error";
+        sock.terminate();
+      }
     });
     sock.on("close", onDisconnect);
   }
@@ -310,8 +324,10 @@ export class HostControlWatcher {
     const gateway = this.pendingGateway ?? this.live?.gateway;
     if (!machine || !gateway) return;
     if (!this.live && (!this.pendingMachine || !this.pendingGateway)) return;
+    const wasOffline = !this.live;
     const accessPassword = this.pendingAccessDone ? this.pendingAccess : this.live?.accessPassword;
     this.live = { machine, gateway, accessPassword };
+    if (wasOffline) this.callbacks.onOnline?.();
     this.callbacks.onStateChange();
   }
 }

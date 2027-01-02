@@ -680,6 +680,7 @@ export async function executeCleanTakeover(
         forceRemaining.add(proc.pid);
         forceSignaled.add(proc.pid);
         log(`[takeover] force-killing stale ${proc.kind} (pid ${proc.pid})`);
+        daemon.appendHostDiagnosticLog(home, `[takeover] force-killing stale ${proc.kind} (pid ${proc.pid}) after SIGTERM timeout`);
         await signalProcess(proc.pid, "SIGKILL");
         report.forceKilledPids.push(proc.pid);
       }

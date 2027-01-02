@@ -1,4 +1,5 @@
 import {
+  appendFileSync,
   chmodSync,
   closeSync,
   copyFileSync,
@@ -7,7 +8,9 @@ import {
   mkdirSync,
   openSync,
   promises as fsp,
+  readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   statSync,
   truncateSync,
@@ -213,8 +216,8 @@ export function readHostOwner(pid: number): string | undefined {
 
 export type ServiceName = "gateway" | "host";
 
-function pidFile(service: ServiceName): string {
-  return join(LINKSHELL_DIR, `${service}.pid`);
+function pidFile(service: ServiceName, home = LINKSHELL_DIR): string {
+  return join(home, `${service}.pid`);
 }
 
 function logFile(service: ServiceName): string {
@@ -438,20 +441,20 @@ function isProcessAlive(pid: number): boolean {
   return true;
 }
 
-export function readPid(service: ServiceName): number | null {
+export function readPid(service: ServiceName, home = LINKSHELL_DIR): number | null {
   try {
-    const file = pidFile(service);
+    const file = pidFile(service, home);
     if (!existsSync(file)) return null;
     const pid = parsePid(readFileSync(file, "utf8"));
     if (pid === null) return null;
     // Written before the computer last started (a logoff or power cut left it): whatever runs under
     // that pid now is some other process, and believing it would keep the host from being started.
     if (statSync(file).mtimeMs < Date.now() - uptime() * 1000 - 60_000) {
-      removePid(service, pid);
+      removePid(service, pid, home);
       return null;
     }
     if (!isProcessAlive(pid)) {
-      removePid(service, pid);
+      removePid(service, pid, home);
       return null;
     }
     if (process.platform === "win32") {
@@ -459,12 +462,12 @@ export function readPid(service: ServiceName): number | null {
       // An unavailable process query is not proof of PID reuse. Refuse to act on an
       // unverified PID, but keep the living daemon's records for the next check.
       if (!command) return null;
-      if (!matchesServiceProcess(service, command, service === "host" ? readSavedHostEntry(pid) : undefined)) {
-        removePid(service, pid);
+      if (!matchesServiceProcess(service, command, service === "host" ? readSavedHostEntry(pid, home) : undefined)) {
+        removePid(service, pid, home);
         return null;
       }
-    } else if (!verifyDaemonIdentity(service, pid)) {
-      removePid(service, pid);
+    } else if (!verifyDaemonIdentity(service, pid, { home })) {
+      removePid(service, pid, home);
       return null;
     }
     return pid;
@@ -487,8 +490,8 @@ function readJsonPid(filePath: string): number | undefined {
  * if its recorded owner PID matches `expectedPid`, preventing a dying old Host from deleting a
  * newly spawned replacement Host's live PID/launch/lock/socket files.
  */
-export function removePid(service: ServiceName, expectedPid?: number): void {
-  const file = pidFile(service);
+export function removePid(service: ServiceName, expectedPid?: number, home = LINKSHELL_DIR): void {
+  const file = pidFile(service, home);
   if (expectedPid === undefined) {
     try { unlinkSync(file); } catch {}
   } else {
@@ -497,31 +500,32 @@ export function removePid(service: ServiceName, expectedPid?: number): void {
       if (current === expectedPid) unlinkSync(file);
     } catch {}
   }
+  const launchFile = join(home, `${service}-launch.json`);
   if (service === "host") {
-    if (expectedPid === undefined || readJsonPid(hostLaunchFile) === expectedPid) {
-      try { unlinkSync(hostLaunchFile); } catch {}
+    if (expectedPid === undefined || readJsonPid(launchFile) === expectedPid) {
+      try { unlinkSync(launchFile); } catch {}
     }
-    clearHostLaunchState(LINKSHELL_DIR, expectedPid);
+    clearHostLaunchState(home, expectedPid);
   }
   if (service === "gateway") {
-    if (expectedPid === undefined || readJsonPid(gatewayLaunchFile) === expectedPid) {
-      try { unlinkSync(gatewayLaunchFile); } catch {}
+    if (expectedPid === undefined || readJsonPid(launchFile) === expectedPid) {
+      try { unlinkSync(launchFile); } catch {}
     }
   }
 }
 
-export function cleanupForcedArtifacts(service: ServiceName, expectedPid?: number): void {
-  removePid(service, expectedPid);
+export function cleanupForcedArtifacts(service: ServiceName, expectedPid?: number, home = LINKSHELL_DIR): void {
+  removePid(service, expectedPid, home);
   if (service === "host") {
-    const runDir = resolveHostRunDir(LINKSHELL_DIR);
+    const runDir = resolveHostRunDir(home);
     if (expectedPid !== undefined) {
-      const lockOwner = readHostLockPid(LINKSHELL_DIR);
+      const lockOwner = readHostLockPid(home);
       // Preserve host.lock and host.sock whenever a different live LinkShell Host already owns them.
       if (
         lockOwner !== null &&
         lockOwner !== expectedPid &&
         isProcessAlive(lockOwner) &&
-        verifyDaemonIdentity("host", lockOwner)
+        verifyDaemonIdentity("host", lockOwner, { home })
       ) {
         return;
       }
@@ -819,6 +823,12 @@ export async function stopDaemonAndWait(
   }
 
   // Graceful shutdown hung: escalate to SIGKILL and sweep stale PID/lock artifacts owned by this PID.
+  if (service === "host") {
+    appendHostDiagnosticLog(
+      LINKSHELL_DIR,
+      `[cli] host pid ${pid} did not exit within ${timeoutMs}ms after SIGTERM; escalating to SIGKILL`,
+    );
+  }
   try {
     process.kill(pid, "SIGKILL");
   } catch (error) {
@@ -831,4 +841,75 @@ export async function stopDaemonAndWait(
   }
 
   throw new Error(`LinkShell ${service} did not stop within ${timeoutMs / 1000}s even after SIGKILL; see ${getLogFile(service)}`);
+}
+
+/**
+ * Best-effort timestamped diagnostic append to `<home>/host.log`.
+ * Never throws, so watchdog/takeover/watcher diagnostics can never disrupt host lifecycle.
+ */
+export function appendHostDiagnosticLog(home: string, message: string): void {
+  try {
+    ensurePrivateDir(home);
+    const file = join(home, "host.log");
+    appendFileSync(file, `${new Date().toISOString()} ${message}\n`, { encoding: "utf8", mode: 0o600 });
+    tightenFileMode(file, 0o600);
+  } catch {
+    // Best-effort diagnostics only.
+  }
+}
+
+/**
+ * Best-effort lookup for a fresh macOS `.ips` native crash report (`node-*.ips` / `LinkShell*.ips`)
+ * created around the time a Host process disappeared silently (e.g. SIGBUS / SIGSEGV / AMFI SIGKILL).
+ */
+export function findRecentMacCrashReport(options: {
+  sinceMs?: number;
+  reportsDir?: string;
+  nowMs?: number;
+  platform?: NodeJS.Platform;
+} = {}): { file: string; summary?: string } | undefined {
+  if ((options.platform ?? process.platform) !== "darwin") return undefined;
+  const dir = options.reportsDir ?? join(homedir(), "Library", "Logs", "DiagnosticReports");
+  const nowMs = options.nowMs ?? Date.now();
+  const cutoffMs = nowMs - (options.sinceMs ?? 90_000);
+  try {
+    if (!existsSync(dir)) return undefined;
+    let newest: { name: string; full: string; mtimeMs: number } | undefined;
+    for (const name of readdirSync(dir)) {
+      if (!/^(?:node|LinkShell).*\.ips$/i.test(name)) continue;
+      const full = join(dir, name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync(full).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (mtimeMs < cutoffMs) continue;
+      if (!newest || mtimeMs > newest.mtimeMs) {
+        newest = { name, full, mtimeMs };
+      }
+    }
+    if (!newest) return undefined;
+    let summary: string | undefined;
+    try {
+      const fd = openSync(newest.full, "r");
+      try {
+        const buf = Buffer.alloc(16_384);
+        const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+        const snippet = buf.subarray(0, bytesRead).toString("utf8");
+        const sig = /"signal"\s*:\s*"([^"]{1,64})"/.exec(snippet)?.[1];
+        const indicator = /"indicator"\s*:\s*"([^"]{1,120})"/.exec(snippet)?.[1];
+        const excType = /"exception"\s*:\s*\{[^}]{0,400}"type"\s*:\s*"([^"]{1,64})"/.exec(snippet)?.[1];
+        const parts = [sig, excType, indicator].filter((v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i);
+        if (parts.length > 0) summary = parts.join(" / ");
+      } finally {
+        try { closeSync(fd); } catch {}
+      }
+    } catch {
+      // Filename alone is still useful.
+    }
+    return { file: newest.name, ...(summary ? { summary } : {}) };
+  } catch {
+    return undefined;
+  }
 }

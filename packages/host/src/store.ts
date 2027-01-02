@@ -1,4 +1,4 @@
-import { chmodSync, existsSync } from "node:fs";
+import { chmodSync, existsSync, renameSync, statSync } from "node:fs";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { basename, dirname, join } from "node:path";
 import type {
@@ -20,7 +20,8 @@ PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA cache_size = -32000;
 PRAGMA temp_store = MEMORY;
-PRAGMA mmap_size = 268435456;
+-- Keep mmap disabled: SQLite mmap can raise uncatchable SIGBUS/SIGSEGV on I/O errors or ENOSPC-damaged pages.
+PRAGMA mmap_size = 0;
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   agent TEXT NOT NULL,
@@ -439,6 +440,54 @@ function enforcePrivateDbPermissions(path: string): void {
   }
 }
 
+function isSqliteCorruptionError(error: unknown): boolean {
+  const rec = error && typeof error === "object" ? (error as { code?: unknown; errstr?: unknown; message?: unknown }) : undefined;
+  const text = `${String(rec?.code ?? "")} ${String(rec?.errstr ?? "")} ${error instanceof Error ? error.message : String(error)}`.toLowerCase();
+  // Never quarantine a healthy DB on transient locks, disk-full, or permission errors.
+  if (
+    text.includes("sqlite_busy") ||
+    text.includes("sqlite_locked") ||
+    text.includes("sqlite_full") ||
+    text.includes("database is locked") ||
+    text.includes("enospc") ||
+    text.includes("eacces") ||
+    text.includes("eperm")
+  ) {
+    return false;
+  }
+  return (
+    text.includes("sqlite_corrupt") ||
+    text.includes("sqlite_notadb") ||
+    text.includes("database disk image is malformed") ||
+    text.includes("file is not a database") ||
+    text.includes("file is encrypted") ||
+    text.includes("malformed database schema") ||
+    text.includes("quick_check failed") ||
+    text.includes("integrity_check failed")
+  );
+}
+
+function quarantineCorruptDatabase(path: string, reason: string, log?: (message: string) => void): string | undefined {
+  if (!path || path === ":memory:") return undefined;
+  const stamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`;
+  let quarantinedMain: string | undefined;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const candidate = `${path}${suffix}`;
+    if (!existsSync(candidate)) continue;
+    const dest = `${candidate}.corrupt-${stamp}`;
+    try {
+      renameSync(candidate, dest);
+      if (suffix === "") quarantinedMain = dest;
+    } catch {
+      // Best-effort quarantine for sidecar WAL/SHM files.
+    }
+  }
+  log?.(
+    `[store] database integrity check failed (${reason}); quarantined to ${quarantinedMain ?? `${path}.corrupt-${stamp}`} and recreated fresh state.db`,
+  );
+  return quarantinedMain;
+}
+
 /**
  * Durable host state: session summaries plus one append-only event log per
  * session. Every update a client sees gets a per-session `seq`, so a client
@@ -446,6 +495,8 @@ function enforcePrivateDbPermissions(path: string): void {
  */
 export class HostStore {
   readonly blobs: BlobStore;
+  readonly recoveredFromCorruption: boolean;
+  readonly quarantinedPath?: string;
   private readonly path: string;
   private readonly db: DatabaseSync;
   private readonly stmts: PreparedStatements;
@@ -454,13 +505,75 @@ export class HostStore {
   private readonly nativeMissingCache = new Map<string, boolean>();
   private closed = false;
 
-  constructor(path: string, options?: { blobsDir?: string; maxBlobBytes?: number }) {
+  constructor(
+    path: string,
+    options?: {
+      blobsDir?: string;
+      maxBlobBytes?: number;
+      log?: (message: string) => void;
+      skipIntegrityCheck?: boolean;
+      fullIntegrityCheck?: boolean;
+    },
+  ) {
     this.path = path;
     const blobsDir = options?.blobsDir ?? (path && path !== ":memory:" ? join(dirname(path), "blobs") : undefined);
     this.blobs = new BlobStore(blobsDir, options?.maxBlobBytes !== undefined ? { maxBytes: options.maxBlobBytes } : undefined);
-    this.db = new DatabaseSync(path);
-    this.db.exec(SCHEMA);
-    this.migrate();
+
+    const openAndPrepare = (checkExisting: boolean): DatabaseSync => {
+      const existedNonEmpty =
+        checkExisting &&
+        Boolean(path && path !== ":memory:") &&
+        existsSync(path) &&
+        (() => {
+          try {
+            return statSync(path).size > 0;
+          } catch {
+            return false;
+          }
+        })();
+      const db = new DatabaseSync(path);
+      try {
+        // Ensure mmap is off before touching any page on disk.
+        db.exec("PRAGMA mmap_size = 0; PRAGMA busy_timeout = 5000;");
+        if (existedNonEmpty) {
+          const checkPragma = options?.fullIntegrityCheck ? "integrity_check" : "quick_check";
+          const rows = db.prepare(`PRAGMA ${checkPragma}(1)`).all() as Array<Record<string, unknown>>;
+          const first = rows[0]?.[checkPragma];
+          if (rows.length === 0 || String(first ?? "").toLowerCase() !== "ok") {
+            throw new Error(`SQLITE_CORRUPT: ${checkPragma} failed: ${String(first ?? "empty result")}`);
+          }
+        }
+        db.exec(SCHEMA);
+        return db;
+      } catch (error) {
+        try { db.close(); } catch {}
+        throw error;
+      }
+    };
+
+    let recovered = false;
+    let quarantined: string | undefined;
+    let db: DatabaseSync | undefined;
+    try {
+      db = openAndPrepare(!options?.skipIntegrityCheck);
+      this.db = db;
+      this.migrate();
+    } catch (error) {
+      if (path && path !== ":memory:" && isSqliteCorruptionError(error)) {
+        try { db?.close(); } catch {}
+        const reason = error instanceof Error ? error.message : String(error);
+        quarantined = quarantineCorruptDatabase(path, reason, options?.log);
+        recovered = true;
+        db = openAndPrepare(false);
+        this.db = db;
+        this.migrate();
+      } else {
+        try { db?.close(); } catch {}
+        throw error;
+      }
+    }
+    this.recoveredFromCorruption = recovered;
+    this.quarantinedPath = quarantined;
     enforcePrivateDbPermissions(path);
     this.stmts = this.prepareStatements();
   }
@@ -1799,7 +1912,7 @@ export class HostStore {
    */
   compactTurnChunks(
     sessionId: string,
-    options: { maxScanRows?: number; maxBatches?: number } = {},
+    options: { maxScanRows?: number; maxBatches?: number; deadlineMs?: number } = {},
   ): { coalescedRuns: number; removedRows: number } {
     if (this.closed) return { coalescedRuns: 0, removedRows: 0 };
     const maxScanRows = Math.max(2, Math.trunc(options.maxScanRows ?? 5_000));
@@ -1807,6 +1920,7 @@ export class HostStore {
     let totalCoalesced = 0;
     let totalRemoved = 0;
     for (let batch = 0; batch < maxBatches; batch++) {
+      if (batch > 0 && options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) break;
       const step = this.compactTurnChunksBatch(sessionId, maxScanRows);
       totalCoalesced += step.coalescedRuns;
       totalRemoved += step.removedRows;
@@ -1995,11 +2109,14 @@ export class HostStore {
     maxScanRows?: number;
     maxBatchesPerSession?: number;
     excludeIds?: ReadonlySet<string>;
+    budgetMs?: number;
   } = {}): { sessionsCompacted: number; removedRows: number } {
     if (this.closed) return { sessionsCompacted: 0, removedRows: 0 };
     const maxSessions = Math.max(1, Math.trunc(options.maxSessions ?? 25));
     const maxScanRows = Math.max(2, Math.trunc(options.maxScanRows ?? 5_000));
     const maxBatches = Math.max(1, Math.trunc(options.maxBatchesPerSession ?? 4));
+    const budgetMs = options.budgetMs ?? 150;
+    const deadlineMs = Number.isFinite(budgetMs) ? Date.now() + Math.max(1, budgetMs) : undefined;
     const candidates = this.db
       .prepare(
         `SELECT s.id
@@ -2015,8 +2132,9 @@ export class HostStore {
     let removedRows = 0;
     for (const { id } of candidates) {
       if (sessionsCompacted >= maxSessions) break;
+      if (sessionsCompacted > 0 && deadlineMs !== undefined && Date.now() >= deadlineMs) break;
       if (options.excludeIds?.has(id)) continue;
-      const result = this.compactTurnChunks(id, { maxScanRows, maxBatches });
+      const result = this.compactTurnChunks(id, { maxScanRows, maxBatches, deadlineMs });
       sessionsCompacted++;
       removedRows += result.removedRows;
     }
@@ -2029,13 +2147,15 @@ export class HostStore {
    */
   slimArchivedSessions(
     now = Date.now(),
-    options: { maxAgeMs?: number; maxSessions?: number } = {},
+    options: { maxAgeMs?: number; maxSessions?: number; budgetMs?: number } = {},
   ): { slimmedSessions: number; slimmedRows: number } {
     if (this.closed) return { slimmedSessions: 0, slimmedRows: 0 };
     const envDays = Number(process.env.LINKSHELL_ARCHIVED_SLIM_DAYS);
     const defaultDays = Number.isFinite(envDays) && envDays > 0 ? envDays : 30;
     const cutoff = now - (options.maxAgeMs ?? defaultDays * 24 * 60 * 60 * 1000);
     const maxSessions = Math.max(1, Math.trunc(options.maxSessions ?? 10));
+    const budgetMs = options.budgetMs ?? 150;
+    const deadlineMs = Number.isFinite(budgetMs) ? Date.now() + Math.max(1, budgetMs) : undefined;
     const sessions = this.db
       .prepare(
         `SELECT s.id FROM sessions s
@@ -2059,6 +2179,7 @@ export class HostStore {
     let slimmedRows = 0;
 
     for (const { id } of sessions) {
+      if (slimmedSessions > 0 && deadlineMs !== undefined && Date.now() >= deadlineMs) break;
       const heavy = heavyRowsStmt.all(id) as { seq: number; body: string }[];
       this.transaction(() => {
         for (const row of heavy) {
@@ -2114,6 +2235,8 @@ export class HostStore {
       compactCold?: boolean;
       slimArchived?: boolean;
       idle?: boolean;
+      budgetMs?: number;
+      checkpointMode?: "auto" | "passive";
     } = {},
   ): {
     prunedTerminalFrames: number;
@@ -2213,27 +2336,34 @@ export class HostStore {
       throw error;
     }
 
+    const budgetMs = options.budgetMs ?? 250;
+    const deadlineMs = Number.isFinite(budgetMs) ? Date.now() + Math.max(1, budgetMs) : Infinity;
     const prunedBlobs = this.blobs.prune().removedFiles;
     const isIdle = options.idle ?? !this.hasBusySession();
     let compactedRows = 0;
     let slimmedArchivedRows = 0;
 
     if (isIdle) {
-      if (options.compactCold !== false) {
-        compactedRows = this.compactPendingSessions().removedRows;
+      if (options.compactCold !== false && Date.now() < deadlineMs) {
+        const remaining = Number.isFinite(deadlineMs) ? Math.max(10, deadlineMs - Date.now()) : Infinity;
+        compactedRows = this.compactPendingSessions({ budgetMs: remaining }).removedRows;
       }
-      if (options.slimArchived !== false) {
-        slimmedArchivedRows = this.slimArchivedSessions(now, { maxAgeMs: options.archivedSlimAgeMs }).slimmedRows;
+      if (options.slimArchived !== false && Date.now() < deadlineMs) {
+        const remaining = Number.isFinite(deadlineMs) ? Math.max(10, deadlineMs - Date.now()) : Infinity;
+        slimmedArchivedRows = this.slimArchivedSessions(now, { maxAgeMs: options.archivedSlimAgeMs, budgetMs: remaining }).slimmedRows;
       }
-      try {
-        this.db.exec("PRAGMA incremental_vacuum(512)");
-      } catch {
-        // Best-effort freelist reclamation.
+      if (Date.now() < deadlineMs) {
+        try {
+          this.db.exec("PRAGMA incremental_vacuum(512)");
+        } catch {
+          // Best-effort freelist reclamation.
+        }
       }
     }
 
+    const useTruncate = isIdle && options.checkpointMode !== "passive" && Date.now() < deadlineMs;
     try {
-      this.db.exec(`PRAGMA wal_checkpoint(${isIdle ? "TRUNCATE" : "PASSIVE"})`);
+      this.db.exec(`PRAGMA wal_checkpoint(${useTruncate ? "TRUNCATE" : "PASSIVE"})`);
     } catch {
       // Checkpoint is best-effort and never fails maintenance if another handle holds the WAL.
     }

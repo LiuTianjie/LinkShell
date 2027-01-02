@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -309,6 +309,40 @@ describe("state.db post-turn chunk compaction and lifecycle TTL maintenance", ()
       expect(reopened.claimClientMessage("codex:s1", "fresh-msg")).toBe(false);
     } finally {
       reopened.close();
+    }
+  });
+
+  it("disables SQLite mmap_size to avoid SIGBUS and quarantines corrupt state.db files automatically on open", () => {
+    const dir = tempDir();
+    const dbPath = join(dir, "state.db");
+    // Write invalid bytes simulating a corrupted / ENOSPC-truncated SQLite database.
+    writeFileSync(dbPath, "not-a-valid-sqlite-file-corrupted-after-enospc");
+    writeFileSync(`${dbPath}-wal`, "garbage-wal");
+
+    const logs: string[] = [];
+    const store = new HostStore(dbPath, { log: (msg) => logs.push(msg) });
+    try {
+      expect(store.recoveredFromCorruption).toBe(true);
+      expect(store.quarantinedPath).toBeTruthy();
+      expect(existsSync(store.quarantinedPath!)).toBe(true);
+      expect(logs.some((line) => line.includes("database integrity check failed"))).toBe(true);
+
+      const rawDb = (store as unknown as { db: DatabaseSync }).db;
+      const mmapSize = Number((rawDb.prepare("PRAGMA mmap_size").get() as { mmap_size?: number } | undefined)?.mmap_size ?? -1);
+      expect(mmapSize).toBe(0);
+
+      // Freshly recreated DB is immediately usable.
+      store.upsertSession({
+        id: "codex:recovered-1",
+        agent: "codex",
+        nativeId: "recovered-1",
+        cwd: dir,
+        createdAt: 1_000,
+        updatedAt: 1_000,
+      });
+      expect(store.getSession("codex:recovered-1")?.id).toBe("codex:recovered-1");
+    } finally {
+      store.close();
     }
   });
 });

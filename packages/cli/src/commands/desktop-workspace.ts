@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { extname, isAbsolute, join, sep } from "node:path";
 import { homedir, uptime } from "node:os";
@@ -19,11 +19,12 @@ import { runLogin, type LoginResult } from "./login.js";
 import { loginWithOAuth, loginWithPassword, openInBrowser } from "./sign-in.js";
 import { LoginError } from "./login-error.js";
 import { runLogout } from "./logout.js";
-import { isHostStarting } from "../utils/daemon.js";
+import { appendHostDiagnosticLog, findRecentMacCrashReport, isHostStarting } from "../utils/daemon.js";
 import { parsePid } from "../utils/pid.js";
-import { followAccountGateway, refreshGateway, resolveHostMode, silenceSqliteWarning } from "./host.js";
+import { followAccountGateway, refreshGateway, resolveHostMode, restartHost, silenceSqliteWarning, startHost } from "./host.js";
 import { DesktopClientState, validStorageKey } from "./desktop-workspace-state.js";
 import { HostControlWatcher, type HostLiveState } from "./desktop-host-watcher.js";
+import { HostSelfHealer } from "./desktop-host-healer.js";
 import { readHostLogTail, streamHostLog } from "./desktop-log-stream.js";
 
 const MAX_REQUEST_BYTES = 1024 * 1024;
@@ -552,12 +553,24 @@ async function workspaceSnapshot(
 }
 
 /** A capability-protected UI server owned by the native application's lifetime. */
-export async function startDesktopWorkspace(options: { assets: string; home?: string; hostSocket?: string; version?: string }): Promise<DesktopWorkspace> {
+export async function startDesktopWorkspace(options: {
+  assets: string;
+  home?: string;
+  hostSocket?: string;
+  version?: string;
+  autoHeal?: boolean;
+}): Promise<DesktopWorkspace> {
   silenceSqliteWarning();
   const home = options.home ?? process.env.LINKSHELL_HOME ?? join(homedir(), ".linkshell");
   const version = options.version ?? "";
-  const [assets, state] = await Promise.all([openAssetStore(options.assets), DesktopClientState.open(home)]);
-  const hostSocket = options.hostSocket ?? (await import("@linkshell/host")).hostPaths(home).hostSocket;
+  const [assets, state, hostModule] = await Promise.all([
+    openAssetStore(options.assets),
+    DesktopClientState.open(home),
+    import("@linkshell/host"),
+  ]);
+  const paths = hostModule.hostPaths(home);
+  const hostSocket = options.hostSocket ?? paths.hostSocket;
+  const autoHealEnabled = options.autoHeal ?? options.hostSocket === undefined;
   const capability = randomBytes(32).toString("base64url");
   const secret = Buffer.from(capability);
   const hasToken = (value: string | undefined): boolean => {
@@ -655,9 +668,72 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
     }, 20);
   };
 
-  const hostWatcher = new HostControlWatcher(hostSocket, upstreams, {
+  const hasActiveUpdateOrTakeover = (): boolean => {
+    if (existsSync(join(home, "desktop-update.json"))) return true;
+    const lockFile = join(home, "takeover.lock");
+    if (!existsSync(lockFile)) return false;
+    try {
+      const parsed = JSON.parse(readFileSync(lockFile, "utf8")) as { pid?: unknown };
+      if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
+        try {
+          process.kill(parsed.pid, 0);
+          return true;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === "EPERM";
+        }
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
+  let hostWatcher!: HostControlWatcher;
+  const hostHealer = autoHealEnabled
+    ? new HostSelfHealer({
+        isConnected: () => hostWatcher.isConnected,
+        isHostStarting: () => isHostStarting(home),
+        hasUpdateOrTakeoverInProgress: hasActiveUpdateOrTakeover,
+        isHostAlive: () => readHomeHostPid(home) !== null,
+        probeHostLive: async () => Boolean(await hostSnapshotRpc(hostSocket, upstreams)),
+        requestFullDbCheck: () => {
+          try {
+            mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
+            writeFileSync(join(paths.runDir, "db-full-check.flag"), `${new Date().toISOString()}\n`, { mode: 0o600 });
+          } catch {
+            // Best-effort escalation flag.
+          }
+        },
+        recoverHost: async (kind) => {
+          if (kind === "wedged") {
+            await restartHost();
+          } else {
+            await hostModule.reapOrphans?.(paths.runDir, (msg) => appendHostDiagnosticLog(home, msg)).catch(() => undefined);
+            await startHost();
+          }
+        },
+        onRecovered: () => {
+          hostWatcher.nudge(true);
+          void pushStateNow();
+        },
+        log: (msg) => appendHostDiagnosticLog(home, msg),
+      })
+    : undefined;
+
+  hostWatcher = new HostControlWatcher(hostSocket, upstreams, {
     onStateChange: () => scheduleStatePush(hostWatcher.currentLive()),
     onPairingDone: (device) => broadcastEvent("pairing.done", { device }),
+    onOnline: () => hostHealer?.onHostOnline(),
+    onDisconnect: ({ reason }) => {
+      const pid = readHomeHostPid(home);
+      const pidAlive = Boolean(pid);
+      const crash = !pidAlive ? findRecentMacCrashReport() : undefined;
+      const detail = pidAlive
+        ? `pid=${pid} pidAlive=true (host event loop may be stalled)`
+        : `pidAlive=false${crash ? ` crashReport=${crash.file}${crash.summary ? ` [${crash.summary}]` : ""}` : ""}`;
+      appendHostDiagnosticLog(home, `[watcher] local host disconnected unexpectedly (reason=${reason}, ${detail})`);
+      hostHealer?.onUnexpectedDisconnect(reason);
+    },
   });
 
   const sseKeepalive = setInterval(() => {
@@ -801,10 +877,13 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
             : {};
           const { runDesktopSidecarAction } = await import("./desktop-actions.js");
           let actionResult;
+          hostHealer?.beginAction(name);
           try {
             actionResult = await runDesktopSidecarAction(version, name, params);
           } catch (error) {
             throw new HttpError(409, error instanceof Error ? error.message : String(error));
+          } finally {
+            hostHealer?.endAction(name);
           }
           if (actionResult.kind === "json") {
             json(response, 200, actionResult.payload); return;
@@ -1009,6 +1088,7 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
         clearInterval(sseKeepalive);
         clearTimeout(statePushTimer);
         wsTickets.clear();
+        hostHealer?.stop();
         hostWatcher.stop();
         login?.abort.abort();
         for (const client of sseClients) {
