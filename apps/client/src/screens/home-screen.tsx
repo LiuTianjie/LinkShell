@@ -1771,7 +1771,8 @@ const HomeList = memo(function HomeList({
           </View>
         }
         ListFooterComponent={
-          listLoaded && !empty && !searching ? (
+          // The phone reaches the archive from the sort menu; the iPad sidebar has no room for it there.
+          padRail && listLoaded && !empty && !searching ? (
             <Pressable
               onPress={() => router.push({ pathname: "/archived", params: { scope: allScope ? "all" : "current" } })}
               accessibilityRole="button"

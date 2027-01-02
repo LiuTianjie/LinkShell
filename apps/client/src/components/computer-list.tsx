@@ -86,6 +86,7 @@ const styles = StyleSheet.create({
   // The last glyph's edge, not its 44 pt target, sits on the page margin.
   actions: { flexDirection: "row", alignItems: "center", marginRight: -(44 - ACTION_GLYPH) / 2 },
   action: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
+  metricsSlot: { height: type.caption.lineHeight },
 });
 
 /** The selected computer's load in one line, for the tab: the figures the details page opens with. */
@@ -309,12 +310,15 @@ export function ComputerList({
                       </View>
                       {/* One line of state, the same on the tab and in the picker: a green dot only for a live link, a spinner while it is being made. */}
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        {online ? <LinkDot health="online" /> : connecting ? <LinkDot health="connecting" /> : null}
+                        {online ? <LinkDot health="online" /> : connecting && !onAction ? <LinkDot health="connecting" /> : null}
                         <Text numberOfLines={1} style={[type.footnote, { flexShrink: 1, color: locked ? colors.waiting : colors.secondaryLabel }]}>
                           {online ? subtitle || label : [label, subtitle].filter(Boolean).join(" · ")}
                         </Text>
                       </View>
-                      {inTab && selected && online ? <MetricsLine /> : null}
+                      {/* Keep the row steady while the first sample loads or the connection recovers. */}
+                      {inTab && selected ? (
+                        <View style={styles.metricsSlot}>{online ? <MetricsLine /> : null}</View>
+                      ) : null}
                     </View>
                     {!inTab && selected ? <Icon sf="checkmark" md="check" size={16} weight="semibold" color={colors.accent} /> : null}
                   </PressableFeedback>

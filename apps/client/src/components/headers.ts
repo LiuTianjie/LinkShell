@@ -30,6 +30,8 @@ export function largeTitleHeader(_scheme?: string | null): NativeStackNavigation
         // Clear at the top either way; once scrolled, iOS 26's glass or, before it, the system's material.
         headerBlurEffect: barsNeedMaterial() ? BAR_MATERIAL : "none",
         headerBackButtonDisplayMode: "minimal",
+        // Neutral back arrows, as in the root stack.
+        headerTintColor: colors.label as string,
         contentStyle: { backgroundColor: colors.background },
       }
     : {
