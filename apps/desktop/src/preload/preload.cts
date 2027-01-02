@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { DesktopBoot, DesktopInvokeReply, DesktopWsTicket } from "../../../desktop-ui/src/bridge/ipc-contract.js";
+import type { DesktopBoot, DesktopInvokeReply, DesktopLocalWsEvent, DesktopWsTicket } from "../../../desktop-ui/src/bridge/ipc-contract.js";
 
 // The page runs in its own isolated world (contextIsolation + sandbox).
 // Request/response RPC uses native Electron `ipcRenderer.invoke("linkshell:invoke")`;
@@ -15,6 +15,7 @@ let displayFps =
 const initialOpaqueWindow = boot?.opaqueWindow === true;
 type Flush = () => Promise<{ saved: boolean; pending: number }>;
 let flush: Flush | undefined;
+const localWsListeners = new Set<(event: DesktopLocalWsEvent) => void>();
 
 async function invokeMain<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
   const reply = (await ipcRenderer.invoke("linkshell:invoke", { method, params })) as DesktopInvokeReply<T> | undefined;
@@ -73,6 +74,25 @@ contextBridge.exposeInMainWorld("linkshellDesktop", {
   getHostWsTicket(): Promise<DesktopWsTicket> {
     return invokeMain<DesktopWsTicket>("wsTicket", {});
   },
+  localHostWsOpen(id: string): void {
+    if (typeof id !== "string" || !id) return;
+    ipcRenderer.send("linkshell:local-ws-open", id);
+  },
+  localHostWsSend(id: string, data: string): void {
+    if (typeof id !== "string" || !id || typeof data !== "string") return;
+    ipcRenderer.send("linkshell:local-ws-send", id, data);
+  },
+  localHostWsClose(id: string, code?: number, reason?: string): void {
+    if (typeof id !== "string" || !id) return;
+    ipcRenderer.send("linkshell:local-ws-close", id, code, reason);
+  },
+  onLocalHostWsEvent(listener: (event: DesktopLocalWsEvent) => void): () => void {
+    if (typeof listener !== "function") return () => {};
+    localWsListeners.add(listener);
+    return () => {
+      localWsListeners.delete(listener);
+    };
+  },
   getPathForFile(file: unknown): string {
     try {
       if (!file || typeof file !== "object") return "";
@@ -94,6 +114,14 @@ ipcRenderer.on("linkshell:event", (_event, name: unknown, detail: unknown) => {
     }
   }
   window.dispatchEvent(new CustomEvent(name, { detail }));
+});
+
+ipcRenderer.on("linkshell:local-ws-event", (_event, detail: unknown) => {
+  if (!detail || typeof detail !== "object") return;
+  const payload = detail as DesktopLocalWsEvent;
+  for (const listener of [...localWsListeners]) {
+    try { listener(payload); } catch { /* Isolate one socket listener from others. */ }
+  }
 });
 
 ipcRenderer.on("linkshell:flush", async (_event, nonce: unknown) => {

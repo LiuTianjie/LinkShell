@@ -409,6 +409,7 @@ export class HostRpcServer {
   private lastUpgradePushSig?: string;
   private activeUpgradeSnapshot?: MachineUpgradeStatus;
   private boundUnixSocket = false;
+  private boundUnixSocketInode?: bigint;
   private tcpBoundHost?: string;
   private devToken?: Buffer;
   private devTokenPath?: string;
@@ -993,6 +994,13 @@ export class HostRpcServer {
       }
     }
     this.boundUnixSocket = true;
+    if (process.platform !== "win32" && !isNamedPipe(this.options.socketPath)) {
+      try {
+        this.boundUnixSocketInode = statSync(this.options.socketPath, { bigint: true }).ino;
+      } catch {
+        this.boundUnixSocketInode = undefined;
+      }
+    }
     if (this.options.tcpPort !== undefined) {
       this.writeDevToken();
       this.tcpBoundHost = "127.0.0.1";
@@ -1039,15 +1047,71 @@ export class HostRpcServer {
     this.screen.stop();
     this.computerPreview.stop();
     // A connection tidies up after itself when its socket closes, and that reaches into the hub. The close
-    // comes a moment after terminate(): waited for here, so that it isn't still to come when the hub and
-    // its database are gone.
-    const closed = [...this.sockets].map((socket) => new Promise<void>((resolve) => socket.once("close", () => resolve())));
+    // comes a moment after terminate(): waited for here (bounded so a stuck socket never stalls restart),
+    // so that it isn't still to come when the hub and its database are gone.
+    const closed = [...this.sockets]
+      .filter((socket) => socket.readyState !== WebSocket.CLOSED)
+      .map(
+        (socket) =>
+          new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(finish, 1_500);
+            timer.unref?.();
+            socket.once("close", finish);
+          }),
+      );
     for (const socket of this.sockets) socket.terminate();
     await Promise.all(closed);
-    await Promise.all(this.servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+    const unixSocketStillOwned = (): boolean => {
+      if (process.platform === "win32" || !this.boundUnixSocket || isNamedPipe(this.options.socketPath)) return true;
+      if (this.boundUnixSocketInode === undefined) return true;
+      try {
+        return statSync(this.options.socketPath, { bigint: true }).ino === this.boundUnixSocketInode;
+      } catch {
+        return false;
+      }
+    };
+    const ownsUnixSocket = unixSocketStillOwned();
+    await Promise.all(
+      this.servers.map(
+        (server, index) =>
+          new Promise<void>((resolve) => {
+            // libuv's uv__pipe_close() unconditionally unlinks the bound Unix socket path in C when
+            // server.close() runs. If a replacement Host already rebound the path (different inode),
+            // never call server.close() on the primary Unix listener or it would delete the live socket;
+            // unref() releases the event loop and kernel exit closes the fd without touching the path.
+            if (index === 0 && !ownsUnixSocket) {
+              server.closeAllConnections?.();
+              server.unref();
+              resolve();
+              return;
+            }
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(finish, 1_500);
+            timer.unref?.();
+            server.close(finish);
+            server.closeAllConnections?.();
+          }),
+      ),
+    );
     if (process.platform !== "win32" && this.boundUnixSocket && !isNamedPipe(this.options.socketPath)) {
-      rmSync(this.options.socketPath, { force: true });
+      if (ownsUnixSocket && unixSocketStillOwned()) {
+        rmSync(this.options.socketPath, { force: true });
+      }
       this.boundUnixSocket = false;
+      this.boundUnixSocketInode = undefined;
     }
     if (this.devTokenPath) {
       rmSync(this.devTokenPath, { force: true });

@@ -29,6 +29,7 @@ import {
 } from "../utils/daemon.js";
 import { loadAuth } from "../auth.js";
 import { captureUpdateAccount, verifyUpdateAccount, type UpdateAccount } from "../utils/update-account.js";
+import { currentBundleStamp, readHostBundleStamp } from "../utils/bundle-stamp.js";
 import { standaloneBundle } from "../utils/standalone.js";
 import {
   evaluateTakeoverTriggers,
@@ -444,9 +445,14 @@ export async function recoverDesktopUpdate(
         ? await options.takeoverDeps.inspectInventory(home)
         : await inspectProcessInventory({ home });
       const currentPid = readPid("host");
+      const currentStamp = currentBundleStamp(app);
+      const liveStamp = currentPid ? readHostBundleStamp(home, currentPid) : undefined;
+      const bundleReplaced = Boolean(liveNow && currentStamp && liveStamp && liveStamp !== currentStamp);
       const triggers = evaluateTakeoverTriggers({
         expectedVersion: version,
         liveHostVersion: liveNow?.machine.hostVersion,
+        liveHostReachable: Boolean(liveNow),
+        bundleReplaced,
         hasUpdateMarker: false,
         hostOwner: currentPid ? readHostOwner(currentPid) ?? "external" : "none",
         standaloneApp: app,
@@ -548,10 +554,15 @@ export async function recoverDesktopUpdate(
     ? await options.takeoverDeps.inspectInventory(home)
     : await inspectProcessInventory({ home });
   const hostOwner = pid ? readHostOwner(pid) ?? "external" : "none";
+  const currentStamp = currentBundleStamp(app);
+  const liveStamp = pid ? readHostBundleStamp(home, pid) : undefined;
+  const bundleReplaced = Boolean(live && currentStamp && liveStamp && liveStamp !== currentStamp);
 
   const triggers = evaluateTakeoverTriggers({
     expectedVersion: version,
     liveHostVersion: live?.machine.hostVersion,
+    liveHostReachable: Boolean(live),
+    bundleReplaced,
     hasUpdateMarker: false,
     hostOwner,
     standaloneApp: app,

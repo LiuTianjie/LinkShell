@@ -7,6 +7,7 @@ import type {
   DesktopInvokeParams,
   DesktopInvokeReply,
   DesktopInvokeResult,
+  DesktopLocalWsEvent,
   DesktopMenuBarAttentionSummary,
   DesktopMessage,
   DesktopRelayedMethod,
@@ -131,6 +132,10 @@ interface ElectronPreloadBridge {
   stopLanDiscovery?(): Promise<void>;
   getLanHosts?(): Promise<LanHostEntry[]>;
   getHostWsTicket?(): Promise<DesktopWsTicket>;
+  localHostWsOpen?(id: string): void;
+  localHostWsSend?(id: string, data: string): void;
+  localHostWsClose?(id: string, code?: number, reason?: string): void;
+  onLocalHostWsEvent?(listener: (event: DesktopLocalWsEvent) => void): () => void;
   getPathForFile?(file: File): string;
 }
 
@@ -918,14 +923,106 @@ class TicketedDesktopHostSocket implements SocketLike {
   }
 }
 
+let localWsSeq = 0;
+
+/**
+ * Local Host WebSocket proxied over Electron main-process IPC (`LocalHostWsBridge`) so OS HTTP/PAC
+ * proxies (Clash, Surge, corporate PAC scripts) can never hijack or stall `desktop:local`.
+ */
+class IpcDesktopHostSocket implements SocketLike {
+  private readonly id: string;
+  private state: 0 | 1 | 3 = 0;
+  private pending: string[] = [];
+  private unsubscribe?: () => void;
+  onopen: ((event: unknown) => void) | null = null;
+  onclose: ((event: unknown) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+
+  constructor(private readonly bridge: ElectronPreloadBridge) {
+    this.id = `local-ws-${++localWsSeq}-${Math.random().toString(36).slice(2, 8)}`;
+    this.unsubscribe = bridge.onLocalHostWsEvent?.((event) => {
+      if (event.id !== this.id || this.state === 3) return;
+      if (event.type === "open") {
+        this.state = 1;
+        for (const frame of this.pending.splice(0)) {
+          bridge.localHostWsSend?.(this.id, frame);
+        }
+        this.onopen?.({});
+        return;
+      }
+      if (event.type === "message") {
+        this.onmessage?.({ data: event.data });
+        return;
+      }
+      if (event.type === "error") {
+        this.onerror?.(new Error(event.message || "本地连接异常"));
+        return;
+      }
+      if (event.type === "close") {
+        this.dispose();
+        this.onclose?.({ code: event.code, reason: event.reason });
+      }
+    });
+    bridge.localHostWsOpen?.(this.id);
+  }
+
+  get readyState(): number {
+    return this.state;
+  }
+
+  get bufferedAmount(): number {
+    return 0;
+  }
+
+  send(data: string): void {
+    if (this.state === 3) return;
+    if (this.state === 1) {
+      this.bridge.localHostWsSend?.(this.id, data);
+      return;
+    }
+    this.pending.push(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    if (this.state === 3) return;
+    this.dispose();
+    this.bridge.localHostWsClose?.(this.id, code, reason);
+    queueMicrotask(() => {
+      this.onclose?.({ code: code ?? 1000, reason: reason ?? "" });
+    });
+  }
+
+  terminate(): void {
+    this.close(1000);
+  }
+
+  private dispose(): void {
+    this.state = 3;
+    this.pending = [];
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+  }
+}
+
 export function openDesktopHostSocket(): SocketLike {
+  const preload = getPreloadBridge();
+  if (
+    preload &&
+    typeof preload.localHostWsOpen === "function" &&
+    typeof preload.localHostWsSend === "function" &&
+    typeof preload.localHostWsClose === "function" &&
+    typeof preload.onLocalHostWsEvent === "function"
+  ) {
+    return new IpcDesktopHostSocket(preload);
+  }
   if (!isCustomDesktopOrigin()) {
     const syncUrl = desktopHostWsUrl();
     if (syncUrl) {
       return new WebSocket(syncUrl) as unknown as SocketLike;
     }
   }
-  if (!isCustomDesktopOrigin() && !getPreloadBridge()?.getHostWsTicket) {
+  if (!isCustomDesktopOrigin() && !preload?.getHostWsTicket) {
     throw new Error("桌面连接已失效，请重新打开窗口");
   }
   return new TicketedDesktopHostSocket(() => requestDesktopHostWsUrl());

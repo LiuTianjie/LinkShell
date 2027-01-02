@@ -156,66 +156,95 @@ describe("RelayClient resilience", () => {
     }
   });
 
-  it("recovers from up to 3 consecutive 4000 closes, resets after 15s online, and stops after >3 consecutive 4000s", () => {
+  it("recovers from up to 3 consecutive 4000 closes, resets after 15s online, stops device after >3, and slows machine retry to 60-120s", () => {
     vi.useFakeTimers();
     vi.spyOn(Math, "random").mockReturnValue(0.5);
-    const sockets: Socket[] = [];
-    const client = new RelayClient({
+    const machineSockets: Socket[] = [];
+    const machineClient = new RelayClient({
       identity: createIdentity(),
-      name: "Test",
+      name: "Test Machine",
       role: "machine",
       url: "ws://127.0.0.1/v2/connect",
       pingMs: 0,
       createSocket: () => {
         const socket = new Socket();
-        sockets.push(socket);
+        machineSockets.push(socket);
+        return socket;
+      },
+    });
+    const deviceSockets: Socket[] = [];
+    const deviceClient = new RelayClient({
+      identity: createIdentity(),
+      name: "Test Phone",
+      role: "device",
+      url: "ws://127.0.0.1/v2/connect",
+      pingMs: 0,
+      createSocket: () => {
+        const socket = new Socket();
+        deviceSockets.push(socket);
         return socket;
       },
     });
     try {
-      client.start();
-      expect(sockets).toHaveLength(1);
+      machineClient.start();
+      expect(machineSockets).toHaveLength(1);
 
       // 3 consecutive 4000 events (online briefly < 15s each): each schedules a 5_000 + 0.5 * 10_000 = 10_000ms retry.
       for (let i = 0; i < 3; i++) {
-        const current = sockets[sockets.length - 1]!;
+        const current = machineSockets[machineSockets.length - 1]!;
         current.message({ t: "ready" });
         vi.advanceTimersByTime(2_000);
         current.close(4000, "replaced by a newer connection");
-        expect(client.status).toBe("offline");
-        expect(client.lastError?.code).toBe("replaced");
+        expect(machineClient.status).toBe("offline");
+        expect(machineClient.lastError?.code).toBe("replaced");
 
         vi.advanceTimersByTime(9_999);
-        expect(sockets).toHaveLength(i + 1);
+        expect(machineSockets).toHaveLength(i + 1);
         vi.advanceTimersByTime(1);
-        expect(sockets).toHaveLength(i + 2);
+        expect(machineSockets).toHaveLength(i + 2);
       }
 
       // Now stay online for >= 15_000ms: replacedCount resets to 0.
-      sockets[3]!.message({ t: "ready" });
-      expect(client.status).toBe("online");
+      machineSockets[3]!.message({ t: "ready" });
+      expect(machineClient.status).toBe("online");
       vi.advanceTimersByTime(15_000);
 
-      // After reset, 3 more consecutive 4000 events still reconnect, and only the 4th stops permanently.
+      // After reset, 3 more consecutive 4000 events still reconnect on the fast cadence.
       for (let i = 0; i < 3; i++) {
-        const current = sockets[sockets.length - 1]!;
+        const current = machineSockets[machineSockets.length - 1]!;
         current.close(4000, "replaced");
-        expect(client.status).toBe("offline");
-        expect(client.lastError?.code).toBe("replaced");
+        expect(machineClient.status).toBe("offline");
+        expect(machineClient.lastError?.code).toBe("replaced");
         vi.advanceTimersByTime(10_000);
-        sockets[sockets.length - 1]!.message({ t: "ready" });
+        machineSockets[machineSockets.length - 1]!.message({ t: "ready" });
         vi.advanceTimersByTime(1_000);
       }
-      expect(sockets).toHaveLength(7);
+      expect(machineSockets).toHaveLength(7);
 
-      // 4th consecutive 4000 (replacedCount = 4 > 3) stops permanently.
-      sockets[6]!.close(4000, "replaced");
-      expect(client.status).toBe("offline");
-      expect(client.lastError?.code).toBe("replaced");
-      vi.advanceTimersByTime(120_000);
-      expect(sockets).toHaveLength(7);
+      // 4th consecutive 4000 on a machine enters slow self-healing retry (60_000 + 0.5 * 60_000 = 90_000ms) instead of dying forever.
+      machineSockets[6]!.close(4000, "replaced");
+      expect(machineClient.status).toBe("offline");
+      expect(machineClient.lastError?.code).toBe("replaced");
+      vi.advanceTimersByTime(89_999);
+      expect(machineSockets).toHaveLength(7);
+      vi.advanceTimersByTime(1);
+      expect(machineSockets).toHaveLength(8);
+      machineSockets[7]!.message({ t: "ready" });
+      expect(machineClient.status).toBe("online");
+
+      // A phone/device still stops permanently after >3 consecutive 4000s.
+      deviceClient.start();
+      for (let i = 0; i < 3; i++) {
+        deviceSockets[deviceSockets.length - 1]!.close(4000, "replaced");
+        vi.advanceTimersByTime(10_000);
+      }
+      expect(deviceSockets).toHaveLength(4);
+      deviceSockets[3]!.close(4000, "replaced");
+      vi.advanceTimersByTime(180_000);
+      expect(deviceSockets).toHaveLength(4);
     } finally {
-      client.stop();
+      machineClient.stop();
+      deviceClient.stop();
     }
   });
 

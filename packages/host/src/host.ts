@@ -14,7 +14,7 @@ import {
   statSync,
   writeSync,
 } from "node:fs";
-import type { ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { homedir, hostname, platform } from "node:os";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -195,7 +195,7 @@ export interface RunningHost {
 export async function isHostRunning(socketPath: string): Promise<boolean> {
   if (!isNamedPipe(socketPath) && !existsSync(socketPath)) return false;
   try {
-    const client = await connectHost(socketPath);
+    const client = await connectHost(socketPath, { timeoutMs: 2_000 });
     client.close();
     return true;
   } catch {
@@ -238,6 +238,21 @@ function defaultReadProcCmdline(pid: number): string | null | undefined {
   }
 }
 
+function defaultReadDarwinCmdline(pid: number): string | null | undefined {
+  try {
+    const out = execFileSync("/bin/ps", ["-p", String(pid), "-ww", "-o", "command="], {
+      encoding: "utf8",
+      timeout: 1_500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch (error) {
+    const status = (error as { status?: unknown }).status;
+    if (status === 1) return null;
+    return undefined;
+  }
+}
+
 function isLockOwnerAlive(pid: number, deps?: HostLockDeps): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return true;
@@ -250,8 +265,10 @@ function isLockOwnerAlive(pid: number, deps?: HostLockDeps): boolean {
     return false;
   }
   const targetPlatform = deps?.platform ?? process.platform;
-  if (targetPlatform === "linux") {
-    const readCmdline = deps?.readProcCmdline ?? defaultReadProcCmdline;
+  if (targetPlatform === "linux" || targetPlatform === "darwin") {
+    const readCmdline =
+      deps?.readProcCmdline ??
+      (targetPlatform === "linux" ? defaultReadProcCmdline : defaultReadDarwinCmdline);
     const cmdline = readCmdline(pid);
     if (cmdline === null) return false;
     if (typeof cmdline === "string" && cmdline.replace(/\0+/g, "").trim().length > 0) {
@@ -313,9 +330,54 @@ function parseLockPid(raw: string): number | undefined {
 }
 
 /**
+ * Atomically inspects and removes a stale `host.lock` behind an `O_CREAT | O_EXCL` reclaim guard
+ * (`<lockPath>.reclaim`), verifying the observed content has not been replaced by a live peer first.
+ */
+function tryReclaimStaleHostLock(lockPath: string, observedRaw: string, deps?: HostLockDeps): boolean {
+  const reclaimPath = `${lockPath}.reclaim`;
+  const reclaimToken = randomUUID();
+  let reclaimFd: number;
+  try {
+    reclaimFd = openSync(reclaimPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      try {
+        if (Date.now() - statSync(reclaimPath).mtimeMs > 10_000) {
+          rmSync(reclaimPath, { force: true });
+        }
+      } catch {}
+    }
+    return false;
+  }
+  try {
+    try { writeSync(reclaimFd, `${reclaimToken}\n`); } finally { closeSync(reclaimFd); }
+    let currentRaw: string;
+    let fresh = false;
+    try {
+      currentRaw = readFileSync(lockPath, "utf8");
+      fresh = Date.now() - statSync(lockPath).mtimeMs < 5000;
+    } catch {
+      return false;
+    }
+    if (currentRaw !== observedRaw) return false;
+    const currentPid = parseLockPid(currentRaw);
+    if (currentPid !== undefined && isLockOwnerAlive(currentPid, deps)) return false;
+    if (currentPid === undefined && fresh) return false;
+    rmSync(lockPath, { force: true });
+    return true;
+  } finally {
+    try {
+      if (readFileSync(reclaimPath, "utf8").trim() === reclaimToken) {
+        rmSync(reclaimPath, { force: true });
+      }
+    } catch {}
+  }
+}
+
+/**
  * Acquires an exclusive `O_CREAT | O_EXCL` startup lockfile in `runDir`,
- * reclaiming stale locks left by crashed processes so concurrent `startHost()`
- * invocations cannot race into `reapOrphans()` or `hub.start()`.
+ * reclaiming stale locks left by crashed processes atomically so concurrent `startHost()`
+ * invocations cannot race into `reapOrphans()`, `hub.start()`, or unlink each other's live lock.
  */
 export function acquireHostLock(lockPath: string, deps?: HostLockDeps): () => void {
   const token = randomUUID();
@@ -342,10 +404,12 @@ export function acquireHostLock(lockPath: string, deps?: HostLockDeps): () => vo
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      let observedRaw = "";
       let existingPid: number | undefined;
       let fresh = false;
       try {
-        existingPid = parseLockPid(readFileSync(lockPath, "utf8"));
+        observedRaw = readFileSync(lockPath, "utf8");
+        existingPid = parseLockPid(observedRaw);
         fresh = Date.now() - statSync(lockPath).mtimeMs < 5000;
       } catch {
         existingPid = undefined;
@@ -356,8 +420,7 @@ export function acquireHostLock(lockPath: string, deps?: HostLockDeps): () => vo
       if (existingPid === undefined && fresh) {
         throw new Error(`a LinkShell host is already starting (${lockPath})`, { cause: error });
       }
-      if (attempt === 0) {
-        rmSync(lockPath, { force: true });
+      if (attempt === 0 && tryReclaimStaleHostLock(lockPath, observedRaw, deps)) {
         continue;
       }
       throw new Error(`a LinkShell host lock is contended (${lockPath})`, { cause: error });

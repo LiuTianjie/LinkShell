@@ -282,6 +282,27 @@ describe("Host lockfile, secure runDir, live socket probe, WS heartbeat, session
         readProcCmdline: () => "/usr/bin/node\0/usr/lib/node_modules/linkshell-cli/dist/index.js\0host\0",
       }),
     ).toThrow(/already running/);
+
+    // 4. macOS recycled PID running an unrelated app -> reclaim lock cleanly.
+    writeFileSync(lockPath, `${JSON.stringify({ pid: 7272, startedAt: 1000 })}\n`);
+    const releaseDarwinRecycled = acquireHostLock(lockPath, {
+      platform: "darwin",
+      socketReachable: false,
+      killZero: () => {},
+      readProcCmdline: () => "/Applications/Safari.app/Contents/MacOS/Safari",
+    });
+    releaseDarwinRecycled();
+
+    // 5. macOS live LinkShell host PID -> reject acquisition.
+    writeFileSync(lockPath, `${JSON.stringify({ pid: 8282, startedAt: 1000 })}\n`);
+    expect(() =>
+      acquireHostLock(lockPath, {
+        platform: "darwin",
+        socketReachable: false,
+        killZero: () => {},
+        readProcCmdline: () => "/Applications/LinkShell.app/Contents/MacOS/node /Applications/LinkShell.app/Contents/Resources/runtime/cli/dist/cli/src/index.js host --_foreground-host",
+      }),
+    ).toThrow(/already running/);
   });
 
   it.skipIf(process.platform === "win32")("prefers writable $XDG_RUNTIME_DIR on Linux for long homes and enforces 0700/0600 permissions", async () => {
@@ -636,5 +657,37 @@ describe("Terminal micro-batched SQLite frame writes", () => {
     if (process.platform !== "win32") {
       expect(statSync(join(home, "identity.json")).mode & 0o777).toBe(0o600);
     }
+  });
+
+  it.skipIf(process.platform === "win32")("verifies socket inode in HostRpcServer.stop() so an old Host never deletes a replacement Host's socket (P0-3)", async () => {
+    const dir = tempDir("lsh-sock-ino-");
+    const socketPath = join(dir, "custom-host.sock");
+    const store = new HostStore(":memory:");
+    cleanups.push(() => store.close());
+    const terminals = new TerminalManager(process.env, store);
+    cleanups.push(() => terminals.stop());
+    const host = await startHost({ home: dir, version: "test", drivers: () => [], discoveryIntervalMs: 0, log: () => {} });
+    cleanups.push(() => host.stop());
+    const server = new HostRpcServer({
+      hub: host.hub,
+      terminals,
+      machineInfo: () => host.machineInfo(),
+      socketPath,
+      heartbeatIntervalMs: 0,
+      log: () => {},
+    });
+    await server.start();
+    expect(existsSync(socketPath)).toBe(true);
+
+    // Simulate a replacement Host re-binding a new file/socket at the same path (different inode)
+    // before the old Host finishes stop().
+    rmSync(socketPath, { force: true });
+    writeFileSync(socketPath, "replacement-socket-sentinel");
+    const replacementInode = statSync(socketPath, { bigint: true }).ino;
+
+    await server.stop();
+    // Old Host MUST NOT unlink the replacement socket because its inode does not match!
+    expect(existsSync(socketPath)).toBe(true);
+    expect(statSync(socketPath, { bigint: true }).ino).toBe(replacementInode);
   });
 });

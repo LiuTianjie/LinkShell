@@ -609,4 +609,30 @@ describe("resolveShippedApp (#13 #4 version & dev-checkout guard)", () => {
     expect(byPid.get(2003)?.kind).toBe("windows-viewer");
     expect(byPid.get(2003)?.protectedSelfOrAncestor).toBe(false);
   });
+
+  it("attributes a rogue host holding run/host.lock to its custom LINKSHELL_HOME even when host.pid and envHome are missing", async () => {
+    const customHome = mkdtempSync(join(tmpdir(), "ls-lock-inv-"));
+    try {
+      mkdirSync(join(customHome, "run"), { recursive: true });
+      writeFileSync(join(customHome, "run", "host.lock"), JSON.stringify({ pid: 4444, startedAt: Date.now() }));
+      const inventory = await inspectProcessInventory({
+        home: customHome,
+        defaultHome: "/Users/alice/.linkshell",
+        platform: "darwin",
+        currentPid: 9999,
+        enumerate: async () => [
+          {
+            pid: 4444,
+            ppid: 1,
+            commandLine: "/Applications/LinkShell.app/Contents/MacOS/node /Applications/LinkShell.app/Contents/Resources/runtime/cli/dist/cli/src/index.js host --_foreground-host",
+          },
+        ],
+        readProcessEnvHome: async () => new Map(),
+      });
+      expect(inventory.processes.map((p) => p.pid)).toEqual([4444]);
+      expect(inventory.processes[0]).toMatchObject({ kind: "host", explicitHome: true, protectedSelfOrAncestor: false });
+    } finally {
+      rmSync(customHome, { recursive: true, force: true });
+    }
+  });
 });

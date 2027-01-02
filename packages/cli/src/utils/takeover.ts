@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -6,6 +7,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -31,6 +33,7 @@ import {
   syncManagedHostServiceUnit,
 } from "../commands/service.js";
 import { verifyUpdateAccount, type UpdateAccount } from "./update-account.js";
+import { readHostLockPid } from "./bundle-stamp.js";
 import * as daemon from "./daemon.js";
 import { isPidAlive } from "./pid.js";
 import { isMacApplicationsBundle, standaloneBundle } from "./standalone.js";
@@ -41,6 +44,7 @@ export type TakeoverReason =
   | "version-mismatch"
   | "update-marker"
   | "foreign-host"
+  | "unresponsive-host"
   | "duplicate-processes"
   | "dual-bundle"
   | "upgrade"
@@ -180,9 +184,65 @@ function writeLastTakeoverReport(home: string, report: TakeoverReport): void {
   }
 }
 
+function isTakeoverLockStale(raw: string, now: () => number, checkAlive: (pid: number) => boolean): boolean {
+  try {
+    const existing = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown };
+    const pid = typeof existing.pid === "number" ? existing.pid : 0;
+    const startedAt = typeof existing.startedAt === "number" ? existing.startedAt : 0;
+    const age = now() - startedAt;
+    if (pid > 0 && pid !== process.pid && checkAlive(pid) && age >= 0 && age < TAKEOVER_LOCK_STALE_MS) {
+      return false;
+    }
+  } catch {
+    return true;
+  }
+  return true;
+}
+
+function tryReclaimStaleTakeoverLock(
+  lockPath: string,
+  observedRaw: string,
+  now: () => number,
+  checkAlive: (pid: number) => boolean,
+): boolean {
+  const reclaimPath = `${lockPath}.reclaim`;
+  const reclaimToken = `${process.pid}:${randomBytes(6).toString("hex")}`;
+  try {
+    writeFileSync(reclaimPath, `${reclaimToken}\n`, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      try {
+        if (Date.now() - statSync(reclaimPath).mtimeMs > 10_000) {
+          rmSync(reclaimPath, { force: true });
+        }
+      } catch {}
+    }
+    return false;
+  }
+  try {
+    let currentRaw: string;
+    try {
+      currentRaw = readFileSync(lockPath, "utf8");
+    } catch {
+      return false;
+    }
+    if (currentRaw !== observedRaw) return false;
+    if (!isTakeoverLockStale(currentRaw, now, checkAlive)) return false;
+    rmSync(lockPath, { force: true });
+    return true;
+  } finally {
+    try {
+      if (readFileSync(reclaimPath, "utf8").trim() === reclaimToken) {
+        rmSync(reclaimPath, { force: true });
+      }
+    } catch {}
+  }
+}
+
 /**
  * Acquires a stale-PID-safe exclusive `takeover.lock` under `home`.
- * If an existing lock references a dead PID or is older than 120s, removes it and retries once.
+ * If an existing lock references a dead PID or is older than 120s, reclaims it atomically behind
+ * `takeover.lock.reclaim` and retries once so concurrent callers never unlink a live lock.
  */
 export function acquireTakeoverLock(
   home: string,
@@ -192,9 +252,10 @@ export function acquireTakeoverLock(
   const lockPath = join(home, "takeover.lock");
   const now = options.now ?? (() => Date.now());
   const checkAlive = options.isAlive ?? isPidAlive;
+  const token = randomBytes(8).toString("hex");
 
   const tryCreate = () => {
-    writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, startedAt: now() })}\n`, {
+    writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, token, startedAt: now() })}\n`, {
       flag: "wx",
       mode: 0o600,
     });
@@ -207,29 +268,27 @@ export function acquireTakeoverLock(
     tryCreate();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    let stale = true;
+    let observedRaw: string;
     try {
-      const existing = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown; startedAt?: unknown };
-      const pid = typeof existing.pid === "number" ? existing.pid : 0;
-      const startedAt = typeof existing.startedAt === "number" ? existing.startedAt : 0;
-      const age = now() - startedAt;
-      if (pid > 0 && pid !== process.pid && checkAlive(pid) && age >= 0 && age < TAKEOVER_LOCK_STALE_MS) {
-        stale = false;
-      }
+      observedRaw = readFileSync(lockPath, "utf8");
     } catch {
-      stale = true;
+      observedRaw = "";
     }
-    if (!stale) {
+    if (!isTakeoverLockStale(observedRaw, now, checkAlive)) {
       throw new Error("另一个更新接管流程正在进行，请稍后重试", { cause: error });
     }
-    rmSync(lockPath, { force: true });
+    if (!tryReclaimStaleTakeoverLock(lockPath, observedRaw, now, checkAlive)) {
+      throw new Error("另一个更新接管流程正在进行，请稍后重试", { cause: error });
+    }
     tryCreate();
   }
 
   return () => {
     try {
-      const current = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-      if (current.pid === process.pid) unlinkSync(lockPath);
+      const current = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown; token?: unknown };
+      if (current.token === token || (current.token === undefined && current.pid === process.pid)) {
+        unlinkSync(lockPath);
+      }
     } catch {
       // Already removed or unreadable.
     }
@@ -385,6 +444,8 @@ export interface TakeoverTriggerCheck {
 export function evaluateTakeoverTriggers(input: {
   expectedVersion: string;
   liveHostVersion?: string;
+  liveHostReachable?: boolean;
+  bundleReplaced?: boolean;
   hasUpdateMarker?: boolean;
   hostOwner?: string;
   standaloneApp?: string;
@@ -404,15 +465,21 @@ export function evaluateTakeoverTriggers(input: {
   // By physical identity: a Windows 8.3 alias (`RUNNER~1` vs `runneradmin`), a case variant or a symlink of this
   // very bundle is not a foreign Host, and taking it over would stop the Host the app has just recovered.
   const foreignHostOwner = Boolean(
-    input.standaloneApp &&
-    input.hostOwner &&
-    input.hostOwner !== "none" &&
-    !samePhysicalPath(input.hostOwner, input.standaloneApp, input.inventory.platform),
+    input.bundleReplaced ||
+    (input.standaloneApp &&
+      input.hostOwner &&
+      input.hostOwner !== "none" &&
+      !samePhysicalPath(input.hostOwner, input.standaloneApp, input.inventory.platform)),
   );
 
   const activeHosts = input.inventory.processes.filter((proc) => proc.kind === "host" && !proc.protectedSelfOrAncestor);
   const legacyBridges = input.inventory.processes.filter((proc) => proc.kind === "legacy-bridge" && !proc.protectedSelfOrAncestor);
   const duplicateHostCount = Math.max(0, activeHosts.length - 1) + legacyBridges.length;
+  // An untracked host process alive without a matching `host.pid` (or a wedged host failing `machine.info`
+  // past the cold-start window) must be taken over cleanly instead of blocking startup with `host.lock`.
+  const unresponsiveHost =
+    input.liveHostReachable === false && (activeHosts.length > 0 || Boolean(input.liveHostPid));
+  const untrackedHost = input.liveHostPid === null && activeHosts.length > 0;
 
   const expectedHostPid =
     input.liveHostPid !== undefined
@@ -439,7 +506,10 @@ export function evaluateTakeoverTriggers(input: {
   }
 
   if (foreignHostOwner || foreignHelperCount > 0) addReason("foreign-host");
-  if (duplicateHostCount > 0 || orphanedHelperCount > 0) addReason("duplicate-processes");
+  if (unresponsiveHost) addReason("unresponsive-host");
+  if (duplicateHostCount > 0 || orphanedHelperCount > 0 || (untrackedHost && !unresponsiveHost)) {
+    addReason("duplicate-processes");
+  }
 
   const unpackedBundleDetected = Boolean(
     input.inventory.platform === "darwin" &&
@@ -537,10 +607,22 @@ export async function executeCleanTakeover(
     if (pidBefore && !initialInventory.ancestorPids.includes(pidBefore)) {
       targetPidSet.add(pidBefore);
     }
+    const lockPid = readHostLockPid(home);
+    if (
+      lockPid &&
+      !targetPidSet.has(lockPid) &&
+      !initialInventory.ancestorPids.includes(lockPid) &&
+      typeof daemon.verifyDaemonIdentity === "function" &&
+      daemon.verifyDaemonIdentity("host", lockPid, { platform, home })
+    ) {
+      targetPidSet.add(lockPid);
+    }
 
     // Phase 2 — Graceful Shutdown (6s deadline)
-    if (modeStatus.hostMode === "service" && modeStatus.serviceInstalled) {
-      if (!options.skipStart) {
+    // Always stop/unload an installed or running OS service for this home — even in `app` mode —
+    // so a leftover launchd KeepAlive plist or systemd unit can never respawn an old Host mid-takeover.
+    if (modeStatus.serviceInstalled || modeStatus.serviceRunning) {
+      if (modeStatus.hostMode === "service" && modeStatus.serviceInstalled && !options.skipStart) {
         await syncUnit(home).catch((error) => {
           report.warnings.push(`更新系统服务配置失败：${error instanceof Error ? error.message : String(error)}`);
         });
@@ -555,13 +637,14 @@ export async function executeCleanTakeover(
       await sendShutdown(shutdownHostPid);
     }
 
-    for (const proc of initialTargets) {
-      await signalProcess(proc.pid, "SIGTERM");
+    const signaledTerm = new Set<number>();
+    for (const pid of targetPidSet) {
+      signaledTerm.add(pid);
+      await signalProcess(pid, "SIGTERM");
     }
 
     const gracefulDeadline = now() + gracefulTimeoutMs;
     const stillAlive = new Set<number>(targetPidSet);
-    const signaledTerm = new Set<number>(initialTargets.map((proc) => proc.pid));
     while (stillAlive.size > 0 && now() < gracefulDeadline) {
       await sleep(pollIntervalMs);
       const current = await inspect(home, options.excludePids);

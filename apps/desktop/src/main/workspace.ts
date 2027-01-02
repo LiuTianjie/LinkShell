@@ -494,7 +494,7 @@ export class WorkspaceServer {
   }
 
   logout(): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>("POST", "/desktop/logout", {}, 60_000);
+    return this.request<Record<string, unknown>>("POST", "/desktop/logout", {}, 25_000);
   }
 
   log(): Promise<{ text: string; path: string }> {

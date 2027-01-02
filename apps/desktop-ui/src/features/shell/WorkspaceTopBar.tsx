@@ -11,6 +11,8 @@ import {
   sessionTitle,
   useActiveDesktopPlatform,
   useI18n,
+  useLocalHostState,
+  useManagement,
   useRouter,
   waitingLabel,
   type Computer,
@@ -40,6 +42,7 @@ import {
   displayComputerName,
   folderBasename,
   isLocalComputer,
+  resolveActiveComputerConnectionStatus,
   useConnectionStore,
 } from "./shell-helpers";
 import "./WorkspaceTopBar.css";
@@ -95,6 +98,8 @@ export function WorkspaceTopBar({
   );
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
   const machine = useConnectionStore(activeConnection, (s) => s.machine);
+  const mgmt = useLocalHostState();
+  const mgmtBusy = useManagement((s) => s.busy);
   const hostOutdated = linkStatus === "online" && isHostOutdated(machine);
 
   const activeComputer: Computer | undefined =
@@ -106,18 +111,15 @@ export function WorkspaceTopBar({
     locale,
   );
   const isRemote = Boolean(activeComputer && !isLocalComputer(activeComputer));
-  const computerConnectionStatus =
-    linkStatus === "locked"
-      ? "locked"
-      : linkStatus === "connecting" || linkStatus === "reconnecting"
-        ? "connecting"
-        : activeConnection
-          ? linkStatus === "online"
-            ? "online"
-            : "offline"
-          : activeComputer?.machine.online
-            ? "online"
-            : "offline";
+  const computerConnectionStatus = resolveActiveComputerConnectionStatus({
+    activeComputer,
+    linkStatus,
+    localHost: {
+      status: mgmt.snapshot?.status,
+      starting: mgmt.starting,
+      busy: Boolean(mgmtBusy),
+    },
+  });
   const computerConnPres = connectionStatusPresentation(computerConnectionStatus);
 
   const currentSessionGroup = currentSession ? sessionGroup(currentSession) : undefined;

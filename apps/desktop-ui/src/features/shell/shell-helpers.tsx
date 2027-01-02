@@ -549,6 +549,41 @@ export interface ConnectionStatusPresentation {
 }
 
 /**
+ * Resolves the truthful header/switcher connection status for the active computer so neither
+ * ComputerSwitcher nor WorkspaceTopBar ever spins forever when local Host is stopped/unreachable
+ * or when a remote computer is offline in gateway presence, and never fakes green "online" before
+ * HostLink has actually connected.
+ */
+export function resolveActiveComputerConnectionStatus(params: {
+  activeComputer: Computer | undefined;
+  linkStatus: string | undefined;
+  locked?: boolean;
+  localHost?: {
+    status?: string;
+    starting?: boolean;
+    busy?: boolean;
+  };
+}): "locked" | "connecting" | "online" | "error" | "offline" {
+  const { activeComputer, linkStatus, locked, localHost } = params;
+  if (locked || linkStatus === "locked") return "locked";
+  if (!activeComputer) return "offline";
+
+  if (activeComputer.key === DESKTOP_LOCAL) {
+    if (linkStatus === "online") return "online";
+    if (localHost?.starting || localHost?.busy || localHost?.status === "starting") return "connecting";
+    if (localHost?.status === "stopped") return "offline";
+    if (localHost?.status === "unreachable") return "error";
+    if (linkStatus === "connecting" || linkStatus === "reconnecting") return "connecting";
+    return "offline";
+  }
+
+  if (linkStatus === "online") return "online";
+  if (activeComputer.machine.online === false) return "offline";
+  if (linkStatus === "connecting" || linkStatus === "reconnecting") return "connecting";
+  return "offline";
+}
+
+/**
  * Unified connection & local host status semantics shared across LocalHostCapsule,
  * WorkspaceTopBar, ComputerSwitcher, and SystemOverviewPage:
  * - online / running / connected -> ok green dot

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -212,13 +212,13 @@ describe("direct refresh against api.itool.tech", () => {
     expect(auth.loadAuth()).toMatchObject({ accessToken: "access-after-abort", refreshToken: "refresh-after-abort" });
   });
 
-  it("does not steal a 30s-old auth.lock while its owner PID is still alive (sleep/wake safety)", async () => {
+  it("does not steal a 120s-old auth.lock while its owner PID is still alive (macOS sleep/wake safety, P0-4)", async () => {
     vi.useFakeTimers();
     const lock = join(home, "auth.lock");
     try {
       auth.saveAuth(tokens(Date.now() - 1));
       writeFileSync(lock, `${process.pid}:alive-token:${Date.now()}\n`);
-      const past = new Date(Date.now() - 30_000);
+      const past = new Date(Date.now() - 120_000);
       utimesSync(lock, past, past);
       const fetch = vi.fn();
       vi.stubGlobal("fetch", fetch);
@@ -231,6 +231,13 @@ describe("direct refresh against api.itool.tech", () => {
       vi.useRealTimers();
       rmSync(lock, { force: true });
     }
+  });
+
+  it("clears pending-account-leave.json whenever saveAuth writes a fresh login (P0-5)", () => {
+    const marker = join(home, "pending-account-leave.json");
+    writeFileSync(marker, JSON.stringify({ requestedAt: Date.now() }));
+    auth.saveAuth(tokens(Date.now() + 3_600_000));
+    expect(existsSync(marker)).toBe(false);
   });
 
   it("waits briefly on refresh_token_already_used and itool-core invalid_refresh_token to pick up a sibling save", async () => {

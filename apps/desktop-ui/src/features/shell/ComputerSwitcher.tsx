@@ -11,6 +11,7 @@ import {
   useActiveDesktopPlatform,
   useI18n,
   useLocalHostState,
+  useManagement,
   useRouter,
   type Computer,
 } from "../../core";
@@ -36,6 +37,7 @@ import {
   currentFusionCapabilityEnv,
   displayComputerName,
   reportShellError,
+  resolveActiveComputerConnectionStatus,
   switchToComputer,
   useConnectionStore,
 } from "./shell-helpers";
@@ -73,6 +75,7 @@ export function ComputerSwitcher({
   const linkStatus = useConnectionStore(activeConnection, (s) => s.status);
   const activeMachine = useConnectionStore(activeConnection, (s) => s.machine);
   const mgmt = useLocalHostState();
+  const mgmtBusy = useManagement((s) => s.busy);
   const activeComputer: Computer | undefined =
     activeConnection?.computer ?? localComputer ?? computers[0];
 
@@ -97,14 +100,16 @@ export function ComputerSwitcher({
     ? null
     : connectionRouteBadge(activeComputer, undefined, locale);
 
-  const connectionStatus =
-    locked || linkStatus === "locked"
-      ? "locked"
-      : linkStatus === "connecting" || linkStatus === "reconnecting"
-        ? "connecting"
-        : linkStatus === "online" || activeComputer?.machine.online
-          ? "online"
-          : "offline";
+  const connectionStatus = resolveActiveComputerConnectionStatus({
+    activeComputer,
+    linkStatus,
+    locked,
+    localHost: {
+      status: mgmt.snapshot?.status,
+      starting: mgmt.starting,
+      busy: Boolean(mgmtBusy),
+    },
+  });
   const connPres = connectionStatusPresentation(connectionStatus);
 
   const handleSelectComputer = (computer: Computer) => {

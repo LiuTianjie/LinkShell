@@ -527,12 +527,19 @@ export class RelayClient {
       this.stopPinging();
       this.failPending("与网关的连接断开了");
       if (this.statusValue === "stopped") return;
-      // Transient dual-socket handoffs can trigger 4000; retry a few times with wide jitter,
-      // and only stop permanently when another peer persistently reclaims the identity.
+      // Transient dual-socket handoffs can trigger 4000; retry a few times with wide jitter.
+      // A phone/device stops permanently when replaced >3 times, while a computer (`role === "machine"`)
+      // drops to a slow 60–120s self-healing cadence so a surviving Host never stays permanently offline
+      // after a transient upgrade or duplicate-process storm subsides.
       if (event.code === 4000) {
         this.replacedCount += 1;
         this.setStatus("offline", { code: "replaced", message: "这台设备已在别处连上网关" });
-        if (this.replacedCount > 3) return;
+        if (this.replacedCount > 3) {
+          if (this.options.role !== "machine") return;
+          const slowDelay = 60_000 + Math.random() * 60_000;
+          this.timer = setTimeout(() => this.open(), slowDelay);
+          return;
+        }
         const delay = 5_000 + Math.random() * 10_000;
         this.timer = setTimeout(() => this.open(), delay);
         return;

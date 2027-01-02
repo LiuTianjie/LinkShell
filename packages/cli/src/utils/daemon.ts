@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { homedir, uptime } from "node:os";
 import { execFileSync, spawn } from "node:child_process";
+import { currentBundleStamp, readHostLockPid, resolveHostRunDir } from "./bundle-stamp.js";
 import { parsePid } from "./pid.js";
 
 const LINKSHELL_DIR = process.env.LINKSHELL_HOME || join(homedir(), ".linkshell");
@@ -58,17 +59,17 @@ function readCliPackageVersion(): string | undefined {
 }
 
 function hostLaunchStatePath(home = LINKSHELL_DIR): string {
-  return join(home, "run", "host-launch.json");
+  return join(resolveHostRunDir(home), "host-launch.json");
 }
 
-/** Atomically writes `<home>/run/host-launch.json` so Desktop UI can distinguish `"starting"` from `"unreachable"`. */
+/** Atomically writes `<runDir>/host-launch.json` so Desktop UI can distinguish `"starting"` from `"unreachable"`. */
 export function saveHostLaunchState(
   pid: number,
   version: string | undefined = readCliPackageVersion(),
   home = LINKSHELL_DIR,
   startedAt = Date.now(),
 ): void {
-  const runDir = join(home, "run");
+  const runDir = resolveHostRunDir(home);
   ensurePrivateDir(home);
   ensurePrivateDir(runDir);
   const target = hostLaunchStatePath(home);
@@ -106,7 +107,11 @@ export function readHostLaunchState(home = LINKSHELL_DIR): HostLaunchState | und
   }
 }
 
-export function clearHostLaunchState(home = LINKSHELL_DIR): void {
+export function clearHostLaunchState(home = LINKSHELL_DIR, expectedPid?: number): void {
+  if (expectedPid !== undefined) {
+    const current = readHostLaunchState(home);
+    if (!current || current.pid !== expectedPid) return;
+  }
   try { unlinkSync(hostLaunchStatePath(home)); } catch {}
 }
 
@@ -147,9 +152,17 @@ export function saveHostLaunch(pid: number, tcpPort?: number): void {
   ensurePrivateDir(LINKSHELL_DIR);
   const env = Object.fromEntries(HOST_ENV.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
   if (tcpPort !== undefined) env.LINKSHELL_DEV_PORT = String(tcpPort);
+  const bundleStamp = currentBundleStamp(process.env.LINKSHELL_APP_BUNDLE);
   writeFileSync(
     hostLaunchFile,
-    `${JSON.stringify({ pid, env, executable: process.execPath, entry: process.argv[1], appBundle: process.env.LINKSHELL_APP_BUNDLE })}\n`,
+    `${JSON.stringify({
+      pid,
+      env,
+      executable: process.execPath,
+      entry: process.argv[1],
+      appBundle: process.env.LINKSHELL_APP_BUNDLE,
+      ...(bundleStamp ? { bundleStamp } : {}),
+    })}\n`,
     { mode: 0o600 },
   );
   tightenFileMode(hostLaunchFile, 0o600);
@@ -434,11 +447,11 @@ export function readPid(service: ServiceName): number | null {
     // Written before the computer last started (a logoff or power cut left it): whatever runs under
     // that pid now is some other process, and believing it would keep the host from being started.
     if (statSync(file).mtimeMs < Date.now() - uptime() * 1000 - 60_000) {
-      removePid(service);
+      removePid(service, pid);
       return null;
     }
     if (!isProcessAlive(pid)) {
-      removePid(service);
+      removePid(service, pid);
       return null;
     }
     if (process.platform === "win32") {
@@ -447,11 +460,11 @@ export function readPid(service: ServiceName): number | null {
       // unverified PID, but keep the living daemon's records for the next check.
       if (!command) return null;
       if (!matchesServiceProcess(service, command, service === "host" ? readSavedHostEntry(pid) : undefined)) {
-        removePid(service);
+        removePid(service, pid);
         return null;
       }
     } else if (!verifyDaemonIdentity(service, pid)) {
-      removePid(service);
+      removePid(service, pid);
       return null;
     }
     return pid;
@@ -460,21 +473,62 @@ export function readPid(service: ServiceName): number | null {
   }
 }
 
-export function removePid(service: ServiceName): void {
-  try { unlinkSync(pidFile(service)); } catch {}
-  if (service === "host") {
-    try { unlinkSync(hostLaunchFile); } catch {}
-    clearHostLaunchState(LINKSHELL_DIR);
+function readJsonPid(filePath: string): number | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { pid?: unknown };
+    return typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : undefined;
+  } catch {
+    return undefined;
   }
-  if (service === "gateway") { try { unlinkSync(gatewayLaunchFile); } catch {} }
 }
 
-function cleanupForcedArtifacts(service: ServiceName): void {
-  removePid(service);
+/**
+ * Removes daemon PID/launch files. When `expectedPid` is provided, each artifact is unlinked ONLY
+ * if its recorded owner PID matches `expectedPid`, preventing a dying old Host from deleting a
+ * newly spawned replacement Host's live PID/launch/lock/socket files.
+ */
+export function removePid(service: ServiceName, expectedPid?: number): void {
+  const file = pidFile(service);
+  if (expectedPid === undefined) {
+    try { unlinkSync(file); } catch {}
+  } else {
+    try {
+      const current = parsePid(readFileSync(file, "utf8"));
+      if (current === expectedPid) unlinkSync(file);
+    } catch {}
+  }
   if (service === "host") {
-    try { unlinkSync(join(LINKSHELL_DIR, "run", "host.lock")); } catch {}
+    if (expectedPid === undefined || readJsonPid(hostLaunchFile) === expectedPid) {
+      try { unlinkSync(hostLaunchFile); } catch {}
+    }
+    clearHostLaunchState(LINKSHELL_DIR, expectedPid);
+  }
+  if (service === "gateway") {
+    if (expectedPid === undefined || readJsonPid(gatewayLaunchFile) === expectedPid) {
+      try { unlinkSync(gatewayLaunchFile); } catch {}
+    }
+  }
+}
+
+export function cleanupForcedArtifacts(service: ServiceName, expectedPid?: number): void {
+  removePid(service, expectedPid);
+  if (service === "host") {
+    const runDir = resolveHostRunDir(LINKSHELL_DIR);
+    if (expectedPid !== undefined) {
+      const lockOwner = readHostLockPid(LINKSHELL_DIR);
+      // Preserve host.lock and host.sock whenever a different live LinkShell Host already owns them.
+      if (
+        lockOwner !== null &&
+        lockOwner !== expectedPid &&
+        isProcessAlive(lockOwner) &&
+        verifyDaemonIdentity("host", lockOwner)
+      ) {
+        return;
+      }
+    }
+    try { unlinkSync(join(runDir, "host.lock")); } catch {}
     if (process.platform !== "win32") {
-      try { unlinkSync(join(LINKSHELL_DIR, "run", "host.sock")); } catch {}
+      try { unlinkSync(join(runDir, "host.sock")); } catch {}
     }
   }
 }
@@ -698,15 +752,15 @@ export function stopDaemon(service: ServiceName): boolean {
   const pid = readPid(service);
   if (!pid) return false;
   if (!verifyDaemonIdentity(service, pid)) {
-    removePid(service);
+    removePid(service, pid);
     return false;
   }
   try {
     process.kill(pid, "SIGTERM");
-    removePid(service);
+    removePid(service, pid);
     return true;
   } catch {
-    removePid(service);
+    removePid(service, pid);
     return false;
   }
 }
@@ -734,9 +788,7 @@ export async function stopDaemonAndWait(
   if (!pid) return false;
   if (!verifyDaemonIdentity(service, pid)) {
     // Never signal an unrelated process if a PID was recycled.
-    try {
-      if (parsePid(readFileSync(pidFile(service), "utf8")) === pid) removePid(service);
-    } catch {}
+    removePid(service, pid);
     return false;
   }
 
@@ -750,7 +802,7 @@ export async function stopDaemonAndWait(
       process.kill(pid, "SIGTERM");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-        if (readPid(service) === null) removePid(service);
+        removePid(service, pid);
         return true;
       }
       throw error;
@@ -758,7 +810,7 @@ export async function stopDaemonAndWait(
   }
 
   if (await waitForProcessExit(pid, Date.now() + timeoutMs)) {
-    if (readPid(service) === null) removePid(service);
+    removePid(service, pid);
     return true;
   }
 
@@ -766,7 +818,7 @@ export async function stopDaemonAndWait(
     throw new Error(`LinkShell ${service} did not stop within ${timeoutMs / 1000}s; see ${getLogFile(service)}`);
   }
 
-  // Graceful shutdown hung: escalate to SIGKILL and sweep stale PID/lock artifacts.
+  // Graceful shutdown hung: escalate to SIGKILL and sweep stale PID/lock artifacts owned by this PID.
   try {
     process.kill(pid, "SIGKILL");
   } catch (error) {
@@ -774,7 +826,7 @@ export async function stopDaemonAndWait(
   }
 
   if (await waitForProcessExit(pid, Date.now() + 3_000)) {
-    cleanupForcedArtifacts(service);
+    cleanupForcedArtifacts(service, pid);
     return true;
   }
 

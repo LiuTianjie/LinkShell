@@ -112,7 +112,7 @@ export class Management {
 
   action(name: string, input?: unknown) {
     const allowed: Record<string, number> = {
-      start: 45_000, stop: 45_000, restart: 45_000, logout: 60_000, "connect-gateway": 60_000,
+      start: 55_000, stop: 45_000, restart: 65_000, logout: 25_000, "connect-gateway": 60_000,
       "account-refresh": 60_000, "set-gateway": 60_000, "set-password": 45_000, "remove-password": 45_000,
       "prepare-update": 60_000, "recover-update": 60_000, "stop-update-host": 45_000,
       "quit-host": 55_000, "quit-all": 55_000,

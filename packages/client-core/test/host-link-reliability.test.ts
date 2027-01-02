@@ -466,12 +466,18 @@ describe("HostLink reliability", () => {
     await vi.advanceTimersByTimeAsync(59_000);
     expect(sockets).toHaveLength(2);
 
-    // Returning to the foreground (reconnectNow) retries immediately instead of being ignored.
+    // Returning to the foreground (reconnectNow) retries immediately and clears stale rejection
+    // so new RPC calls wait on the live handshake instead of failing fast with the old error.
     link.reconnectNow();
     expect(sockets).toHaveLength(3);
+    const healedCall = link.call("projects.list", { limit: 10 }, 5_000);
     sockets[2]!.open();
     await vi.advanceTimersByTimeAsync(0);
     expect(link.status).toBe("online");
+    const healedReq = sockets[2]!.sent.find((f) => f.method === "projects.list");
+    expect(healedReq).toBeDefined();
+    sockets[2]!.resolve(healedReq!.id, { projects: [] });
+    await expect(healedCall).resolves.toEqual({ projects: [] });
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sockets).toHaveLength(3);
   });

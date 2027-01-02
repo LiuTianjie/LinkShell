@@ -617,4 +617,37 @@ describe("gateway v2 end to end", () => {
     await until(() => changes.at(-1) === "off");
     expect((await local.call("gateway.status", {})).status).toBe("off");
   });
+
+  it("notifies Account A devices with offline presence and machines.changed when a machine switches directly to Account B", async () => {
+    const { url, host } = await world({ machineToken: "token-alice" });
+    const machineIdentity = host.gateway!.identity;
+    const alicePhone = device(url, "Alice's phone", "token-alice");
+    await alicePhone.relay.waitOnline(5000);
+    expect((await alicePhone.relay.request("machines.list", {})).machines).toMatchObject([
+      { id: machineIdentity.id, online: true, via: "account" },
+    ]);
+
+    const aliceEvents: Array<{ kind: string; id?: string; online?: boolean }> = [];
+    alicePhone.relay.on("presence", ({ id, online }) => aliceEvents.push({ kind: "presence", id, online }));
+    alicePhone.relay.on("machines.changed", () => aliceEvents.push({ kind: "machines.changed" }));
+
+    // Same machine identity re-authenticates directly under Account B ("token-bob").
+    const bobMachine = new RelayClient({
+      url: url + RELAY_PATH,
+      identity: machineIdentity,
+      role: "machine",
+      name: "Switched Mac",
+      token: () => "token-bob",
+      createSocket: (target) => new WebSocket(target) as unknown as RelaySocket,
+    });
+    cleanups.push(() => bobMachine.stop());
+    bobMachine.start();
+    expect(await bobMachine.waitOnline(5000)).toBe(true);
+
+    await until(() =>
+      aliceEvents.some((ev) => ev.kind === "presence" && ev.id === machineIdentity.id && ev.online === false) &&
+      aliceEvents.some((ev) => ev.kind === "machines.changed"),
+    );
+    expect((await alicePhone.relay.request("machines.list", {})).machines).toEqual([]);
+  });
 });

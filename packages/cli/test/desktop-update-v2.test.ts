@@ -488,4 +488,61 @@ describe("desktop-update v1 -> v2 compatibility and non-deadlock guarantees (#13
 
     expect(reaped).toBe(1);
   });
+
+  it("triggers Clean-Takeover on an unresponsive host past the cold-start window and on a replaced same-version bundle", async () => {
+    // 1. Unresponsive host (live === undefined, pid === 42, not cold-starting)
+    vi.mocked(withRunningHost).mockResolvedValue(undefined);
+    let launched = false;
+    const startDaemon = vi.fn(async () => {
+      launched = true;
+      return join(state.home, "run", "host.sock");
+    });
+    await recoverDesktopUpdate("2.0.0", {
+      takeoverDeps: {
+        inspectInventory: emptyInventory,
+        queryLiveHost: async () =>
+          launched
+            ? {
+                machine: { machineId: "same-machine", hostVersion: "2.0.0", relayMachineId: "same-key", hostname: "mac", platform: "darwin", protocol: 5, agents: [] } as never,
+                gateway: { status: "online", url: "wss://gateway.itool.tech", devices: [] } as never,
+              }
+            : undefined,
+        sendShutdownRpc: async () => {},
+        startDaemon,
+        signalProcess: async () => {},
+        reapHostOrphans: async () => 0,
+      },
+    });
+    expect(startDaemon).toHaveBeenCalledTimes(1);
+    const report1 = JSON.parse(readFileSync(join(state.home, "last-takeover.json"), "utf8"));
+    expect(report1.reason).toBe("unresponsive-host");
+
+    // 2. Replaced same-version bundle (host-launch.json recorded a different bundleStamp)
+    writeFileSync(
+      join(state.home, "host-launch.json"),
+      JSON.stringify({ pid: 42, appBundle: state.app, bundleStamp: "old-dev:old-ino:123" }),
+    );
+    vi.mocked(withRunningHost).mockResolvedValue({
+      machine: { machineId: "same-machine", hostVersion: "2.0.0", relayMachineId: "same-key" },
+      gateway: { status: "online", machine: { id: "same-key" }, devices: [] },
+    } as never);
+    startDaemon.mockClear();
+    launched = false;
+    await recoverDesktopUpdate("2.0.0", {
+      takeoverDeps: {
+        inspectInventory: emptyInventory,
+        queryLiveHost: async () => ({
+          machine: { machineId: "same-machine", hostVersion: "2.0.0", relayMachineId: "same-key", hostname: "mac", platform: "darwin", protocol: 5, agents: [] } as never,
+          gateway: { status: "online", url: "wss://gateway.itool.tech", devices: [] } as never,
+        }),
+        sendShutdownRpc: async () => {},
+        startDaemon,
+        signalProcess: async () => {},
+        reapHostOrphans: async () => 0,
+      },
+    });
+    expect(startDaemon).toHaveBeenCalledTimes(1);
+    const report2 = JSON.parse(readFileSync(join(state.home, "last-takeover.json"), "utf8"));
+    expect(report2.reason).toBe("foreign-host");
+  });
 });

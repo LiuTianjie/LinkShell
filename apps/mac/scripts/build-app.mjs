@@ -31,6 +31,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Release wrappers (e.g. linkshell-mac-release) set umask 0077 to protect temporary
+// credential files; restore 0022 before creating bundle artifacts so Sparkle BinaryDelta
+// sees standard 0755/0644 permissions inside LinkShell.app.
+process.umask(0o022);
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const BUNDLE_ID = "com.bd.linkshell.host";
 const MINIMUM_SYSTEM = "13.0";

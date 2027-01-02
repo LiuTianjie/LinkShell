@@ -403,11 +403,18 @@ function readKnownHomePids(home: string): { pids: Set<number>; bridgePid: number
   if (hostPid) pids.add(hostPid);
   const bridgePid = readHomePidFile(join(home, "bridge.pid"));
   if (bridgePid) pids.add(bridgePid);
-  for (const launchFile of [join(home, "host-launch.json"), join(home, "run", "host-launch.json")]) {
+  for (const launchFile of [join(home, "host-launch.json"), join(home, "run", "host-launch.json"), join(home, "run", "host.lock")]) {
     try {
-      const parsed = JSON.parse(readFileSync(launchFile, "utf8")) as { pid?: unknown };
-      if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
-        pids.add(parsed.pid);
+      const raw = readFileSync(launchFile, "utf8").trim();
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as { pid?: unknown };
+        if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
+          pids.add(parsed.pid);
+        }
+      } catch {
+        const num = Number(raw);
+        if (Number.isSafeInteger(num) && num > 0) pids.add(num);
       }
     } catch {}
   }

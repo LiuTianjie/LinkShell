@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { isPidAlive } from "./utils/pid.js";
@@ -7,11 +7,15 @@ import { isPidAlive } from "./utils/pid.js";
 const AUTH_DIR = process.env.LINKSHELL_HOME || join(homedir(), ".linkshell");
 const AUTH_FILE = join(AUTH_DIR, "auth.json");
 const LOCK_FILE = join(AUTH_DIR, "auth.lock");
+const LOCK_RECLAIM_FILE = join(AUTH_DIR, "auth.lock.reclaim");
+const PENDING_ACCOUNT_LEAVE_FILE = join(AUTH_DIR, "pending-account-leave.json");
 const REFRESH_MARGIN_MS = 120_000;
 const EXCHANGE_TIMEOUT_MS = 15_000;
 const LOCK_STALE_MS = 20_000;
-/** Only steal a lock held by a *live* PID after it has clearly wedged past the HTTP timeout. */
-const LOCK_LIVE_STALE_MS = 60_000;
+/** Only steal a lock held by a *live* PID after 5 minutes so macOS sleep/wake never triggers duplicate refresh-token rotation. */
+const LOCK_LIVE_STALE_MS = 300_000;
+const LOCK_HEARTBEAT_MS = 5_000;
+const LOCK_RECLAIM_STALE_MS = 10_000;
 const LOCK_WAIT_MS = 16_000;
 const LOCK_POLL_MS = 50;
 const DEAD_RECHECK_DELAY_MS = 250;
@@ -83,6 +87,8 @@ export function loadAuth(home = AUTH_DIR): AuthTokens | null {
 
 export function saveAuth(tokens: AuthTokens): void {
   writeAuthFileAtomic(JSON.stringify(tokens, null, 2) + "\n");
+  // A fresh sign-in supersedes any deferred offline logout marker.
+  try { unlinkSync(PENDING_ACCOUNT_LEAVE_FILE); } catch {}
 }
 
 export function clearAuth(): void {
@@ -149,14 +155,62 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function readLockOwnerPid(): number | null {
+function parseLockOwnerPid(raw: string): number | null {
+  const first = raw.trim().split(":", 1)[0] ?? "";
+  const pid = Number.parseInt(first, 10);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
+/**
+ * Atomically inspects and reclaims a stale `auth.lock` behind an `O_CREAT | O_EXCL` reclaim guard
+ * (`auth.lock.reclaim`) and verifies the exact observed token before unlinking, eliminating the
+ * multi-process blind-unlink TOCTOU race where Process C could unlink Process B's newly acquired live lock.
+ */
+function tryReclaimStaleRefreshLock(observedRaw: string): boolean {
+  const reclaimToken = `${process.pid}:${randomBytes(6).toString("hex")}\n`;
+  let reclaimFd: number;
   try {
-    const raw = readFileSync(LOCK_FILE, "utf8").trim();
-    const first = raw.split(":", 1)[0] ?? "";
-    const pid = Number.parseInt(first, 10);
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
+    reclaimFd = openSync(LOCK_RECLAIM_FILE, "wx", 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "EEXIST") {
+      try {
+        if (Date.now() - statSync(LOCK_RECLAIM_FILE).mtimeMs > LOCK_RECLAIM_STALE_MS) {
+          unlinkSync(LOCK_RECLAIM_FILE);
+        }
+      } catch {}
+    }
+    return false;
+  }
+  try {
+    try { writeFileSync(reclaimFd, reclaimToken, "utf8"); } catch {}
+    try { closeSync(reclaimFd); } catch {}
+
+    let currentRaw: string;
+    let ageMs: number;
+    try {
+      currentRaw = readFileSync(LOCK_FILE, "utf8");
+      ageMs = Date.now() - statSync(LOCK_FILE).mtimeMs;
+    } catch {
+      return false;
+    }
+    if (currentRaw !== observedRaw) return false;
+    if (ageMs <= LOCK_STALE_MS) return false;
+    const ownerPid = parseLockOwnerPid(currentRaw);
+    const ownerAlive = ownerPid !== null && isPidAlive(ownerPid);
+    if (ownerAlive && ageMs <= LOCK_LIVE_STALE_MS) return false;
+
+    try {
+      unlinkSync(LOCK_FILE);
+      return true;
+    } catch {
+      return false;
+    }
+  } finally {
+    try {
+      if (readFileSync(LOCK_RECLAIM_FILE, "utf8") === reclaimToken) {
+        unlinkSync(LOCK_RECLAIM_FILE);
+      }
+    } catch {}
   }
 }
 
@@ -164,8 +218,8 @@ function readLockOwnerPid(): number | null {
  * Serializes refresh across the host daemon, desktop sidecar, and CLI processes sharing
  * `~/.linkshell/auth.json` so two processes never send the same rotating refresh token at once.
  *
- * Checks owner PID liveness before breaking a stale lock (preventing macOS sleep/wake lock theft
- * that triggers server-side refresh-token family revocation) and verifies ownership before unlink.
+ * Refreshes lock mtime while held, checks owner PID liveness with a sleep/wake-safe grace window
+ * before breaking a stale lock, and serializes stale-lock unlink behind an atomic reclaim guard.
  */
 async function acquireRefreshLock(signal?: AbortSignal): Promise<(() => void) | "aborted" | null> {
   const deadline = Date.now() + LOCK_WAIT_MS;
@@ -177,7 +231,20 @@ async function acquireRefreshLock(signal?: AbortSignal): Promise<(() => void) | 
       const fd = openSync(LOCK_FILE, "wx", 0o600);
       try { writeFileSync(fd, lockToken, "utf8"); } catch {}
       try { closeSync(fd); } catch {}
+      const heartbeat = setInterval(() => {
+        try {
+          if (readFileSync(LOCK_FILE, "utf8") === lockToken) {
+            const now = new Date();
+            utimesSync(LOCK_FILE, now, now);
+          }
+        } catch {}
+      }, LOCK_HEARTBEAT_MS);
+      heartbeat.unref?.();
+      let released = false;
       return () => {
+        if (released) return;
+        released = true;
+        clearInterval(heartbeat);
         try {
           if (readFileSync(LOCK_FILE, "utf8") === lockToken) {
             unlinkSync(LOCK_FILE);
@@ -188,13 +255,13 @@ async function acquireRefreshLock(signal?: AbortSignal): Promise<(() => void) | 
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code !== "EEXIST") return null;
       try {
+        const observedRaw = readFileSync(LOCK_FILE, "utf8");
         const ageMs = Date.now() - statSync(LOCK_FILE).mtimeMs;
         if (ageMs > LOCK_STALE_MS) {
-          const ownerPid = readLockOwnerPid();
+          const ownerPid = parseLockOwnerPid(observedRaw);
           const ownerAlive = ownerPid !== null && isPidAlive(ownerPid);
           // Never steal a lock held by a live process on brief sleep/wake spikes; wait until clearly wedged.
-          if (!ownerAlive || ageMs > LOCK_LIVE_STALE_MS) {
-            unlinkSync(LOCK_FILE);
+          if ((!ownerAlive || ageMs > LOCK_LIVE_STALE_MS) && tryReclaimStaleRefreshLock(observedRaw)) {
             continue;
           }
         }

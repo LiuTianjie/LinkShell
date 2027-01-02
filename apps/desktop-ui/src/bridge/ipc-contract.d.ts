@@ -108,6 +108,12 @@ export interface DesktopWsTicket {
   wsUrl: string;
 }
 
+export type DesktopLocalWsEvent =
+  | { id: string; type: "open" }
+  | { id: string; type: "message"; data: string }
+  | { id: string; type: "error"; message?: string }
+  | { id: string; type: "close"; code: number; reason: string };
+
 export interface DesktopAbout {
   version: string;
   electron?: string;

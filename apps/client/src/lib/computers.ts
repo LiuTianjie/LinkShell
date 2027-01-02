@@ -169,6 +169,34 @@ const relayAccounts = new Map<string, string | undefined>();
 const discoveryRequests = new Map<string, number>();
 type DiscoveryStatus = "loading" | "ready" | "failed" | "refused";
 
+export interface RelayPresenceWakeEvent {
+  gateway: string;
+  machineId?: string;
+}
+
+const presenceWakeListeners = new Set<(event: RelayPresenceWakeEvent) => void>();
+
+/**
+ * Fires immediately when a gateway socket comes online or announces a computer as online,
+ * letting pooled `HostLink`s skip 15–60s backoff timers and reconnect right away.
+ */
+export function onRelayPresenceWake(listener: (event: RelayPresenceWakeEvent) => void): () => void {
+  presenceWakeListeners.add(listener);
+  return () => {
+    presenceWakeListeners.delete(listener);
+  };
+}
+
+function notifyPresenceWake(event: RelayPresenceWakeEvent): void {
+  for (const listener of [...presenceWakeListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // Isolate individual listeners.
+    }
+  }
+}
+
 function discoveryFailure(code?: string): "failed" | "refused" {
   return !code || ["offline", "timeout", "disconnected", "connect_failed", "closed"].includes(code) ? "failed" : "refused";
 }
@@ -213,13 +241,17 @@ export function relayFor(gateway: string): RelayClient {
           : {}),
       };
     });
-    if (status === "online") refresh();
+    if (status === "online") {
+      refresh();
+      notifyPresenceWake({ gateway: url });
+    }
   });
   relay.on("presence", ({ id, online }) => {
     if (!current()) return;
     // A computer that just joined the account is announced before this list knows it.
     if (online && !useComputers.getState().live[url]?.some((machine) => machine.id === id)) refresh();
     else useComputers.getState().setOnline(url, id, online);
+    if (online) notifyPresenceWake({ gateway: url, machineId: id });
   });
   relay.on("machines.changed", refresh);
   relay.start();

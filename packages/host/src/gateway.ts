@@ -1,5 +1,5 @@
 import type { MachineFormFactor } from "@linkshell/wire";
-import { existsSync, readFileSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { hostname, platform } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -147,10 +147,12 @@ export class GatewayLink {
   private readonly relay: RelayClient;
   private readonly devicesPath: string;
   private readonly pendingRevocationsPath: string;
+  private readonly pendingAccountLeavePath: string;
   private devices: PairedDevice[];
   private readonly pendingRevocations: Set<string>;
   private readonly pendingPairs = new Map<string, PendingPair>();
   private revocationFlush?: Promise<void>;
+  private pendingAccountLeaveFlush?: Promise<void>;
   private pairing?: Pairing;
   private readonly tunnels = new Map<string, Tunnel>();
   private readonly flows = new Map<string, DeviceFlow>();
@@ -168,6 +170,7 @@ export class GatewayLink {
   private turnRetryAt = 0;
   private stopped = false;
   private accountLeaving = false;
+  private leaveInFlight = 0;
   private lifecycle = 0;
   /** Channels told `close` because they are unknown here, per device, in the current window. */
   private readonly unknownReplies = new Map<string, { since: number; channels: Set<string> }>();
@@ -176,6 +179,7 @@ export class GatewayLink {
     this.identity = loadIdentity(options.home);
     this.devicesPath = join(options.home, "paired-devices.json");
     this.pendingRevocationsPath = join(options.home, "pending-revocations.json");
+    this.pendingAccountLeavePath = join(options.home, "pending-account-leave.json");
     this.devices = this.loadDevices();
     this.pendingRevocations = new Set(this.loadPendingRevocations());
     this.name = options.name ?? (process.env.LINKSHELL_MACHINE_NAME || hostname()).replace(/\.local$/, "");
@@ -195,7 +199,10 @@ export class GatewayLink {
     });
     this.relay.onStatus((status, error) => {
       if (status === "online") {
+        // A fresh online connection after an earlier logout/re-login must never stay stuck refusing account tunnels.
+        if (this.leaveInFlight === 0) this.accountLeaving = false;
         this.options.log(`[gateway] online as ${this.identity.id.slice(0, 8)}${this.relay.account ? ` (${this.relay.account.email ?? "account"})` : ""}`);
+        void this.flushPendingAccountLeave();
         void this.flushPendingRevocations();
         void this.refreshPresence();
         void this.flushName();
@@ -258,12 +265,85 @@ export class GatewayLink {
 
   /** Explicit logout revokes the gateway's durable account binding before disconnecting. */
   async leaveAccount(): Promise<void> {
+    this.leaveInFlight += 1;
     this.accountLeaving = true;
+    // Persist the logout intent before calling the gateway so an offline logout is automatically
+    // flushed on reconnect and can never silently resurrect the old account via tokenless fallback.
+    this.savePendingAccountLeave();
     for (const tunnel of this.tunnels.values()) {
       if (tunnel.via === "account") this.closeTunnel(tunnel, "account signed out", true);
     }
-    if (!(await this.relay.waitOnline(3000))) throw RpcError.app("offline", "无法连接网关以解除账号绑定");
-    await this.relay.request("account.leave", {}, 5000);
+    try {
+      if (!(await this.relay.waitOnline(2_500))) throw RpcError.app("offline", "无法连接网关以解除账号绑定");
+      await this.relay.request("account.leave", {}, 3_500);
+      this.clearPendingAccountLeave();
+    } catch (error) {
+      // Never leave the host permanently refusing account tunnels on transient logout errors once a new sign-in clears the marker.
+      if (!this.stopped) this.accountLeaving = false;
+      throw error;
+    } finally {
+      this.leaveInFlight = Math.max(0, this.leaveInFlight - 1);
+    }
+  }
+
+  private hasPendingAccountLeave(): boolean {
+    return existsSync(this.pendingAccountLeavePath);
+  }
+
+  private savePendingAccountLeave(): void {
+    try {
+      writePrivateFileAtomic(this.pendingAccountLeavePath, `${JSON.stringify({ requestedAt: Date.now() })}\n`);
+    } catch {
+      // Best-effort durable marker.
+    }
+  }
+
+  private clearPendingAccountLeave(): void {
+    try {
+      rmSync(this.pendingAccountLeavePath, { force: true });
+    } catch {
+      // Already removed.
+    }
+  }
+
+  /**
+   * Flushes a deferred offline logout (`pending-account-leave.json`) as soon as the gateway is online,
+   * preventing the gateway's tokenless `existing.userId` inheritance from resurrecting a logged-out account.
+   */
+  private flushPendingAccountLeave(): Promise<void> {
+    if (this.pendingAccountLeaveFlush) return this.pendingAccountLeaveFlush;
+    if (this.stopped || this.relay.status !== "online" || !this.hasPendingAccountLeave()) {
+      return Promise.resolve();
+    }
+    const lifecycle = this.lifecycle;
+    this.pendingAccountLeaveFlush = (async () => {
+      const activeToken = await Promise.resolve(this.options.token?.()).catch(() => undefined);
+      if (this.stopped || lifecycle !== this.lifecycle) return;
+      if (activeToken) {
+        // User signed back in; supersede the stale offline-logout marker.
+        this.clearPendingAccountLeave();
+        return;
+      }
+      for (const tunnel of this.tunnels.values()) {
+        if (tunnel.via === "account") this.closeTunnel(tunnel, "account signed out", true);
+      }
+      if (!this.relay.account) {
+        this.clearPendingAccountLeave();
+        return;
+      }
+      try {
+        await this.relay.request("account.leave", {}, 3_500);
+        if (this.stopped || lifecycle !== this.lifecycle) return;
+        this.clearPendingAccountLeave();
+        this.options.log("[gateway] flushed deferred offline account logout");
+        this.reauthenticate();
+      } catch (error) {
+        this.options.log(`[gateway] deferred account logout failed; will retry on reconnect: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    })().finally(() => {
+      this.pendingAccountLeaveFlush = undefined;
+    });
+    return this.pendingAccountLeaveFlush;
   }
 
   /** Keep active tunnels intact when a recent gateway supports metadata updates. */
@@ -607,7 +687,7 @@ export class GatewayLink {
   private authorize(from: PublicIdentity, via: "paired" | "account"): PublicIdentity | undefined {
     const paired = this.devices.find((device) => device.id === from.id);
     if (paired) return paired.signKey === from.signKey && paired.boxKey === from.boxKey ? paired : undefined;
-    if (via === "account" && this.relay.account && !this.accountLeaving) return from;
+    if (via === "account" && this.relay.account && !this.accountLeaving && !this.hasPendingAccountLeave()) return from;
     return undefined;
   }
 

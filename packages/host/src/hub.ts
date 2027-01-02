@@ -450,9 +450,23 @@ export class SessionHub {
     await this.sides.stop((sessionId) => this.sideTarget(sessionId));
     const warming = [...this.warming];
     await Promise.allSettled([...this.drivers.values()].map((driver) => driver.stop()));
-    // A driver already inside start() can finish spawning after the first stop. Drain it
-    // before releasing its registry/DB, and stop that driver once more if necessary.
-    await Promise.allSettled(warming.map(async ([id, ready]) => { await ready; await this.drivers.get(id)?.stop(); }));
+    // A driver already inside start() can finish spawning after the first stop. Drain it briefly
+    // before releasing its registry/DB, and stop that driver once more if necessary, without
+    // letting a slow 30s warm-up block host restart/shutdown.
+    await Promise.allSettled(
+      warming.map(async ([id, ready]) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const settled = await Promise.race([
+          ready.then(() => true, () => true),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), 2_000);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (settled) await this.drivers.get(id)?.stop();
+      }),
+    );
     await this.previews.stop();
   }
 

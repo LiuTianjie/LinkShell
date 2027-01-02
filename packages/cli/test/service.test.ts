@@ -31,6 +31,7 @@ import {
   runInstallService,
   runServiceStatus,
   runUninstallService,
+  startManagedHostService,
   stopHostByPidFile,
   stopManagedHostService,
   unitMatchesHome,
@@ -387,6 +388,34 @@ describe("service execution, --dry-run, and uninstall", () => {
         { runner, stopExistingHost: async () => false, stdout: () => {} },
       ),
     ).rejects.toThrow(/Input\/output error.*active macOS user GUI session/);
+  });
+
+  it("retries launchctl bootstrap briefly after a successful bootout hits macOS async teardown race", async () => {
+    const tempHome = makeTempDir("lsh-svc-mac-race-");
+    let bootstrapAttempts = 0;
+    const runner = vi.fn(async (_command: string, args: string[]): Promise<CommandResult> => {
+      if (args[0] === "bootout") return { exitCode: 0, stdout: "", stderr: "" };
+      if (args[0] === "bootstrap") {
+        bootstrapAttempts += 1;
+        if (bootstrapAttempts === 1) {
+          return { exitCode: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    await runInstallService(
+      {
+        platform: "darwin",
+        homeDir: tempHome,
+        uid: 501,
+        entryScript: "/opt/linkshell/index.js",
+        env: { HOME: tempHome, PATH: "/usr/bin" },
+      },
+      { runner, stopExistingHost: async () => false, stdout: () => {} },
+    );
+    expect(bootstrapAttempts).toBe(2);
   });
 
   it("ignores stale host.pid files during installation", async () => {
@@ -1090,5 +1119,117 @@ describe("service-status parsing and output", () => {
       unrelated.kill("SIGKILL");
       await exited;
     }
+  });
+
+  it("unloads a loaded-but-not-running macOS LaunchAgent in stopManagedHostService so KeepAlive cannot respawn a fighting Host", async () => {
+    const plan = planInstallService({
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      uid: 501,
+      nodePath: "/Applications/LinkShell.app/Contents/MacOS/node",
+      execArgv: [],
+      entryScript: "/Applications/LinkShell.app/Contents/Resources/runtime/cli/dist/cli/src/index.js",
+      env: { HOME: "/Users/alice" },
+    });
+    const files = new Map<string, string>([[plan.filePath, plan.fileContent]]);
+    const fsMock: ServiceFs = {
+      existsSync: (p) => files.has(p),
+      mkdirSync: () => {},
+      readFileSync: (p) => files.get(p) ?? "",
+      writeFileSync: (p, data) => { files.set(p, data); },
+      rmSync: (p) => { files.delete(p); },
+    };
+    const calls: string[] = [];
+    const runner = vi.fn(async (cmd: string, args: string[]): Promise<CommandResult> => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "print") {
+        // Loaded in launchd, currently between KeepAlive crash-throttle ticks (`state = not running`).
+        return {
+          exitCode: 0,
+          stdout: "gui/501/com.bd.linkshell.cli-host = {\n\tstate = not running\n\tlast exit code = 1\n}\n",
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const outcome = await stopManagedHostService(
+      { platform: "darwin", homeDir: "/Users/alice", uid: 501, entryScript: "/Applications/LinkShell.app/Contents/Resources/runtime/cli/dist/cli/src/index.js", env: { HOME: "/Users/alice" } },
+      { fs: fsMock, runner },
+    );
+    expect(outcome).toBe("stopped");
+    expect(calls).toContain("launchctl bootout gui/501/com.bd.linkshell.cli-host");
+  });
+
+  it("boots out an orphaned loaded macOS LaunchAgent even if its plist file was deleted (P1-1)", async () => {
+    const fsMock: ServiceFs = {
+      existsSync: () => false,
+      mkdirSync: () => {},
+      readFileSync: () => "",
+      writeFileSync: () => {},
+      rmSync: () => {},
+    };
+    const calls: string[] = [];
+    const runner = vi.fn(async (cmd: string, args: string[]): Promise<CommandResult> => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "print") {
+        return { exitCode: 0, stdout: "gui/501/com.bd.linkshell.cli-host = {\n\tstate = running\n\tpid = 4321\n}\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const outcome = await stopManagedHostService(
+      { platform: "darwin", homeDir: "/Users/alice", uid: 501, entryScript: "/opt/linkshell/index.js", env: { HOME: "/Users/alice" } },
+      { fs: fsMock, runner },
+    );
+    expect(outcome).toBe("stopped");
+    expect(calls).toContain("launchctl bootout gui/501/com.bd.linkshell.cli-host");
+  });
+
+  it("verifies waitForHostReady when startManagedHostService sees running unit and self-heals via restart if wedged (P0-2)", async () => {
+    const plan = planInstallService({
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      uid: 501,
+      nodePath: "/Applications/LinkShell.app/Contents/MacOS/node",
+      execArgv: [],
+      entryScript: "/Applications/LinkShell.app/Contents/Resources/runtime/cli/dist/cli/src/index.js",
+      env: { HOME: "/Users/alice" },
+    });
+    const files = new Map<string, string>([[plan.filePath, plan.fileContent]]);
+    const fsMock: ServiceFs = {
+      existsSync: (p) => files.has(p),
+      mkdirSync: () => {},
+      readFileSync: (p) => files.get(p) ?? "",
+      writeFileSync: (p, data) => { files.set(p, data); },
+      rmSync: (p) => { files.delete(p); },
+    };
+    const calls: string[] = [];
+    const runner = vi.fn(async (cmd: string, args: string[]): Promise<CommandResult> => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "print") {
+        return { exitCode: 0, stdout: "gui/501/com.bd.linkshell.cli-host = {\n\tstate = running\n\tpid = 4321\n}\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+    const waitForHostReady = vi.fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+
+    const outcome = await startManagedHostService(
+      {
+        platform: "darwin",
+        homeDir: "/Users/alice",
+        uid: 501,
+        nodePath: "/Applications/LinkShell.app/Contents/MacOS/node",
+        execArgv: [],
+        entryScript: "/Applications/LinkShell.app/Contents/Resources/runtime/cli/dist/cli/src/index.js",
+        env: { HOME: "/Users/alice" },
+      },
+      { fs: fsMock, runner, waitForHostReady },
+    );
+    expect(outcome).toBe("started");
+    expect(waitForHostReady).toHaveBeenCalledTimes(2);
+    expect(calls).toContain("launchctl kickstart -k gui/501/com.bd.linkshell.cli-host");
   });
 });

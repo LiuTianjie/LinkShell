@@ -14,6 +14,9 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// Keep generated appcasts and delta patches readable even under a umask-0077 release wrapper.
+process.umask(0o022);
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const config = JSON.parse(readFileSync(join(root, 'config/desktop-release.json'), 'utf8'));
 

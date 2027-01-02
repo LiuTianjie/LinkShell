@@ -554,7 +554,7 @@ export async function logoutDesktopAccount(): Promise<void> {
     updateCachedAccount({});
     return;
   }
-  await desktopFetch("/desktop/logout", { method: "POST" });
+  await desktopFetch("/desktop/logout", { method: "POST", signal: AbortSignal.timeout(25_000) });
   accountGeneration++;
   accountRequest = undefined;
   updateCachedAccount({});

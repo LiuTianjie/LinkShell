@@ -23,6 +23,7 @@ import { recordChildProcessCrash, recordRendererCrash } from "./crash-log.js";
 import { installEditingContextMenu } from "./editing-context-menu.js";
 import { FusionController } from "./fusion-controller.js";
 import { KeepAwake, normalizeKeepAwakeMode } from "./keep-awake.js";
+import { LocalHostWsBridge } from "./local-ws-bridge.js";
 import { localizeMainError, normalizeMainLocale, translateMain, type MainKey, type MainLocale } from "./locale.js";
 import { Management } from "./management.js";
 import { MdnsLanBrowser } from "./mdns-browser.js";
@@ -178,6 +179,14 @@ const remotePortProxies = new RemotePortProxyManager({
   },
 });
 
+const localHostWs = new LocalHostWsBridge({
+  getEndpoint: () => server.endpoint(),
+  sendEvent: (event) => {
+    if (!window || window.isDestroyed() || !server.policy?.isTrusted(window.webContents.getURL())) return;
+    window.webContents.send("linkshell:local-ws-event", event);
+  },
+});
+
 // ── App bootstrap & single instance ──────────────────────────────────────────────────────
 
 app.setName("LinkShell");
@@ -197,6 +206,8 @@ if (desktopOriginMode() === "custom") {
 // Hidden or behind other windows, Chromium throttles timers: heartbeats would then come late, and a dead link look alive.
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
+// Never send loopback addresses through manual OS HTTP/SOCKS proxies (local Host RPC also relays through Node IPC).
+app.commandLine.appendSwitch("proxy-bypass-list", "127.0.0.1;localhost;[::1]");
 // Emit real LAN host ICE candidates inside our privileged local workspace origin instead of hiding
 // them behind `.local` mDNS hostnames that frequently time out on Windows and force LAN sessions through srflx/TURN.
 app.commandLine.appendSwitch("disable-features", "WebRtcHideLocalIpsWithMdns");
@@ -536,6 +547,7 @@ function createWindow() {
     windowsNativeScreen.stop();
     activeNativeScreenId = undefined;
     nativeScreenShown = false;
+    localHostWs.closeAll();
     trayMenu.setAttention(undefined);
     void stopAllLanDiscovery();
   });
@@ -640,6 +652,7 @@ function createWindow() {
       windowsNativeScreen.stop();
       activeNativeScreenId = undefined;
       setNativeScreenShown(false);
+      localHostWs.closeAll();
       applyWindowMeta(created, process.platform, { title: "LinkShell", documentEdited: false, representedPath: null });
       applyTaskbarProgress(created, process.platform, { state: "none" });
       trayMenu.setAttention(undefined);
@@ -672,6 +685,7 @@ function createWindow() {
     windowsNativeScreen.stop();
     activeNativeScreenId = undefined;
     nativeScreenShown = false;
+    localHostWs.closeAll();
     applyWindowMeta(created, process.platform, { title: "LinkShell", documentEdited: false, representedPath: null });
     applyTaskbarProgress(created, process.platform, { state: "none" });
     trayMenu.setAttention(undefined);
@@ -714,6 +728,7 @@ async function offerReload() {
       buttons: [t("hung.wait"), t("hung.reload")], defaultId: 0, cancelId: 0,
     });
     if (response !== 1 || !window || window.isDestroyed()) return;
+    localHostWs.closeAll();
     remotePortProxies.stopAll();
     await server.stop();
     startServer();
@@ -831,6 +846,7 @@ function escapeHtml(value: string): string {
 
 async function retry() {
   if (!(await flushOrConfirm(t("flush.reconnect")))) return;
+  localHostWs.closeAll();
   remotePortProxies.stopAll();
   await server.stop();
   startServer();
@@ -901,7 +917,7 @@ function closeTab() {
 // ── Sidecar-first management routing (zero child spawns on warm sidecar) ─────────────────
 
 const ACTION_TIMEOUTS: Record<string, number> = {
-  startup: 60_000, start: 45_000, stop: 45_000, restart: 45_000, logout: 60_000, "connect-gateway": 60_000,
+  startup: 75_000, start: 55_000, stop: 45_000, restart: 65_000, logout: 25_000, "connect-gateway": 60_000,
   "account-refresh": 60_000, "set-gateway": 60_000, "set-password": 45_000, "remove-password": 45_000,
   "prepare-update": 60_000, "recover-update": 60_000, "stop-update-host": 45_000,
   "install-service": 60_000, "uninstall-service": 60_000, "set-host-mode": 60_000,
@@ -976,6 +992,36 @@ ipcMain.on("linkshell:boot", (event) => {
         ...(displayFps !== undefined ? { displayFps } : {}),
       } satisfies DesktopBoot
     : undefined;
+});
+
+function isTrustedBridgeSender(event: Electron.IpcMainEvent): boolean {
+  const frame = event.senderFrame;
+  return Boolean(
+    window &&
+    !window.isDestroyed() &&
+    event.sender === window.webContents &&
+    frame &&
+    server.policy?.allowsBridge(frame.url, frame === event.sender.mainFrame),
+  );
+}
+
+ipcMain.on("linkshell:local-ws-open", (event, id: unknown) => {
+  if (!isTrustedBridgeSender(event) || typeof id !== "string") return;
+  localHostWs.open(id);
+});
+
+ipcMain.on("linkshell:local-ws-send", (event, id: unknown, data: unknown) => {
+  if (!isTrustedBridgeSender(event) || typeof id !== "string" || typeof data !== "string") return;
+  localHostWs.send(id, data);
+});
+
+ipcMain.on("linkshell:local-ws-close", (event, id: unknown, code: unknown, reason: unknown) => {
+  if (!isTrustedBridgeSender(event) || typeof id !== "string") return;
+  localHostWs.close(
+    id,
+    typeof code === "number" && Number.isInteger(code) ? code : 1000,
+    typeof reason === "string" ? reason : "",
+  );
 });
 
 ipcMain.on("linkshell:fusion-hub", (event, body: unknown) => {
@@ -1479,6 +1525,7 @@ async function prepareLocalMediaShutdown(): Promise<void> {
   activeNativeScreenId = undefined;
   nativeScreenShown = false;
   fusion.stopAll();
+  localHostWs.closeAll();
   remotePortProxies.stopAll();
   await stopAllLanDiscovery().catch(() => undefined);
 }

@@ -12,6 +12,9 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Restore standard bundle permissions even when invoked from a umask-0077 release wrapper.
+process.umask(0o022);
+
 const here = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const arch = process.argv[2];
 const platform = process.argv[3] ?? "darwin";

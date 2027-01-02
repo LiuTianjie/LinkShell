@@ -7,6 +7,10 @@ import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtemp
 import { pruneRuntime } from './prune-runtime.mjs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+// Release wrappers set umask 0077 for temporary credential files; restore 0022 so the
+// packaged app bundle and DMG retain 0755/0644 permissions required by Sparkle BinaryDelta.
+process.umask(0o022);
 const mac = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const root = resolve(mac, '../..');
 const config = JSON.parse(readFileSync(join(mac, 'config/desktop-release.json')));
@@ -58,6 +62,20 @@ function walk(path, visit) {
     if (stat.isSymbolicLink()) visit(file, stat);
     else if (stat.isDirectory()) walk(file, visit);
     else visit(file, stat);
+  }
+}
+function normalizeTreeModes(rootDir) {
+  const rootStat = lstatSync(rootDir);
+  if (rootStat.isDirectory() && (rootStat.mode & 0o777) !== 0o755) chmodSync(rootDir, 0o755);
+  for (const name of readdirSync(rootDir)) {
+    const entry = join(rootDir, name), stat = lstatSync(entry);
+    if (stat.isSymbolicLink()) continue;
+    if (stat.isDirectory()) {
+      normalizeTreeModes(entry);
+    } else {
+      const normalizedMode = (stat.mode & 0o111) ? 0o755 : 0o644;
+      if ((stat.mode & 0o777) !== normalizedMode) chmodSync(entry, normalizedMode);
+    }
   }
 }
 try {
@@ -133,15 +151,16 @@ try {
   run('/usr/libexec/PlistBuddy', ['-c', 'Add :NSBonjourServices array', plist]);
   run('/usr/libexec/PlistBuddy', ['-c', 'Add :NSBonjourServices:0 string _linkshell._tcp', plist]);
   const sign = (file, entitlements) => run('/usr/bin/codesign', ['--force', '--sign', identity, ...codesignKeychainArgs(), '--timestamp', '--options', 'runtime', ...(entitlements ? ['--entitlements', entitlements] : []), file]);
+  // Normalize directory (0755) and file (0644/0755) permissions across the bundled runtime so
+  // pnpm store 0600 files and umask-0077 directories never break Sparkle BinaryDelta patching.
+  normalizeTreeModes(runtime);
   walk(runtime, (file, stat) => {
     if (stat.isSymbolicLink()) {
       const target = realpathSync(file);
       if (target !== runtime && !target.startsWith(runtime + '/')) throw new Error(`Nonportable runtime symlink: ${file} -> ${readlinkSync(file)}`);
-    } else {
-      if (isMachO(file)) {
-        chmodSync(file, stat.mode | 0o111);
-        sign(file, join(mac, 'config/node-entitlements.plist'));
-      }
+    } else if (isMachO(file)) {
+      chmodSync(file, 0o755);
+      sign(file, join(mac, 'config/node-entitlements.plist'));
     }
   });
   const sparkle = join(app, 'Contents/Frameworks/Sparkle.framework');

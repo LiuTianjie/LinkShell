@@ -233,6 +233,41 @@ describe("host and gateway launch settings", () => {
     daemon.ensurePrivateDir(sub);
     expect(statSync(sub).mode & 0o777).toBe(0o700);
   });
+
+  it.skipIf(process.platform === "win32")("refuses to unlink a live replacement Host's PID, launch state, lock, or socket when expectedPid mismatches (P0-3)", async () => {
+    const replacement = spawnFakeHost("setInterval(() => {}, 1000); process.stdout.write('up');");
+    const exited = new Promise<void>((resolve) => replacement.once("exit", () => resolve()));
+    const runDir = join(home, "run");
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    try {
+      await new Promise<void>((resolve) => replacement.stdout!.once("data", () => resolve()));
+      const newPid = replacement.pid!;
+      const oldPid = newPid + 9999;
+      daemon.savePid("host", newPid);
+      daemon.saveHostLaunch(newPid, 7878);
+      daemon.saveHostLaunchState(newPid, "0.10.189", home);
+      writeFileSync(join(runDir, "host.lock"), `${JSON.stringify({ pid: newPid, token: "new" })}\n`);
+      writeFileSync(join(runDir, "host.sock"), "replacement-sock");
+
+      // Old exiting Host MUST NOT delete the live replacement Host's artifacts.
+      daemon.removePid("host", oldPid);
+      daemon.cleanupForcedArtifacts("host", oldPid);
+      expect(readFileSync(join(home, "host.pid"), "utf8")).toBe(String(newPid));
+      expect(daemon.readHostLaunchState(home)?.pid).toBe(newPid);
+      expect(existsSync(join(runDir, "host.lock"))).toBe(true);
+      expect(existsSync(join(runDir, "host.sock"))).toBe(true);
+
+      // Matching owner PID cleans up cleanly.
+      daemon.cleanupForcedArtifacts("host", newPid);
+      expect(existsSync(join(home, "host.pid"))).toBe(false);
+      expect(daemon.readHostLaunchState(home)).toBeUndefined();
+      expect(existsSync(join(runDir, "host.lock"))).toBe(false);
+    } finally {
+      if (replacement.exitCode === null) replacement.kill("SIGKILL");
+      await exited;
+      daemon.removePid("host");
+    }
+  });
 });
 
 describe("a daemon's log", () => {

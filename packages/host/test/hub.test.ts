@@ -1482,4 +1482,26 @@ describe("SessionHub discovery refresh", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("bounds stop() when a driver warm-up is still pending so host restart never stalls", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "linkshell-hub-stop-"));
+    const store = new HostStore(join(dir, "state.db"));
+    const slowDriver = new FakeDriver("codex");
+    let releaseStart!: () => void;
+    slowDriver.start = () =>
+      new Promise((resolve) => {
+        releaseStart = () => resolve({ id: "codex", name: "Codex", installed: true, authenticated: true });
+      });
+    const hub = new SessionHub(store, [slowDriver], () => {});
+    try {
+      await hub.start({ discoveryIntervalMs: 0, background: true, warmTimeoutMs: 30_000 });
+      const startedAt = Date.now();
+      await hub.stop();
+      expect(Date.now() - startedAt).toBeLessThan(4_500);
+    } finally {
+      releaseStart?.();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

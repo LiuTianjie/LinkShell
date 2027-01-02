@@ -637,6 +637,88 @@ describe("Clean-Takeover 4-Phase Engine", () => {
     expect(report.remainingStalePids).toEqual([]);
     expect(report.reapedOrphanCount).toBe(1);
   });
+
+  it("triggers takeover on unresponsive host, untracked rogue host, or replaced same-version bundle, and unloads leftover OS service in app mode", async () => {
+    const baseInv = (processes: ClassifiedProcess[]): ProcessInventory => ({
+      home,
+      platform: "darwin",
+      currentPid: 1,
+      ancestorPids: [1],
+      processes,
+      legacyArtifacts: [],
+    });
+
+    // Unresponsive host alive in inventory -> unresponsive-host
+    const unresponsive = evaluateTakeoverTriggers({
+      expectedVersion: "0.10.189",
+      liveHostVersion: undefined,
+      liveHostReachable: false,
+      hostOwner: "/Applications/LinkShell.app",
+      standaloneApp: "/Applications/LinkShell.app",
+      liveHostPid: 500,
+      inventory: baseInv([makeProcess({ pid: 500, kind: "host", home })]),
+    });
+    expect(unresponsive.needed).toBe(true);
+    expect(unresponsive.reasons).toContain("unresponsive-host");
+
+    // Rogue untracked host alive when host.pid is missing (null) -> triggers takeover
+    const untracked = evaluateTakeoverTriggers({
+      expectedVersion: "0.10.189",
+      liveHostVersion: "0.10.189",
+      liveHostReachable: true,
+      hostOwner: "none",
+      standaloneApp: "/Applications/LinkShell.app",
+      liveHostPid: null,
+      inventory: baseInv([makeProcess({ pid: 501, kind: "host", home })]),
+    });
+    expect(untracked.needed).toBe(true);
+    expect(untracked.reasons).toContain("duplicate-processes");
+
+    // Replaced same-version bundle on disk -> foreign-host
+    const replaced = evaluateTakeoverTriggers({
+      expectedVersion: "0.10.189",
+      liveHostVersion: "0.10.189",
+      liveHostReachable: true,
+      bundleReplaced: true,
+      hostOwner: "/Applications/LinkShell.app",
+      standaloneApp: "/Applications/LinkShell.app",
+      liveHostPid: 502,
+      inventory: baseInv([makeProcess({ pid: 502, kind: "host", home })]),
+    });
+    expect(replaced.needed).toBe(true);
+    expect(replaced.reasons).toContain("foreign-host");
+
+    // Phase 2 unloads leftover OS service even when hostMode === "app" so launchd KeepAlive cannot respawn old host
+    const events: string[] = [];
+    let launched = false;
+    let processes: ClassifiedProcess[] = [makeProcess({ pid: 700, kind: "host", home })];
+    const report = await executeCleanTakeover(
+      { home, expectedVersion: "0.10.189", reason: "unresponsive-host", gracefulTimeoutMs: 40, pollIntervalMs: 10 },
+      {
+        inspectInventory: async () => baseInv(processes),
+        queryLiveHost: async () =>
+          launched
+            ? makeLiveSnapshot({ hostVersion: "0.10.189", machineId: "machine-1", relayMachineId: "id-key-1" })
+            : undefined,
+        sendShutdownRpc: async () => {},
+        resolveMode: async () => ({ hostMode: "app", serviceInstalled: true, serviceRunning: true }),
+        syncServiceUnit: async () => { events.push("UNEXPECTED-SYNC"); return { updated: false, matched: true }; },
+        stopManagedService: async () => { events.push("stop-service"); processes = []; return "stopped"; },
+        startDaemon: async () => {
+          events.push("start-daemon");
+          launched = true;
+          processes = [makeProcess({ pid: 910, kind: "host", home })];
+          return join(home, "run", "host.sock");
+        },
+        readHostPid: () => (launched ? 910 : 700),
+        readHostLaunchEnv: () => ({}),
+        signalProcess: async () => {},
+        reapHostOrphans: async () => 0,
+      },
+    );
+    expect(report.ok).toBe(true);
+    expect(events).toEqual(["stop-service", "start-daemon"]);
+  });
 });
 
 describe("Host crash policy (Pillar 3.1), Claude shim yieldCancel (#13 #5), and run/host-launch.json", () => {

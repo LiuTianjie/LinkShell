@@ -246,19 +246,8 @@ export function buildNewSessionModelMenu(params: {
 
   if (models.quotas && models.quotas.length > 0) {
     const cachedAge = models.cached ? formatCachedSnapshotAge(models.cachedAt, locale) : undefined;
-    const cachedLabel = models.cached
-      ? locale === "zh"
-        ? cachedAge
-          ? `缓存 · ${cachedAge}`
-          : "缓存"
-        : locale === "ja"
-          ? cachedAge
-            ? `キャッシュ · ${cachedAge}`
-            : "キャッシュ"
-          : cachedAge
-            ? `Cached · ${cachedAge}`
-            : "Cached"
-      : undefined;
+    const cachedWord = { zh: "缓存", en: "Cached", ja: "キャッシュ" }[locale];
+    const cachedLabel = models.cached ? (cachedAge ? `${cachedWord} · ${cachedAge}` : cachedWord) : undefined;
     actions.push({
       id: "__quotas__",
       title: labels.viewUsage,
@@ -280,17 +269,9 @@ export function buildNewSessionModelMenu(params: {
     handlers.set(refreshId, onRefresh);
     const refreshSubtitle =
       models.cached && models.canLaunch
-        ? locale === "zh"
-          ? "启动桌面端并拉取最新数据"
-          : locale === "ja"
-            ? "デスクトップを起動して再取得"
-            : "Launch desktop app & refresh"
+        ? { zh: "启动桌面端并拉取最新数据", en: "Launch desktop app & refresh", ja: "デスクトップを起動して再取得" }[locale]
         : models.cached
-          ? locale === "zh"
-            ? "当前为缓存数据"
-            : locale === "ja"
-              ? "キャッシュを表示中"
-              : "Showing cached data"
+          ? { zh: "当前为缓存数据", en: "Showing cached data", ja: "キャッシュを表示中" }[locale]
           : undefined;
     actions.push({
       id: refreshId,

@@ -6,6 +6,7 @@ import {
   GATEWAY_SERVICE,
   HOST_SERVICE,
   isServiceSupported,
+  normalizePathForCompare,
   platformPath,
   resolveServiceContext,
   resolveUnitFilePath,
@@ -18,7 +19,8 @@ import {
   type ServiceSpec,
   type ServiceStatusResult,
 } from "./context.js";
-import { defaultRunner, formatCommandFailure, isLegacyLaunchctlUnsupported, runServiceCommand, writeServiceFileAtomic } from "./exec.js";
+import { bootstrapLaunchAgent, defaultRunner, formatCommandFailure, isLegacyLaunchctlUnsupported, runServiceCommand, writeServiceFileAtomic } from "./exec.js";
+import { isPidAlive } from "../../utils/pid.js";
 import { planInstallService } from "./plan.js";
 import { defaultWaitForHostReady } from "./run.js";
 import { getGatewayServiceStatus, getHomeServiceStatus, getServiceStatus, unitMatchesHome } from "./status.js";
@@ -33,13 +35,14 @@ async function reloadRewrittenUnit(platform: ServicePlatform, runner: CommandRun
 
 /** Loads a LaunchAgent again from its plist, so launchd takes a rewritten one. */
 async function reloadLaunchAgent(runner: CommandRunner, domain: string, name: string, filePath: string): Promise<void> {
-  await runner("launchctl", ["bootout", `${domain}/${name}`]);
-  const bootRes = await runner("launchctl", ["bootstrap", domain, filePath]);
+  const bootout = await runner("launchctl", ["bootout", `${domain}/${name}`]);
+  const bootCmd = { command: "launchctl", args: ["bootstrap", domain, filePath] };
+  const bootRes = await bootstrapLaunchAgent(runner, bootCmd, bootout.exitCode === 0);
   if (bootRes.exitCode !== 0 && isLegacyLaunchctlUnsupported(bootRes)) {
     await runner("launchctl", ["unload", "-w", filePath]);
     await runServiceCommand(runner, { command: "launchctl", args: ["load", "-w", filePath] });
   } else if (bootRes.exitCode !== 0) {
-    throw new Error(formatCommandFailure({ command: "launchctl", args: ["bootstrap", domain, filePath] }, bootRes));
+    throw new Error(formatCommandFailure(bootCmd, bootRes));
   }
 }
 
@@ -47,8 +50,7 @@ async function reloadLaunchAgent(runner: CommandRunner, domain: string, name: st
 async function kickstartLaunchAgent(runner: CommandRunner, domain: string, name: string, filePath: string): Promise<void> {
   const kick = await runner("launchctl", ["kickstart", "-k", `${domain}/${name}`]);
   if (kick.exitCode !== 0) {
-    await runner("launchctl", ["bootout", `${domain}/${name}`]);
-    await runServiceCommand(runner, { command: "launchctl", args: ["bootstrap", domain, filePath] });
+    await reloadLaunchAgent(runner, domain, name, filePath);
   }
 }
 
@@ -141,7 +143,24 @@ export async function startManagedHostService(
   const synced = await syncManagedHostServiceUnit(options, deps);
   if (!synced.matched) return "not-managed";
 
-  if (status.running && !synced.updated) return "started";
+  if (status.running && !synced.updated) {
+    if (waitReady) {
+      const timeoutMs = options.waitTimeoutMs ?? 20_000;
+      const ready = await waitReady(ctx.linkshellHome, timeoutMs);
+      if (!ready) {
+        // The OS supervisor reports running, yet the control socket never answered — restart once to self-heal.
+        await restartHostUnit(ctx, status.filePath, false, runner);
+        const readyAfterRestart = await waitReady(ctx.linkshellHome, timeoutMs);
+        if (!readyAfterRestart) {
+          const logPath = platformPath(ctx.platform).join(ctx.linkshellHome, "host.log");
+          throw new Error(
+            `LinkShell host service (${status.serviceName}) is running, but host did not become ready within ${timeoutMs / 1000}s; see ${logPath}`,
+          );
+        }
+      }
+    }
+    return "started";
+  }
   await startHostUnit(ctx, status, synced.updated, runner);
 
   if (waitReady) {
@@ -209,15 +228,28 @@ export async function stopManagedHostService(
   const fsImpl = deps.fs ?? DEFAULT_FS;
   const runner = deps.runner ?? defaultRunner;
   const status = await getServiceStatus(options, deps).catch(() => undefined);
-  if (!status || !status.installed || (!status.running && !status.loaded)) return "not-managed";
+  if (!status || (!status.running && !status.loaded)) return "not-managed";
 
-  try {
-    const content = fsImpl.readFileSync(status.filePath, "utf8");
-    if (!unitMatchesHome(ctx.platform, content, ctx)) return "not-managed";
-  } catch {}
+  if (!status.installed) {
+    // On macOS, a deleted plist can leave a KeepAlive LaunchAgent loaded in launchd memory.
+    // Boot it out for the default home so it stops respawning fighting Hosts.
+    if (ctx.platform !== "darwin") return "not-managed";
+    const defaultHome = platformPath(ctx.platform).join(ctx.homeDir, ".linkshell");
+    if (normalizePathForCompare(ctx.platform, ctx.linkshellHome) !== normalizePathForCompare(ctx.platform, defaultHome)) {
+      return "not-managed";
+    }
+  } else {
+    try {
+      const content = fsImpl.readFileSync(status.filePath, "utf8");
+      if (!unitMatchesHome(ctx.platform, content, ctx)) return "not-managed";
+    } catch {}
+  }
 
-  if (!status.running) return "not-managed";
-  await stopUnit(ctx, HOST_SERVICE, status.filePath, runner, { strictBootout: true });
+  // On macOS/Linux, a loaded unit that is momentarily not running (e.g. launchd KeepAlive
+  // throttle between crash restarts) MUST still be unloaded so it cannot respawn a fighting Host.
+  // On Windows, `loaded` merely means the scheduled task exists in Task Scheduler.
+  if (ctx.platform === "win32" && !status.running) return "not-managed";
+  await stopUnit(ctx, HOST_SERVICE, status.filePath, runner, { strictBootout: status.running });
   return "stopped";
 }
 
@@ -292,6 +324,7 @@ export async function restartManagedHostService(
 
   if (!status.running && !status.loaded) return "not-managed";
 
+  const previousPid = status.running ? status.pid : undefined;
   const preservedGateway = options.gateway ?? extractGatewayFromServiceFile(ctx.platform, existingContent);
   const updatedPlan = planInstallService({ ...options, gateway: preservedGateway });
   const unitChanged = existingContent !== updatedPlan.fileContent;
@@ -303,10 +336,18 @@ export async function restartManagedHostService(
   await restartHostUnit(ctx, updatedPlan.filePath, unitChanged, runner);
 
   if (waitReady) {
-    const ready = await waitReady(ctx.linkshellHome, options.waitTimeoutMs ?? 15_000);
+    // When running against a real OS supervisor, wait briefly for the previous PID to exit so
+    // `defaultWaitForHostReady` cannot falsely succeed against the dying Host's still-open socket.
+    if (!deps.runner && !deps.waitForHostReady && previousPid && previousPid > 0) {
+      const exitDeadline = Date.now() + 8_000;
+      while (isPidAlive(previousPid) && Date.now() < exitDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    const ready = await waitReady(ctx.linkshellHome, options.waitTimeoutMs ?? 25_000);
     if (!ready) {
       throw new Error(
-        `LinkShell host service (${updatedPlan.serviceName}) restarted, but host did not become ready within ${(options.waitTimeoutMs ?? 15_000) / 1000}s; see ${updatedPlan.logPath}`,
+        `LinkShell host service (${updatedPlan.serviceName}) restarted, but host did not become ready within ${(options.waitTimeoutMs ?? 25_000) / 1000}s; see ${updatedPlan.logPath}`,
       );
     }
   }

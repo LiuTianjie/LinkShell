@@ -39,6 +39,14 @@ describe("logout compatibility with an older running Host", () => {
     expect(previous.status).toBe("offline");
   });
 
+  it("preserves the saved custom machine display name from machine-name.json when name is omitted", async () => {
+    const { home, identity, gateway, url } = await setup();
+    writeFileSync(join(home, "machine-name.json"), JSON.stringify({ name: "Mac Mini - M4" }), { mode: 0o600 });
+    await leaveGatewayAccount({ home, url, token: "valid-token", machineId: identity.id });
+    expect(gateway.store.peer(identity.id)?.userId).toBeUndefined();
+    expect(gateway.store.peer(identity.id)?.name).toBe("Mac Mini - M4");
+  });
+
   it("reports an unconfirmed binding while leaving the old connection replaced on an older gateway", async () => {
     const { home, identity, gateway, url, previous } = await setup();
     const controls = gateway as unknown as { handle(peer: unknown, method: string, params: unknown): Promise<unknown> };

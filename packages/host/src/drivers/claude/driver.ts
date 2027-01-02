@@ -15,7 +15,7 @@ import { parseClaudeAuthStatus, runStatusCommand } from "../auth.js";
 import type { AttachContext, DesktopLaunch, DesktopLaunchContext, DiscoveredSession, ForkOptions, HistoryItem, LaunchSpec, NativeSessionAvailability, SessionLineage, SideOutput, SideRequest } from "../types.js";
 import type { DriverBehavior } from "../behavior.js";
 import { settledCalls, settledSpawnCards, settledSubturns } from "../settle.js";
-import { allSessionHolders, descendsFrom, holdersActivity, holdsSession, isDesktopApp, sessionHolders, type SessionHolder } from "./holders.js";
+import { allSessionHoldersAsync, descendsFrom, holdersActivity, holdsSession, isDesktopApp, sessionHolders, sessionHoldersAsync, type SessionHolder } from "./holders.js";
 import {
   assertRemoteTakeoverCompatible,
   deserializeLaunchPolicy,
@@ -2104,7 +2104,7 @@ export class ClaudeDriver extends AcpDriver {
     if (!tasks || !task) throw RpcError.app("not_found", "这个后台任务已经不在运行列表里");
     const file = tasks.file(nativeId, taskId);
     if (!file || !task.canStop) throw RpcError.app("not_supported", "这个任务不能在 LinkShell 中停止");
-    const parents = new Set(sessionHolders(this.configDir, nativeId).map((holder) => holder.pid));
+    const parents = new Set((await sessionHoldersAsync(this.configDir, nativeId)).map((holder) => holder.pid));
     if (parents.size === 0 || !(await stopTaskGroup(file, parents))) throw RpcError.app("busy", "没找到这个任务的进程，它可能已经结束了");
     tasks.stopped(taskId);
   }
@@ -2114,8 +2114,8 @@ export class ClaudeDriver extends AcpDriver {
       this.maybeStopWatch();
       return;
     }
-    // Snapshot holder files once per tick instead of rescanning sessions/*.json for every tracked session.
-    this.tickHolders = allSessionHolders(this.configDir);
+    // Snapshot holder files once per tick asynchronously so `/bin/ps` never stalls the Host event loop.
+    this.tickHolders = await allSessionHoldersAsync(this.configDir);
     this.tickPsLines = undefined;
     const now = Date.now();
     try {

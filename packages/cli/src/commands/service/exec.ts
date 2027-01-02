@@ -8,7 +8,7 @@ import { formatCommand } from "./plan.js";
 export const defaultRunner: CommandRunner = (command, args) =>
   new Promise((resolve) => {
     const env = process.platform === "win32" ? process.env : { ...process.env, LC_ALL: "C" };
-    execFile(command, args, { encoding: "utf8", timeout: 15_000, windowsHide: true, env }, (error, stdout, stderr) => {
+    execFile(command, args, { encoding: "utf8", timeout: 25_000, windowsHide: true, env }, (error, stdout, stderr) => {
       if (!error) {
         resolve({ exitCode: 0, stdout: stdout ?? "", stderr: stderr ?? "" });
         return;
@@ -30,6 +30,35 @@ export const defaultRunner: CommandRunner = (command, args) =>
 export function isLegacyLaunchctlUnsupported(result: CommandResult): boolean {
   const combined = `${result.stdout}\n${result.stderr}`;
   return /unrecognized subcommand|unknown subcommand|not supported|usage:\s*launchctl/i.test(combined);
+}
+
+function isTransientBootstrapTeardownError(result: CommandResult): boolean {
+  const combined = `${result.stdout}\n${result.stderr}`;
+  return (
+    result.exitCode === 5 ||
+    result.exitCode === 37 ||
+    /input\/output error|operation already in progress/i.test(combined)
+  );
+}
+
+/**
+ * Runs `launchctl bootstrap` and retries briefly when an immediately preceding `bootout`
+ * succeeded (exit 0) and launchd is still finishing asynchronous job teardown.
+ */
+export async function bootstrapLaunchAgent(
+  runner: CommandRunner,
+  cmd: ServiceCommand,
+  bootoutSucceeded: boolean,
+  options: { maxAttempts?: number; retryDelayMs?: number } = {},
+): Promise<CommandResult> {
+  const maxAttempts = bootoutSucceeded ? Math.max(1, options.maxAttempts ?? 5) : 1;
+  const retryDelayMs = options.retryDelayMs ?? 200;
+  let result = await runner(cmd.command, cmd.args);
+  for (let attempt = 1; attempt < maxAttempts && result.exitCode !== 0 && !isLegacyLaunchctlUnsupported(result) && isTransientBootstrapTeardownError(result); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    result = await runner(cmd.command, cmd.args);
+  }
+  return result;
 }
 
 export function formatCommandFailure(cmd: ServiceCommand, result: CommandResult): string {

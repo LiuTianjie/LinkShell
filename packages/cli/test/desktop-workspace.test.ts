@@ -17,7 +17,7 @@ import { runLogin } from "../src/commands/login.js";
 import { loginWithOAuth, loginWithPassword, openInBrowser } from "../src/commands/sign-in.js";
 import { LoginError } from "../src/commands/login-error.js";
 import { runLogout } from "../src/commands/logout.js";
-import { refreshGateway, resolveHostMode } from "../src/commands/host.js";
+import { followAccountGateway, refreshGateway, resolveHostMode } from "../src/commands/host.js";
 
 vi.mock("../src/auth.js", () => ({
   drainAccountRefreshOnExit: vi.fn(async () => {}),
@@ -262,10 +262,16 @@ describe("native desktop workspace service", () => {
     vi.mocked(getValidToken).mockResolvedValue("stale-user-token");
     expect(await (await fetch(`${server.origin}/desktop/account`, { headers: server.headers })).json()).not.toHaveProperty("accessToken");
     vi.mocked(runLogin).mockResolvedValue({ success: true, userId: "u1", email: "me@example.com", accessToken: "access-current", plan: "pro" });
+    vi.mocked(followAccountGateway).mockResolvedValue(true);
+    vi.mocked(refreshGateway).mockClear();
     expect((await fetch(`${server.origin}/desktop/login`, { method: "POST", headers: server.headers })).status).toBe(200);
     expect(runLogin).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
+    expect(followAccountGateway).toHaveBeenCalledWith("pro", { startIfStopped: true });
+    expect(refreshGateway).not.toHaveBeenCalled();
+    vi.mocked(refreshGateway).mockClear();
     expect((await fetch(`${server.origin}/desktop/logout`, { method: "POST", headers: server.headers })).status).toBe(200);
     expect(runLogout).toHaveBeenCalledOnce();
+    expect(refreshGateway).not.toHaveBeenCalled();
     expect((await readdir(home)).sort()).toEqual(["desktop-client.json"]);
   });
 

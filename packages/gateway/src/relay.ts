@@ -658,7 +658,22 @@ export class Gateway {
       userId,
       lastSeen: Date.now(),
     };
+    // Capture previous account-reachable peers BEFORE upsertPeer overwrites userId so that when
+    // a computer/device switches from Account A to Account B, Account A's peers immediately learn
+    // it went offline and dropped from their list instead of seeing a ghost "online" entry.
+    const accountSwitched = Boolean(existing?.userId && existing.userId !== record.userId);
+    const previousReachable = accountSwitched ? this.store.reachable(record.id) : [];
     this.store.upsertPeer(record);
+    if (accountSwitched && previousReachable.length > 0) {
+      const stillReachableIds = new Set(this.store.reachable(record.id).map(({ peer: other }) => other.id));
+      for (const { peer: dropped } of previousReachable) {
+        if (stillReachableIds.has(dropped.id)) continue;
+        this.event(dropped.id, "presence", { id: record.id, online: false });
+        if (role === "machine") {
+          this.event(dropped.id, "machines.changed", {});
+        }
+      }
+    }
     const formFactor = role === "machine" && !frame.locked ? frame.formFactor : undefined;
     if (role === "machine") {
       const was = this.locked.has(record.id);

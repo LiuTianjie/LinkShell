@@ -281,15 +281,22 @@ async function account(signal: AbortSignal): Promise<{ userId?: string; email?: 
 }
 
 /** The running host follows a login or logout made here at once, as one made in the app does. */
-async function accountChanged(plan?: "pro" | "free"): Promise<void> {
+async function accountChanged(plan?: "pro" | "free" | "unknown", options?: { startIfStopped?: boolean }): Promise<void> {
   try {
-    if (!(plan && await followAccountGateway(plan))) await refreshGateway(5_000);
+    if (plan && await followAccountGateway(plan, options)) return;
+    await refreshGateway(5_000);
   } catch { /* The account itself changed; the host catches up on its next refresh. */ }
 }
 
-function proxyHost(client: WebSocket, target: string, upstreams: Set<WebSocket>): void {
+function proxyHost(
+  client: WebSocket,
+  target: string,
+  upstreams: Set<WebSocket>,
+  onHostDialFailed?: () => void,
+): void {
   const host = localWebSocket(target, 3_000, { maxPayload: MAX_PROXY_BYTES });
   upstreams.add(host);
+  let hostOpened = false;
   let pending: { text: string; bytes: number }[] = [];
   let pendingBytes = 0;
   const fail = (code: number, reason: string) => {
@@ -341,6 +348,7 @@ function proxyHost(client: WebSocket, target: string, upstreams: Set<WebSocket>)
     } else if (host.readyState === WebSocket.OPEN) forward(text, byteLength);
   });
   host.on("open", () => {
+    hostOpened = true;
     if (client.readyState !== WebSocket.OPEN) { host.terminate(); return; }
     for (const entry of pending) {
       if (host.readyState !== WebSocket.OPEN) break;
@@ -355,7 +363,10 @@ function proxyHost(client: WebSocket, target: string, upstreams: Set<WebSocket>)
     if (client.bufferedAmount + size > MAX_PROXY_BYTES) { fail(1013, "连接繁忙，请重试"); return; }
     client.send(data, { binary }, (error) => { if (error) host.terminate(); });
   });
-  host.on("error", () => fail(1013, "本机服务未运行，请在本机服务中启动"));
+  host.on("error", () => {
+    if (!hostOpened) onHostDialFailed?.();
+    fail(1013, "本机服务未运行，请在本机服务中启动");
+  });
   host.on("close", () => {
     upstreams.delete(host);
     pending = [];
@@ -798,7 +809,20 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
           if (actionResult.kind === "json") {
             json(response, 200, actionResult.payload); return;
           }
-          hostWatcher.nudge();
+          const forceWatcherReconnect = new Set([
+            "startup",
+            "start",
+            "stop",
+            "restart",
+            "takeover",
+            "recover-update",
+            "install-service",
+            "uninstall-service",
+            "set-host-mode",
+            "quit-host",
+            "quit-all",
+          ]).has(name);
+          hostWatcher.nudge(forceWatcherReconnect);
           const rev = nextRevision();
           const freshLive = (await hostSnapshotRpc(hostSocket, upstreams)) ?? null;
           const snap = await workspaceSnapshot(home, hostSocket, upstreams, version, rev, freshLive);
@@ -893,8 +917,8 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
             broadcastEvent("login", { state: pending.abort.signal.aborted ? "cancelled" : "error", method: wanted.method, error: message });
             throw new HttpError(409, message);
           }
-          await accountChanged(result.plan);
-          hostWatcher.nudge();
+          await accountChanged(result.plan, { startIfStopped: true });
+          hostWatcher.nudge(true);
           const currentAccount = await account(accountAbort.signal);
           broadcastEvent("login", { state: "done", method: wanted.method });
           broadcastEvent("account", { ...currentAccount, revision: nextRevision() });
@@ -913,8 +937,9 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
           const pending = login;
           pending?.abort.abort();
           await pending?.result.catch(() => undefined);
+          // runLogout() already revokes the gateway binding and refreshes any running host;
+          // avoid a second blocking refreshGateway(5_000) probe that stalls the sign-out spinner.
           await runLogout();
-          await accountChanged();
           hostWatcher.nudge();
           broadcastEvent("account", { revision: nextRevision() });
           void pushStateNow();
@@ -963,7 +988,9 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
     if (!authorized) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return;
     }
-    peers.handleUpgrade(request, socket, head, (client) => proxyHost(client, hostSocket, upstreams));
+    peers.handleUpgrade(request, socket, head, (client) =>
+      proxyHost(client, hostSocket, upstreams, () => hostWatcher.nudge(true)),
+    );
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -1005,6 +1032,10 @@ export async function startDesktopWorkspace(options: { assets: string; home?: st
 export async function runDesktopWorkspace(assets: string, input: Readable = process.stdin, version?: string): Promise<void> {
   let close!: () => void;
   const ended = new Promise<void>((resolve) => { close = resolve; });
+  const onUnhandledRejection = (reason: unknown) => {
+    process.stderr.write(`[desktop-workspace] unhandled rejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}\n`);
+  };
+  process.on("unhandledRejection", onUnhandledRejection);
   input.once("end", close);
   input.once("close", close);
   input.once("error", close);
@@ -1021,6 +1052,7 @@ export async function runDesktopWorkspace(assets: string, input: Readable = proc
     input.off("end", close); input.off("close", close); input.off("error", close);
     input.pause();
     process.off("SIGINT", close); process.off("SIGTERM", close);
+    process.off("unhandledRejection", onUnhandledRejection);
     await workspace?.stop();
   }
 }

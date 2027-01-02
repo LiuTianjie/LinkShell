@@ -4,6 +4,7 @@ const harness = vi.hoisted(() => {
   const effects: Array<() => void | (() => void)> = [];
   let appStateListener: ((state: string) => void) | undefined;
   let networkPathListener: ((event: { status: string; interface: string; isExpensive: boolean; isConstrained: boolean }) => void) | undefined;
+  let presenceWakeListener: ((event: { gateway: string; machineId?: string }) => void) | undefined;
   let linkStatus = "online";
   let selectedComputerValue: Record<string, unknown> | undefined = {
     key: "direct:ws://192.168.1.10:7878",
@@ -42,6 +43,12 @@ const harness = vi.hoisted(() => {
     },
     set networkPathListener(cb: ((event: { status: string; interface: string; isExpensive: boolean; isConstrained: boolean }) => void) | undefined) {
       networkPathListener = cb;
+    },
+    get presenceWakeListener() {
+      return presenceWakeListener;
+    },
+    set presenceWakeListener(cb: ((event: { gateway: string; machineId?: string }) => void) | undefined) {
+      presenceWakeListener = cb;
     },
     get linkStatus() {
       return linkStatus;
@@ -149,6 +156,12 @@ vi.mock("../src/lib/account", () => ({
 }));
 vi.mock("../src/lib/computers", () => ({
   accessTokenSecretKey: (key: string) => `linkshell.access.${key}`,
+  onRelayPresenceWake: (listener: (event: { gateway: string; machineId?: string }) => void) => {
+    harness.presenceWakeListener = listener;
+    return () => {
+      if (harness.presenceWakeListener === listener) harness.presenceWakeListener = undefined;
+    };
+  },
   startRelays: harness.startRelays,
   reconnectRelays: harness.reconnectRelays,
   probeRelays: harness.probeRelays,

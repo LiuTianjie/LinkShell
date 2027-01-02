@@ -16,7 +16,7 @@ import { LoginError } from "./login-error.js";
 
 export interface LoginResult {
   success: boolean;
-  plan: "pro" | "free";
+  plan: "pro" | "free" | "unknown";
   /** The iTool membership tier when `plan` is "pro". */
   tier?: "monthly" | "yearly";
   email: string;
@@ -98,7 +98,7 @@ export async function completeLogin(grant: SessionGrant, options: { signal?: Abo
   try { cacheMembership(user.id, membership); } catch { /* A cache write cannot invalidate a completed login. */ }
   return {
     success: true,
-    plan: membership.plan === "pro" ? "pro" : "free",
+    plan: membership.plan,
     ...(membership.plan === "pro" && membership.tier ? { tier: membership.tier } : {}),
     email,
     userId: user.id,

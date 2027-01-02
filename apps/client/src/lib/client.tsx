@@ -17,7 +17,7 @@ import {
   type ClientState,
   type ClientStore,
 } from "@linkshell/client-core";
-import { accessTokenSecretKey, rememberComputerProfile, probeRelays, relayFor, reconnectRelays, retryComputerDiscovery, selectedComputer, startRelays, useComputers, type Computer } from "./computers";
+import { accessTokenSecretKey, onRelayPresenceWake, rememberComputerProfile, probeRelays, relayFor, reconnectRelays, retryComputerDiscovery, selectedComputer, startRelays, useComputers, type Computer } from "./computers";
 import { ComputerConnectionPool, type AcquiredConnection, type PooledConnectionEntry } from "./connection-pool";
 import { clearAttachmentImageCaches } from "./image-cache";
 import { deviceIdentity } from "./identity";
@@ -450,6 +450,30 @@ export function ClientProvider({ children }: { children: ReactNode }) {
         clearRecovering();
       }
     });
+    const normalizeWakeGateway = (raw: string) => raw.trim().replace(/\/+$/, "").replace(/^http/, "ws");
+    const wakeIfMatched = (candidate: Connection, gateway: string, machineId?: string) => {
+      if (candidate.key === NO_COMPUTER_KEY) return;
+      const st = candidate.link.status;
+      if (st === "online" || st === "locked" || st === "stopped") return;
+      const comp = candidate.latestComputerRef.current;
+      const matchesGateway =
+        comp.kind === "relay"
+          ? normalizeWakeGateway(comp.gateway) === gateway
+          : Boolean(comp.fallbackGateway && normalizeWakeGateway(comp.fallbackGateway) === gateway) ||
+            Boolean(comp.machine && normalizeWakeGateway(comp.url) === gateway);
+      if (!matchesGateway) return;
+      if (machineId) {
+        const compMachineId = comp.kind === "relay" ? comp.machine.id : comp.machine?.id;
+        if (compMachineId && compMachineId !== machineId) return;
+      }
+      candidate.link.reconnectNow();
+    };
+    const unwatchPresenceWake = onRelayPresenceWake(({ gateway, machineId }) => {
+      wakeIfMatched(connection, gateway, machineId);
+      for (const other of pool.values()) {
+        if (other.key !== connection.key) wakeIfMatched(other, gateway, machineId);
+      }
+    });
     let lastAppState: string = AppState.currentState;
     let leftForeground = AppState.currentState === "background";
     setAppBackgrounded(AppState.currentState !== "active");
@@ -564,6 +588,7 @@ export function ClientProvider({ children }: { children: ReactNode }) {
       clearInterval(bgWatchdog);
       unwatchMachine();
       unwatchStatus();
+      unwatchPresenceWake();
       unwatchAccount();
       unwatchNetwork();
       subscription.remove();

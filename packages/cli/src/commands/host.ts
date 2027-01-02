@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { constants as osConstants, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,9 +10,11 @@ import {
   type MachinePower,
 } from "@linkshell/wire";
 import { drainAccountRefreshOnExit, getCachedToken, isLoggedIn, loadAuth } from "../auth.js";
+import { readHostLockPid, resolveHostRunDir } from "../utils/bundle-stamp.js";
 import * as daemon from "../utils/daemon.js";
 import { isLanGateway } from "../utils/lan-gateway.js";
 import { displayWidth, padDisplay, stderrStyle, stdoutStyle, type TtyReadable } from "../utils/format.js";
+import { isPidAlive } from "../utils/pid.js";
 
 // node:sqlite prints an ExperimentalWarning on load; it is expected here and
 // only confuses users. Must run before the host (and node:sqlite) is imported.
@@ -404,6 +406,7 @@ export function createUncaughtExceptionHandler(deps: UncaughtExceptionPolicyDeps
     const forceTimer = setTimeout(() => {
       deps.log(`[host] fatal shutdown timed out after ${forceExitMs}ms; forcing exit(1)`);
       try { cleanupPid(); } catch {}
+      try { daemon.cleanupForcedArtifacts?.("host"); } catch {}
       exit(1);
     }, forceExitMs);
     forceTimer.unref();
@@ -444,8 +447,49 @@ export async function runHostForeground(version: string): Promise<void> {
   const host = await loadHost();
   const home = host.defaultHome();
   daemon.ensurePrivateDir(home);
+  // Stamp cold-start launch state immediately (even when launched directly by launchd/systemd/schtasks)
+  // so concurrent startHost/startup probes recognize this cold-starting Host instead of sweeping it.
+  try {
+    daemon.saveHostLaunchState(process.pid, version, home);
+  } catch {
+    // Non-fatal: cold-start indicator is advisory.
+  }
   const log = (message: string) => process.stderr.write(`${new Date().toISOString()} ${message}\n`);
   let gracefulStop: (() => Promise<void>) | undefined;
+  let shutdownRequested = false;
+  let earlyShutdown = false;
+  let inStartHost = false;
+  let earlyHardDeadline: ReturnType<typeof setTimeout> | undefined;
+  let requestShutdown: (() => void) | undefined;
+  const handleTermSignal = () => {
+    if (requestShutdown) {
+      requestShutdown();
+      return;
+    }
+    earlyShutdown = true;
+    if (!inStartHost) {
+      if (shutdownRequested) return;
+      shutdownRequested = true;
+      log("[host] received termination signal before startup completed; exiting");
+      daemon.clearHostLaunchState(home, process.pid);
+      process.exit(0);
+    }
+    if (!earlyHardDeadline) {
+      log("[host] received termination signal while starting; waiting to stop cleanly");
+      earlyHardDeadline = setTimeout(() => {
+        log("[host] startup termination timed out after 8s; forcing exit");
+        try {
+          if (typeof daemon.cleanupForcedArtifacts === "function") daemon.cleanupForcedArtifacts("host", process.pid);
+          else daemon.removePid("host", process.pid);
+        } catch {}
+        process.exit(1);
+      }, 8_000);
+      earlyHardDeadline.unref();
+    }
+  };
+  process.on("SIGINT", handleTermSignal);
+  process.on("SIGTERM", handleTermSignal);
+  process.on("SIGHUP", handleTermSignal);
   const onUncaught = createUncaughtExceptionHandler({
     home,
     version,
@@ -465,50 +509,60 @@ export async function runHostForeground(version: string): Promise<void> {
   const devPort = process.env.LINKSHELL_DEV_PORT ? Number(process.env.LINKSHELL_DEV_PORT) : undefined;
   const stopLogRotation = daemon.startPeriodicLogRotation(daemon.getLogFile("host"));
 
-  let shutdownRequested = false;
-  let earlyShutdown = false;
-  let requestShutdown: (() => void) | undefined;
-  const running = await host.startHost({
-    version,
-    backgroundAgentStartup: true,
-    onListening: (port) => {
-      daemon.savePid("host", process.pid);
-      daemon.saveHostLaunch(process.pid, port);
-      daemon.clearHostLaunchState(home);
-    },
-    env,
-    log,
-    shutdown: () => { if (requestShutdown) requestShutdown(); else earlyShutdown = true; },
-    upgrade: async ({ action, force, activeTurns, gateway }) => {
-      const { checkRemoteUpgrade, getRemoteUpgradeStatus, startRemoteUpgrade } = await import("./remote-upgrade.js");
-      if (action === "start") {
-        return startRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway, force }, { env });
-      }
-      if (action === "status") {
-        return getRemoteUpgradeStatus({ home, currentVersion: version, activeTurns, gateway }, { env });
-      }
-      return checkRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway }, { env });
-    },
-    gateway: {
-      // Asked before each connection, so a LAN gateway that isn't up (after a restart) is started first.
-      url: () => {
-        try {
-          if (ensureLanGateway(home)?.started) log("[host] started the LAN gateway");
-        } catch (error) {
-          log(`[host] LAN gateway could not start: ${error instanceof Error ? error.message : String(error)}`);
-        }
-        return resolveGateway(home);
+  inStartHost = true;
+  let running: Awaited<ReturnType<typeof host.startHost>>;
+  try {
+    running = await host.startHost({
+      version,
+      backgroundAgentStartup: true,
+      onListening: (port) => {
+        daemon.savePid("host", process.pid);
+        daemon.saveHostLaunch(process.pid, port);
+        daemon.clearHostLaunchState(home, process.pid);
       },
-      // The account is LinkShell's, so its token goes to LinkShell's gateway and to no other: a
-      // gateway of one's own has no accounts, and would refuse a computer that offered one.
-      // Never blocks: the cached token (even expired) goes out at once so a slow account service can't
-      // stall the gateway handshake; a background refresh keeps it fresh for the next connection.
-      token: async () => (sameGateway(resolveGateway(home), OFFICIAL_GATEWAY) ? (getCachedToken() ?? undefined) : undefined),
-    },
-    tcpPort: devPort,
-    claudeCommand: process.env.LINKSHELL_CLAUDE_COMMAND || undefined,
-    claudeAdapter: adapter ? { command: adapter, args: [] } : undefined,
-  });
+      env,
+      log,
+      shutdown: () => { if (requestShutdown) requestShutdown(); else earlyShutdown = true; },
+      upgrade: async ({ action, force, activeTurns, gateway }) => {
+        const { checkRemoteUpgrade, getRemoteUpgradeStatus, startRemoteUpgrade } = await import("./remote-upgrade.js");
+        if (action === "start") {
+          return startRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway, force }, { env });
+        }
+        if (action === "status") {
+          return getRemoteUpgradeStatus({ home, currentVersion: version, activeTurns, gateway }, { env });
+        }
+        return checkRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway }, { env });
+      },
+      gateway: {
+        // Asked before each connection, so a LAN gateway that isn't up (after a restart) is started first.
+        url: () => {
+          try {
+            if (ensureLanGateway(home)?.started) log("[host] started the LAN gateway");
+          } catch (error) {
+            log(`[host] LAN gateway could not start: ${error instanceof Error ? error.message : String(error)}`);
+          }
+          return resolveGateway(home);
+        },
+        // The account is LinkShell's, so its token goes to LinkShell's gateway and to no other: a
+        // gateway of one's own has no accounts, and would refuse a computer that offered one.
+        // Never blocks: the cached token (even expired) goes out at once so a slow account service can't
+        // stall the gateway handshake; a background refresh keeps it fresh for the next connection.
+        token: async () => (sameGateway(resolveGateway(home), OFFICIAL_GATEWAY) ? (getCachedToken() ?? undefined) : undefined),
+      },
+      tcpPort: devPort,
+      claudeCommand: process.env.LINKSHELL_CLAUDE_COMMAND || undefined,
+      claudeAdapter: adapter ? { command: adapter, args: [] } : undefined,
+    });
+  } catch (error) {
+    if (earlyHardDeadline) clearTimeout(earlyHardDeadline);
+    stopLogRotation();
+    daemon.clearHostLaunchState(home, process.pid);
+    throw error;
+  }
+  if (earlyHardDeadline) {
+    clearTimeout(earlyHardDeadline);
+    earlyHardDeadline = undefined;
+  }
   gracefulStop = async () => {
     stopLogRotation();
     await running.stop();
@@ -524,26 +578,165 @@ export async function runHostForeground(version: string): Promise<void> {
     stopLogRotation();
     log("[host] shutting down");
     const hardDeadline = setTimeout(() => {
-      log("[host] shutdown timed out after 10s; forcing exit");
-      daemon.removePid("host");
+      log("[host] shutdown timed out after 8s; forcing exit");
+      try {
+        if (typeof daemon.cleanupForcedArtifacts === "function") daemon.cleanupForcedArtifacts("host", process.pid);
+        else daemon.removePid("host", process.pid);
+      } catch {}
       process.exit(1);
-    }, 10_000);
+    }, 8_000);
     hardDeadline.unref();
     try {
       await running.stop();
       await drainAccountRefreshOnExit(5_000);
     } finally {
       clearTimeout(hardDeadline);
-      daemon.removePid("host");
+      daemon.removePid("host", process.pid);
     }
     process.exit(0);
   };
   requestShutdown = () => void shutdown();
   if (earlyShutdown) requestShutdown();
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
-  process.on("SIGHUP", () => void shutdown());
   await new Promise(() => {});
+}
+
+async function signalStrayPid(pid: number, signal: "SIGTERM" | "SIGKILL"): Promise<void> {
+  if (process.platform === "win32") {
+    const args = signal === "SIGKILL" ? ["/F", "/PID", String(pid)] : ["/PID", String(pid)];
+    await new Promise<void>((resolve) => {
+      const child = spawn("taskkill", args, { windowsHide: true, stdio: "ignore" });
+      const timer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+        resolve();
+      }, 5_000);
+      timer.unref?.();
+      child.once("error", () => { clearTimeout(timer); resolve(); });
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+    });
+    return;
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {}
+}
+
+/**
+ * Finds and terminates every stray/untracked/duplicate LinkShell host (and legacy 1.x bridge)
+ * process belonging to `home` (from `host.pid`, `run/host.lock`, and OS process inventory),
+ * then removes stale lock/socket/PID files once all targeted processes have exited.
+ */
+export async function sweepStrayHostsForHome(
+  home = daemon.linkshellDir(),
+  options: { excludePids?: Iterable<number>; gracefulTimeoutMs?: number } = {},
+): Promise<{ stoppedPids: number[] }> {
+  const excluded = new Set<number>([process.pid, ...(options.excludePids ?? [])]);
+  const targetPids = new Set<number>();
+
+  const pidFromFile = daemon.readPid("host");
+  if (pidFromFile && !excluded.has(pidFromFile)) targetPids.add(pidFromFile);
+
+  const lockPid = readHostLockPid(home);
+  if (
+    lockPid &&
+    !excluded.has(lockPid) &&
+    isPidAlive(lockPid) &&
+    (typeof daemon.verifyDaemonIdentity !== "function" || daemon.verifyDaemonIdentity("host", lockPid, { home }))
+  ) {
+    targetPids.add(lockPid);
+  }
+
+  try {
+    const host = await loadHost();
+    if (typeof host.inspectProcessInventory === "function") {
+      const inventory = await host.inspectProcessInventory({ home, excludePids: excluded });
+      for (const proc of inventory.processes) {
+        if (proc.protectedSelfOrAncestor || excluded.has(proc.pid)) continue;
+        if (proc.kind === "host" || proc.kind === "legacy-bridge") {
+          targetPids.add(proc.pid);
+        }
+      }
+    }
+  } catch {
+    // Best effort: fall back to PID/lock targets when process inventory is unavailable.
+  }
+
+  const stoppedPids: number[] = [];
+  if (targetPids.size > 0) {
+    for (const pid of targetPids) {
+      await signalStrayPid(pid, "SIGTERM");
+    }
+    const gracefulDeadline = Date.now() + (options.gracefulTimeoutMs ?? 8_000);
+    const remaining = new Set<number>(targetPids);
+    while (remaining.size > 0 && Date.now() < gracefulDeadline) {
+      for (const pid of [...remaining]) {
+        if (!isPidAlive(pid)) {
+          remaining.delete(pid);
+          stoppedPids.push(pid);
+        }
+      }
+      if (remaining.size === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (remaining.size > 0) {
+      for (const pid of remaining) {
+        await signalStrayPid(pid, "SIGKILL");
+      }
+      const forceDeadline = Date.now() + 2_000;
+      while (remaining.size > 0 && Date.now() < forceDeadline) {
+        for (const pid of [...remaining]) {
+          if (!isPidAlive(pid)) {
+            remaining.delete(pid);
+            stoppedPids.push(pid);
+          }
+        }
+        if (remaining.size === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+  }
+
+  // Only clean stale artifacts when no excluded live host is intentionally preserved AND no fresh
+  // replacement host (e.g. respawned by launchd KeepAlive) now owns the socket, PID, launch state, or lock.
+  const anyExcludedAlive = [...excluded].some((pid) => pid !== process.pid && isPidAlive(pid));
+  if (!anyExcludedAlive && ![...targetPids].some((pid) => isPidAlive(pid))) {
+    let liveHostRespawned = false;
+    try {
+      const host = await loadHost();
+      const { hostSocket } = host.hostPaths(home);
+      if (await host.isHostRunning(hostSocket)) {
+        liveHostRespawned = true;
+      }
+    } catch {
+      // Best-effort socket check.
+    }
+    if (!liveHostRespawned) {
+      const currentPid = daemon.readPid("host");
+      const currentLaunchPid = daemon.readHostLaunchState?.(home)?.pid;
+      const currentLockPid = readHostLockPid(home);
+      const owners = [currentPid, currentLaunchPid, currentLockPid].filter(
+        (pid): pid is number => typeof pid === "number" && pid > 0 && !targetPids.has(pid),
+      );
+      if (owners.some((pid) => isPidAlive(pid))) {
+        liveHostRespawned = true;
+      }
+    }
+    if (!liveHostRespawned) {
+      const runDir = resolveHostRunDir(home);
+      const staleFiles = new Set<string>([
+        join(home, "host.pid"),
+        join(home, "host-launch.json"),
+        join(runDir, "host-launch.json"),
+        join(home, "run", "host-launch.json"),
+        join(runDir, "host.lock"),
+        join(home, "run", "host.lock"),
+        ...(process.platform !== "win32" ? [join(runDir, "host.sock"), join(home, "run", "host.sock")] : []),
+      ]);
+      for (const file of staleFiles) {
+        try { rmSync(file, { force: true }); } catch {}
+      }
+    }
+  }
+  return { stoppedPids };
 }
 
 let startingHost: Promise<string> | undefined;
@@ -557,12 +750,36 @@ async function startOrJoinHost(env?: NodeJS.ProcessEnv): Promise<string> {
   const { hostSocket } = host.hostPaths();
   if (await host.isHostRunning(hostSocket)) return hostSocket;
   // The pid is recorded before the control socket is bound. Attach to a cold start
-  // already in progress rather than overwriting its pid with a losing second daemon.
-  if (!daemon.readPid("host")) daemon.spawnDaemon("host", ["host", "--_foreground-host"], env);
+  // already in progress rather than overwriting its pid with a losing second daemon;
+  // if an old/untracked host is stuck or holds `host.lock` past the startup window, sweep it first.
+  const home = daemon.linkshellDir();
+  const existingPid = daemon.readPid("host");
+  if (!daemon.isHostStarting(home, { expectedPid: existingPid })) {
+    if (existingPid) {
+      await daemon.stopDaemonAndWait("host", 10_000, existingPid).catch(() => undefined);
+    }
+    await sweepStrayHostsForHome(home, { gracefulTimeoutMs: 6_000 }).catch(() => undefined);
+  }
+  let spawnedPid: number | undefined;
+  let spawnedAt = 0;
+  if (!daemon.readPid("host")) {
+    spawnedPid = daemon.spawnDaemon("host", ["host", "--_foreground-host"], env);
+    spawnedAt = Date.now();
+  }
   const deadline = Date.now() + 40_000;
   let waitMs = 25;
   while (Date.now() < deadline) {
     if (await host.isHostRunning(hostSocket)) return hostSocket;
+    if (
+      spawnedPid &&
+      Date.now() - spawnedAt >= 1_500 &&
+      !isPidAlive(spawnedPid) &&
+      !daemon.readPid("host") &&
+      !daemon.isHostStarting(home)
+    ) {
+      if (await host.isHostRunning(hostSocket)) return hostSocket;
+      throw new Error(`LinkShell host exited during startup; see ${daemon.getLogFile("host")}`);
+    }
     await new Promise((resolve) => setTimeout(resolve, waitMs));
     waitMs = Math.min(150, Math.round(waitMs * 1.5));
   }
@@ -583,7 +800,16 @@ export async function startHost(env?: NodeJS.ProcessEnv): Promise<{ managed: boo
   }
   const mode = await resolveHostMode(home);
   if (mode.hostMode === "service" && mode.serviceInstalled) {
-    const { startManagedHostService } = await import("./service.js");
+    const { getHomeServiceStatus, startManagedHostService } = await import("./service.js");
+    const svcStatus = await getHomeServiceStatus({ linkshellHome: home }).catch(() => undefined);
+    // Clear any stray unmanaged host holding host.lock before starting the OS-supervised service,
+    // while strictly protecting an already-running or cold-starting LaunchAgent/systemd PID.
+    if (!daemon.isHostStarting(home) && !(svcStatus?.running && !svcStatus.pid)) {
+      await sweepStrayHostsForHome(home, {
+        excludePids: svcStatus?.pid ? [svcStatus.pid] : undefined,
+        gracefulTimeoutMs: 6_000,
+      }).catch(() => undefined);
+    }
     const outcome = await startManagedHostService({ linkshellHome: home, waitTimeoutMs: 25_000 });
     if (outcome === "started") {
       return { managed: true, socket: hostSocket };
@@ -595,24 +821,30 @@ export async function startHost(env?: NodeJS.ProcessEnv): Promise<{ managed: boo
 
 /** Stops the host cleanly via its OS service manager (systemd/launchd/schtasks) if supervised, else via daemon PID. */
 export async function stopHost(): Promise<{ stopped: boolean; managed: boolean }> {
+  const home = daemon.linkshellDir();
+  let managedStopped = false;
   try {
     const { stopManagedHostService } = await import("./service.js");
-    const outcome = await stopManagedHostService({ linkshellHome: daemon.linkshellDir() });
+    const outcome = await stopManagedHostService({ linkshellHome: home });
     if (outcome === "stopped") {
-      // Wait briefly for the process to exit and clean up any leftover PID file.
-      const deadline = Date.now() + 10_000;
+      managedStopped = true;
+      // Wait briefly for the process to exit before sweeping any straggling duplicate/untracked host.
+      const deadline = Date.now() + 8_000;
       while (Date.now() < deadline) {
         if (!daemon.readPid("host")) break;
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       if (!daemon.readPid("host")) daemon.removePid("host");
-      return { stopped: true, managed: true };
     }
   } catch {
     // Fall back to direct PID signaling if the service manager query failed.
   }
-  const stopped = await daemon.stopDaemonAndWait("host");
-  return { stopped, managed: false };
+  const daemonStopped = managedStopped ? false : await daemon.stopDaemonAndWait("host", 12_000).catch(() => false);
+  const swept = await sweepStrayHostsForHome(home, { gracefulTimeoutMs: 6_000 }).catch(() => ({ stoppedPids: [] }));
+  return {
+    stopped: managedStopped || daemonStopped || swept.stoppedPids.length > 0,
+    managed: managedStopped,
+  };
 }
 
 /** Restarts the host cleanly (service-aware on systemd/launchd/schtasks; preserves host-launch.json env for daemon mode). */
@@ -620,26 +852,46 @@ export async function restartHost(): Promise<{ managed: boolean; socket: string 
   const host = await loadHost();
   const { hostSocket } = host.hostPaths();
   const home = daemon.linkshellDir();
-  try {
-    const { restartManagedHostService } = await import("./service.js");
-    const outcome = await restartManagedHostService({ linkshellHome: home });
-    if (outcome === "restarted") {
-      return { managed: true, socket: hostSocket };
+  const mode = await resolveHostMode(home);
+
+  if (mode.hostMode === "service" && mode.serviceInstalled) {
+    try {
+      const { getHomeServiceStatus, restartManagedHostService } = await import("./service.js");
+      const svcStatus = await getHomeServiceStatus({ linkshellHome: home }).catch(() => undefined);
+      // Sweep any unmanaged duplicate host (not the supervised service PID) before restarting the unit.
+      if (!(svcStatus?.running && !svcStatus.pid)) {
+        await sweepStrayHostsForHome(home, {
+          excludePids: svcStatus?.pid ? [svcStatus.pid] : undefined,
+          gracefulTimeoutMs: 6_000,
+        }).catch(() => undefined);
+      }
+      const outcome = await restartManagedHostService({ linkshellHome: home });
+      if (outcome === "restarted") {
+        return { managed: true, socket: hostSocket };
+      }
+    } catch (error) {
+      // If the managed service existed and explicitly failed to restart, surface that failure.
+      if (error instanceof Error && /restarted|systemctl|launchctl|schtasks/i.test(error.message)) {
+        throw error;
+      }
     }
-  } catch (error) {
-    // If the managed service existed and explicitly failed to restart, surface that failure.
-    if (error instanceof Error && /restarted|systemctl|launchctl|schtasks/i.test(error.message)) {
-      throw error;
-    }
+  } else {
+    // In `app` mode, unload any leftover OS service unit first so launchd KeepAlive cannot respawn
+    // an old Host while we restart the app-managed daemon.
+    try {
+      const { stopManagedHostService } = await import("./service.js");
+      await stopManagedHostService({ linkshellHome: home });
+    } catch {}
   }
 
   const pid = daemon.readPid("host");
   const savedEnv = pid ? daemon.readHostLaunch(pid) : {};
   const env = { ...process.env, ...savedEnv };
   if (pid) {
-    await daemon.stopDaemonAndWait("host", 30_000, pid);
+    // Host's own graceful shutdown deadline is 8s; escalate to SIGKILL at 12s rather than spinning for 30s.
+    await daemon.stopDaemonAndWait("host", 12_000, pid);
   }
-  const mode = await resolveHostMode(home);
+  await sweepStrayHostsForHome(home, { gracefulTimeoutMs: 6_000 }).catch(() => undefined);
   if (mode.hostMode === "service" && mode.serviceInstalled) {
     const { startManagedHostService } = await import("./service.js");
     const started = await startManagedHostService({ linkshellHome: home, waitTimeoutMs: 25_000 });
@@ -652,12 +904,20 @@ export async function restartHost(): Promise<{ managed: boolean; socket: string 
 type HostClient = Awaited<ReturnType<Awaited<ReturnType<typeof loadHost>>["connectHost"]>>;
 
 /** Runs `use` against the running host; undefined when there is none. */
-export async function withRunningHost<T>(use: (client: HostClient) => Promise<T>): Promise<T | undefined> {
+export async function withRunningHost<T>(
+  use: (client: HostClient) => Promise<T>,
+  options: { timeoutMs?: number } = {},
+): Promise<T | undefined> {
   if (!hostRuntimeOk()) return undefined;
   const host = await loadHost();
   const { hostSocket } = host.hostPaths();
-  if (!(await host.isHostRunning(hostSocket))) return undefined;
-  const client = await host.connectHost(hostSocket);
+  if (!hostSocket.startsWith("\\\\.\\pipe\\") && !existsSync(hostSocket)) return undefined;
+  let client: HostClient;
+  try {
+    client = await host.connectHost(hostSocket, { timeoutMs: options.timeoutMs ?? 2_500 });
+  } catch {
+    return undefined;
+  }
   try {
     return await use(client);
   } finally {
@@ -673,17 +933,17 @@ export async function refreshGateway(waitMs: number): Promise<GatewayStatus | un
   return withRunningHost(async (client) => {
     let status: GatewayStatus;
     try {
-      status = await client.call("gateway.refresh", {});
+      status = await client.call("gateway.refresh", {}, 5_000);
     } catch {
       // A host from before 0.6.3 (still running after an upgrade) only reads its gateway at start.
       process.stderr.write("  The running host is older than this CLI. Restart it to apply this (stops running agent turns):\n");
       process.stderr.write("    linkshell host restart\n");
-      return client.call("gateway.status", {});
+      return client.call("gateway.status", {}, 3_000);
     }
     const deadline = Date.now() + waitMs;
     while (status.status === "connecting" && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 200));
-      status = await client.call("gateway.status", {});
+      status = await client.call("gateway.status", {}, 3_000);
     }
     return status;
   });
@@ -702,26 +962,68 @@ export function describeGateway(gateway: GatewayStatus): string {
 /**
  * A signed-in member's computer belongs on the official gateway: nobody should have to find
  * a button for it before their phone can see this computer. A gateway of one's own (a URL) is kept;
- * "off" is not. A stopped host is left stopped. True when the host was asked to reconnect.
+ * "off" is not. Background refreshes leave a stopped host stopped; explicit desktop sign-in passes
+ * `startIfStopped: true` so the local host comes online immediately and the phone can connect.
+ * True when the host was started or asked to reconnect.
  */
-export async function followAccountGateway(plan: "pro" | "free" | "unknown"): Promise<boolean> {
-  if (plan !== "pro" || process.env.LINKSHELL_GATEWAY || !loadAuth()?.userId || !hostRuntimeOk()) return false;
+export async function followAccountGateway(
+  plan: "pro" | "free" | "unknown",
+  options: { startIfStopped?: boolean } = {},
+): Promise<boolean> {
+  const authUserId = loadAuth()?.userId;
+  // On explicit user sign-in (`startIfStopped: true`), treat a transient `"unknown"` membership
+  // lookup as eligible so the gateway's authoritative admission check decides instead of stranding
+  // a Pro user with a stopped local Host.
+  const eligible = plan === "pro" || (plan === "unknown" && options.startIfStopped === true);
+  if (!eligible || process.env.LINKSHELL_GATEWAY || !authUserId || !hostRuntimeOk()) return false;
   const home = daemon.linkshellDir();
   const config = readHostConfig(home);
-  if (config.gateway && config.gateway !== "off") return false;
+  if (config.gateway && config.gateway !== "off" && !sameGateway(config.gateway, OFFICIAL_GATEWAY)) return false;
   const turnedOff = config.gateway === "off";
   if (turnedOff) {
     delete config.gateway;
     writeHostConfig(home, config);
   }
-  const status = await withRunningHost((client) => client.call("gateway.status", {}, 5000)).catch(() => undefined);
-  if (!status) return false;
-  if (!turnedOff && status.status !== "off" && sameGateway(status.url, OFFICIAL_GATEWAY)) return false;
+  const status = await withRunningHost((client) => client.call("gateway.status", {}, 3_000)).catch(() => undefined);
+  if (!status) {
+    if (!options.startIfStopped) return false;
+    const existingPid = daemon.readPid("host");
+    if (existingPid && !daemon.isHostStarting(home)) {
+      await stopHost().catch(() => undefined);
+    }
+    await startHost();
+    const settled = await withRunningHost(async (client) => {
+      let current = await client.call("gateway.status", {}, 3_000);
+      const deadline = Date.now() + 15_000;
+      while (current.status === "connecting" && sameGateway(current.url, OFFICIAL_GATEWAY) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        current = await client.call("gateway.status", {}, 3_000);
+      }
+      return current;
+    }).catch(() => undefined);
+    if (
+      settled?.status === "online" &&
+      sameGateway(settled.url, OFFICIAL_GATEWAY) &&
+      settled.account?.userId === authUserId
+    ) {
+      return true;
+    }
+    await refreshGateway(15_000);
+    return true;
+  }
+  if (
+    !turnedOff &&
+    status.status === "online" &&
+    sameGateway(status.url, OFFICIAL_GATEWAY) &&
+    status.account?.userId === authUserId
+  ) {
+    return false;
+  }
   await refreshGateway(15_000);
   return true;
 }
 
-export async function joinGatewayAfterLogin(plan: "pro" | "free"): Promise<void> {
+export async function joinGatewayAfterLogin(plan: "pro" | "free" | "unknown"): Promise<void> {
   const style = stderrStyle();
   const out = (line: string) => process.stderr.write(`  ${line}\n`);
   if (!hostRuntimeOk()) {
@@ -734,14 +1036,22 @@ export async function joinGatewayAfterLogin(plan: "pro" | "free"): Promise<void>
     out("The gateway is turned off on this computer. To use the official one: linkshell host --gateway default\n");
     return;
   }
-  if (!chosen && plan !== "pro") {
+  if (!chosen && plan === "free") {
     // A running host now gets the gateway's own answer, instead of an old login's.
     await refreshGateway(0);
     out("The official gateway requires an active iTool membership: https://www.itool.tech/pro?from=linkshell");
     out("Invite a friend to earn +14 / +30 days, use same-Wi-Fi LAN (linkshell host --lan), or self-host (linkshell host --gateway <url> && linkshell pair).\n");
     return;
   }
-  await ensureHostRunning();
+  const home = daemon.linkshellDir();
+  const running = await withRunningHost((client) => client.call("machine.info", {}, 3_000)).catch(() => undefined);
+  if (!running) {
+    const existingPid = daemon.readPid("host");
+    if (existingPid && !daemon.isHostStarting(home)) {
+      await stopHost().catch(() => undefined);
+    }
+    await startHost();
+  }
   const gateway = await refreshGateway(15_000);
   const where = chosen ? (gateway?.url ?? chosen) : "the official gateway";
   if (gateway?.status === "online") {

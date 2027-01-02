@@ -23,6 +23,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { rewriteMachOUuid } from "./rewrite-macho-uuid.mjs";
 
+// Restore standard bundle permissions even when invoked from a umask-0077 release wrapper.
+process.umask(0o022);
+
 const here = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const mac = resolve(here, "../mac");
 const option = (flag, fallback) => (process.argv.includes(flag) ? process.argv[process.argv.indexOf(flag) + 1] : fallback);
@@ -159,6 +162,10 @@ try {
   info.set("LSUIElement", "bool", "true");
   info.set("NSLocalNetworkUsageDescription", "string", `'${LOCAL_NETWORK_USAGE}'`);
   info.setStringArray("NSBonjourServices", BONJOUR_SERVICES);
+
+  // Strip any inherited Finder/quarantine/provenance xattrs before signing so codesign and
+  // Sparkle BinaryDelta see a clean bundle tree.
+  try { capture("/usr/bin/xattr", ["-cr", staged]); } catch { /* ignore on filesystems without xattrs */ }
 
   // Signing: inside out, every Mach-O with the app's identity and hardened runtime.
   let identity = process.env.LINKSHELL_SIGN_IDENTITY;

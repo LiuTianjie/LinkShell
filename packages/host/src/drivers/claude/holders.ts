@@ -101,6 +101,27 @@ function processStarts(pids: number[]): Map<number, number> {
   return starts;
 }
 
+/** Async version of `processStarts` so periodic watch ticks never block the Host event loop. */
+async function processStartsAsync(pids: number[]): Promise<Map<number, number>> {
+  const starts = new Map<number, number>();
+  if (pids.length === 0 || process.platform === "win32") return starts;
+  try {
+    const { stdout } = await execFileAsync("/bin/ps", ["-o", "pid=,lstart=", "-p", pids.join(",")], {
+      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    for (const line of (stdout ?? "").split("\n")) {
+      const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+      const started = match ? parseLstart(match[2]!) : undefined;
+      if (match && started !== undefined) starts.set(Number(match[1]), started);
+    }
+  } catch {
+    // Can't ask: nothing is known, and nothing is concluded.
+  }
+  return starts;
+}
+
 /** The two readings of one start may differ by a rounding; a reused pid starts long after the process it replaces. */
 const START_SLACK_MS = 2000;
 /** How long one look at a pid's start serves, whatever it found: one `ps` then answers every scan of a watch tick. */
@@ -135,6 +156,31 @@ function sameProcesses<T extends Identified>(holders: T[], fresh = false): T[] {
     for (const holder of unchecked) {
       const started = starts.get(holder.pid);
       // (No answer for it, a `ps` that can't run: it counts as the same process, and isn't asked again at once.)
+      asked.set(identity(holder), now);
+      if (started !== undefined && Math.abs(started - parseLstart(holder.procStart!)!) > START_SLACK_MS) {
+        reused.add(identity(holder));
+        asked.delete(identity(holder));
+      }
+    }
+  }
+  return holders.filter((holder) => !reused.has(identity(holder)));
+}
+
+async function sameProcessesAsync<T extends Identified>(holders: T[], fresh = false): Promise<T[]> {
+  const now = Date.now();
+  const unchecked: T[] = [];
+  for (const holder of holders) {
+    if (holder.procStart === undefined || reused.has(identity(holder))) continue;
+    if (inAnotherPidDomain(holder)) noteUnknown(`holder in pid domain ${JSON.stringify(holder.pidDomain!.slice(0, 20))}, not compared with this system's processes`);
+    else if (parseLstart(holder.procStart) === undefined) noteUnknown("holder procStart in a form not known");
+    else if (fresh || now - (asked.get(identity(holder)) ?? 0) > ASKED_FOR_MS) unchecked.push(holder);
+  }
+  if (unchecked.length > 0) {
+    if (reused.size > 4096) reused.clear();
+    if (asked.size > 4096) asked.clear();
+    const starts = await processStartsAsync(unchecked.map((holder) => holder.pid));
+    for (const holder of unchecked) {
+      const started = starts.get(holder.pid);
       asked.set(identity(holder), now);
       if (started !== undefined && Math.abs(started - parseLstart(holder.procStart!)!) > START_SLACK_MS) {
         reused.add(identity(holder));
@@ -216,9 +262,38 @@ export function allSessionHolders(configDir: string): Map<string, SessionHolder[
   return bySession;
 }
 
+/** Async version of `allSessionHolders` for periodic watch ticks (never blocks event loop on `/bin/ps`). */
+export async function allSessionHoldersAsync(configDir: string): Promise<Map<string, SessionHolder[]>> {
+  const dir = join(configDir, "sessions");
+  const bySession = new Map<string, SessionHolder[]>();
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return bySession;
+  }
+  const found: (SessionHolder & { sessionId: string })[] = [];
+  for (const name of names) {
+    if (!/^\d+\.json$/.test(name)) continue;
+    const holder = readHolder(dir, name);
+    if (holder && alive(holder.pid)) found.push(holder);
+  }
+  for (const { sessionId, ...holder } of await sameProcessesAsync(found)) {
+    let list = bySession.get(sessionId);
+    if (!list) bySession.set(sessionId, (list = []));
+    list.push(holder);
+  }
+  return bySession;
+}
+
 /** Running Claude processes that have `sessionId` open. */
 export function sessionHolders(configDir: string, sessionId: string): SessionHolder[] {
   return allSessionHolders(configDir).get(sessionId) ?? [];
+}
+
+/** Non-blocking version of `sessionHolders`. */
+export async function sessionHoldersAsync(configDir: string, sessionId: string): Promise<SessionHolder[]> {
+  return (await allSessionHoldersAsync(configDir)).get(sessionId) ?? [];
 }
 
 /** True when `pid` was started (directly or not) by `ancestor`. */

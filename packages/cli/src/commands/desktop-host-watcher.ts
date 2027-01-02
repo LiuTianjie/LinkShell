@@ -10,6 +10,8 @@ import {
 
 const MAX_CONTROL_PAYLOAD = 8 * 1024 * 1024;
 const BACKOFF_MS = [500, 1_000, 2_000, 3_000] as const;
+const HEARTBEAT_INTERVAL_MS = 15_000;
+const HEARTBEAT_TIMEOUT_MS = 4_000;
 
 export interface HostLiveState {
   machine: MachineInfo;
@@ -32,6 +34,9 @@ export interface HostWatcherCallbacks {
 export class HostControlWatcher {
   private socket?: WebSocket;
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private heartbeatDeadline?: ReturnType<typeof setTimeout>;
+  private pendingPingId?: string;
   private attempt = 0;
   private active = false;
   private live?: HostLiveState;
@@ -66,6 +71,7 @@ export class HostControlWatcher {
     this.active = false;
     clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
+    this.stopHeartbeat();
     const sock = this.socket;
     this.socket = undefined;
     this.live = undefined;
@@ -85,14 +91,58 @@ export class HostControlWatcher {
     }
     clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
+    this.stopHeartbeat();
     this.attempt = 0;
     if (this.socket && (forceReconnect || this.socket.readyState !== WebSocket.OPEN)) {
       const stale = this.socket;
       this.socket = undefined;
       this.upstreams.delete(stale);
+      const wasOnline = this.live !== undefined;
+      this.live = undefined;
+      this.resetPending();
       stale.terminate();
+      if (wasOnline) this.callbacks.onStateChange();
     }
     if (!this.socket) this.connect();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+    if (this.heartbeatDeadline) {
+      clearTimeout(this.heartbeatDeadline);
+      this.heartbeatDeadline = undefined;
+    }
+    this.pendingPingId = undefined;
+  }
+
+  private startHeartbeat(sock: WebSocket): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.active || this.socket !== sock || sock.readyState !== WebSocket.OPEN) {
+        this.stopHeartbeat();
+        return;
+      }
+      if (this.pendingPingId) return;
+      const pingId = `watch-ping-${++this.seq}`;
+      this.pendingPingId = pingId;
+      this.heartbeatDeadline = setTimeout(() => {
+        if (this.socket === sock && this.pendingPingId === pingId) {
+          this.stopHeartbeat();
+          sock.terminate();
+        }
+      }, HEARTBEAT_TIMEOUT_MS);
+      this.heartbeatDeadline.unref?.();
+      try {
+        sock.send(JSON.stringify({ jsonrpc: "2.0", id: pingId, method: "machine.info", params: { ping: true } }));
+      } catch {
+        this.stopHeartbeat();
+        sock.terminate();
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref?.();
   }
 
   private resetPending(): void {
@@ -124,6 +174,7 @@ export class HostControlWatcher {
       if (this.socket !== sock) return;
       this.socket = undefined;
       this.upstreams.delete(sock);
+      this.stopHeartbeat();
       const wasOnline = this.live !== undefined;
       this.live = undefined;
       this.resetPending();
@@ -141,6 +192,7 @@ export class HostControlWatcher {
       if (this.socket !== sock) { sock.terminate(); return; }
       this.attempt = 0;
       this.requestRefresh(sock);
+      this.startHeartbeat(sock);
     });
 
     sock.on("message", (raw) => {
@@ -166,6 +218,14 @@ export class HostControlWatcher {
 
     // Response to one of our initial/refresh RPC queries.
     if (typeof msg.id === "string") {
+      if (msg.id === this.pendingPingId) {
+        this.pendingPingId = undefined;
+        if (this.heartbeatDeadline) {
+          clearTimeout(this.heartbeatDeadline);
+          this.heartbeatDeadline = undefined;
+        }
+        return;
+      }
       const result = msg.result;
       if (msg.id.startsWith("watch-info-")) {
         const parsed = machineInfoSchema.safeParse(result);

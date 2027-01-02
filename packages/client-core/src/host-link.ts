@@ -300,6 +300,10 @@ export class HostLink {
     }
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
+    // Clear any prior refusal backoff (e.g. "电脑不在线") so an immediate reconnect woken by
+    // gateway presence or foreground resume lets calls wait on the new handshake instead of failing fast.
+    this.rejected = undefined;
+    this.rejectedRetries = 0;
     this.attempt = 0;
     this.open();
   }

@@ -21,7 +21,7 @@ import {
   type ServiceSpec,
   type UninstallServicePlan,
 } from "./context.js";
-import { defaultRunner, formatCommandFailure, isLegacyLaunchctlUnsupported, runServiceCommand, writeServiceFileAtomic } from "./exec.js";
+import { bootstrapLaunchAgent, defaultRunner, formatCommandFailure, isLegacyLaunchctlUnsupported, runServiceCommand, writeServiceFileAtomic } from "./exec.js";
 import {
   formatInstallDryRun,
   formatUninstallDryRun,
@@ -197,7 +197,7 @@ async function installLaunchAgent(
   writeUnit();
 
   const bootstrapCmd = plan.commands[1]!;
-  const bootstrapRes = await runner(bootstrapCmd.command, bootstrapCmd.args);
+  const bootstrapRes = await bootstrapLaunchAgent(runner, bootstrapCmd, bootout.exitCode === 0);
   if (bootstrapRes.exitCode !== 0) {
     if (isLegacyLaunchctlUnsupported(bootstrapRes) && plan.fallbackCommands) {
       for (const cmd of plan.fallbackCommands) {
@@ -205,6 +205,15 @@ async function installLaunchAgent(
       }
     } else {
       throw new Error(formatCommandFailure(bootstrapCmd, bootstrapRes));
+    }
+  }
+  if (hooks.readiness) {
+    const ready = await hooks.readiness.wait();
+    if (!ready) {
+      throw new Error(
+        `Service ${plan.serviceName} was installed, but ${hooks.readiness.failure}. ` +
+        `Inspect logs at: ${plan.logPath}`,
+      );
     }
   }
 }
@@ -253,6 +262,15 @@ async function installScheduledTask(
   await hooks.stopUnmanaged?.();
   for (const cmd of plan.commands) {
     await runServiceCommand(runner, cmd);
+  }
+  if (hooks.readiness) {
+    const ready = await hooks.readiness.wait();
+    if (!ready) {
+      throw new Error(
+        `Service ${plan.serviceName} was installed, but ${hooks.readiness.failure}. ` +
+        `Inspect logs at: ${plan.logPath}`,
+      );
+    }
   }
 }
 
@@ -369,7 +387,15 @@ export async function runInstallService(
   const ctx = resolveServiceContext(options);
   const plan = planInstallService(options);
   const fsImpl = deps.fs ?? DEFAULT_FS;
-  const stopExisting = deps.stopExistingHost ?? ((home: string) => stopHostByPidFile(home, plan.platform, fsImpl));
+  const stopExisting =
+    deps.stopExistingHost ??
+    (async (home: string) => {
+      await stopHostByPidFile(home, plan.platform, fsImpl);
+      if (fsImpl === DEFAULT_FS) {
+        const { sweepStrayHostsForHome } = await import("../host.js");
+        await sweepStrayHostsForHome(home, { gracefulTimeoutMs: 6_000 }).catch(() => undefined);
+      }
+    });
   const waitReady = deps.waitForHostReady ?? (deps.runner ? undefined : defaultWaitForHostReady);
   return runInstall(plan, HOST_SERVICE, { dryRun: options.dryRun, user: ctx.user }, deps, {
     stopUnmanaged: () => stopExisting(plan.linkshellHome),

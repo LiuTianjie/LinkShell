@@ -25,6 +25,7 @@ async function until(check: () => boolean, ms = 3000) {
 
 async function world(options: {
   dir?: string;
+  token?: () => string | undefined;
   update?: (name: string, reply: (error?: { code: string; message: string }) => void) => void;
   onReq?: (method: string, params: Record<string, unknown>, reply: (result?: unknown, error?: { code: string; message: string }) => void) => boolean;
   onPaired?: (device: { id: string; name: string }) => void;
@@ -68,7 +69,7 @@ async function world(options: {
   const link = new GatewayLink({
     url: `ws://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`,
     home: dir,
-    token: () => "account",
+    token: options.token ?? (() => "account"),
     name: "Test Mac",
     serve: (transport) => {
       const entry = { transport, closed: false };
@@ -317,5 +318,50 @@ describe("GatewayLink channels", () => {
     await until(() => revokedOnGateway.includes(phoneB.id), 6000);
     expect(restarted.link.status().devices).toEqual([]);
     await until(() => (JSON.parse(readFileSync(revocationsPath, "utf8")) as string[]).length === 0);
+  }, 10_000);
+
+  it("persists pending-account-leave.json on failed logout, blocks account resurrection, auto-flushes on reconnect, and restores on fresh sign-in", async () => {
+    let failLeave = true;
+    let leaveAttempts = 0;
+    let currentToken: string | undefined = "account";
+    const { dir, link, hello, transports, sent, dropMachine } = await world({
+      token: () => currentToken,
+      onReq: (method, _params, reply) => {
+        if (method === "account.leave") {
+          leaveAttempts += 1;
+          if (failLeave) {
+            reply(undefined, { code: "internal", message: "gateway error" });
+          } else {
+            reply({});
+          }
+          return true;
+        }
+        return false;
+      },
+    });
+    // Simulate offline/failing logout (local token cleared): marker persisted, Account A tunnels MUST be refused.
+    const phone = createIdentity();
+    const markerPath = join(dir, "pending-account-leave.json");
+    currentToken = undefined;
+    await expect(link.leaveAccount()).rejects.toThrow("gateway error");
+    expect(existsSync(markerPath)).toBe(true);
+
+    hello(phone, "blocked-while-pending-leave");
+    await until(() => sent.some((item) => item.to === phone.id && item.frame.k === "refuse" && item.frame.ch === "blocked-while-pending-leave"));
+    expect(transports).toHaveLength(0);
+
+    // When gateway becomes reachable again on tokenless reconnect, GatewayLink automatically flushes
+    // account.leave and removes pending-account-leave.json.
+    failLeave = false;
+    dropMachine();
+    await until(() => leaveAttempts >= 2 && !existsSync(markerPath), 6_000);
+    expect(existsSync(markerPath)).toBe(false);
+
+    // Once the post-flush reauthenticate settles and the user signs back in, accountLeaving is NOT stuck.
+    currentToken = "fresh-token";
+    await until(() => link.status().status === "online", 6_000);
+    hello(phone, "after-fresh-login");
+    await until(() => transports.length === 1);
+    await until(() => sent.some((item) => item.to === phone.id && item.frame.k === "welcome" && item.frame.ch === "after-fresh-login"));
   }, 10_000);
 });

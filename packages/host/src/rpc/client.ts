@@ -16,11 +16,29 @@ export interface HostClient {
 }
 
 /** Connects to a host over its unix socket (`path`) or a `ws://` URL. */
-export async function connectHost(target: string): Promise<HostClient> {
-  const socket = localWebSocket(target);
+export async function connectHost(target: string, options: { timeoutMs?: number } = {}): Promise<HostClient> {
+  const socket = localWebSocket(target, options.timeoutMs);
   await new Promise<void>((resolve, reject) => {
-    socket.once("open", () => resolve());
-    socket.once("error", reject);
+    const onOpen = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error("host socket closed before open"));
+    };
+    const cleanup = () => {
+      socket.off("open", onOpen);
+      socket.off("error", onError);
+      socket.off("close", onClose);
+    };
+    socket.once("open", onOpen);
+    socket.once("error", onError);
+    socket.once("close", onClose);
   });
   const listeners = new Map<string, Set<(params: unknown) => void>>();
   const peer = new RpcPeer({

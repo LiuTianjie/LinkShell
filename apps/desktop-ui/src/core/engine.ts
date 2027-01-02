@@ -550,7 +550,15 @@ export class DesktopEngine {
     this.desktopRefresh = undefined;
     void this.refreshDesktop();
     for (const connection of this.connections.values()) {
-      connection.link.reconnectNow();
+      if (connection.computer.key === DESKTOP_LOCAL) {
+        if (connection.link.status === "online") {
+          void connection.link.probe?.(1_500, { reconnect: true });
+        } else {
+          connection.link.reconnectNow(true);
+        }
+      } else {
+        connection.link.reconnectNow();
+      }
     }
   }
 
@@ -626,6 +634,14 @@ export class DesktopEngine {
       (!this.selected || this.computerForKey(this.selected)?.key === DESKTOP_LOCAL)
     ) {
       this.select(resolvedLocal);
+      return;
+    }
+
+    if (computer?.machine.online) {
+      const localConn = this.connections.get(DESKTOP_LOCAL);
+      if (localConn && localConn.link.status !== "online" && localConn.link.status !== "locked") {
+        localConn.link.reconnectNow(true);
+      }
     }
   }
 
@@ -1170,7 +1186,14 @@ export class DesktopEngine {
       saveLocal(STORAGE_KEYS.selected, resolved.key);
       saveLocal(STORAGE_KEYS.currentComputer, resolved.key);
       this.state.setState({ error: undefined });
-      active.link.reconnectNow();
+      if (active.link.status !== "online") {
+        active.link.reconnectNow(true);
+        if (resolved.key === DESKTOP_LOCAL && isElectronDesktop) {
+          void this.refreshLocal();
+        }
+      } else {
+        active.link.reconnectNow();
+      }
       return;
     }
     this.selected = resolved.key;
@@ -1353,6 +1376,16 @@ export class DesktopEngine {
     };
     connectionRef.current = connection;
     const unsubscribe = store.subscribe((state, previous) => {
+      if (
+        local &&
+        isElectronDesktop &&
+        state.status === "reconnecting" &&
+        previous.status !== "reconnecting"
+      ) {
+        // Verify local socket truth whenever the local HostLink drops so the UI never displays
+        // a stale "本机 · 在线" badge while the top-left spinner keeps reconnecting.
+        void this.refreshLocal();
+      }
       if (directUrl && state.status !== previous.status) {
         const directOnline = state.status === "online";
         if (connection.computer.machine.online !== directOnline) {
