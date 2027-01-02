@@ -820,7 +820,8 @@ export async function sweepStrayHostsForHome(
 /** True while a host holding the instance lock owns `home` (hosts from 0.10.190 and earlier don't take it). */
 async function hostOwnsHome(host: Awaited<ReturnType<typeof loadHost>>, home: string): Promise<boolean> {
   if (typeof host.instanceLockHeld !== "function") return false;
-  return host.instanceLockHeld(home, host.hostPaths(home).runDir);
+  // A probe that can't tell must never stop a start: at worst the new host finds the lock taken and exits.
+  return host.instanceLockHeld(home, host.hostPaths(home).runDir).catch(() => false);
 }
 
 let startingHost: Promise<string> | undefined;

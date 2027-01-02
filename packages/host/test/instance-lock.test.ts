@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { acquireInstanceLock } from "../src/instance-lock.js";
+import { acquireInstanceLock, instanceLockHeld } from "../src/instance-lock.js";
 import { HostAlreadyRunningError, startHost, type RunningHost } from "../src/host.js";
 import { connectHost } from "../src/rpc/client.js";
 
@@ -112,4 +112,11 @@ describe.skipIf(process.platform === "win32")("instance lock", () => {
     const next = await startHost(options);
     await next.stop();
   }, 30_000);
+
+  it("reports no host for a home that never ran one, without creating anything", async () => {
+    const home = tempHome();
+    const runDir = join(home, "run");
+    await expect(instanceLockHeld(home, runDir)).resolves.toBe(false);
+    expect(existsSync(runDir)).toBe(false);
+  });
 });

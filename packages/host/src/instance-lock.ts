@@ -132,8 +132,10 @@ export async function acquireInstanceLockWithin(
 
 /** True while a live host owns this home (starting, running or busy). Takes the lock for an instant when free. */
 export async function instanceLockHeld(home: string, runDir: string): Promise<boolean> {
-  // No run dir yet: no host has ever started for this home.
-  if (process.platform === "darwin" && !existsSync(runDir)) return false;
+  // No run dir (or, off macOS, no lock secret) yet: no host has ever started for this home, and a probe must not
+  // create either; the host makes them, with the right permissions, before it takes the lock.
+  if (!existsSync(runDir)) return false;
+  if (process.platform !== "darwin" && !existsSync(join(runDir, "instance.key"))) return false;
   const lock = await acquireInstanceLock(home, runDir);
   if (!lock) return true;
   lock.release();
