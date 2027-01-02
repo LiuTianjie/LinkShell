@@ -1192,11 +1192,21 @@ export async function runDesktopWorkspace(assets: string, input: Readable = proc
     await workspace?.stop();
     const quitAction = handedOff === "keep" ? undefined : handedOff ?? (appGone ? "quit-host" : undefined);
     if (quitAction) {
-      const { runDesktopSidecarAction } = await import("./desktop-actions.js");
-      await Promise.race([
-        runDesktopSidecarAction(version ?? "", quitAction, {}).catch(() => undefined),
-        new Promise((resolve) => setTimeout(resolve, 60_000).unref()),
-      ]);
+      // A detached one-shot CLI does the stopping, so this process (and the app waiting on it) ends at once even
+      // when the host is slow or hung.
+      try {
+        const { spawn } = await import("node:child_process");
+        const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, "desktop", "--action", quitAction], {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+          env: process.env,
+        });
+        child.on("error", () => undefined);
+        child.unref();
+      } catch {
+        // The next launch takes the host over.
+      }
     }
   }
 }
