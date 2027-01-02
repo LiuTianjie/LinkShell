@@ -597,6 +597,10 @@
       .nav .brand span { display: none; }
       .nav nav a.extra { display: none; }
     }
+    @media (max-width: 380px) {
+      header.nav .wrap { padding-inline: 12px; }
+      .nav nav a { padding: 6px 7px; font-size: 12.5px; }
+    }
 
     /* ── VibeCheck Buttons ── */
     .btns { display: flex; flex-wrap: wrap; gap: 10px; }
@@ -625,7 +629,9 @@
     .btn-s { background: var(--surface); border-color: var(--border-strong); color: var(--text); font-weight: 500; box-shadow: var(--shadow-sm); }
     .btn-s:hover { background: var(--surface-2); border-color: var(--text-muted); }
     .btn svg { width: 16px; height: 16px; flex: none; }
-    @media (max-width: 480px) { .btns .btn { flex: 1 1 auto; } }
+    @media (max-width: 480px) {
+      .btns .btn { flex: 1 1 auto; white-space: normal; text-align: center; height: auto; min-height: 42px; padding: 10px 16px; }
+    }
 
     /* ── Always-Dark #111114 Code Blocks (VibeCheck McpInstallBox style) ── */
     pre {
@@ -702,7 +708,7 @@
     .hero h1 { font-size: var(--display); line-height: 1.06; }
     .lead { max-width: 38em; margin-top: 20px; color: var(--text-sec); font-size: var(--lead); line-height: 1.7; }
     .hero .btns { margin-top: 28px; }
-    @media (max-width: 960px) { .hero-top { grid-template-columns: 1fr; gap: 36px; } }
+    @media (max-width: 960px) { .hero-top { grid-template-columns: minmax(0, 1fr); gap: 36px; } }
 
     .ask {
       width: 100%;
@@ -796,6 +802,7 @@
     .toc a { padding: 6px 10px; border-radius: 8px; color: var(--text-sec); transition: color .15s, background-color .15s; }
     .toc a:hover { color: var(--text); background: var(--surface-2); text-decoration: none; }
     .toc a.on { color: var(--text); background: var(--surface-2); font-weight: 500; }
+    .doc { min-width: 0; }
     .doc h1 { font-size: var(--big); margin-bottom: 16px; }
     .doc h2 { font-size: clamp(22px, 2.4vw, 28px); margin: 72px 0 16px; padding-top: 28px; border-top: 1px solid var(--border); }
     .doc h3 { font-size: 17px; margin: 32px 0 10px; }
@@ -810,7 +817,7 @@
     .doc dd { margin: 6px 0 0; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
     p.note { padding: 13px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text-sec); font-size: 14px; }
     @media (max-width: 860px) {
-      .docs { grid-template-columns: 1fr; gap: 32px; padding-block: 40px 72px; }
+      .docs { grid-template-columns: minmax(0, 1fr); gap: 32px; padding-block: 40px 72px; }
       .toc { position: static; flex-direction: row; flex-wrap: wrap; gap: 4px; border-right: 0; border-bottom: 1px solid var(--border); padding: 0 0 16px; }
       .doc h2 { margin-top: 52px; }
     }
@@ -888,11 +895,11 @@
     .vc-footer-list a { color: var(--text-sec); transition: color .15s; }
     .vc-footer-list a:hover { color: var(--text); text-decoration: none; }
     @media (max-width: 820px) {
-      .vc-footer-grid { grid-template-columns: 1fr; gap: 32px; }
+      .vc-footer-grid { grid-template-columns: minmax(0, 1fr); gap: 32px; }
     }
 
     @media (max-width: 960px) {
-      .feature.split, .sec#setup .text, .more, .more.points, .plans, .plans.plans-3 { grid-template-columns: 1fr; }
+      .feature.split, .sec#setup .text, .more, .more.points, .plans, .plans.plans-3 { grid-template-columns: minmax(0, 1fr); }
       .feature.split { gap: 36px; }
       .feature.split.flip > .text, .feature.split.flip > .feature-stage { order: 0; }
       .feature.split > .feature-stage { justify-content: flex-start; }
@@ -974,6 +981,17 @@
     .apple-link:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
     .apple-link .chev { display: inline-block; font-size: 16px; line-height: 1; transition: transform .22s var(--ease); }
     .apple-link:hover .chev { transform: translateX(3px); }
+    @media (max-width: 480px) {
+      .apple-dl-primary, .apple-dl-secondary {
+        max-width: 100%;
+        white-space: normal;
+        text-align: center;
+        padding-block: 10px;
+      }
+      .doc .btns { gap: 10px; }
+      .doc .btns .apple-dl-primary,
+      .doc .btns .apple-dl-secondary { width: 100%; }
+    }
     /* Official Apple Media Services SVG Badge — strictly static (no animation), >=40px height, >=1/4 height clear space */
     .apple-store-badge {
       display: inline-flex;
@@ -1014,7 +1032,7 @@
     @media (max-width: 460px) { .nav .lang-more { display: none; } }
     .plan .btn { margin-top: 4px; }
     /* (Scripts wrap each <pre> in .code.) */
-    html[lang="ja"] .hero h1 { font-size: clamp(40px, 5.4vw, 72px); }
+    html[lang="ja"] .hero h1 { font-size: clamp(32px, 5.4vw, 72px); }
   </style>
 </head>
 
@@ -1653,35 +1671,73 @@
       }
     })();
 
-    // ── Apple-style Sliding Capsule Indicator Helper ──
+    // ── Apple-style Sliding Capsule Indicator Helper (single-row scroll-safe) ──
     function attachSlidingPill(container, selector) {
       if (!container) return () => {};
       const pill = document.createElement('span');
       pill.className = 'seg-indicator';
       pill.setAttribute('aria-hidden', 'true');
       container.prepend(pill);
+      const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
       let first = true;
-      function sync() {
-        const active = container.querySelector(`${selector}[aria-pressed="true"]`);
+      function sync(scrollTab = false) {
+        const active = container.querySelector(`${selector}[aria-selected="true"]`);
         if (!active) return;
-        const cRect = container.getBoundingClientRect();
-        const bRect = active.getBoundingClientRect();
-        if (!bRect.width) return;
+        const w = active.offsetWidth;
+        const h = active.offsetHeight;
+        if (!w || !h) return;
+        const x = active.offsetLeft;
+        const y = active.offsetTop;
         const prevTrans = pill.style.transition;
         if (first) { pill.style.transition = 'none'; }
-        pill.style.width = `${bRect.width}px`;
-        pill.style.transform = `translate3d(${bRect.left - cRect.left - container.clientLeft}px, 0, 0)`;
+        pill.style.width = `${w}px`;
+        pill.style.height = `${h}px`;
+        pill.style.transform = `translate3d(${x}px, ${y}px, 0)`;
         pill.classList.add('ready');
         if (first) {
           void pill.offsetWidth;
           pill.style.transition = prevTrans;
           first = false;
         }
+        if (scrollTab && container.scrollWidth > container.clientWidth + 1) {
+          const targetLeft = Math.max(0, x - (container.clientWidth - w) / 2);
+          container.scrollTo({ left: targetLeft, behavior: reducedMotion ? 'auto' : 'smooth' });
+        }
       }
-      requestAnimationFrame(sync);
-      window.addEventListener('resize', sync, { passive: true });
-      if (document.fonts && document.fonts.ready) document.fonts.ready.then(sync);
+      if (!CSS.supports('animation-timeline', 'scroll(self inline)') && 'IntersectionObserver' in window) {
+        const items = [...container.querySelectorAll(selector)];
+        if (items.length > 1) {
+          const edgeFirst = items[0];
+          const edgeLast = items[items.length - 1];
+          const io = new IntersectionObserver((entries) => {
+            entries.forEach(({ target, intersectionRatio }) => {
+              container.classList.toggle(target === edgeFirst ? 'more-start' : 'more-end', intersectionRatio < 0.99);
+            });
+          }, { root: container, threshold: 0.99, rootMargin: '1px' });
+          io.observe(edgeFirst);
+          io.observe(edgeLast);
+        }
+      }
+      requestAnimationFrame(() => sync(false));
+      window.addEventListener('resize', () => sync(false), { passive: true });
+      if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => sync(false));
       return sync;
+    }
+
+    function wireTabKeys(tabs, onSelect) {
+      tabs.forEach((btn, idx) => {
+        btn.addEventListener('keydown', (e) => {
+          let next = -1;
+          if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+          else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+          else if (e.key === 'Home') next = 0;
+          else if (e.key === 'End') next = tabs.length - 1;
+          if (next === -1) return;
+          e.preventDefault();
+          tabs[next].focus();
+          onSelect(tabs[next]);
+        });
+      });
     }
 
     // ── Single Unified All-Screen Showcase Switcher (#platforms) with Apple Sheen & Sliding Pill ──
@@ -1693,22 +1749,27 @@
       const sheen = document.getElementById('sc-sheen');
       if (!tabs.length) return;
       const syncPill = attachSlidingPill(bar, '[data-sc]');
-      function activate(key, withSheen = true) {
-        tabs.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.sc === key)));
+      function activate(key, withSheen = true, scrollTab = true) {
+        tabs.forEach((b) => {
+          const on = b.dataset.sc === key;
+          b.setAttribute('aria-selected', String(on));
+          b.tabIndex = on ? 0 : -1;
+        });
         imgs.forEach((img) => img.classList.toggle('on', img.dataset.scImg === key));
         panels.forEach((p) => p.classList.toggle('on', p.dataset.scPanel === key));
-        syncPill();
+        syncPill(scrollTab);
         if (withSheen && sheen) {
           sheen.classList.remove('sweep');
           void sheen.offsetWidth;
           sheen.classList.add('sweep');
         }
       }
-      tabs.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.sc, true)));
+      tabs.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.sc, true, true)));
+      wireTabKeys(tabs, (btn) => activate(btn.dataset.sc, true, true));
       document.addEventListener('click', (event) => {
         const jump = event.target.closest && event.target.closest('[data-jump-tab]');
         if (!jump) return;
-        activate(jump.dataset.jumpTab, true);
+        activate(jump.dataset.jumpTab, true, true);
       });
     })();
 
@@ -1720,16 +1781,21 @@
       const btns = [...seg.querySelectorAll('[data-inst]')];
       const panes = [...stage.querySelectorAll('[data-inst-pane]')];
       const syncPill = attachSlidingPill(seg, '[data-inst]');
-      function activate(key) {
-        btns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.inst === key)));
+      function activate(key, scrollTab = true) {
+        btns.forEach((b) => {
+          const on = b.dataset.inst === key;
+          b.setAttribute('aria-selected', String(on));
+          b.tabIndex = on ? 0 : -1;
+        });
         panes.forEach((p) => p.classList.toggle('on', p.dataset.instPane === key));
-        syncPill();
+        syncPill(scrollTab);
       }
-      btns.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.inst)));
+      btns.forEach((btn) => btn.addEventListener('click', () => activate(btn.dataset.inst, true)));
+      wireTabKeys(btns, (btn) => activate(btn.dataset.inst, true));
       document.addEventListener('click', (event) => {
         const jump = event.target.closest && event.target.closest('[data-jump-inst]');
         if (!jump) return;
-        activate(jump.dataset.jumpInst);
+        activate(jump.dataset.jumpInst, true);
       });
     })();
 
