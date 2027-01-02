@@ -3,12 +3,20 @@
     <channel>
         <title>LinkShell</title>
         <item>
-            <title>0.10.185</title>
-            <pubDate>Sat, 02 Jan 2027 01:49:23 +0800</pubDate>
-            <sparkle:version>0.10.185</sparkle:version>
-            <sparkle:shortVersionString>0.10.185</sparkle:shortVersionString>
+            <title>0.10.186</title>
+            <pubDate>Sat, 02 Jan 2027 12:10:35 +0800</pubDate>
+            <sparkle:version>0.10.186</sparkle:version>
+            <sparkle:shortVersionString>0.10.186</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/LiuTianjie/LinkShell/releases/download/desktop-v0.10.185/LinkShell-0.10.185-x64.dmg" length="177878887" type="application/octet-stream" sparkle:edSignature="0xY+aGGY9IIDbi9CjzgRJ0xwhfjW4Td/eSb8AO0LlEU3gsKmmhfrxMFRsE1tLKHDUv83Y/Q1T9g5dNtYxKssDg=="/>
+            <description><![CDATA[## 更新亮点
+
+- 桌面端更新与官网下载全面接入阿里云 OSS + ESA 国内加速通道，免翻墙高速拉取更新，异常时自动回退 GitHub 备用源。
+- 新增标准软件更新确认弹窗，点击「更新并重启」先展示版本变化与本次更新内容，更新过程保留账号登录态、配对与会话历史。
+- 优化远程桌面弱网连接体验：支持中继快速首帧（fastRelay）、后台高质量直连重探测与自动回切直连，避免慢速链路抢占。
+- 新增远程系统锁屏状态检测与手机端生物识别一键解锁能力（支持 macOS / Windows / Linux）。
+- 修复 macOS 状态栏偶发幽灵提示框、macOS 增量打包签名属性问题以及 Antigravity 后台任务结束状态同步。]]></description>
+
+            <enclosure url="https://downloads.itool.tech/linkshell/0.10.186/LinkShell-0.10.186-x64.dmg" length="176819922" type="application/octet-stream" sparkle:edSignature="hM5HP37ta+/zy5YgW+f2qMP80LWouf2BrkMZmW4yAThX619+E3pDR/z33T1wZKXiElBfOGTN7Qw0GAhwYmgPAg=="/>
         </item>
     </channel>
 </rss>
