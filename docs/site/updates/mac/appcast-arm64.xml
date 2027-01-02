@@ -3,21 +3,24 @@
     <channel>
         <title>LinkShell</title>
         <item>
-            <title>0.10.186</title>
-            <pubDate>Sat, 02 Jan 2027 11:59:46 +0800</pubDate>
-            <sparkle:version>0.10.186</sparkle:version>
-            <sparkle:shortVersionString>0.10.186</sparkle:shortVersionString>
+            <title>0.10.189</title>
+            <pubDate>Sat, 02 Jan 2027 15:54:13 +0800</pubDate>
+            <sparkle:version>0.10.189</sparkle:version>
+            <sparkle:shortVersionString>0.10.189</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <description><![CDATA[## 更新亮点
 
-- 桌面端更新与官网下载全面接入阿里云 OSS + ESA 国内加速通道，免翻墙高速拉取更新，异常时自动回退 GitHub 备用源。
-- 新增标准软件更新确认弹窗，点击「更新并重启」先展示版本变化与本次更新内容，更新过程保留账号登录态、配对与会话历史。
-- 优化远程桌面弱网连接体验：支持中继快速首帧（fastRelay）、后台高质量直连重探测与自动回切直连，避免慢速链路抢占。
-- 新增远程系统锁屏状态检测与手机端生物识别一键解锁能力（支持 macOS / Windows / Linux）。
-- 修复 macOS 状态栏偶发幽灵提示框、macOS 增量打包签名属性问题以及 Antigravity 后台任务结束状态同步。]]></description>
+- 修复开启 Clash / Surge / 系统代理（PAC）时桌面端「本机显示在线但左上角一直转圈、无法操作」的问题：本机 Host RPC 连接改走主进程直连回环 IPC，彻底绕开系统代理。
+- 彻底修复多进程争抢与服务重启死转圈：Host 启动冷启动态即时落盘，退出与强杀按 PID 与 Unix socket inode 校验归属，不再误删新 Host 的锁或通信套接字；清理无 plist 的孤儿 LaunchAgent，并对齐重启超时。
+- 修复多进程抢锁刷新登录态导致的偶发掉登：为 `auth.lock` / `host.lock` / `takeover.lock` 引入原子锁回收保护与 5 分钟休眠宽限。
+- 修复退出登录转圈超时及离线退出后旧账号在恢复联网时复活的问题：新增持久化离线退出标记并在重连后自动补发解绑，优化单次本机通信与超时上限。
+- 修复左上角连接状态在本地服务停止或远端电脑离线时一直转圈的问题，并修复账号切换、手机端上线即时唤醒连接与 macOS 增量更新包权限签名一致性。]]></description>
 
-            <enclosure url="https://downloads.itool.tech/linkshell/0.10.186/LinkShell-0.10.186-arm64.dmg" length="160412706" type="application/octet-stream" sparkle:edSignature="5F2qQoEF6tG2CL02kUXFnh5OXJ7n+q6lTPfx7vXHZA3rP2PjsVbg72jf1Gr9SJ8v61B8qq8gJirgwclWgM0WCA=="/>
+            <enclosure url="https://downloads.itool.tech/linkshell/0.10.189/LinkShell-0.10.189-arm64.dmg" length="160392291" type="application/octet-stream" sparkle:edSignature="KQR1wgZEZc9Nh9cQfDKITgN6BlRfBcWyoMzjfU++K3cJUpZX7qj+sXKWLwtzmaJxsFCgZ1Na4ddl0Qb5OBBVCw=="/>
+            <sparkle:deltas>
+                <enclosure url="https://downloads.itool.tech/linkshell/0.10.189/LinkShell-0.10.189-from-0.10.186-arm64.delta" sparkle:deltaFrom="0.10.186" length="2108886" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="468528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="MwswbCsdyR8TdQ0ybkxlUrqtdLY02AlYBbGlnrMhbSfMFU75z8FCjMeYL8GegJuIBcn3L3cfvxKMRq4aD/EvBQ=="/>
+            </sparkle:deltas>
         </item>
     </channel>
 </rss>
