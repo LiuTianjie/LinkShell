@@ -1,6 +1,6 @@
 {
   "name": "@linkshell/linux-x64",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "LinkShell's native Linux (x64) screen media engine: zero-copy PipeWire/X11 capture, NVENC/VA-API/x264 encoding, native input, audio, and direct Rust UDP transport.",
   "license": "MIT",
   "repository": {
