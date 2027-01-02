@@ -3,22 +3,24 @@
     <channel>
         <title>LinkShell</title>
         <item>
-            <title>0.10.190</title>
-            <pubDate>Sat, 02 Jan 2027 18:12:49 +0800</pubDate>
-            <sparkle:version>0.10.190</sparkle:version>
-            <sparkle:shortVersionString>0.10.190</sparkle:shortVersionString>
+            <title>0.10.193</title>
+            <pubDate>Sun, 03 Jan 2027 02:15:59 +0800</pubDate>
+            <sparkle:version>0.10.193</sparkle:version>
+            <sparkle:shortVersionString>0.10.193</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <description><![CDATA[## 更新亮点
 
-- 新增本机 Host 运行期自动自愈监督器：桌面端处于默认 App 模式时，若本地 Host 意外退出或心跳超时假死，将自动防抖检测、清理孤儿进程并拉起/重启恢复，内置防死循环熔断机制。
-- 彻底消除受损 `state.db` 引发的静默崩溃与主线程卡顿：关闭 SQLite `mmap_size` 避免 `SIGBUS`/`SIGSEGV`；启动自动校验数据库完整性（二次异常自动升级全量 `integrity_check`），损坏时自动备份隔离并重建，同时完整保留登录态、配对与机器身份；限制后台维护单次耗时预算，不再阻塞 4 秒心跳。
-- 补齐进程与孤儿清理及诊断留痕：`stop`/`restart` 同样回收残留 Agent / Codex 孤儿进程，兼容重命名 `.app` 与更新监听 helper；新增 2 秒事件循环阻塞告警、断联存活状态与 macOS `.ips` 崩溃信号日志，并加固日志写入异常处理。
-- 修复多 home 隔离场景下 `readPid` / `sweepStrayHostsForHome` / `cleanupForcedArtifacts` 误操作默认目录的问题。]]></description>
+- **打开更快、退出更干脆**：窗口和本机服务启动明显变快；⌘Q 立即退出，强制退出也会把后台服务一并停掉，不再出现"退出失败"或一直转圈。
+- **后台服务更稳**：同一台电脑只会运行一个 LinkShell 服务，不再出现多个进程互相打架、显示在线却连不上的情况；服务卡住时会被自动接管恢复。
+- **装在外置硬盘也能正常使用**：修复了安装在外置硬盘后工作台启动超时、无法退出的问题。
+- **更省空间**：本机数据库不再无限增长，旧会话会自动瘦身，显示内容不变。
+- **问题修复**：子智能体数量和列表对不上、目标完成后提示条不消失、会话中误显示"已解除独占"、Claude 会话在列表里多出一条同名 Codex 会话等问题。]]></description>
 
-            <enclosure url="https://downloads.itool.tech/linkshell/0.10.190/LinkShell-0.10.190-x64.dmg" length="178022679" type="application/octet-stream" sparkle:edSignature="lN7MapjqnDkofv0e10sICp6yKViphIh0t0u3529uzl9V9Ta/SZuu1Uj8eeu8M/NtEjk+CsYNmFs7Qrg6WnicCA=="/>
+            <enclosure url="https://downloads.itool.tech/linkshell/0.10.193/LinkShell-0.10.193-x64.dmg" length="178005227" type="application/octet-stream" sparkle:edSignature="sYKG4zCcOLICU1GMTTDaP4wBtsqDMkAYjgbr2hjPaPUtha53BzVUwMNa0/5GzivSDZNkbXyFgZWJBFfdmjsZBw=="/>
             <sparkle:deltas>
-                <enclosure url="https://downloads.itool.tech/linkshell/0.10.190/LinkShell-0.10.190-from-0.10.189-x64.delta" sparkle:deltaFrom="0.10.189" length="1882834" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="479392" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="J+ZEbUv4BIvLfXKEdMeol1MuVhmYc/0BMhZ7z8/C4WWADbBweFIVX3z/UaAKTP35NLIZ8WniDtHOXLHlh6XKAw=="/>
-                <enclosure url="https://downloads.itool.tech/linkshell/0.10.190/LinkShell-0.10.190-from-0.10.186-x64.delta" sparkle:deltaFrom="0.10.186" length="2802986" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="479392" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="B4/uEqkg14GX73EbL91hjd4uRGeMv+hmXIrwYBNeRvbYOuIm3kgsLlmyKZ852fnazD2Y2sSLf3WOxCfdqZuECQ=="/>
+                <enclosure url="https://downloads.itool.tech/linkshell/0.10.193/LinkShell-0.10.193-from-0.10.190-x64.delta" sparkle:deltaFrom="0.10.190" length="1983686" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="479392" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="QUzFbm1juxn6HPpt/G0sgppObgaUoDm0FM26ayfCBRdF4L1UecmUzZ47zwXtC4yUCpQJrGNLApJOC3XEqn0UCQ=="/>
+                <enclosure url="https://downloads.itool.tech/linkshell/0.10.193/LinkShell-0.10.193-from-0.10.189-x64.delta" sparkle:deltaFrom="0.10.189" length="2021558" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="479392" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="PUbDGCQNW7FZK2TwpzmsSYGTEZaNcAGqgZcX4nY3nO41jbitDxihgUpSHV5gDoihrtaiYSoxANymVdPVJUSDBw=="/>
+                <enclosure url="https://downloads.itool.tech/linkshell/0.10.193/LinkShell-0.10.193-from-0.10.186-x64.delta" sparkle:deltaFrom="0.10.186" length="4070086" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="479392" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="VZR0wIh6up59bmhWa8Dsm+kydu/XGCYs7INJi3cEBMgHE0K2gfHDb8SkgbE2tN/x25DpgYaWIRRBd7hzdNddBw=="/>
             </sparkle:deltas>
         </item>
     </channel>
