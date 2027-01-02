@@ -33,7 +33,7 @@ import {
 import { checkLinuxLinger } from "./status.js";
 
 export async function defaultWaitForHostReady(linkshellHome: string, timeoutMs: number): Promise<boolean> {
-  const host = await import("@linkshell/host");
+  const host = await import("@linkshell/host/core");
   const { hostSocket } = host.hostPaths(linkshellHome);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -86,7 +86,7 @@ export async function stopHostByPidFile(
   }
 
   if (platform === "win32") {
-    const { connectHost, hostPaths } = await import("@linkshell/host");
+    const { connectHost, hostPaths } = await import("@linkshell/host/core");
     const client = await connectHost(hostPaths(linkshellHome).hostSocket);
     try { await client.call("desktop.shutdown", { pid }, 5000); }
     finally { client.close(); }

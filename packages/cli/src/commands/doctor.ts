@@ -88,7 +88,17 @@ export function auditPermissions(home: string, platform: NodeJS.Platform = proce
     }
   } catch {}
 
-  const privateFiles = ["auth.json", "identity.json", "paired-devices.json", "state.db", "config.json", "host.log", "gateway.log"];
+  const privateFiles = [
+    "auth.json",
+    "identity.json",
+    "paired-devices.json",
+    "state.db",
+    "terminals.db",
+    "state-meta.backup.json",
+    "config.json",
+    "host.log",
+    "gateway.log",
+  ];
   for (const file of privateFiles) {
     const full = join(home, file);
     if (!existsSync(full)) continue;
@@ -206,15 +216,24 @@ export function inspectLocalState(options: {
 
   const stateSize = fileSize(join(options.home, "state.db"));
   const stateWalSize = fileSize(join(options.home, "state.db-wal")) ?? 0;
+  const terminalsSize = fileSize(join(options.home, "terminals.db"));
+  const terminalsWalSize = fileSize(join(options.home, "terminals.db-wal")) ?? 0;
 
-  if (stateSize === undefined) {
+  if (stateSize === undefined && terminalsSize === undefined) {
     checks.push({ name: "Storage", ok: true, detail: "no database yet (created on first host start)" });
   } else {
-    const parts: string[] = [
-      `state.db ${formatBytes(stateSize)}${stateWalSize > 0 ? ` (WAL ${formatBytes(stateWalSize)})` : ""}`,
-    ];
+    const parts: string[] = [];
     const bloated: string[] = [];
-    if (stateWalSize > walThreshold) bloated.push(`state.db-wal (${formatBytes(stateWalSize)})`);
+    if (stateSize !== undefined) {
+      parts.push(`state.db ${formatBytes(stateSize)}${stateWalSize > 0 ? ` (WAL ${formatBytes(stateWalSize)})` : ""}`);
+      if (stateWalSize > walThreshold) bloated.push(`state.db-wal (${formatBytes(stateWalSize)})`);
+    }
+    if (terminalsSize !== undefined) {
+      parts.push(
+        `terminals.db ${formatBytes(terminalsSize)}${terminalsWalSize > 0 ? ` (WAL ${formatBytes(terminalsWalSize)})` : ""}`,
+      );
+      if (terminalsWalSize > walThreshold) bloated.push(`terminals.db-wal (${formatBytes(terminalsWalSize)})`);
+    }
     if (bloated.length > 0) {
       checks.push({
         name: "Storage",
@@ -453,7 +472,7 @@ export async function runDoctor(
     let hostSocket = join(runDir, "host.sock");
     if (hostRuntimeOk()) {
       try {
-        const { hostPaths } = await import("@linkshell/host");
+        const { hostPaths } = await import("@linkshell/host/core");
         const paths = hostPaths(home);
         runDir = paths.runDir;
         hostSocket = paths.hostSocket;
@@ -529,7 +548,7 @@ export async function runDoctor(
       results.push({ name: "Gateway", ok: false, detail: `${gateway.status} ${gateway.url}${gateway.error ? ` — ${gateway.error.message}` : ""}` });
     }
   } else if (!gatewayUrl && hostRuntimeOk()) {
-    const { defaultHome } = await import("@linkshell/host");
+    const { defaultHome } = await import("@linkshell/host/core");
     const chosen = resolveGateway(defaultHome());
     results.push(
       chosen

@@ -1793,6 +1793,9 @@ function applyUpdateInternal(view: SessionView, update: SessionUpdate, ts: numbe
     }
     case "ls_driver": {
       if (view.driver === update.driver) return view;
+      // LinkShell's own agent process closing (idle, new settings, a restart) leaves the session
+      // LinkShell's. Older hosts report it as a release; it is no handoff, so it changes nothing.
+      if (view.driver === "remote" && update.driver === "none") return view;
       const hadDriver = view.driver !== undefined;
       const next = patchView(view, { driver: update.driver }, batch);
       // The first report is just the starting state; later ones are handoffs worth showing.

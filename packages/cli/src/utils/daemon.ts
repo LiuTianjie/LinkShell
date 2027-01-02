@@ -705,7 +705,12 @@ export function spawnDaemon(
   service: ServiceName,
   args: string[],
   env: NodeJS.ProcessEnv = process.env,
-  options: { version?: string } = {},
+  /**
+   * `loginShellEnv`: the login shell's environment, being read by the caller. The daemon starts at once and takes it
+   * on stdin when it is ready, instead of running the shell itself; stdin ends without it when it could not be read.
+   * Never on disk or in argv: it carries the user's API keys.
+   */
+  options: { version?: string; loginShellEnv?: Promise<NodeJS.ProcessEnv | undefined> } = {},
 ): number {
   ensurePrivateDir(LINKSHELL_DIR);
   const log = logFile(service);
@@ -731,13 +736,25 @@ export function spawnDaemon(
           ...env,
           LINKSHELL_HOME: env.LINKSHELL_HOME || LINKSHELL_DIR,
           LINKSHELL_ENV_FROM_TERMINAL: env.LINKSHELL_APP_BUNDLE ? "0" : "1",
+          ...(options.loginShellEnv ? { LINKSHELL_ENV_FROM_STDIN: "1" } : {}),
         },
+        ...(options.loginShellEnv ? { stdio: ["pipe", out, err] as ["pipe", number, number] } : {}),
       },
     );
+    if (options.loginShellEnv && child.stdin) {
+      const stdin = child.stdin;
+      stdin.on("error", () => { /* The daemon exited first: it reads its own. */ });
+      void options.loginShellEnv.then(
+        (resolved) => { stdin.end(resolved ? JSON.stringify(resolved) : undefined); },
+        () => { stdin.end(); },
+      );
+    }
 
     child.unref();
     const pid = child.pid!;
-    savePid(service, pid);
+    // Recorded for older clients until the host records itself under its lock. Never over a live host's pid: a
+    // spawn that loses the race exits at once, and would leave the file naming a dead process.
+    if (service !== "host" || !readPid(service)) savePid(service, pid);
     if (service === "host") {
       try {
         saveHostLaunchState(pid, options.version, LINKSHELL_DIR);
@@ -797,7 +814,7 @@ export async function stopDaemonAndWait(
   }
 
   if (process.platform === "win32" && service === "host") {
-    const { connectHost, hostPaths } = await import("@linkshell/host");
+    const { connectHost, hostPaths } = await import("@linkshell/host/core");
     const client = await connectHost(hostPaths(LINKSHELL_DIR).hostSocket);
     try { await client.call("desktop.shutdown", { pid }, 5000); }
     finally { client.close(); }

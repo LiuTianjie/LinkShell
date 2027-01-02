@@ -5,12 +5,18 @@ import { randomUUID } from "node:crypto";
 import { SerializeAddon } from "@xterm/addon-serialize";
 // CommonJS bundle: only a default export under ESM.
 import xtermHeadless from "@xterm/headless";
-import { spawn, type IPty } from "node-pty";
+import { createRequire } from "node:module";
+import type { IPty } from "node-pty";
 import { RpcError, type TerminalInfo } from "@linkshell/wire";
 import type { HostStore, TerminalRecord } from "./store.js";
 import { TerminalState, preloadTerminalState } from "./terminal-state.js";
 import { trackPid } from "./children.js";
 import { resolveDefaultShell } from "./shell-env.js";
+
+// Loaded on the first terminal, not at startup: nothing native beyond Node itself may sit on the host's startup
+// path, where a slow first load of a native library (macOS verifying it) delayed the whole host.
+let ptyModule: typeof import("node-pty") | undefined;
+const loadPty = () => (ptyModule ??= createRequire(import.meta.url)("node-pty") as typeof import("node-pty"));
 
 /**
  * Default UTF-8 locale when the host environment omitted one. On minimal Linux
@@ -605,7 +611,7 @@ export class TerminalManager {
     env.CLAUDE_CODE_DECSTBM ??= "1";
     Object.assign(env, options.launch?.env);
     const args = options.launch?.args ?? (process.platform === "win32" ? ["-NoLogo", "-NoProfile"] : ["-l"]);
-    const pty = spawn(shell, args, {
+    const pty = loadPty().spawn(shell, args, {
       name: "xterm-256color",
       cols: options.cols,
       rows: options.rows,

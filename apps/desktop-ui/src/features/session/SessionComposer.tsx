@@ -266,10 +266,11 @@ export const SessionComposer = memo(function SessionComposer({
       latestAgent,
     };
   }, [storeSubagents, subagentPillKey]);
-  // The host's live count is what the phone shows; the timeline only knows a background agent
+  // With the session's list fetched, the pill counts what the inspector lists (as the phone
+  // does); before that, the host's live count: the timeline only knows a background agent
   // started, not that it still works.
   const hostSubagents = session.subagents;
-  const pill = hostSubagents
+  const pill = hostSubagents && storeSubagents === EMPTY_SUBAGENTS
     ? { ...subagentSummary, count: hostSubagents.total, running: hostSubagents.running }
     : subagentSummary;
 

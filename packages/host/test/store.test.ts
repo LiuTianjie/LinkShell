@@ -218,7 +218,7 @@ describe("HostStore", () => {
     expect(store.enqueueClientMessage("codex:q", "m-a", blocksA, 2002)).toBe("queued");
 
     // Maintenance does not prune active queued client_messages.
-    store.runMaintenance(2002 + 60 * 24 * 60 * 60 * 1000, { compactCold: false, slimArchived: false });
+    store.runMaintenance(2002 + 60 * 24 * 60 * 60 * 1000, { compactCold: false, slimCold: false });
     expect(store.listQueuedMessages("codex:q").map((row) => row.clientMessageId)).toEqual(["m-a"]);
     expect(store.enqueueClientMessage("codex:q", "m-a", blocksA)).toBe("queued");
 

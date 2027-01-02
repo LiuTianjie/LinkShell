@@ -8,6 +8,7 @@ import {
   ensureHostRunning,
   followAccountGateway,
   joinGatewayAfterLogin,
+  readHostConfig,
   resolveHostMode,
   restartHost,
   startHost,
@@ -223,6 +224,20 @@ describe("native desktop snapshots", () => {
     expect(snapshot).not.toHaveProperty("sessions");
     expect(call).not.toHaveBeenCalledWith("sessions.list", expect.anything(), expect.anything());
     expect(call).not.toHaveBeenCalledWith("screen.access", expect.anything(), expect.anything());
+  });
+  it("startup hands the host the login shell environment the sidecar is reading, and asks no service manager for a chosen mode", async () => {
+    vi.mocked(readPid).mockReturnValue(null);
+    vi.mocked(withRunningHost).mockResolvedValue(undefined);
+    vi.mocked(readHostConfig).mockReturnValue({ hostMode: "app" });
+    // Not awaited: the host starts at once and takes the environment when it is read.
+    const loginShellEnv = new Promise<NodeJS.ProcessEnv | undefined>(() => {});
+    await runDesktopSidecarAction("1.0.0", "startup", {}, { loginShellEnv });
+    expect(startHost).toHaveBeenCalledWith(undefined, { loginShellEnv });
+    expect(resolveHostMode).not.toHaveBeenCalled();
+
+    vi.mocked(startHost).mockClear();
+    await runDesktopSidecarAction("1.0.0", "startup");
+    expect(startHost).toHaveBeenCalledWith(undefined, { loginShellEnv: undefined });
   });
   it("startup leaves an unreachable host untouched instead of spawning a second daemon", async () => {
     vi.mocked(withRunningHost).mockResolvedValue(undefined);

@@ -1,9 +1,9 @@
-import { expect, it } from "vitest";
+import { expect, it, describe } from "vitest";
 import { cpus, homedir, totalmem, tmpdir, type CpuInfo } from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { machineMetricsSchema, machineMetricsSnapshotSchema } from "@linkshell/wire";
-import { cpuUsage, diskUsageBytes, linuxCpuUsage, linuxMemoryAvailableBytes, macMemoryUsedBytes, parseLinuxProcStat } from "../src/machine-metrics.js";
+import { cpuUsage, diskUsageBytes, linuxCpuUsage, linuxMemoryAvailableBytes, macMemoryUsedBytes, parseLinuxProcStat, macMemoryUsedFromRow } from "../src/machine-metrics.js";
 import { startHost } from "../src/host.js";
 import { connectHost } from "../src/rpc/client.js";
 
@@ -100,3 +100,16 @@ it("serves real system measurements over RPC and shares one initial sample betwe
     first.close(); second.close(); await host.stop(); await rm(home, { recursive: true, force: true });
   }
 });
+
+describe("vm_stat interval rows", () => {
+  const header = "free active specul inactive throttle wired prgable faults copy 0fill reactive purged file-backed anonymous cmprssed cmprssor dcomprs comprs pageins pageout swapins swapouts".split(" ");
+  it("reads the same used memory as the one-shot report", () => {
+    const row = "17412 318399 5256 319951 0 201832 3643 18389M 2779276K 5567427K 1461900K 109831K 362629 280977 356479 152274 1190513K 1364500K 786885K 1639553 17686194 22962428".split(" ");
+    expect(macMemoryUsedFromRow(16384, header, row)).toBe((280977 - 3643 + 201832 + 152274) * 16384);
+  });
+  it("rejects rows that don't match the header", () => {
+    expect(macMemoryUsedFromRow(16384, header, ["1", "2"])).toBeNull();
+    expect(macMemoryUsedFromRow(0, header, header.map(() => "1"))).toBeNull();
+  });
+});
+

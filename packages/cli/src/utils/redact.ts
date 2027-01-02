@@ -19,6 +19,10 @@ export const EXCLUDED_SUPPORT_FILES = [
   "state.db",
   "state.db-wal",
   "state.db-shm",
+  "state-meta.backup.json",
+  "terminals.db",
+  "terminals.db-wal",
+  "terminals.db-shm",
   "relay.db",
   "relay.db-wal",
   "relay.db-shm",
@@ -34,6 +38,10 @@ const EXCLUDED_EXACT_NAMES = new Set<string>([
   "state.db",
   "state.db-wal",
   "state.db-shm",
+  "state-meta.backup.json",
+  "terminals.db",
+  "terminals.db-wal",
+  "terminals.db-shm",
   "relay.db",
   "relay.db-wal",
   "relay.db-shm",
@@ -50,6 +58,7 @@ export function isExcludedSupportFile(filePath: string): boolean {
   if (!base) return false;
   if (EXCLUDED_EXACT_NAMES.has(base)) return true;
   if (/^\.env(?:\..+)?$/i.test(base)) return true;
+  if (/(?:-terminals\.db(?:-wal|-shm)?|-meta\.backup\.json)$/i.test(base)) return true;
   // Never bundle raw live-activities storage files (only our synthetic `live-activities-meta.json` is allowed).
   if (/^live-activities(?:-[a-z0-9-]+)?\.json$/i.test(base) && base !== "live-activities-meta.json") {
     return true;

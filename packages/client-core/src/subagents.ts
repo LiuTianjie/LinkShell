@@ -72,33 +72,80 @@ interface SubagentCounts {
   running: number;
 }
 
+/** A sub-agent only the timeline knows yet (its record hasn't been fetched, or the list failed), as a record. */
+function timelineRecord(item: ToolItem, parentToolCallId: string | undefined): SubagentInfo {
+  const detail = item.detail?.type === "subagent" ? item.detail : undefined;
+  const status = subagentStatus(item);
+  return {
+    toolCallId: item.id,
+    ...(parentToolCallId ? { parentToolCallId } : {}),
+    task: detail?.task ?? item.title.replace(/^(?:sub-?agent|agent|workflow)\s*[:：]\s*/i, ""),
+    ...(detail?.agentType ? { agentType: detail.agentType } : {}),
+    ...(detail?.name ? { name: detail.name } : {}),
+    ...(detail?.nativeSessionId ? { nativeSessionId: detail.nativeSessionId } : {}),
+    ...(detail?.canCancel !== undefined ? { canCancel: detail.canCancel } : {}),
+    running: status.live,
+    ...(status.phase === "failed" ? { failed: true } : {}),
+    startedAt: detail?.workflow?.startedAt ?? item.ts,
+    ...(!status.live && item.endedTs !== undefined ? { endedAt: item.endedTs } : {}),
+    ...(status.phase !== "completed" && status.phase !== "running" ? { state: status.phase } : detail?.state ? { state: detail.state } : {}),
+    ...(detail?.workflow ? { workflow: detail.workflow } : {}),
+  };
+}
+
 /**
- * How many sub-agents a session started and how many are at work: the host's live count when it
- * gives one, else its list joined with the timeline (a record wins for its own agent), else the
- * timeline alone.
+ * Every sub-agent a session started, each once, newest first: the computer's records, and the
+ * ones only the timeline has so far. The list, its count and the running count all come from
+ * this, so a number is never shown for agents the list doesn't have.
+ */
+export function sessionSubagents(
+  view: { readonly items: readonly TimelineItem[] } | undefined,
+  records?: readonly SubagentInfo[],
+): SubagentInfo[] {
+  const byId = new Map<string, SubagentInfo>();
+  for (const record of records ?? []) {
+    if (byId.has(record.toolCallId)) continue;
+    const live = subagentRecordLive(record);
+    byId.set(record.toolCallId, live === record.running ? record : { ...record, running: live });
+  }
+  const extra: SubagentInfo[] = [];
+  const seen = new Set<string>();
+  const visit = (items: readonly TimelineItem[], parent: string | undefined) => {
+    for (const item of items) {
+      if (item.kind !== "tool") continue;
+      let next = parent;
+      if (isSubagentSpawn(item)) {
+        next = item.id;
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          const record = byId.get(item.id);
+          if (record) {
+            // What the agent reports about itself in the timeline is newer than a fetched record.
+            const live = subagentStatus(item, records?.find((entry) => entry.toolCallId === item.id)).live;
+            if (live !== record.running) byId.set(item.id, { ...record, running: live });
+          } else extra.push(timelineRecord(item, parent));
+        }
+      }
+      if (item.sub?.items.length) visit(item.sub.items, next);
+    }
+  };
+  if (view) visit(view.items, undefined);
+  return [...byId.values(), ...extra].sort((a, b) => b.startedAt - a.startedAt);
+}
+
+/**
+ * How many sub-agents a session started and how many are at work. With the session's list at
+ * hand, from the same entries the list shows (`sessionSubagents`); before it is fetched, the
+ * host's live count; without either, the timeline.
  */
 export function subagentCounts(
   view: { readonly items: readonly TimelineItem[] } | undefined,
   records?: readonly SubagentInfo[],
   summary?: SessionSummary["subagents"],
 ): SubagentCounts {
-  if (summary) return { total: summary.total, running: summary.running };
-  const byId = new Map<string, SubagentInfo>();
-  for (const record of records ?? []) byId.set(record.toolCallId, record);
-  let total = 0;
-  let running = 0;
-  const counted = new Set<string>();
-  for (const item of timelineSubagents(view)) {
-    counted.add(item.id);
-    total += 1;
-    if (subagentStatus(item, byId.get(item.id)).live) running += 1;
-  }
-  for (const record of records ?? []) {
-    if (counted.has(record.toolCallId)) continue;
-    total += 1;
-    if (subagentRecordLive(record)) running += 1;
-  }
-  return { total, running };
+  if (!records && summary) return { total: summary.total, running: summary.running };
+  const entries = sessionSubagents(view, records);
+  return { total: entries.length, running: entries.filter((entry) => entry.running).length };
 }
 
 type Words = Record<Locale, string>;

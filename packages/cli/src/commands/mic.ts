@@ -1,4 +1,4 @@
-import { runMacMicCommand } from "@linkshell/host";
+import { runMacMicCommand } from "@linkshell/host/core";
 import { stdoutStyle } from "../utils/format.js";
 
 export type MicAction = "status" | "install" | "uninstall";

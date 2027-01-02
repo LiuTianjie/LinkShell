@@ -244,7 +244,7 @@ export async function runUpgrade(current: string, options: RunUpgradeOptions = {
     const runningHost = await withRunningHost((client) => client.call("machine.info", {}, 3000)).catch(() => undefined);
     const cliOutdated = latest !== current;
     const hostOutdated = Boolean(runningHost && runningHost.hostVersion !== current);
-    const inventory = await import("@linkshell/host")
+    const inventory = await import("@linkshell/host/core")
       .then(({ inspectProcessInventory }) => inspectProcessInventory({ home: linkshellDir() }))
       .catch(() => undefined);
     const staleHostCount = Math.max(

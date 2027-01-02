@@ -231,6 +231,34 @@ const acpMethods = {
 
 const coreMethods = {
   "desktop.shutdown": { params: z.object({ pid: z.number().int().positive() }), result: empty },
+  /** Metadata-only SQLite diagnostics collected inside the owning Host process (local only). */
+  "desktop.dbStats": {
+    params: empty,
+    result: z.object({
+      exists: z.boolean(),
+      sizeBytes: z.number().int().nonnegative().optional(),
+      walBytes: z.number().int().nonnegative().optional(),
+      shmBytes: z.number().int().nonnegative().optional(),
+      sessionCount: z.number().int().nonnegative().optional(),
+      eventCount: z.number().int().nonnegative().optional(),
+      queuedMessageCount: z.number().int().nonnegative().optional(),
+      quickCheck: z.string().optional(),
+      degraded: z.boolean().optional(),
+      recoveredFromCorruption: z.boolean().optional(),
+      restoredMetadataFromBackup: z.boolean().optional(),
+      terminals: z
+        .object({
+          exists: z.boolean(),
+          sizeBytes: z.number().int().nonnegative().optional(),
+          walBytes: z.number().int().nonnegative().optional(),
+          shmBytes: z.number().int().nonnegative().optional(),
+          terminalCount: z.number().int().nonnegative().optional(),
+          recoveredFromCorruption: z.boolean().optional(),
+          degraded: z.boolean().optional(),
+        })
+        .optional(),
+    }),
+  },
   /** Opens a local path in the chosen desktop editor, file manager, or terminal (local only). */
   "desktop.openPath": {
     params: z.object({

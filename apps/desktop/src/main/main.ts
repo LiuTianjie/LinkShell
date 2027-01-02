@@ -42,6 +42,9 @@ import { UpdaterController } from "./updater-controller.js";
 import { restoreWindowBounds } from "./window-bounds.js";
 import { applyTaskbarProgress, applyWindowMeta } from "./window-meta.js";
 import { SidecarUnavailableError, WorkspaceServer } from "./workspace.js";
+import { trace, tracing } from "./launch-trace.js";
+
+trace("main module");
 
 const here = dirname(fileURLToPath(import.meta.url));
 const launch = launchOptions(process.argv);
@@ -199,6 +202,8 @@ if (desktopOriginMode() === "custom") {
         secure: true,
         supportFetchAPI: true,
         stream: true,
+        // Without it every launch compiles the workspace's scripts (several MB) from scratch.
+        codeCache: true,
       },
     },
   ]);
@@ -238,6 +243,9 @@ if (!app.requestSingleInstanceLock({ scope: runtime.scope })) {
   app.on("child-process-gone", (_event, details) => {
     recordChildProcessCrash(runtime.home, details, { version: app.getVersion() });
   });
+  // The sidecar takes longer to start than Electron and the window together: it starts first.
+  server.prestart();
+  trace("sidecar spawn");
   void app.whenReady().then(ready);
 }
 
@@ -581,6 +589,7 @@ function createWindow() {
   window.on("resized", () => { updateWindowSurface(); syncWindowDisplayFps(); syncWindowsNativeScreenScale(); });
   window.on("moved", () => { updateWindowSurface(); syncWindowDisplayFps(); syncWindowsNativeScreenScale(); scheduleRememberBounds(); });
   window.on("ready-to-show", () => {
+    trace("ready-to-show");
     if (!quitting && (userRequestedShow || (!launch.hidden && !(launch.fusionConnect && launch.fusionLaunch)))) showWindow();
   });
   window.on("show", () => { if (!created.isDestroyed()) setVisible(!created.isMinimized()); });
@@ -660,6 +669,7 @@ function createWindow() {
     }
   });
   web.on("did-finish-load", () => {
+    trace(`did-finish-load ${web.getURL().slice(0, 40)}`);
     if (!server.policy?.isTrusted(web.getURL())) return;
     pageVisibility.resend();
     applyAppearance();
@@ -801,16 +811,25 @@ function guard(web: WebContents) {
   }
 }
 
+/** The sidecar starts with the app and usually answers within moments of the window: the spinner is for one that doesn't. */
+const LOADING_GRACE_MS = 200;
+let loadingTimer: ReturnType<typeof setTimeout> | undefined;
+
 function startServer() {
   if (!window || window.isDestroyed()) return;
-  showLoading();
+  clearTimeout(loadingTimer);
+  if (!server.ready) loadingTimer = setTimeout(showLoading, LOADING_GRACE_MS);
   server.start((url) => {
-    void server.snapshot().then(syncHostModeFromSnapshot);
+    trace("sidecar ready");
+    clearTimeout(loadingTimer);
     if (!window || window.isDestroyed()) return;
     void window.loadURL(url.href).catch((error: Error & { code?: string }) => {
       if (error.code !== "ERR_ABORTED") showProblem(t("problem.open", { message: error.message }));
     });
-  }, (failure) => showProblem(localizeMainError(locale, failure)));
+  }, (failure) => {
+    clearTimeout(loadingTimer);
+    showProblem(localizeMainError(locale, failure));
+  });
 }
 
 function showLoading() {
@@ -1442,16 +1461,22 @@ const invokeHandlers: DesktopInvokeHandlers = {
 async function handle(method: string, params: Record<string, unknown>): Promise<unknown> {
   // `hasOwn`: a name every object answers to ("toString") is still not a method of the contract.
   if (!Object.hasOwn(invokeHandlers, method)) throw desktopError("unsupported", "不支持的操作");
-  return invokeHandlers[method as DesktopInvokeMethod](params);
+  const reply = invokeHandlers[method as DesktopInvokeMethod](params);
+  if (tracing) {
+    trace(`invoke ${method}`);
+    void Promise.resolve(reply).then((value) => trace(`invoke ${method} done${value && typeof value === "object" && "status" in value ? ` status=${String((value as { status: unknown }).status)}` : ""}`), () => trace(`invoke ${method} failed`));
+  }
+  return reply;
 }
 
 // ── Saving & clean shutdown ──────────────────────────────────────────────────────────────
 
+/** True unless the page says work is still unsaved. A page that doesn't answer (hung, crashed) can't be waited on. */
 function flush(): Promise<boolean> {
   return new Promise((resolve) => {
     if (!window || window.isDestroyed() || !server.policy?.isTrusted(window.webContents.getURL())) return resolve(true);
     const nonce = randomUUID();
-    const timer = setTimeout(() => { ipcMain.removeListener("linkshell:flushed", done); resolve(false); }, 10_000);
+    const timer = setTimeout(() => { ipcMain.removeListener("linkshell:flushed", done); resolve(true); }, 1_500);
     const done = (event: Electron.IpcMainEvent, answered: unknown, result: unknown) => {
       if (answered !== nonce || event.sender !== window?.webContents) return;
       clearTimeout(timer);
@@ -1498,21 +1523,36 @@ app.on("before-quit", (event) => {
   const confirmQuit = updater.relaunching
     ? Promise.resolve(true)
     : flushOrConfirm(t("flush.quit"));
+  trace("quit: asked");
   void confirmQuit.then(async (confirmed) => {
+    trace(`quit: confirmed=${confirmed}`);
     if (!confirmed) { quitting = false; return; }
+    // A Mac app quits when asked, at once. Stopping the background service is the sidecar's job from here: it
+    // finishes it after the app is gone. A service that won't stop is taken over by the next launch.
     if (!updater.relaunching) {
       management.cancelSignIn();
-      await server.cancelLogin().catch(() => {});
-      await Promise.allSettled(pendingActions);
-      await management.quitHost(stopAll);
+      const action = stopAll ? "quit-all" : "quit-host";
+      trace("quit: handing the host stop to the sidecar");
+      if (!server.handOffQuit(action)) {
+        // No sidecar: a detached one-shot CLI does it instead.
+        try {
+          const child = runtime.spawnCLI(["desktop", "--action", action]);
+          child.stdin?.end();
+          for (const stream of [child.stdout, child.stderr] as Array<(NodeJS.ReadableStream & { unref?: () => void }) | null>) stream?.unref?.();
+          child.unref();
+        } catch { /* The next launch takes the service over. */ }
+      }
     }
-    await shutdownForQuit();
+    const bounded = <T>(work: Promise<T>, ms: number) => Promise.race([work.then(() => undefined, () => undefined), new Promise<void>((resolve) => setTimeout(resolve, ms))]);
+    await bounded(shutdownForQuit(), 500);
+    trace("quit: shut down");
     quitConfirmed = true;
     app.quit();
-  }).catch((error: unknown) => {
-    quitting = false;
-    showWindow();
-    dialog.showErrorBox(t("quit.failed"), error instanceof Error ? error.message : String(error));
+    // Backstop: nothing may keep the process alive once the user quit.
+    setTimeout(() => app.exit(0), 1_000).unref();
+  }).catch(() => {
+    quitConfirmed = true;
+    app.exit(0);
   });
 });
 
@@ -1548,7 +1588,7 @@ async function shutdownForQuit(): Promise<void> {
 
 app.on("activate", () => { showWindow(); updater.maybeAutoCheck(); });
 app.on("window-all-closed", () => { /* LinkShell stays in the menu bar. */ });
-app.on("will-quit", () => { keepAwake.set(false); summon.apply(""); });
+app.on("will-quit", () => { trace("quit: will-quit"); keepAwake.set(false); summon.apply(""); });
 
 // ── Native helpers ───────────────────────────────────────────────────────────────────────
 
@@ -1934,7 +1974,9 @@ function windowsLoginItem(): boolean | undefined {
 }
 
 async function ready() {
+  trace("app ready");
   await settings.load();
+  trace("settings loaded");
   locale = normalizeMainLocale(process.env.LINKSHELL_LOCALE) ?? normalizeMainLocale(settings.get("locale")) ?? (/^ja/i.test(app.getLocale()) ? "ja" : /^zh/i.test(app.getLocale()) ? "zh" : app.getLocale() ? "en" : "zh");
   keepAwake.set("off");
   if (WINDOWS && runtime.standalone && !launch.home && !process.env.LINKSHELL_HOME && settings.get("windowsAutoLaunchInitialized") !== true) {
@@ -1946,6 +1988,7 @@ async function ready() {
   }
   nativeTheme.themeSource = settings.appearance();
   nativeModule = native(runtime.bundle, app.getAppPath());
+  trace("native loaded");
   if (MAC && !runtime.bundle) {
     const dockIcon = join(app.getAppPath(), "../mac/assets/icon.png");
     if (existsSync(dockIcon)) app.dock?.setIcon(dockIcon);
@@ -1954,10 +1997,13 @@ async function ready() {
     workspaceProtocolRegistered = true;
     protocol.handle(WORKSPACE_SCHEME, (request) => server.handleProtocolRequest(request));
   }
+  // The window first: the menu bar item and the shortcut are not what the first page waits for.
+  createWindow();
+  trace("window created");
   trayMenu.start();
   // Taken since it was picked: the setting stays, and the settings page offers another.
   summon.apply(summonShortcut(settings.get("summonShortcut"), process.platform));
-  createWindow();
+  trace("tray + shortcut");
   screen.on("display-metrics-changed", () => {
     updateWindowSurface();
     syncWindowDisplayFps();

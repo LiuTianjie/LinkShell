@@ -31,6 +31,7 @@ import {
 import { QUESTION_OPTIONS } from "../../questions.js";
 import type { DriverBehavior } from "../behavior.js";
 import { inlineImage, MAX_INLINE_IMAGE } from "../images.js";
+import { DiscoveryWatcher, type DiscoveryWatch } from "../../discovery-watch.js";
 import type { AttachContext, DiscoveredSession, ForkOptions, HistoryItem, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
 import { antigravityInteraction } from "./antigravity-questions.js";
 import type { AcpQuestionMapper } from "./questions.js";
@@ -2930,6 +2931,10 @@ export class AntigravityDriver extends AcpDriver {
   private desktopMode = false;
   private desktopDegraded = false;
   private desktopSummaryTimer?: ReturnType<typeof setInterval>;
+  /** Changes to the desktop app's data since its last look (see desktopSummaryDue). */
+  private readonly desktopChanges = new DiscoveryWatcher();
+  private desktopSummaryAt = 0;
+  private desktopDataDir?: string;
   /** The state last reported to the host for each desktop conversation. */
   private readonly desktopSessionStates = new Map<string, "running" | "waiting" | "idle">();
   private readonly desktopWatchers = new Map<string, DesktopWatcher>();
@@ -3490,6 +3495,7 @@ export class AntigravityDriver extends AcpDriver {
     const desktop = antigravityDesktopBreaker.isOpen() ? undefined : resolveAntigravityDesktop(env);
     if (desktop) {
       this.desktopMode = true;
+      this.desktopDataDir = desktop.dataDir;
       this.hydrateDesktopModelsCache();
       this.capabilityState = {
         ...this.capabilityState,
@@ -3503,7 +3509,7 @@ export class AntigravityDriver extends AcpDriver {
       this.current = { installed: true, version: desktop.version };
       if (!this.desktopSummaryTimer) {
         this.desktopSummaryTimer = setInterval(() => {
-          this.syncDesktopSummaries();
+          if (this.desktopSummaryDue()) this.syncDesktopSummaries();
         }, 2500);
         this.desktopSummaryTimer.unref?.();
       }
@@ -3512,11 +3518,38 @@ export class AntigravityDriver extends AcpDriver {
     await super.boot();
   }
 
+  /**
+   * The desktop app's data folder: its conversation index and each
+   * conversation's folder. Reading the index writes its `-shm` (this host's
+   * own reads among them), which says nothing.
+   */
+  override discoveryWatch(): DiscoveryWatch[] | undefined {
+    // (The folder found at boot: resolving the desktop again reads the app's files, every 5 s at most.)
+    const dir = this.desktopMode && !antigravityDesktopBreaker.isOpen() ? this.desktopDataDir : undefined;
+    return dir ? [{ dir, relevant: (file) => !file.endsWith("-shm") }] : undefined;
+  }
+
+  /**
+   * Whether the 2.5 s look at the desktop app is needed now: its data changed,
+   * a conversation it shows is in a turn (a turn ends by time too: the app
+   * quits, a transcript goes quiet) or one is followed, or ten minutes passed
+   * (the model list and quotas are read again at that age).
+   */
+  private desktopSummaryDue(): boolean {
+    this.desktopChanges.finished("desktop", this.desktopWatchers.size > 0 || [...this.desktopSessionStates.values()].some((state) => state !== "idle"));
+    const now = Date.now();
+    if (!this.desktopChanges.due("desktop", this.discoveryWatch()) && now - this.desktopSummaryAt < 10 * 60_000) return false;
+    this.desktopChanges.started("desktop");
+    this.desktopSummaryAt = now;
+    return true;
+  }
+
   override async stop(): Promise<void> {
     if (this.desktopSummaryTimer) {
       clearInterval(this.desktopSummaryTimer);
       this.desktopSummaryTimer = undefined;
     }
+    this.desktopChanges.close();
     for (const watcher of this.desktopWatchers.values()) clearInterval(watcher.timer);
     this.desktopWatchers.clear();
     await super.stop();

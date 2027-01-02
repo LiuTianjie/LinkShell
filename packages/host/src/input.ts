@@ -8,8 +8,8 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import { screenLockStateSchema, screenUnlockDesktopResultSchema, type ScreenLockState, type ScreenUnlockDesktopResult } from "@linkshell/wire";
-import { windowsHelper } from "./windows-screen.js";
-import { LinuxInputControl } from "./linux-screen.js";
+// Loaded when a viewer takes control: the host's helper-app plumbing must not pull in the screen code.
+import type { LinuxInputControl } from "./linux-screen.js";
 
 // LinkShell.app, the Mac side of the screen (apps/mac): it captures and sends
 // the picture, and posts the viewer's pointer and key events to the system.
@@ -1084,12 +1084,16 @@ export class InputControl {
     if (this.started || this.stopped) return;
     this.started = true;
     if (process.platform === "win32") {
+      const { windowsHelper } = await import("./windows-screen.js");
+      if (this.stopped) return;
       const helper = windowsHelper();
       if (!helper) this.listener.state({ available: false, reason: "请安装 Windows 桌面版的屏幕控制组件" });
       else this.spawn(helper, screen, this.options.dryRun ?? dryRunByDefault());
       return;
     }
     if (process.platform === "linux") {
+      const { LinuxInputControl } = await import("./linux-screen.js");
+      if (this.stopped) return;
       const linux = new LinuxInputControl(this.listener, this.log);
       this.linux = linux;
       await linux.start(screen);

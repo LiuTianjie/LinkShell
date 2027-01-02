@@ -518,4 +518,73 @@ describe("linkshell support-bundle end-to-end exporter", () => {
       },
     });
   });
+
+  it("excludes terminals.db and state-meta.backup.json and prefers live host RPC dbStats over direct SQLite opens", async () => {
+    expect(isExcludedSupportFile("terminals.db")).toBe(true);
+    expect(isExcludedSupportFile("terminals.db-wal")).toBe(true);
+    expect(isExcludedSupportFile("terminals.db-shm")).toBe(true);
+    expect(isExcludedSupportFile("state-meta.backup.json")).toBe(true);
+
+    const home = makeTempDir("lsh-support-rpc-");
+    // Corrupt state.db on disk to prove RPC dbStats path never opens state.db directly.
+    writeFileSync(join(home, "state.db"), "corrupt-bytes-should-not-be-opened");
+    writeFileSync(join(home, "terminals.db"), "corrupt-terminals-bytes");
+
+    const statOnly = collectDbStats(home, { skipSqliteOpen: true });
+    expect(statOnly.exists).toBe(true);
+    expect(statOnly.source).toBe("stat-only");
+    expect(statOnly.error).toBeUndefined();
+    expect(statOnly.terminals?.exists).toBe(true);
+
+    const chunks: string[] = [];
+    await runSupportBundle({
+      home,
+      homeDir: "/Users/alice",
+      json: true,
+      cliVersion: "0.10.190",
+      stdout: (chunk) => chunks.push(chunk),
+      queryHost: async () => ({
+        hostVersion: "0.10.190",
+        hostname: "dev-mac",
+        dbStats: {
+          exists: true,
+          sizeBytes: 4096,
+          walBytes: 0,
+          shmBytes: 0,
+          sessionCount: 7,
+          eventCount: 42,
+          queuedMessageCount: 0,
+          quickCheck: "ok",
+          source: "host-rpc",
+          terminals: { exists: true, sizeBytes: 2048, terminalCount: 2 },
+        },
+      }),
+      getService: async () => ({
+        platform: process.platform === "win32" ? "win32" : process.platform === "linux" ? "linux" : "darwin",
+        serviceName: "com.bd.linkshell.cli-host",
+        filePath: "/Users/alice/test.plist",
+        installed: false,
+        loaded: false,
+        running: false,
+        state: "not-installed",
+      }),
+      inspectInventory: async () => ({
+        home,
+        platform: process.platform,
+        currentPid: process.pid,
+        ancestorPids: [process.pid],
+        processes: [],
+        legacyArtifacts: [],
+      }),
+    });
+    const parsed = JSON.parse(chunks.join("")) as { dbStats: Record<string, unknown> };
+    expect(parsed.dbStats).toMatchObject({
+      exists: true,
+      source: "host-rpc",
+      sessionCount: 7,
+      eventCount: 42,
+      quickCheck: "ok",
+      terminals: { exists: true, sizeBytes: 2048, terminalCount: 2 },
+    });
+  });
 });

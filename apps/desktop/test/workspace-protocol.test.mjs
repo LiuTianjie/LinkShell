@@ -161,7 +161,8 @@ test("main.ts wires privileged linkshell-app scheme, hostMode quit actions, and 
   const mainSource = readFileSync(resolve(here, "../src/main/main.ts"), "utf8");
   assert.match(mainSource, /protocol\.registerSchemesAsPrivileged\(/);
   assert.match(mainSource, /protocol\.handle\(WORKSPACE_SCHEME,/);
-  assert.match(mainSource, /management\.quitHost\(stopAll\)/);
+  assert.match(mainSource, /server\.handOffQuit\(action\)/);
+  assert.match(mainSource, /const action = stopAll \? "quit-all" : "quit-host"/);
   assert.match(mainSource, /quitAll:\s*requestQuitAll/);
   assert.match(mainSource, /"set-host-mode":\s*60_000/);
   assert.match(mainSource, /recordRendererCrash\(runtime\.home,\s*details/);

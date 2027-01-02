@@ -40,6 +40,14 @@ const run = (command, args, extra = {}) => {
 };
 const capture = (command, args) => execFileSync(command, args, { encoding: 'utf8' }).trim();
 const notary = notaryAuth();
+// 0.10.190 shipped a host built from uncommitted files that no commit or tag contains. A notarized build is a
+// release: it must be exactly a commit, so every shipped byte can be traced, reviewed and rebuilt.
+const commit = capture('git', ['-C', root, 'rev-parse', 'HEAD']);
+const dirty = capture('git', ['-C', root, 'status', '--porcelain', '--untracked-files=normal', '--', 'packages', 'apps', 'scripts', 'package.json', 'pnpm-lock.yaml']);
+if (notary && dirty && process.env.LINKSHELL_ALLOW_DIRTY_RELEASE !== '1') {
+  console.error(`Refusing to build a notarized release from a working tree with changes:\n${dirty}\nCommit them (or stash) first.`);
+  process.exit(1);
+}
 const identity = process.env.LINKSHELL_SIGN_IDENTITY || /"(Developer ID Application: [^"]+)"/.exec(capture('security', ['find-identity', '-v', '-p', 'codesigning', ...signingKeychain()]))?.[1];
 if (!identity) throw new Error('A Developer ID Application certificate is required');
 // Packaging copies the locally built workspace packages, not npm's prepacked gateway.
@@ -137,7 +145,7 @@ try {
   cpSync(join(scratch, `node-v${config.nodeVersion}-darwin-${arch}/bin/node`), node);
   chmodSync(node, 0o755);
   cpSync(join(scratch, `node-v${config.nodeVersion}-darwin-${arch}/LICENSE`), join(app, 'Contents/Resources/Node-LICENSE'));
-  writeFileSync(join(app, 'Contents/Resources/standalone.json'), JSON.stringify({ version, build, cliVersion, nodeVersion: config.nodeVersion, architectures: [machineArch] }, null, 2));
+  writeFileSync(join(app, 'Contents/Resources/standalone.json'), JSON.stringify({ version, build, cliVersion, commit, dirty: Boolean(dirty), nodeVersion: config.nodeVersion, architectures: [machineArch] }, null, 2));
   run('/usr/bin/clang', ['-O2', '-arch', machineArch, '-mmacosx-version-min=13.0', join(mac, 'scripts/standalone-launcher.c'), '-o', join(app, 'Contents/MacOS/linkshell-cli')]);
   cpSync(join(mac, 'THIRD_PARTY_NOTICES/Sparkle-LICENSE.txt'), join(app, 'Contents/Resources/Sparkle-LICENSE.txt'));
   const plist = join(app, 'Contents/Info.plist');

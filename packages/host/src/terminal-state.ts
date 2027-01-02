@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { deflateSync, gunzip, gunzipSync } from "node:zlib";
 import { promisify } from "node:util";
-import { PNG } from "pngjs";
+import { createRequire } from "node:module";
+import type { PNG as PngCodec } from "pngjs";
 import { createHash } from "node:crypto";
 
 const gunzipAsync = promisify(gunzip);
@@ -29,6 +30,10 @@ interface Core {
 }
 let compiled: WebAssembly.Module | undefined;
 let preloadInFlight: Promise<void> | undefined;
+// The WASM core asks for a decoder synchronously, and only when a terminal shows a picture: required then, not at startup.
+let png: typeof PngCodec | undefined;
+const pngCodec = (): typeof PngCodec => (png ??= (createRequire(import.meta.url)("pngjs") as typeof import("pngjs")).PNG);
+
 const WASM_URL = new URL("./terminal-state.wasm.gz", import.meta.url);
 
 /**
@@ -117,7 +122,7 @@ export class TerminalState {
           if (length > IMAGE_BYTES) return 0;
           const source = Buffer.from(new Uint8Array(core.memory.buffer, data, length));
           if (source.length < 24 || source.readUInt32BE(16) * source.readUInt32BE(20) * 4 > IMAGE_BYTES) return 0;
-          const image = PNG.sync.read(source);
+          const image = pngCodec().sync.read(source);
           const pointer = put(image.data);
           const view = new DataView(core.memory.buffer);
           view.setUint32(out, image.width, true); view.setUint32(out + 4, image.height, true);

@@ -36,6 +36,7 @@ import { AcpClientServices } from "./client-services.js";
 import { AcpUpdates, usageUpdate } from "./updates.js";
 import { AcpMcpBridge } from "./mcp.js";
 import { AcpEditor } from "./editor.js";
+import type { DiscoveryWatch } from "../../discovery-watch.js";
 import type { AgentDriver, AttachContext, DiscoveredSession, DriverHost, DriverStatus, ForkOptions, HistoryItem, LaunchSpec, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
 import type { AcpAdapterContext, AcpAgentAdapter } from "./adapter.js";
 import { AcpConnection, AcpProtocolError, type AcpInitializeResult } from "./connection.js";
@@ -43,7 +44,7 @@ import { acpBehavior } from "./behavior.js";
 import { behaviorCapabilities, type DriverBehavior } from "../behavior.js";
 import { isNoAskMode, isPlanMode } from "./modes.js";
 import { elicitationQuestion, invalidQuestion, type AcpQuestionMapper, type AcpQuestionRequest } from "./questions.js";
-import { binaryFingerprint, candidateSignature, envWithLiveUserPaths } from "../binary-fingerprint.js";
+import { binaryFingerprint, candidateSignature, envWithLiveUserPaths, installRecheckDue } from "../binary-fingerprint.js";
 import { acpConfigFingerprint, configEpochHash, mergeRefreshedShellEnv, refreshLoginShellEnvOnChange, shellProfileFingerprint } from "../provider-config.js";
 import {
   AcpItemTracker,
@@ -279,6 +280,15 @@ export class AcpDriver implements AgentDriver {
   private readonly terminalCalls = new Map<string, Set<string>>();
   private readonly interactions = new Map<string, { rpcId: RpcId; parentId: RpcId; request: AcpQuestionRequest; resolve: (response: unknown) => void }>();
   private readonly children = new Map<string, Map<string, { title?: string; description?: string; canCancel: boolean; state?: unknown }>>();
+  /** Per child session: the tool calls it made itself (its own ids, before they are namespaced). */
+  private readonly childCalls = new Map<string, Set<string>>();
+  /**
+   * Per parent session: the calls it spawned agents with, as seen here (its sub-agent tool calls, and
+   * the ids of the tasks it sent its child sessions, which Claude gives its Agent call's id).
+   */
+  private readonly spawnCalls = new Map<string, Set<string>>();
+  /** Per child session: parent calls its updates named that no parent knows as a spawn call. */
+  private readonly unknownSpawnCalls = new Map<string, Set<string>>();
   private readonly discoveredDirectories = new Map<string, string[]>();
   /** The models the agent gave its latest session here (see listModels); read from the host's record once. */
   private reportedModels?: MethodResult<"agents.models">;
@@ -428,7 +438,7 @@ export class AcpDriver implements AgentDriver {
   }
 
   refreshInstallation(options?: { force?: boolean }): Promise<boolean> {
-    const install = this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs);
+    const install = this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs, true);
     const provider = this.maybeReloadForProviderConfig();
     if (!install && !provider) return Promise.resolve(false);
     return Promise.all([install ?? Promise.resolve(false), provider ?? Promise.resolve(false)]).then(
@@ -502,7 +512,8 @@ export class AcpDriver implements AgentDriver {
     }
   }
 
-  protected maybeCheckInstallation(force: boolean, cooldownMs: number): Promise<boolean> | undefined {
+  /** `background`: the hub's periodic look, which runs the version command only when `installRecheckDue`. */
+  protected maybeCheckInstallation(force: boolean, cooldownMs: number, background = false): Promise<boolean> | undefined {
     if (!this.started || !this.host || this.stopped) return undefined;
     if (this.spec.transport === "http" || this.spec.transport === "websocket") return undefined;
     if (this.upgrading) return this.upgrading.then(() => false);
@@ -510,7 +521,8 @@ export class AcpDriver implements AgentDriver {
     const probeCommands = this.probeCandidates();
     const signature = probeCommands.length ? candidateSignature(probeCommands, this.env) : undefined;
     const signatureChanged = signature !== undefined && signature !== this.lastInstallSignature;
-    const cooldownElapsed = Date.now() - this.lastInstallCheckAt >= cooldownMs;
+    const cooldownElapsed = Date.now() - this.lastInstallCheckAt >= cooldownMs
+      && (!background || installRecheckDue(signature, this.lastInstallSignature, this.current.installed));
     if (!force && !signatureChanged && !cooldownElapsed) {
       return this.pendingUpgrade ? this.applyPendingUpgradeIfQuiescent() : undefined;
     }
@@ -705,6 +717,9 @@ export class AcpDriver implements AgentDriver {
       this.stopped = false;
       this.protocolError = undefined;
       this.children.clear();
+      this.childCalls.clear();
+      this.spawnCalls.clear();
+      this.unknownSpawnCalls.clear();
       for (const [id, state] of this.sessions) {
         state.loaded = false;
         if (!this.host?.state(this.id, id).get("acp-settings")) state.settings = settings;
@@ -863,6 +878,11 @@ export class AcpDriver implements AgentDriver {
 
   async listSessions(limit: number): Promise<DiscoveredSession[]> {
     return this.listed(limit);
+  }
+
+  /** Where a plain ACP agent keeps its sessions isn't known: it is listed on every discovery tick. */
+  discoveryWatch(): DiscoveryWatch[] | undefined {
+    return undefined;
   }
 
   /**
@@ -1215,6 +1235,7 @@ export class AcpDriver implements AgentDriver {
     state.unfinishedCalls = undefined;
     state.config = [];
     state.commands = undefined;
+    this.spawnCalls.delete(nativeId);
     this.evictSessionChildren(nativeId);
     for (const key of this.terminalCalls.keys()) if (key.startsWith(`${nativeId}\n`)) this.terminalCalls.delete(key);
     if (!wasLoaded) return;
@@ -1231,6 +1252,8 @@ export class AcpDriver implements AgentDriver {
       if (!parents.delete(parentId)) continue;
       if (parents.size === 0) {
         this.children.delete(childId);
+        this.childCalls.delete(childId);
+        this.unknownSpawnCalls.delete(childId);
         const child = this.sessions.get(childId);
         if (child) {
           clearTimeout(child.cancelTimer);
@@ -1855,14 +1878,28 @@ export class AcpDriver implements AgentDriver {
     if (!parents?.size) { this.host?.update(this.id, nativeId, update, itemId); return; }
     if (["ls_status", "ls_config", "session_info_update", "usage_update", "available_commands_update", "current_mode_update", "ls_goal", "plan"].includes(update.sessionUpdate)) return;
     const prefix = `acp:${encodeURIComponent(nativeId)}:`;
+    let own = this.childCalls.get(nativeId);
+    if (!own) this.childCalls.set(nativeId, (own = new Set()));
+    if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") && update.toolCallId) own.add(update.toolCallId);
+    const rawParent = "parentToolCallId" in update ? update.parentToolCallId : undefined;
+    // A child's parent call is its own (a tool that runs its own agent) or, as Claude tags a
+    // child's updates, the parent's call that spawned the child: that one is the child's card.
+    // Only a call a parent knows as its spawn call is taken for that: after a restart the child's
+    // own calls from before are forgotten here, and taking one of them for the spawn call would
+    // flatten what ran under it and record it as the parent's agent for good.
+    const spawnParents = rawParent !== undefined && !own.has(rawParent)
+      ? [...parents.keys()].filter((parent) => this.isSpawnCall(parent, nativeId, rawParent))
+      : [];
+    const ownParent = rawParent !== undefined && spawnParents.length === 0;
     for (const [parent, association] of parents) {
+      if (rawParent && spawnParents.includes(parent)) this.childSpawnCall(parent, nativeId, rawParent);
       const mapped: SessionUpdate = update.sessionUpdate === "user_message_chunk"
         ? { sessionUpdate: "ls_message", messageId: update.messageId ?? "prompt", role: "user", content: [update.content], append: true }
         : { ...update };
       if ("messageId" in mapped && mapped.messageId) mapped.messageId = prefix + mapped.messageId;
       if ("toolCallId" in mapped && mapped.toolCallId) mapped.toolCallId = prefix + mapped.toolCallId;
       if (["agent_message_chunk", "agent_thought_chunk", "ls_message", "ls_message_done", "tool_call", "tool_call_update", "ls_turn", "ls_error", "ls_notice"].includes(mapped.sessionUpdate)) {
-        (mapped as { parentToolCallId?: string }).parentToolCallId = "parentToolCallId" in update && update.parentToolCallId ? prefix + update.parentToolCallId : this.childCallId(nativeId);
+        (mapped as { parentToolCallId?: string }).parentToolCallId = ownParent ? prefix + rawParent : this.childCallId(nativeId);
       }
       if (mapped.sessionUpdate === "ls_permission") { mapped.title = `${association.title ?? "子代理"} · ${mapped.title}`; mapped.childSessionId ??= nativeId; }
       this.onMappedUpdate(parent, mapped);
@@ -1870,6 +1907,55 @@ export class AcpDriver implements AgentDriver {
   }
 
   private childCallId(id: string): string { return `acp:subagent:${encodeURIComponent(id)}`; }
+
+  /** The parent's tool call that spawned a child session, as the child's updates name it. */
+  protected childSpawnCall(_parent: string, _child: string, _toolCallId: string): void {}
+
+  /** Whether `toolCallId`, named by a child's update as its parent call, is a call `parent` spawned agents with. */
+  private isSpawnCall(parent: string, child: string, toolCallId: string): boolean {
+    if (this.spawnCalls.get(parent)?.has(toolCallId) || this.sessions.get(parent)?.toolCalls.has(toolCallId)) return true;
+    if (this.unknownSpawnCalls.get(child)?.has(toolCallId)) return false;
+    // Recorded before a restart: by the driver itself, or as a call still open in the parent's log.
+    const known = this.recordedSpawnCall(parent, toolCallId) || !!this.host?.openToolCalls?.(this.id, parent).includes(toolCallId);
+    if (known) this.noteSpawnCall(parent, toolCallId);
+    else {
+      let unknown = this.unknownSpawnCalls.get(child);
+      if (!unknown) this.unknownSpawnCalls.set(child, (unknown = new Set()));
+      unknown.add(toolCallId);
+    }
+    return known;
+  }
+
+  private noteSpawnCall(parent: string, toolCallId: string): void {
+    let calls = this.spawnCalls.get(parent);
+    if (!calls) this.spawnCalls.set(parent, (calls = new Set()));
+    calls.add(toolCallId);
+  }
+
+  /** A spawn call of `parent` this driver recorded itself (see `childSpawnCall`), kept across restarts. */
+  protected recordedSpawnCall(_parent: string, _toolCallId: string): boolean {
+    return false;
+  }
+
+  /** A message between sessions that is bookkeeping for the agent, not something to show. */
+  protected internalSessionMessage(_update: Extract<SessionUpdate, { sessionUpdate: "ls_message" }>): boolean {
+    return false;
+  }
+
+  /**
+   * A message between this session and one of its child sessions (the task it was given, what it
+   * sent back) belongs to the child's card. The parent's copy goes there under the id the child's
+   * own copy has, so the two are one message and neither lands in the parent's conversation.
+   */
+  private routeSessionMessage(sessionId: string, update: SessionUpdate): SessionUpdate | undefined {
+    if (update.sessionUpdate !== "ls_message" || update.role !== "session" || update.parentToolCallId) return update;
+    const counterpart = update.senderSessionId === sessionId ? update.recipientSessionId : update.senderSessionId;
+    if (!counterpart || counterpart === sessionId || !this.children.get(counterpart)?.has(sessionId)) return update;
+    // The parent's copy of the task it sent: Claude gives it the id of the Agent call that spawned the child.
+    if (update.senderSessionId === sessionId) this.noteSpawnCall(sessionId, update.messageId);
+    if (this.internalSessionMessage(update)) return undefined;
+    return { ...update, messageId: `acp:${encodeURIComponent(counterpart)}:${update.messageId}`, parentToolCallId: this.childCallId(counterpart) };
+  }
 
   private subagentUpdate(parent: string, raw: unknown): void {
     const update = raw as { sessionId?: unknown; title?: string | null; description?: string | null; capabilities?: { cancel?: unknown } | null; state?: unknown };
@@ -1999,11 +2085,17 @@ export class AcpDriver implements AgentDriver {
       ? { ...raw, messageId: state?.messageAliases.get(raw.messageId) ?? raw.messageId } : raw;
     const mapped = state?.updates.map(remapped, version) ?? [normalizeAcpUpdate(remapped)].filter((entry): entry is SessionUpdate => !!entry);
     if (!mapped.length && !mapsAcpUpdateKind(record?.sessionUpdate, version)) this.unmappedTally.note("update", record?.sessionUpdate);
-    for (const update of mapped) this.onMappedUpdate(sessionId, update);
+    for (const update of mapped) {
+      const routed = this.routeSessionMessage(sessionId, update);
+      if (routed) this.onMappedUpdate(sessionId, routed);
+    }
   }
 
   private onMappedUpdate(sessionId: string, update: SessionUpdate): void {
     const state = this.sessions.get(sessionId);
+    if (update.sessionUpdate === "tool_call" && update.detail?.type === "subagent" && (update.detail.action ?? "spawn") === "spawn" && !this.children.has(sessionId)) {
+      this.noteSpawnCall(sessionId, update.toolCallId);
+    }
     if (state?.turnActive && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
       state.toolCalls.add(update.toolCallId);
       const unfinished = (state.unfinishedCalls ??= new Map());

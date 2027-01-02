@@ -1,10 +1,18 @@
-import { readSystemArtwork } from "./machine-artwork.js";
+import { readSystemArtwork, useArtworkCache } from "./machine-artwork.js";
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import type { MachineFormFactor, MachineInfo, MacModelFamily } from "@linkshell/wire";
 
 const run = promisify(execFile);
+
+let hardwareCacheFile: string | undefined;
+/** Keeps the machine's hardware facts and icon in `home`, so they are worked out once per machine. */
+export function useHardwareCache(home: string): void {
+  hardwareCacheFile = join(home, "machine-hardware.json");
+  useArtworkCache(home);
+}
 const opts = { timeout: 2_500, maxBuffer: 128 * 1024, windowsHide: true, encoding: "utf8" as const };
 
 /** SMBIOS enclosure types. Not every PC is a tower; a tablet, dock or unknown code proves nothing. */
@@ -46,9 +54,17 @@ async function detect(): Promise<Hardware> {
       const tree = await run("/usr/sbin/ioreg", ["-p", "IODeviceTree", "-r", "-n", "product", "-d", "1"], opts).catch(() => undefined);
       const product = macHardware(/"product-name"\s*=\s*<"([^"\r\n]+)">/.exec(tree?.stdout ?? "")?.[1]);
       if (product) return product;
+      // Intel Macs have no product name there. system_profiler takes about a second, so its answer is kept per
+      // model identifier (sysctl, instant) rather than asked again at every start.
+      const modelId = (await run("/usr/sbin/sysctl", ["-n", "hw.model"], opts).catch(() => undefined))?.stdout.trim() ?? "";
+      const cached = modelId && hardwareCacheFile
+        ? await readFile(hardwareCacheFile, "utf8").then((raw) => JSON.parse(raw) as { modelId?: string; name?: unknown }).catch(() => undefined)
+        : undefined;
+      if (cached?.modelId === modelId) return macHardware(cached.name, modelId) ?? {};
       const { stdout } = await run("/usr/sbin/system_profiler", ["-json", "SPHardwareDataType"], { ...opts, env: { ...process.env, LC_ALL: "C" } });
       const hw = JSON.parse(stdout).SPHardwareDataType?.[0];
-      return macHardware(hw?.machine_name, hw?.machine_model) ?? {};
+      if (modelId && hardwareCacheFile) await writeFile(hardwareCacheFile, JSON.stringify({ modelId, name: hw?.machine_name }), { mode: 0o600 }).catch(() => {});
+      return macHardware(hw?.machine_name, hw?.machine_model ?? modelId) ?? {};
     }
     if (process.platform === "win32") {
       const { stdout } = await run(
@@ -75,6 +91,6 @@ async function detect(): Promise<Hardware> {
 let cached: Promise<Hardware> | undefined;
 export const readMachineHardware = () => (cached ??= detect().then(async (hardware) => {
   if (!hardware.hardwareModel) return hardware;
-  const artwork = await readSystemArtwork();
+  const artwork = await readSystemArtwork(hardware.hardwareModel.productName ?? hardware.hardwareModel.family);
   return artwork ? { ...hardware, hardwareModel: { ...hardware.hardwareModel, artworkId: artwork.id } } : hardware;
 }));

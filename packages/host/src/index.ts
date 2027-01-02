@@ -1,4 +1,5 @@
-export { defaultHome, startHost, hostPaths, isHostRunning, type HostOptions, type HostPaths, type RunningHost } from "./host.js";
+export { instanceLockHeld } from "./instance-lock.js";
+export { defaultHome, startHost, hostPaths, isHostRunning, HostAlreadyRunningError, type HostOptions, type HostPaths, type RunningHost } from "./host.js";
 export { connectHost, type HostClient } from "./rpc/client.js";
 export { localWebSocket, windowsPipe } from "./local-transport.js";
 export { SessionHub, type Subscriber } from "./hub.js";

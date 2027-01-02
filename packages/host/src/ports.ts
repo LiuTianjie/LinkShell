@@ -280,8 +280,11 @@ export class ProxyStreams {
       closed: (streamId: string, error?: string) => void;
       bufferedAmount?: () => number;
     },
-    /** The connection's direct channel, when it can have one: streams asked onto it skip the RPC channel. */
-    private readonly direct?: DirectPeer,
+    /**
+     * The connection's direct channel, when it can have one: streams asked onto it skip the RPC channel.
+     * A function when the channel is made only once the device offers one (its WebRTC stack loads then).
+     */
+    private readonly direct?: DirectPeer | (() => DirectPeer | undefined),
     private readonly connectSocket: (port: number) => Promise<Socket> = (port) => connectLoopback(port),
     private readonly maxLocalWriteBytes = MAX_LOCAL_WRITE_BYTES,
   ) {}
@@ -336,7 +339,8 @@ export class ProxyStreams {
     socket.setNoDelay(true);
     let failure: string | undefined;
     socket.on("error", (error) => (failure = error.message));
-    const direct = wantDirect && this.direct?.open ? this.direct : undefined;
+    const peer = typeof this.direct === "function" ? this.direct() : this.direct;
+    const direct = wantDirect && peer?.open ? peer : undefined;
     if (!direct) {
       socket.on("data", (chunk) => {
         if (this.closed) return;

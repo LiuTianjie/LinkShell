@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -109,10 +109,30 @@ async function probeCodex() {
   }
 }
 function observeRPC(method, params) {
-  if (!method.startsWith('Network.webSocketFrame')) return;
-  let message; try { message = JSON.parse(params.response.payloadData); } catch { return; }
-  const key = params.requestId + ':' + message.id;
-  if (method === 'Network.webSocketFrameSent' && message.method) {
+  if (method === 'Network.webSocketFrameSent') observeFrame('sent', 'cdp:' + params.requestId, params.response.payloadData);
+  else if (method === 'Network.webSocketFrameReceived') observeFrame('received', 'cdp:' + params.requestId, params.response.payloadData);
+}
+// Since 0.10.189 the renderer reaches the local Host over IPC, not a WebSocket CDP can see; the copied hook
+// (local-ws-tap.mjs) writes those raw frames into the temporary root, and only what observeFrame keeps leaves it.
+const tapFile = join(work, 'local-ws-tap.jsonl');
+let tapOffset = 0, tapTimer, tapDraining;
+async function readTap() {
+  const size = await stat(tapFile).then(info => info.size, () => 0); if (size <= tapOffset) return;
+  const handle = await open(tapFile, 'r');
+  try {
+    const chunk = Buffer.alloc(size - tapOffset); const { bytesRead } = await handle.read(chunk, 0, chunk.length, tapOffset);
+    const end = chunk.subarray(0, bytesRead).lastIndexOf(0x0a); if (end < 0) return; tapOffset += end + 1;
+    for (const line of chunk.subarray(0, end).toString('utf8').split('\n')) {
+      let frame; try { frame = JSON.parse(line); } catch { continue; }
+      if ((frame.direction === 'sent' || frame.direction === 'received') && typeof frame.id === 'string') observeFrame(frame.direction, 'ipc:' + frame.id, frame.data);
+    }
+  } finally { await handle.close(); }
+}
+const drainTap = () => (tapDraining ??= readTap().catch(error => log(`local-ws tap: ${safeError(error)}`)).finally(() => { tapDraining = undefined; }));
+function observeFrame(direction, socket, payload) {
+  let message; try { message = JSON.parse(payload); } catch { return; }
+  const key = socket + ':' + message.id;
+  if (direction === 'sent' && message.method) {
     if (['sessions.send', 'sessions.prompt', 'turn/start', 'turn/steer', 'review/start', 'thread/compact/start', 'command/exec'].includes(message.method)) forbiddenRPC = true;
     if (!['agents.models', 'sessions.create', 'sessions.setConfig', 'sessions.subscribe', 'sessions.unsubscribe'].includes(message.method)) return;
     const input = message.params || {};
@@ -120,7 +140,7 @@ function observeRPC(method, params) {
       ...(message.method === 'sessions.create' ? { promptAbsent: !input.prompt?.length, cwdIsIsolated: inside(work, input.cwd) } : {}) };
     requests.set(key, { method: message.method, params: safe });
     rpcEvents.push({ at: Date.now(), event: 'request', method: message.method, params: safe });
-  } else if (method === 'Network.webSocketFrameReceived') {
+  } else if (direction === 'received') {
     if (message.method === 'session.event' && message.params?.update?.sessionUpdate === 'ls_config') {
       const option = message.params.update.options.find(option => option.id === 'model');
       rpcEvents.push({ at: Date.now(), event: 'config', sessionId: message.params.sessionId, seq: message.params.seq,
@@ -299,6 +319,8 @@ try {
       const file = join(target, entry); await cp(join(appRoot, 'test/fixtures', fixture), join(dirname(file), fixture));
       await writeFile(file, (await readFile(file, 'utf8')).replace(/^(#![^\n]*\n)?/, prefix => prefix + `import './${fixture}';\n`));
     }
+    await cp(join(appRoot, 'test/fixtures/local-ws-tap.mjs'), join(target, 'resources/app/dist/main/local-ws-tap.mjs'));
+    tapTimer = setInterval(drainTap, 200);
     await cli('start');
     const status = await until('bundled Host running with published owner', async () => { const value = await cli('snapshot'); return value.status === 'running' && value.hostOwner !== 'none' && value; });
     assert.equal(status.home, home); assert.equal(await physical(status.hostOwner), await physical(target));
@@ -418,6 +440,7 @@ try {
     catch (error) { clipboardRestored = false; cleanupErrors.push(safeError(error)); }
   }
   connection?.close();
+  clearInterval(tapTimer); await drainTap();
   for (const item of await processList().catch(error => { cleanupErrors.push(safeError(error)); return []; })) {
     await exec('taskkill.exe', ['/PID', String(item.ProcessId), '/T', '/F'], { timeout: 15_000 }).catch(() => {});
   }

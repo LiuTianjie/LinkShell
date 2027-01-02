@@ -1,5 +1,5 @@
 import type { GatewayStatus, MachineInfo } from "@linkshell/wire";
-import { hostPaths, inspectProcessInventory, reapOrphans } from "@linkshell/host";
+import { hostPaths, inspectProcessInventory, reapOrphans } from "@linkshell/host/core";
 import { ensureHostRunning, resolveGateway, resolveHostMode, withRunningHost } from "./host.js";
 import * as daemon from "../utils/daemon.js";
 import { loadAuth } from "../auth.js";

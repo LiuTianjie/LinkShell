@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { encodeImage } from "./image-worker.js";
 import { randomBytes } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
 import { chmod, cp, lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
@@ -319,11 +320,7 @@ async function largeImagePreview(path: string, size: number, extension: string):
   if (previewDecoders >= 2) throw RpcError.app("busy", "正在生成其他图片的预览，请稍后重试");
   previewDecoders++;
   try {
-    const { default: sharp } = await import("sharp");
-    const image = sharp(path, { limitInputPixels: 64_000_000, animated: false, failOn: "error" });
-    const { format } = await image.metadata();
-    if (!format || !["png", "jpeg", "webp", "gif", "heif"].includes(format)) throw unsupported();
-    return await image.rotate().resize({ width: 2560, height: 2560, fit: "inside", withoutEnlargement: true }).webp({ quality: 88, effort: 2 }).timeout({ seconds: 10 }).toBuffer();
+    return (await encodeImage({ op: "thumbnail", path }, 20_000)).data;
   } catch { throw unsupported(); }
   finally { previewDecoders--; }
 }

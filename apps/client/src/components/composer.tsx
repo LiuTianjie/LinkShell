@@ -1,10 +1,11 @@
 import {
   attachmentsNeedUpload,
   buildPromptContentBlocks,
-  groupModelPickerEntries,
   hasHostFeature,
   requireHostFeature,
+  resolveConfigMenuSelection,
   resolveSubmissionId,
+  sessionSettingsMenuItems,
   turnModeLabel,
   UPLOAD_TIMEOUT_MS,
   type PendingPermission,
@@ -33,7 +34,6 @@ import { composeTextWithQuotes } from "@/lib/composer-quotes";
 import { fadeEntering, fadeExiting } from "@/lib/motion";
 import { QuoteCard } from "./quote-card";
 import { useIsFocused } from "expo-router/react-navigation";
-import type { MenuAction } from "@react-native-menu/menu";
 import { useActions, useClient, useConnection } from "@/lib/client";
 import { applyAtMention, extractAtMention } from "@/lib/coding-ux";
 import { commandDetail, commandQuery, matchCommands, normalizeCommandText, type Command } from "@/lib/commands";
@@ -41,7 +41,8 @@ import { haptics } from "@/lib/haptics";
 import { readImageFromClipboard } from "@/lib/image-clipboard";
 import { isDraftImage, MAX_IMAGES, pickedAttachment } from "@/lib/picked-attachment";
 import { subscribeComposerImagePaste } from "../../modules/link-layout";
-import { formatComposerConfigSummary, isRisky, isToggle, optionLabel, valueHint, valueLabel } from "@/lib/labels";
+import { configMenuActions } from "@/lib/config-menu-actions";
+import { formatComposerConfigSummary, isRisky, isToggle, optionLabel, valueLabel } from "@/lib/labels";
 import { describeActionError, useLocale, type LocalizedTriplet } from "@/lib/locale";
 import { queuedSendAction } from "@/lib/queued-send-action";
 import { agentLook } from "@/theme/agents";
@@ -1531,7 +1532,7 @@ function ExternalLockedPanel({
   );
 }
 
-const MENU_CATEGORY_ORDER = { model: 0, mode: 1, effort: 2, model_config: 3, other: 4 } as const;
+const MORE_SETTINGS_ACTION = "__more_settings__";
 
 function ConfigPillMenu({
   options,
@@ -1567,95 +1568,27 @@ function ConfigPillMenu({
   const modeWords = [liveMode ? turnModeLabel(liveMode, locale) : null, planToggleOn || planMark ? turnModeLabel("plan", locale) : null].filter(Boolean);
   const label = options.map((option) => pick({ zh: `${optionLabel(option, locale)}：${valueLabel(option, option.current, locale)}`, en: `${optionLabel(option, locale)}: ${valueLabel(option, option.current, locale)}`, ja: `${optionLabel(option, locale)}：${valueLabel(option, option.current, locale)}` })).join(pick({ zh: "，", en: ", ", ja: "、" }));
 
-  const { menuActions, handlers } = useMemo(() => {
-    const map = new Map<string, () => void>();
-    const configurable = allOptions
-      .filter((option) => option.values.length > 1)
-      .sort((a, b) => MENU_CATEGORY_ORDER[a.category] - MENU_CATEGORY_ORDER[b.category]);
-    const actions: MenuAction[] = configurable.map((option) => ({
-      id: `opt:${option.id}`,
-      title: optionLabel(option, locale),
-      subtitle: valueLabel(option, option.current, locale),
-      image:
-        option.category === "model"
-          ? "cpu"
-          : option.category === "mode"
-            ? isRisky(option.current)
-              ? "exclamationmark.shield"
-              : "lock.shield"
-            : option.category === "effort"
-              ? "gauge.medium"
-              : undefined,
-      subactions: option.category === "model"
-        ? groupModelPickerEntries(
-            option.values.map((entry) => ({
-              value: entry.value,
-              label: valueLabel(option, entry.value, locale),
-              description: valueHint(option, entry.value, locale) ?? entry.description,
-              badge: entry.badge,
-              group: entry.group,
-              isDefault: entry.value === "default",
-            })),
-            option.current,
-            locale,
-          ).map((family, fIdx): MenuAction => {
-            if (!family.hasSubmenu) {
-              const single = family.activeVariant;
-              const actionId = `set:${option.id}:${fIdx}`;
-              map.set(actionId, () => {
-                if (single.value !== option.current) onSelectConfig(option.id, single.value);
-              });
-              return {
-                id: actionId,
-                title: family.inlineVariantLabel ? `${family.familyName} ${family.inlineVariantLabel}` : family.familyName,
-                subtitle: [family.badge, family.info].filter(Boolean).join(" · ") || undefined,
-                state: single.isCurrent ? ("on" as const) : ("off" as const),
-                attributes: { disabled },
-              };
-            }
-            return {
-              id: `fam:${option.id}:${fIdx}`,
-              title: family.familyName,
-              subtitle: [family.inlineVariantLabel, family.badge].filter(Boolean).join(" · ") || undefined,
-              state: family.isCurrent ? ("on" as const) : ("off" as const),
-              subactions: family.variants.map((variant, vIdx) => {
-                const actionId = `set:${option.id}:${fIdx}:${vIdx}`;
-                map.set(actionId, () => {
-                  if (variant.value !== option.current) onSelectConfig(option.id, variant.value);
-                });
-                return {
-                  id: actionId,
-                  title: variant.variantLabel,
-                  subtitle: variant.badge,
-                  state: variant.isCurrent ? ("on" as const) : ("off" as const),
-                  attributes: { disabled },
-                };
-              }),
-            };
-          })
-        : option.values.map((entry, idx) => {
-            const actionId = `set:${option.id}:${idx}`;
-            map.set(actionId, () => {
-              if (entry.value !== option.current) onSelectConfig(option.id, entry.value);
-            });
-            const formatted = valueLabel(option, entry.value, locale);
-            return {
-              id: actionId,
-              title: entry.group && option.category !== "model" ? `${entry.group} · ${formatted}` : formatted,
-              subtitle: valueHint(option, entry.value, locale) ?? entry.description,
-              state: entry.value === option.current ? ("on" as const) : ("off" as const),
-              attributes: { disabled },
-            };
-          }),
-    }));
-    map.set("__more_settings__", onMoreSettings);
+  // The same rows and the same commit as the settings page's menus (client-core's config menu):
+  // a row's id carries the value it sets, read against the settings when it is chosen.
+  const menuActions = useMemo(() => {
+    const actions = configMenuActions(sessionSettingsMenuItems(allOptions, locale), {
+      disabled,
+      image: (item) => {
+        const option = allOptions.find((entry) => entry.id === item.optionId);
+        if (!option) return undefined;
+        if (option.category === "model") return "cpu";
+        if (option.category === "mode") return isRisky(option.current) ? "exclamationmark.shield" : "lock.shield";
+        if (option.category === "effort") return "gauge.medium";
+        return undefined;
+      },
+    });
     actions.push({
-      id: "__more_settings__",
+      id: MORE_SETTINGS_ACTION,
       title: pick({ zh: "更多设置…", en: "More settings…", ja: "詳細設定…" }),
       image: "slider.horizontal.3",
     });
-    return { menuActions: actions, handlers: map };
-  }, [allOptions, disabled, locale, onMoreSettings, onSelectConfig, pick]);
+    return actions;
+  }, [allOptions, disabled, locale, pick]);
 
   const chip = (
     <View
@@ -1691,7 +1624,9 @@ function ConfigPillMenu({
       }}
       onPressAction={({ nativeEvent }) => {
         haptics.selection();
-        handlers.get(nativeEvent.event)?.();
+        if (nativeEvent.event === MORE_SETTINGS_ACTION) return onMoreSettings();
+        const selection = resolveConfigMenuSelection(allOptions, nativeEvent.event);
+        if (selection) onSelectConfig(selection.optionId, selection.value);
       }}
     >
       {chip}

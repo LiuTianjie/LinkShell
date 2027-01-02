@@ -20,11 +20,11 @@ export async function applyAccessPassword(password: string | undefined): Promise
   } catch (error) {
     if (!unknownMethod(error)) throw error;
     // A host from before access passwords: it reads the file only when it starts.
-    const host = await import("@linkshell/host");
+    const host = await import("@linkshell/host/core");
     host.writeAccessPassword(linkshellDir(), password);
     return "restart";
   }
-  const host = await import("@linkshell/host");
+  const host = await import("@linkshell/host/core");
   host.writeAccessPassword(linkshellDir(), password);
   return "file";
 }
@@ -35,14 +35,14 @@ export async function accessPasswordEnabled(options?: { live?: boolean }): Promi
     const live = await withRunningHost((client) => client.call("access.status", {})).catch(() => undefined);
     if (live) return live.password;
   }
-  const host = await import("@linkshell/host");
+  const host = await import("@linkshell/host/core");
   return new host.AccessControl(linkshellDir()).enabled;
 }
 
 export async function runPassword(action: "status" | "set" | "remove"): Promise<void> {
   assertHostRuntime();
   silenceSqliteWarning();
-  const host = await import("@linkshell/host");
+  const host = await import("@linkshell/host/core");
   if (action === "status") {
     const live = await withRunningHost((client) => client.call("access.status", {})).catch(() => undefined);
     const enabled = live?.password ?? new host.AccessControl(linkshellDir()).enabled;

@@ -1,5 +1,5 @@
 import qrcode from "qrcode-terminal";
-import type { HostClient } from "@linkshell/host";
+import type { HostClient } from "@linkshell/host/core";
 import { stdoutStyle } from "../utils/format.js";
 
 // `linkshell pair`: show a QR code (and a code to type) that lets a phone reach
@@ -37,7 +37,7 @@ function generateQrArt(link: string): string {
 export async function runPair(options: RunPairOptions = {}): Promise<void> {
   const { ensureHostRunning, assertHostRuntime } = await import("./host.js");
   assertHostRuntime();
-  const { connectHost } = await import("@linkshell/host");
+  const { connectHost } = await import("@linkshell/host/core");
   const socket = await ensureHostRunning();
   const client = await connectHost(socket);
   try {

@@ -39,6 +39,8 @@ export interface DesktopActionHooks {
   onAuthorize?: (provider: OAuthProvider, url: string) => void;
   stderr?: (line: string) => void;
   takeoverDeps?: CleanTakeoverDeps;
+  /** The login shell's environment, being read by the sidecar since it started; absent when this launch does not start the host. */
+  loginShellEnv?: Promise<NodeJS.ProcessEnv | undefined>;
 }
 
 /**
@@ -87,7 +89,7 @@ async function stopHostAndSweepOrphans(
   if (readPid("host") || await withRunningHost(async () => true)) {
     throw new Error("本机服务尚未停止");
   }
-  const { hostPaths, inspectProcessInventory, reapOrphans } = await import("@linkshell/host");
+  const { hostPaths, inspectProcessInventory, reapOrphans } = await import("@linkshell/host/core");
   const inventory = takeoverDeps?.inspectInventory
     ? await takeoverDeps.inspectInventory(home).catch(() => undefined)
     : await inspectProcessInventory({ home }).catch(() => undefined);
@@ -131,14 +133,15 @@ export async function runDesktopSidecarAction(
     case "startup": {
       try { await recoverDesktopUpdate(version); }
       catch (error) { throw new Error(`服务恢复需要处理：${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
-      await resolveHostMode(home, { persistInferred: true }).catch(() => undefined);
+      // Only an unset mode is written here; asking the service manager for a mode already chosen is wasted.
+      if (!normalizeHostMode(readHostConfig(home).hostMode)) await resolveHostMode(home, { persistInferred: true }).catch(() => undefined);
       const running = await withRunningHost(async (client) => {
         await client.call("machine.info", {}, 5_000);
         return true;
       }).catch(() => false);
       const pid = readPid("host");
       if (!running && !pid && !isHostStarting(home)) {
-        try { await startHost(); }
+        try { await startHost(undefined, { loginShellEnv: hooks.loginShellEnv }); }
         catch (error) { throw new Error(`后台服务启动失败：${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
       }
       return { kind: "snapshot" };

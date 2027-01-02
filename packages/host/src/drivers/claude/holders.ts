@@ -124,7 +124,10 @@ async function processStartsAsync(pids: number[]): Promise<Map<number, number>> 
 
 /** The two readings of one start may differ by a rounding; a reused pid starts long after the process it replaces. */
 const START_SLACK_MS = 2000;
-/** How long one look at a pid's start serves, whatever it found: one `ps` then answers every scan of a watch tick. */
+/**
+ * How long one look at a pid's start serves without the pid being seen alive: one `ps` answers every scan of a
+ * watch tick, and a holder seen on every tick is asked about once.
+ */
 const ASKED_FOR_MS = 5000;
 /** Records whose pid now belongs to another process. That stays so: a start time doesn't come back. */
 const reused = new Set<string>();
@@ -148,6 +151,10 @@ function sameProcesses<T extends Identified>(holders: T[], fresh = false): T[] {
     if (inAnotherPidDomain(holder)) noteUnknown(`holder in pid domain ${JSON.stringify(holder.pidDomain!.slice(0, 20))}, not compared with this system's processes`);
     else if (parseLstart(holder.procStart) === undefined) noteUnknown("holder procStart in a form not known");
     else if (fresh || now - (asked.get(identity(holder)) ?? 0) > ASKED_FOR_MS) unchecked.push(holder);
+    // Seen alive again within the window: still the process that was asked about. Outside Windows (not asked
+    // there) a pid is handed out again only after the system has gone through the others, far longer than the
+    // window. Only a gap in looking makes the start worth asking again.
+    else asked.set(identity(holder), now);
   }
   if (unchecked.length > 0) {
     if (reused.size > 4096) reused.clear();
@@ -174,6 +181,10 @@ async function sameProcessesAsync<T extends Identified>(holders: T[], fresh = fa
     if (inAnotherPidDomain(holder)) noteUnknown(`holder in pid domain ${JSON.stringify(holder.pidDomain!.slice(0, 20))}, not compared with this system's processes`);
     else if (parseLstart(holder.procStart) === undefined) noteUnknown("holder procStart in a form not known");
     else if (fresh || now - (asked.get(identity(holder)) ?? 0) > ASKED_FOR_MS) unchecked.push(holder);
+    // Seen alive again within the window: still the process that was asked about. Outside Windows (not asked
+    // there) a pid is handed out again only after the system has gone through the others, far longer than the
+    // window. Only a gap in looking makes the start worth asking again.
+    else asked.set(identity(holder), now);
   }
   if (unchecked.length > 0) {
     if (reused.size > 4096) reused.clear();

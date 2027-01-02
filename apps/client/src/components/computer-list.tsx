@@ -15,8 +15,6 @@ import { listComputers, useComputers } from "@/lib/computers";
 import { haptics } from "@/lib/haptics";
 import { useLocale } from "@/lib/locale";
 import { colors } from "@/theme/colors";
-import { localText } from "@/lib/locale-text";
-import { metricPercent, useMachineMetrics } from "@/lib/machine-metrics";
 import { NEW_SESSION } from "./new-session-action";
 import { type } from "@/theme/type";
 
@@ -86,26 +84,7 @@ const styles = StyleSheet.create({
   // The last glyph's edge, not its 44 pt target, sits on the page margin.
   actions: { flexDirection: "row", alignItems: "center", marginRight: -(44 - ACTION_GLYPH) / 2 },
   action: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
-  metricsSlot: { height: type.caption.lineHeight },
 });
-
-/** The selected computer's load in one line, for the tab: the figures the details page opens with. */
-function MetricsLine() {
-  const { metrics } = useMachineMetrics();
-  if (!metrics) return null;
-  const figure = (value: number | null) => (value == null ? undefined : `${Math.round(value)}%`);
-  const parts = [
-    ["CPU", figure(metrics.cpu.usage)],
-    [localText({ zh: "内存", en: "Memory", ja: "メモリ" }), figure(metricPercent(metrics.memory.usedBytes, metrics.memory.totalBytes))],
-    [localText({ zh: "磁盘", en: "Disk", ja: "ディスク" }), metrics.disk ? figure(metricPercent(metrics.disk.usedBytes, metrics.disk.totalBytes)) : undefined],
-  ].filter((part): part is [string, string] => part[1] !== undefined);
-  if (!parts.length) return null;
-  return (
-    <Text numberOfLines={1} style={[type.caption, { color: colors.tertiaryLabel, fontVariant: ["tabular-nums"] }]}>
-      {parts.map(([label, value]) => `${label} ${value}`).join("   ")}
-    </Text>
-  );
-}
 
 export function ComputerList({
   onSelect,
@@ -315,10 +294,6 @@ export function ComputerList({
                           {online ? subtitle || label : [label, subtitle].filter(Boolean).join(" · ")}
                         </Text>
                       </View>
-                      {/* Keep the row steady while the first sample loads or the connection recovers. */}
-                      {inTab && selected ? (
-                        <View style={styles.metricsSlot}>{online ? <MetricsLine /> : null}</View>
-                      ) : null}
                     </View>
                     {!inTab && selected ? <Icon sf="checkmark" md="check" size={16} weight="semibold" color={colors.accent} /> : null}
                   </PressableFeedback>

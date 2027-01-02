@@ -1,5 +1,6 @@
 import { cpus, freemem, homedir, totalmem, type CpuInfo } from "node:os";
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { trackChild } from "./children.js";
 import { readdirSync, type BigIntStatsFs } from "node:fs";
 import { readFile, statfs } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -139,7 +140,66 @@ let sharedPowerValue: MachinePower | undefined;
 let sharedPowerCheckedAt = -Infinity;
 let sharedPowerPending: Promise<MachinePower | undefined> | undefined;
 
+/**
+ * `pmset -g pslog` prints the power state when it changes (source, charge), so one long-lived process replaces a
+ * `pmset -g batt` launch every 30 s. Its answer is trusted while fresh; a quiet stream is re-checked once in a while
+ * because a slowly draining battery may not report every percent.
+ */
+class MacPowerStream {
+  private child?: ChildProcess;
+  value?: MachinePower;
+  at = 0;
+  private restartAt = 0;
+
+  ensure(): void {
+    if (this.child || Date.now() < this.restartAt) return;
+    let child: ChildProcess;
+    try {
+      child = spawn("/usr/bin/pmset", ["-g", "pslog"], { stdio: ["ignore", "pipe", "ignore"] });
+      // pmset writes only on power changes, so a dead host's pipe may never stop it: a later host ends it.
+      trackChild(child, "pmset", "/usr/bin/pmset", ["-g", "pslog"], false);
+    } catch {
+      this.restartAt = Date.now() + 60_000;
+      return;
+    }
+    this.child = child;
+    child.unref();
+    (child.stdout as (NodeJS.ReadableStream & { unref?: () => void }) | null)?.unref?.();
+    let block = "";
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      block = (block + chunk).slice(-16 * 1024);
+      // Each report starts with "Now drawing from …" and its battery lines follow in the same write.
+      const start = block.lastIndexOf("Now drawing from");
+      if (start < 0) return;
+      const report = block.slice(start);
+      this.value = parseMacBattery(report);
+      this.at = Date.now();
+    });
+    const gone = () => {
+      if (this.child !== child) return;
+      this.child = undefined;
+      this.restartAt = Date.now() + 30_000;
+    };
+    child.once("error", gone);
+    child.once("exit", gone);
+  }
+
+  stop(): void {
+    this.child?.kill();
+    this.child = undefined;
+  }
+}
+
+let macPower: MacPowerStream | undefined;
+const MAC_POWER_RECHECK_MS = 5 * 60_000;
+
 async function readPowerStatus(): Promise<MachinePower | undefined> {
+  if (process.platform === "darwin") {
+    const stream = (macPower ??= new MacPowerStream());
+    stream.ensure();
+    if (stream.at && Date.now() - stream.at < (stream.value?.onBattery ? MAC_POWER_RECHECK_MS : Infinity)) return stream.value;
+  }
   const age = Date.now() - sharedPowerCheckedAt;
   if (sharedPowerPending) return sharedPowerPending;
   if (age >= 0 && age < BATTERY_INTERVAL_MS) return sharedPowerValue;
@@ -149,6 +209,7 @@ async function readPowerStatus(): Promise<MachinePower | undefined> {
       if (process.platform === "darwin") {
         const { stdout } = await run("/usr/bin/pmset", ["-g", "batt"], { timeout: 1000, maxBuffer: 16 * 1024 });
         sharedPowerValue = parseMacBattery(stdout);
+        if (macPower) { macPower.value = sharedPowerValue; macPower.at = Date.now(); }
         return sharedPowerValue;
       }
       if (process.platform === "linux") {
@@ -204,13 +265,94 @@ export function linuxMemoryAvailableBytes(output: string): number | null {
   return Number.isSafeInteger(available) ? available : null;
 }
 
+/** Reads one row of `vm_stat <interval>` output against its header; counts may carry a K/M/G suffix. */
+export function macMemoryUsedFromRow(pageSize: number, header: readonly string[], row: readonly string[]): number | null {
+  const value = (name: string) => {
+    const raw = row[header.indexOf(name)];
+    const match = raw === undefined ? null : /^(\d+)([KMG]?)$/.exec(raw);
+    if (!match) return undefined;
+    return Number(match[1]) * ({ "": 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3 } as const)[match[2] as "" | "K" | "M" | "G"];
+  };
+  const anonymous = value("anonymous"), wired = value("wired"), compressor = value("cmprssor"), purgeable = value("prgable");
+  if (!pageSize || anonymous === undefined || wired === undefined || compressor === undefined || purgeable === undefined) return null;
+  const used = (Math.max(0, anonymous - purgeable) + wired + compressor) * pageSize;
+  return Number.isSafeInteger(used) ? used : null;
+}
+
+/**
+ * One long-lived `vm_stat 5` instead of a `vm_stat` launch per sample (720 an hour). If the host dies, the next
+ * write hits a closed pipe and vm_stat exits with it.
+ */
+class MacMemoryStream {
+  private child?: ChildProcess;
+  private latest?: { usedBytes: number; at: number };
+  private restartAt = 0;
+
+  read(): number | undefined {
+    this.ensure();
+    const latest = this.latest;
+    return latest && Date.now() - latest.at < MACHINE_METRICS_INTERVAL_MS * 3 ? latest.usedBytes : undefined;
+  }
+
+  stop(): void {
+    this.child?.kill();
+    this.child = undefined;
+  }
+
+  private ensure(): void {
+    if (this.child || Date.now() < this.restartAt) return;
+    let child: ChildProcess;
+    try {
+      child = spawn("/usr/bin/vm_stat", [String(MACHINE_METRICS_INTERVAL_MS / 1000)], { stdio: ["ignore", "pipe", "ignore"] });
+      // Recorded so a later host ends it if this one dies without stopping (reapOrphans).
+      trackChild(child, "vm_stat", "/usr/bin/vm_stat", [String(MACHINE_METRICS_INTERVAL_MS / 1000)], false);
+    } catch {
+      this.restartAt = Date.now() + 60_000;
+      return;
+    }
+    this.child = child;
+    child.unref();
+    (child.stdout as (NodeJS.ReadableStream & { unref?: () => void }) | null)?.unref?.();
+    let pageSize = 0;
+    let header: string[] = [];
+    let buffer = "";
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      buffer += chunk;
+      let newline: number;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        const size = /page size of (\d+) bytes/.exec(line)?.[1];
+        if (size) { pageSize = Number(size); continue; }
+        const fields = line.trim().split(/\s+/);
+        if (fields.includes("anonymous")) { header = fields; continue; }
+        if (!header.length || fields.length !== header.length) continue;
+        const used = macMemoryUsedFromRow(pageSize, header, fields);
+        if (used !== null) this.latest = { usedBytes: used, at: Date.now() };
+      }
+      if (buffer.length > 64 * 1024) buffer = "";
+    });
+    const gone = () => {
+      if (this.child !== child) return;
+      this.child = undefined;
+      this.restartAt = Date.now() + 30_000;
+    };
+    child.once("error", gone);
+    child.once("exit", gone);
+  }
+}
+
+let macMemory: MacMemoryStream | undefined;
+
 async function memoryUsage(): Promise<MachineMetrics["memory"]> {
   const totalBytes = Math.max(0, totalmem());
   let usedBytes: number | null = null;
   try {
     if (process.platform === "darwin") {
-      const { stdout } = await run("/usr/bin/vm_stat", [], { timeout: 1000, maxBuffer: 64 * 1024 });
-      usedBytes = macMemoryUsedBytes(stdout);
+      // The first sample (and any while the stream restarts) asks once; the rest come from the running stream.
+      const streamed = (macMemory ??= new MacMemoryStream()).read();
+      usedBytes = streamed ?? macMemoryUsedBytes((await run("/usr/bin/vm_stat", [], { timeout: 1000, maxBuffer: 64 * 1024 })).stdout);
     } else if (process.platform === "linux") {
       const available = linuxMemoryAvailableBytes(await readFile("/proc/meminfo", "utf8"));
       if (available !== null) usedBytes = totalBytes - available;
@@ -277,6 +419,10 @@ export class MachineMetricsSampler {
   stop(): void {
     clearInterval(this.timer);
     this.timer = undefined;
+    macMemory?.stop();
+    macMemory = undefined;
+    macPower?.stop();
+    macPower = undefined;
   }
 
   /** Keeps cached snapshots aligned immediately when `machine.keepAwake` mutates mode or demand. */

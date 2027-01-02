@@ -19,10 +19,15 @@ export interface HostSelfHealerDeps {
   windowMs?: number;
   maxAttemptsInWindow?: number;
   healthyResetMs?: number;
+  circuitRetryMs?: number;
 }
 
 const DEFAULT_GRACE_MS = 2_000;
-const DEFAULT_WEDGED_GRACE_MS = 3_000;
+// A host that is alive but silent is usually busy (catching up after sleep, a large sync, SQLite maintenance);
+// restarting it kills its running agent turns. Only a long silence counts as hung.
+const DEFAULT_WEDGED_GRACE_MS = 45_000;
+// Past the attempt budget the healer slows down instead of stopping: a paused healer is a spinner forever.
+const CIRCUIT_RETRY_MS = 60_000;
 const DEFAULT_COOLDOWNS_MS = [0, 4_000, 12_000] as const;
 const DEFAULT_WINDOW_MS = 5 * 60_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
@@ -60,6 +65,7 @@ export class HostSelfHealer {
   private readonly now: () => number;
   private readonly graceMs: number;
   private readonly wedgedGraceMs: number;
+  private readonly circuitRetryMs: number;
   private readonly cooldownsMs: readonly number[];
   private readonly windowMs: number;
   private readonly maxAttemptsInWindow: number;
@@ -82,6 +88,7 @@ export class HostSelfHealer {
     this.windowMs = deps.windowMs ?? DEFAULT_WINDOW_MS;
     this.maxAttemptsInWindow = deps.maxAttemptsInWindow ?? DEFAULT_MAX_ATTEMPTS;
     this.healthyResetMs = deps.healthyResetMs ?? DEFAULT_HEALTHY_RESET_MS;
+    this.circuitRetryMs = deps.circuitRetryMs ?? CIRCUIT_RETRY_MS;
   }
 
   /** Called before an explicit Desktop management action runs. */
@@ -132,9 +139,15 @@ export class HostSelfHealer {
       if (!this.circuitOpen) {
         this.circuitOpen = true;
         this.deps.log(
-          `[self-heal] paused automatic recovery after ${this.maxAttemptsInWindow} attempts within ${Math.round(this.windowMs / 60_000)}m; waiting for manual recovery or healthy reconnect`,
+          `[self-heal] ${this.maxAttemptsInWindow} recovery attempts within ${Math.round(this.windowMs / 60_000)}m; retrying once a minute`,
         );
       }
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.attemptTimestamps.shift();
+        void this.runHealAttempt(reason);
+      }, this.circuitRetryMs);
+      this.timer.unref?.();
       return;
     }
 
@@ -192,9 +205,11 @@ export class HostSelfHealer {
         if (!this.circuitOpen) {
           this.circuitOpen = true;
           this.deps.log(
-            `[self-heal] paused automatic recovery after ${this.maxAttemptsInWindow} attempts within ${Math.round(this.windowMs / 60_000)}m`,
+            `[self-heal] ${this.maxAttemptsInWindow} recovery attempts within ${Math.round(this.windowMs / 60_000)}m; retrying once a minute`,
           );
         }
+        this.healingInFlight = false;
+        this.onUnexpectedDisconnect(reason);
         return;
       }
 

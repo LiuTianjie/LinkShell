@@ -10,12 +10,11 @@ import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import {
   mcpAppKey,
+  sessionSubagents,
   subagentDisplay,
-  subagentStatus,
   type ClientState,
   type SessionView,
   type TaskRecords,
-  type TimelineItem,
 } from "@linkshell/client-core";
 import type {
   MachineInfo,
@@ -336,51 +335,21 @@ export function InspectorNewTabView({
     [computerKey, fileHits, onOpenFile, parsedPort, sessionId],
   );
 
-  const mergedSubagents = useMemo<MergedSubagentItem[]>(() => {
-    const map = new Map<string, MergedSubagentItem>();
-    for (const sub of subagents) {
-      map.set(sub.toolCallId, {
-        toolCallId: sub.toolCallId,
-        title: subagentDisplay({ name: sub.name, agentType: sub.agentType, task: sub.task }, locale).title,
-        task: sub.task,
-        running: Boolean(sub.running),
-        failed: Boolean(sub.failed),
-        startedAt: sub.startedAt,
-      });
-    }
-    if (view) {
-      const visit = (items: readonly TimelineItem[]) => {
-        for (const item of items) {
-          if (item.kind !== "tool") continue;
-          if (item.detail?.type === "subagent" || item.sub !== undefined) {
-            const detail =
-              item.detail?.type === "subagent" ? item.detail : undefined;
-            if (!detail || !detail.action || detail.action === "spawn") {
-              const existing = map.get(item.id);
-              const status = subagentStatus(item);
-              const running = existing?.running ?? status.live;
-              const failed = existing?.failed ?? status.phase === "failed";
-              map.set(item.id, {
-                toolCallId: item.id,
-                title:
-                  existing?.title ||
-                  subagentDisplay({ name: detail?.name, agentType: detail?.agentType, title: item.title }, locale).title,
-                task: existing?.task ?? detail?.task,
-                running,
-                failed,
-                startedAt: existing?.startedAt ?? item.ts,
-              });
-            }
-          }
-          if (item.sub?.items.length) visit(item.sub.items);
-        }
-      };
-      visit(view.items);
-    }
-    return Array.from(map.values()).sort(
-      (a, b) => Number(b.running) - Number(a.running) || (b.startedAt ?? 0) - (a.startedAt ?? 0),
-    );
-  }, [locale, subagents, view]);
+  // The same entries the phone lists and counts: the computer's records and what only the timeline has.
+  const mergedSubagents = useMemo<MergedSubagentItem[]>(
+    () =>
+      sessionSubagents(view, subagents)
+        .map((sub) => ({
+          toolCallId: sub.toolCallId,
+          title: subagentDisplay({ name: sub.name, agentType: sub.agentType, task: sub.task }, locale).title,
+          task: sub.task,
+          running: sub.running,
+          failed: Boolean(sub.failed),
+          startedAt: sub.startedAt,
+        }))
+        .sort((a, b) => Number(b.running) - Number(a.running) || (b.startedAt ?? 0) - (a.startedAt ?? 0)),
+    [locale, subagents, view],
+  );
 
   const runningSubagentsCount = useMemo(
     () => mergedSubagents.filter((s) => s.running).length,

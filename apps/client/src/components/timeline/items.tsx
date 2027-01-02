@@ -785,7 +785,7 @@ export const DriverChange = memo(function DriverChange({ item }: { item: Of<"dri
       ? { sf: "iphone" as const, md: "smartphone" as const, text: pick({ zh: "已在 LinkShell 中接管", en: "Taken over in LinkShell", ja: "LinkShell で引き継ぎました" }) }
       : item.driver === "desktop"
         ? { sf: "laptopcomputer" as const, md: "laptop_mac" as const, text: pick({ zh: "当前由电脑端控制", en: "Controlled on the computer", ja: "コンピュータ側で操作中" }) }
-        : { sf: "checkmark.circle" as const, md: "check_circle" as const, text: pick({ zh: "已解除独占 · 可以在这里继续", en: "Released · Continue here", ja: "占有を解除 · ここで続行できます" }) };
+        : { sf: "checkmark.circle" as const, md: "check_circle" as const, text: pick({ zh: "电脑端已交还控制 · 可以在这里继续", en: "The computer gave control back · Continue here", ja: "コンピュータ側が操作を戻しました · ここで続行できます" }) };
   return <CenterPill icon={<Icon sf={copy.sf} md={copy.md} size={13} color={colors.secondaryLabel} />} text={copy.text} />;
 });
 

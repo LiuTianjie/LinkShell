@@ -85,7 +85,7 @@ describe("HostSelfHealer", () => {
     ctx.healer.stop();
   });
 
-  it("never auto-heals after an intentional stop, during updates/takeover, or past the 3-per-window circuit breaker", async () => {
+  it("never auto-heals after an intentional stop, and slows down past the 3-per-window budget", async () => {
     const ctx = makeHealer();
 
     // Intentional stop suppresses auto-heal.
@@ -96,7 +96,7 @@ describe("HostSelfHealer", () => {
     await flush();
     expect(ctx.recoveredKinds).toEqual([]);
 
-    // Re-enable via start, then hit 3 failures -> 4th is blocked by circuit breaker.
+    // Re-enable via start, then hit 3 failures -> the 4th waits for the slow retry.
     ctx.healer.beginAction("start");
     ctx.healer.endAction("start");
     for (let i = 0; i < 4; i++) {
@@ -106,7 +106,7 @@ describe("HostSelfHealer", () => {
       await flush();
     }
     expect(ctx.recoveredKinds).toEqual(["dead", "dead", "dead"]);
-    expect(ctx.logs.some((line) => line.includes("paused automatic recovery"))).toBe(true);
+    expect(ctx.logs.some((line) => line.includes("retrying once a minute"))).toBe(true);
 
     // Staying healthy longer than healthyResetMs clears the circuit breaker.
     ctx.healer.onHostOnline();
@@ -114,6 +114,20 @@ describe("HostSelfHealer", () => {
     ctx.healer.onUnexpectedDisconnect("socket-close");
     await flush();
     expect(ctx.recoveredKinds).toEqual(["dead", "dead", "dead", "dead"]);
+    ctx.healer.stop();
+  });
+
+  it("keeps trying once the budget is spent, so a dead host is never left dead", async () => {
+    const ctx = makeHealer({ circuitRetryMs: 30 });
+    for (let i = 0; i < 3; i++) {
+      ctx.healer.onHostOnline();
+      ctx.healer.onUnexpectedDisconnect("socket-close");
+      await flush();
+    }
+    expect(ctx.recoveredKinds).toHaveLength(3);
+    ctx.healer.onUnexpectedDisconnect("socket-close");
+    await flush(120);
+    expect(ctx.recoveredKinds).toHaveLength(4);
     ctx.healer.stop();
   });
 });

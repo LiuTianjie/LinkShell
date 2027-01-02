@@ -1,5 +1,7 @@
+import { goalBar, goalDoneKey } from "@linkshell/client-core";
 import type { SessionGoal } from "@linkshell/wire";
 import { router } from "expo-router";
+import { useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "./fixed-text";
 import { Glass } from "./glass";
@@ -41,4 +43,33 @@ export function GoalCard({ sessionId, goal }: { sessionId: string; goal: Session
     {goal.iterations !== undefined ? <Text style={[type.caption, { color: colors.secondaryLabel }]}>{pick({ zh: `已检查 ${goal.iterations} 轮`, en: `Checked ${goal.iterations} ${goal.iterations === 1 ? "time" : "times"}`, ja: `${goal.iterations} 回チェック済み` })}</Text> : null}
     </Glass>
   </Pressable>;
+}
+
+/** Completion notes closed in this run of the app: the card stays closed when the session is opened again. */
+const dismissedDone = new Set<string>();
+
+/**
+ * The goal above the composer: its card while it is worked on. A met goal is no longer in the
+ * way: one light line says it is done, and closing it takes it away.
+ */
+export function ComposerGoal({ sessionId, goal }: { sessionId: string; goal: SessionGoal | null | undefined }) {
+  const { pick } = useLocale();
+  const key = goal ? goalDoneKey(sessionId, goal) : "";
+  const [, setClosed] = useState(0);
+  const shown = goalBar(goal, dismissedDone.has(key));
+  if (!goal || !shown) return null;
+  if (shown === "goal") return <GoalCard sessionId={sessionId} goal={goal} />;
+  const close = () => {
+    dismissedDone.add(key);
+    setClosed((count) => count + 1);
+  };
+  return <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 14, minHeight: 36 }}>
+    <Icon sf="checkmark.circle" md="check_circle" size={14} color={colors.secondaryLabel} />
+    <Pressable accessibilityRole="button" accessibilityLabel={pick({ zh: `目标已完成：${goal.objective}`, en: `Goal complete: ${goal.objective}`, ja: `ゴール達成：${goal.objective}` })} onPress={() => router.push({ pathname: "/session/[id]/goal", params: { id: sessionId } })} style={({ pressed }) => ({ flex: 1, opacity: pressed ? 0.6 : 1 })}>
+      <Text numberOfLines={1} style={[type.footnote, { color: colors.secondaryLabel }]}>{pick({ zh: `目标已完成 · ${goal.objective}`, en: `Goal complete · ${goal.objective}`, ja: `ゴール達成 · ${goal.objective}` })}</Text>
+    </Pressable>
+    <Pressable accessibilityRole="button" accessibilityLabel={pick({ zh: "关闭完成提示", en: "Dismiss", ja: "閉じる" })} hitSlop={8} onPress={close} style={({ pressed }) => ({ width: 36, height: 36, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}>
+      <Icon sf="xmark" md="close" size={12} color={colors.tertiaryLabel} weight="semibold" />
+    </Pressable>
+  </View>;
 }

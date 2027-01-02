@@ -36,11 +36,13 @@ const LATEST_CACHE_TTL_MS = 60_000;
 const MAX_LOG_TAIL_LINES = 15;
 const INSTALL_TIMEOUT_MS = 180_000;
 
-const APPCAST_URLS = {
-  arm64: "https://linkshell.itool.tech/appcast-arm64.xml",
-  x64: "https://linkshell.itool.tech/appcast-x64.xml",
-} as const;
-const WINDOWS_LATEST_URL = "https://linkshell.itool.tech/windows-latest.json";
+// The same feeds the installed app polls (apps/mac/config/desktop-release.json, windows-update.ts), so the phone
+// offers exactly the version this computer's updater would install; npm can be ahead of a platform's desktop build.
+const MAC_APPCAST_URLS = (arch: "arm64" | "x64") => [
+  `https://downloads.itool.tech/linkshell/appcast-${arch}.xml`,
+  `https://liutianjie.github.io/LinkShell/updates/mac/appcast-${arch}.xml`,
+];
+const WINDOWS_MANIFEST_URL = (arch: "arm64" | "x64") => `https://downloads.itool.tech/linkshell/latest-win-${arch}.json`;
 
 const latestVersionCache = new Map<string, { version: string; fetchedAt: number }>();
 
@@ -268,24 +270,33 @@ export function writeRemoteUpgradeRecord(home: string, record: RemoteUpgradeReco
 }
 
 async function fetchLatestForChannel(channel: MachineUpgradeChannel, arch: string = process.arch): Promise<string | null> {
-  try {
-    if (channel === "standalone-mac") {
-      const url = arch === "x64" ? APPCAST_URLS.x64 : APPCAST_URLS.arm64;
-      const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-      if (res.ok) {
+  const feedArch = arch === "x64" ? "x64" : "arm64";
+  if (channel === "standalone-mac") {
+    for (const url of MAC_APPCAST_URLS(feedArch)) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) continue;
         const xml = await res.text();
         const match = /sparkle:shortVersionString="([^"]+)"/.exec(xml) ?? /<sparkle:shortVersionString>([^<]+)<\/sparkle:shortVersionString>/.exec(xml);
         if (match?.[1]?.trim()) return match[1].trim();
-      }
-    } else if (channel === "standalone-win") {
-      const res = await fetch(WINDOWS_LATEST_URL, { signal: AbortSignal.timeout(10_000) });
-      if (res.ok) {
-        const body = (await res.json()) as { version?: unknown };
-        if (typeof body.version === "string" && body.version.trim()) return body.version.trim();
+      } catch {
+        // Try the next feed.
       }
     }
-  } catch {
-    // Fall back to npm registry below.
+    return null;
+  }
+  if (channel === "standalone-win") {
+    try {
+      const res = await fetch(WINDOWS_MANIFEST_URL(feedArch), { signal: AbortSignal.timeout(10_000) });
+      if (res.ok) {
+        const body = (await res.json()) as { stable?: { version?: unknown } };
+        const version = body.stable?.version;
+        if (typeof version === "string" && version.trim()) return version.trim();
+      }
+    } catch {
+      // Unknown rather than a version the Windows updater can't install.
+    }
+    return null;
   }
   return fetchLatestVersion(resolveNpmRegistry());
 }

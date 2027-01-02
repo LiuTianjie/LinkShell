@@ -1,5 +1,6 @@
 import { readCodexVisualization } from "../drivers/codex/visualization.js";
 import { readSystemArtwork } from "../machine-artwork.js";
+import { readMachineHardware } from "../machine-form-factor.js";
 import { UsageStatistics } from "../usage.js";
 import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -37,9 +38,12 @@ import { isNamedPipe } from "../local-transport.js";
 import { readClipboard, writeClipboard } from "../clipboard.js";
 import type { KeepAwakeManager } from "../keep-awake.js";
 import { listPorts, ProxyStreams } from "../ports.js";
-import { ScreenShare } from "../screen.js";
-import { FusionShare } from "../fusion.js";
-import { DirectPeer } from "../direct.js";
+// The screen, Fusion, the direct channel and Dive load on first use (see Lazy): a host serving sessions never needs their
+// WebRTC, codec and model code. Their types are all this file takes at startup.
+import type { ScreenShare } from "../screen.js";
+import type { FusionShare } from "../fusion.js";
+import type { DirectPeer } from "../direct.js";
+import { reapOrphanCaptures } from "../screen-orphans.js";
 import { ComputerPreviewServer } from "../computer-preview.js";
 import { parseBlobUri } from "../blob-store.js";
 import { imageOf, parseImageUri, slimEvent } from "../slim.js";
@@ -48,8 +52,8 @@ import type { LiveActivityRelay } from "../live-activities.js";
 import type { AccessControl } from "../access.js";
 import { mcpHandlers } from "./mcp.js";
 import { liveHandlers } from "../live/rpc.js";
-import { LiveSessionManager } from "../live/session.js";
-import { defaultHome } from "../host.js";
+import type { LiveSessionManager } from "../live/session.js";
+import { defaultHome } from "../paths.js";
 import { inputApp, macAppSupported } from "../input.js";
 import { MachineMetricsSampler } from "../machine-metrics.js";
 
@@ -291,10 +295,12 @@ function probeLiveUnixSocket(socketPath: string, timeoutMs = 1000): Promise<bool
       socket.destroy();
       resolvePromise(alive);
     };
-    const timer = setTimeout(() => done(false), timeoutMs);
+    // The kernel completes a connect to a live listener even while its owner's event loop is stalled, so a slow
+    // answer is a live host; only a refused connection or a missing file proves the socket file is stale.
+    const timer = setTimeout(() => done(true), timeoutMs);
     timer.unref();
     socket.once("connect", () => done(true));
-    socket.once("error", () => done(false));
+    socket.once("error", (error: NodeJS.ErrnoException) => done(error.code !== "ECONNREFUSED" && error.code !== "ENOENT"));
   });
 }
 
@@ -347,6 +353,10 @@ export interface HostRpcServerOptions {
   keepAwake?: KeepAwakeManager;
   onLockScreen?: () => void | Promise<void>;
   shutdown?: () => void;
+  /** How often to check that `host.sock` still exists and rebind it if not (ms; 0 turns it off). */
+  socketGuardMs?: number;
+  /** Metadata-only SQLite diagnostics from the owning HostStore (local only). */
+  dbStats?: () => Promise<MethodResult<"desktop.dbStats">> | MethodResult<"desktop.dbStats">;
   /** The optional access password remote connections unlock with. */
   access?: AccessControl;
   /** The password was set or removed (the gateway is told whether this computer is locked). */
@@ -383,7 +393,9 @@ interface ConnectionContext {
   /** Preview streams to the host's local servers. */
   proxy: ProxyStreams;
   /** The connection's peer-to-peer channel for those streams, once the device has offered one. */
-  direct: DirectPeer;
+  direct?: DirectPeer;
+  /** That channel while it is being made (its module loading). */
+  directing?: Promise<DirectPeer>;
   /** Past the access password (or none is set): anything but `machine.info` and `access.unlock` waits for this. */
   unlocked: boolean;
   deviceId?: string;
@@ -391,6 +403,31 @@ interface ConnectionContext {
   /** Latest foreground presence reported by this client (`client.presence`). */
   presence?: { active: boolean; focusedSessionId?: string };
   close: () => void;
+}
+
+/** A feature made on first use, once; a failed load is tried again on the next use. */
+class Lazy<T> {
+  private pending?: Promise<T>;
+  /** The feature, once made. */
+  current?: T;
+
+  constructor(private readonly make: () => Promise<T>) {}
+
+  get(): Promise<T> {
+    this.pending ??= this.make().then(
+      (made) => (this.current = made),
+      (error: unknown) => {
+        this.pending = undefined;
+        throw error;
+      },
+    );
+    return this.pending;
+  }
+
+  /** The feature when it was asked for (waiting for it if it is still loading); undefined when it never was. */
+  async made(): Promise<T | undefined> {
+    return this.pending?.catch(() => undefined);
+  }
 }
 
 /**
@@ -404,6 +441,9 @@ export class HostRpcServer {
   private readonly aliveSockets = new WeakSet<WebSocket>();
   private readonly connections = new Map<RpcPeer, ConnectionContext>();
   private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private socketGuardTimer?: ReturnType<typeof setInterval>;
+  private repairingSocket = false;
+  private replacedListeners: Server[] = [];
   private upgradeWatchTimer?: ReturnType<typeof setInterval>;
   private upgradeWatchInFlight = false;
   private lastUpgradePushSig?: string;
@@ -415,9 +455,9 @@ export class HostRpcServer {
   private devTokenPath?: string;
   private gateway?: GatewayLink;
   private refreshGateway?: () => GatewayStatus;
-  private readonly screen: ScreenShare;
-  private readonly fusion: FusionShare;
-  private readonly live: LiveSessionManager;
+  private readonly screen: Lazy<ScreenShare>;
+  private readonly fusion: Lazy<FusionShare>;
+  private readonly live: Lazy<LiveSessionManager>;
   private readonly computerPreview: ComputerPreviewServer;
   private readonly metrics: MachineMetricsSampler;
   private readonly demandListeners = new Set<() => void>();
@@ -427,52 +467,56 @@ export class HostRpcServer {
     this.metrics = new MachineMetricsSampler({
       keepAwake: () => this.options.keepAwake?.status(),
     });
+    // Captures a killed host left running would keep the screen recorder busy: ended now, not when the screen loads.
+    void reapOrphanCaptures(options.log);
     // LINKSHELL_ICE_SERVERS=off or LINKSHELL_TURN=off: nothing outside this network is asked to help the picture.
-    this.screen = new ScreenShare(
-      options.log,
-      () => options.machineInfo().direct?.iceServers ?? [],
-      () => (options.machineInfo().direct && process.env.LINKSHELL_TURN !== "off" ? this.gateway?.turn() : undefined),
-      options.onLockScreen,
-    );
-    this.screen.onViewersChanged(() => this.notifyDemandChanged());
-    this.fusion = new FusionShare(
-      options.log,
-      this.screen,
-      () => options.machineInfo().direct?.iceServers ?? [],
-      () => (options.machineInfo().direct && process.env.LINKSHELL_TURN !== "off" ? this.gateway?.turn() : undefined),
-    );
+    const iceServers = () => options.machineInfo().direct?.iceServers ?? [];
+    const turn = () => (options.machineInfo().direct && process.env.LINKSHELL_TURN !== "off" ? this.gateway?.turn() : undefined);
+    this.screen = new Lazy(async () => {
+      const { ScreenShare } = await import("../screen.js");
+      const screen = new ScreenShare(options.log, iceServers, turn, options.onLockScreen);
+      screen.onViewersChanged(() => this.notifyDemandChanged());
+      return screen;
+    });
+    this.fusion = new Lazy(async () => {
+      const { FusionShare } = await import("../fusion.js");
+      return new FusionShare(options.log, { access: async (ask) => (await this.screen.get()).access(ask) }, iceServers, turn);
+    });
     const hub = options.hub;
-    this.live = new LiveSessionManager({
-      home: options.home ?? defaultHome(),
-      env: options.env,
-      hub,
-      log: options.log,
-      helper: {
-        supported: () => macAppSupported() && Boolean(inputApp(options.log)),
-        access: async () => {
-          const app = inputApp(options.log);
-          if (!app) return { recording: false, trusted: false };
-          const status = await app.access();
-          return { recording: status.recording, trusted: status.trusted };
+    this.live = new Lazy(async () => {
+      const { LiveSessionManager } = await import("../live/session.js");
+      return new LiveSessionManager({
+        home: options.home ?? defaultHome(),
+        env: options.env,
+        hub,
+        log: options.log,
+        helper: {
+          supported: () => macAppSupported() && Boolean(inputApp(options.log)),
+          access: async () => {
+            const app = inputApp(options.log);
+            if (!app) return { recording: false, trusted: false };
+            const status = await app.access();
+            return { recording: status.recording, trusted: status.trusted };
+          },
+          openLive: async (id, params, onEvent) => {
+            const app = inputApp(options.log);
+            if (!app) throw RpcError.app("not_supported", "缺少 LinkShell.app");
+            await app.openLive(id, params, onEvent);
+          },
+          sendLive: (id, message) => inputApp(options.log)?.sendLive(id, message),
+          closeLive: (id) => inputApp(options.log)?.closeLive(id),
         },
-        openLive: async (id, params, onEvent) => {
-          const app = inputApp(options.log);
-          if (!app) throw RpcError.app("not_supported", "缺少 LinkShell.app");
-          await app.openLive(id, params, onEvent);
+        notifier: {
+          state: (n) => { this.broadcast("live.state", n); this.notifyDemandChanged(); },
+          overlay: (n) => this.broadcast("live.overlay", n),
+          transcript: (n) => this.broadcast("live.transcript", n),
+          confirmRequired: (n) => this.broadcast("live.confirmRequired", n),
+          usage: (n) => this.broadcast("live.usage", n),
+          audioOut: (n) => this.broadcast("live.audioOut", n),
+          audioFlush: (n) => this.broadcast("live.audioFlush", n),
+          memory: (n) => this.broadcast("live.memory", n),
         },
-        sendLive: (id, message) => inputApp(options.log)?.sendLive(id, message),
-        closeLive: (id) => inputApp(options.log)?.closeLive(id),
-      },
-      notifier: {
-        state: (n) => { this.broadcast("live.state", n); this.notifyDemandChanged(); },
-        overlay: (n) => this.broadcast("live.overlay", n),
-        transcript: (n) => this.broadcast("live.transcript", n),
-        confirmRequired: (n) => this.broadcast("live.confirmRequired", n),
-        usage: (n) => this.broadcast("live.usage", n),
-        audioOut: (n) => this.broadcast("live.audioOut", n),
-        audioFlush: (n) => this.broadcast("live.audioFlush", n),
-        memory: (n) => this.broadcast("live.memory", n),
-      },
+      });
     });
     this.computerPreview = new ComputerPreviewServer(hub.previews);
     const terminals = options.terminals;
@@ -484,6 +528,11 @@ export class HostRpcServer {
         // Let the response reach the local CLI before closing its connection.
         setTimeout(() => options.shutdown?.(), 50).unref();
         return {};
+      },
+      "desktop.dbStats": async (_params: P<"desktop.dbStats">, context) => {
+        if (!context.local) throw RpcError.app("forbidden", "desktop.dbStats 只能在电脑本机上使用");
+        if (!options.dbStats) return { exists: false };
+        return options.dbStats();
       },
       "desktop.openPath": async (params: P<"desktop.openPath">, context) => {
         if (!context.local) throw RpcError.app("forbidden", "desktop.openPath 只能在电脑本机上使用");
@@ -536,6 +585,8 @@ export class HostRpcServer {
         return options.machineInfo();
       },
       "machine.artwork": async ({ id }: P<"machine.artwork">) => {
+        // After the hardware is known, so the icon is looked up under this machine's product name.
+        await readMachineHardware();
         const artwork = await readSystemArtwork();
         return artwork?.id === id ? { webp: artwork.webp } : {};
       },
@@ -898,18 +949,19 @@ export class HostRpcServer {
         return {};
       },
       "ports.list": async () => ({ ports: await listPorts() }),
-      "screen.start": () => this.screen.start(),
-      "screen.access": (params: P<"screen.access">) => this.screen.access(params.ask === true),
-      "screen.privacy": (params: P<"screen.privacy">) => this.screen.privacy(params),
-      "screen.lockState": () => this.screen.lockState(),
-      "screen.unlockDesktop": (params: P<"screen.unlockDesktop">) => this.screen.unlockDesktop(params.password),
-      "fusion.start": () => this.fusion.start(),
-      "fusion.stop": () => {
-        this.fusion.stop();
+      "screen.start": async () => (await this.screen.get()).start(),
+      "screen.access": async (params: P<"screen.access">) => (await this.screen.get()).access(params.ask === true),
+      "screen.privacy": async (params: P<"screen.privacy">) => (await this.screen.get()).privacy(params),
+      "screen.lockState": async () => (await this.screen.get()).lockState(),
+      "screen.unlockDesktop": async (params: P<"screen.unlockDesktop">) => (await this.screen.get()).unlockDesktop(params.password),
+      "fusion.start": async () => (await this.fusion.get()).start(),
+      "fusion.stop": async () => {
+        // Nothing to end on a host that never started Fusion: it isn't loaded for that.
+        (await this.fusion.made())?.stop();
         return {};
       },
       "proxy.open": async (params: P<"proxy.open">, context) => context.proxy.open(params.port, params.direct),
-      "direct.offer": async (params: P<"direct.offer">, context) => ({ sdp: await context.direct.answer(params.sdp) }),
+      "direct.offer": async (params: P<"direct.offer">, context) => ({ sdp: await (await this.directPeer(context)).answer(params.sdp) }),
       "proxy.write": (params: P<"proxy.write">, context) => {
         context.proxy.write(params.streamId, params.data);
         return {};
@@ -928,7 +980,7 @@ export class HostRpcServer {
         return launch;
       },
       ...mcpHandlers(hub),
-      ...liveHandlers(this.live),
+      ...liveHandlers(() => this.live.get()),
     };
   }
 
@@ -940,11 +992,11 @@ export class HostRpcServer {
   }
 
   hasActiveScreen(): boolean {
-    return this.screen.hasActiveViewers();
+    return this.screen.current?.hasActiveViewers() ?? false;
   }
 
   hasActiveLive(): boolean {
-    return this.live.hasActiveSession();
+    return this.live.current?.hasActiveSession() ?? false;
   }
 
   /** True when any connected client is actively focused on `sessionId` in the foreground. */
@@ -1033,18 +1085,55 @@ export class HostRpcServer {
       this.heartbeatTimer.unref?.();
     }
     this.metrics.start();
+    if (this.boundUnixSocket && (this.options.socketGuardMs ?? 5_000) > 0) {
+      this.socketGuardTimer = setInterval(() => void this.repairUnixSocket(), this.options.socketGuardMs ?? 5_000);
+      this.socketGuardTimer.unref?.();
+    }
+  }
+
+  /**
+   * Rebinds `host.sock` when its file disappears. This host holds the instance lock, so the path is its to take;
+   * the file can only have been removed by someone else's cleanup (an older CLI's sweep, a user's `rm`), and
+   * without a rebind every new local client would see "no host" while the host keeps running unreachable.
+   * Connections already open are untouched: they live on the old listener's accepted sockets.
+   */
+  private async repairUnixSocket(): Promise<void> {
+    const path = this.options.socketPath;
+    if (this.repairingSocket || !this.boundUnixSocket || existsSync(path)) return;
+    this.repairingSocket = true;
+    try {
+      const previous = this.servers[0];
+      await this.listen((server) => server.listen(path), undefined, () => true);
+      const fresh = this.servers.pop()!;
+      this.servers[0] = fresh;
+      // Not closed now: libuv unlinks a unix listener's path when it closes, and that path is the new socket.
+      // It is unreachable (its file is gone) and closes with the rest in stop().
+      if (previous) this.replacedListeners.push(previous);
+      try { chmodSync(path, 0o600); } catch {}
+      try { this.boundUnixSocketInode = statSync(path, { bigint: true }).ino; } catch {}
+      this.options.log(`[rpc] ${path} was removed by another process; listening on it again`);
+    } catch (error) {
+      this.options.log(`[rpc] could not rebind ${path}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.repairingSocket = false;
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.socketGuardTimer) {
+      clearInterval(this.socketGuardTimer);
+      this.socketGuardTimer = undefined;
+    }
+    for (const listener of this.replacedListeners.splice(0)) listener.close();
     this.stopUpgradeWatch();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
     }
     this.metrics.stop();
-    await this.live.stop();
-    this.fusion.stop();
-    this.screen.stop();
+    await (await this.live.made())?.stop();
+    (await this.fusion.made())?.stop();
+    (await this.screen.made())?.stop();
     this.computerPreview.stop();
     // A connection tidies up after itself when its socket closes, and that reaches into the hub. The close
     // comes a moment after terminate(): waited for here (bounded so a stuck socket never stalls restart),
@@ -1383,8 +1472,20 @@ export class HostRpcServer {
     if (context.unlocked) return;
     context.unlocked = true;
     this.startPushes(context);
-    this.live.onClientConnected(context);
+    this.live.current?.onClientConnected(context);
     if (!context.local) this.notifyDemandChanged();
+  }
+
+  /** The connection's direct channel, made (and its WebRTC stack loaded) when the device first offers one. */
+  private directPeer(context: ConnectionContext): Promise<DirectPeer> {
+    context.directing ??= import("../direct.js").then(
+      ({ DirectPeer }) => (context.direct = new DirectPeer(this.options.machineInfo().direct?.iceServers ?? [], this.options.log)),
+      (error: unknown) => {
+        context.directing = undefined;
+        throw error;
+      },
+    );
+    return context.directing;
   }
 
   setGateway(gateway: GatewayLink | undefined): void {
@@ -1406,7 +1507,6 @@ export class HostRpcServer {
       send: (text) => transport.send(text),
       onRequest: (method, params, _id, signal) => this.dispatch(method, params, context, signal),
     });
-    const direct = new DirectPeer(this.options.machineInfo().direct?.iceServers ?? [], this.options.log);
     const context: ConnectionContext = {
       local: transport.local,
       deviceId: transport.deviceId,
@@ -1422,9 +1522,8 @@ export class HostRpcServer {
           closed: (streamId, error) => peer.notify("proxy.closed", error ? { streamId, error } : { streamId }),
           bufferedAmount: transport.bufferedAmount,
         },
-        direct,
+        () => context.direct,
       ),
-      direct,
       peer,
     };
     this.connections.set(context.peer, context);
@@ -1499,7 +1598,7 @@ export class HostRpcServer {
     });
     if (context.unlocked) {
       this.startPushes(context);
-      this.live.onClientConnected(context);
+      this.live.current?.onClientConnected(context);
       if (!context.local) this.notifyDemandChanged();
     }
     transport.onMessage((text) => context.peer.receive(text));
@@ -1510,7 +1609,7 @@ export class HostRpcServer {
       for (const c of this.connections.values()) {
         if (c.unlocked) unlockedCount += 1;
       }
-      this.live.onClientDisconnected(context, unlockedCount);
+      this.live.current?.onClientDisconnected(context, unlockedCount);
       if (wasRemoteUnlocked) this.notifyDemandChanged();
       this.listeners.delete(context);
       for (const stop of stops) stop();
@@ -1527,7 +1626,8 @@ export class HostRpcServer {
       }
       context.desktops.clear();
       context.proxy.closeAll();
-      context.direct.close();
+      // A channel still being made is closed once it is.
+      void context.directing?.then((direct) => direct.close(), () => {});
       context.peer.close();
     });
   }

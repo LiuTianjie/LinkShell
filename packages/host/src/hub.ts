@@ -45,6 +45,7 @@ import { slimEvent } from "./slim.js";
 import { ComputerPreviews } from "./computer-preview.js";
 import { MacPreviewCapture } from "./computer-preview-capture.js";
 import { SideChats } from "./side.js";
+import { DiscoveryWatcher } from "./discovery-watch.js";
 import {
   APP_ARCHIVE,
   CARRY,
@@ -80,6 +81,8 @@ import {
 
 const DEFAULT_DRIVER_WARM_TIMEOUT_MS = 25_000;
 const DEFAULT_DRIVER_DISCOVERY_TIMEOUT_MS = 20_000;
+const DISCOVERY_RETRY_BASE_MS = 30_000;
+const DISCOVERY_RETRY_MAX_MS = 5 * 60_000;
 
 function envTimeoutMs(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -140,6 +143,9 @@ export class SessionHub {
   /** Terminals (`linkshell <agent>`) currently driving handoff sessions. */
   private readonly desktops = new Map<string, DesktopController>();
   private discoveryTimer?: ReturnType<typeof setInterval>;
+  private readonly discoveryWatch = new DiscoveryWatcher();
+  /** Per agent whose discovery fails: said once per message, and tried less often (see discoveryFailed). */
+  private readonly discoveryFailures = new Map<string, { message: string; count: number; nextAt: number }>();
   private readonly projectGit = new Map<string, { at: number; meta: Promise<{ root?: string; branch?: string }> }>();
   private worktreeCache?: WorktreeRecord[];
   private authRefreshing?: Promise<void>;
@@ -206,6 +212,11 @@ export class SessionHub {
       this.store.releaseClientMessage(sessionIdFor(agent, nativeId), clientMessageId);
     },
     removed: (agent, nativeId) => this.forget(sessionIdFor(agent, nativeId)),
+    // History imported or a turn run here; a status line the host wrote itself doesn't count.
+    sessionLogged: (agent, nativeId) => {
+      const sessionId = sessionIdFor(agent, nativeId);
+      return this.store.getDriverState(sessionId, "imported") === "1" || this.store.hasLoggedItems(sessionId) || this.store.hasTurnEvents(sessionId);
+    },
     nativeRecordsChanged: (agent, nativeIds) => {
       for (const nativeId of nativeIds) {
         const stored = this.store.getSession(sessionIdFor(agent, nativeId));
@@ -325,7 +336,7 @@ export class SessionHub {
     // Sessions also start outside LinkShell (a plain `claude`, the Codex app…).
     const interval = options.discoveryIntervalMs ?? 30_000;
     if (interval > 0) {
-      this.discoveryTimer = setInterval(() => void this.refreshDiscovery(), interval);
+      this.discoveryTimer = setInterval(() => void this.refreshDiscovery(50, this.discoveryTimeoutMs, true), interval);
       this.discoveryTimer.unref?.();
     }
     if (!options.background) await Promise.all(this.warming.values());
@@ -333,8 +344,13 @@ export class SessionHub {
 
   private readonly discovering = new Map<string, Promise<void>>();
 
-  /** Re-lists recent sessions from every running agent. */
-  async refreshDiscovery(limit = 50, timeoutMs = this.discoveryTimeoutMs): Promise<void> {
+  /**
+   * Re-lists recent sessions from every running agent. `periodic`: the timer's
+   * pass, which skips an agent whose watched records haven't changed and
+   * nothing of which was in a turn (DiscoveryWatcher), and one whose last
+   * listings failed until its retry is due.
+   */
+  async refreshDiscovery(limit = 50, timeoutMs = this.discoveryTimeoutMs, periodic = false): Promise<void> {
     void this.refreshInstallationsIfStale(60_000);
     await Promise.all(
       [...this.drivers.values()].map(async (driver) => {
@@ -343,15 +359,21 @@ export class SessionHub {
         if (!status.installed || status.problem) return;
         const existing = this.discovering.get(driver.id);
         if (existing) return existing;
+        if (periodic && Date.now() < (this.discoveryFailures.get(driver.id)?.nextAt ?? 0)) return;
+        if (periodic && !this.discoveryWatch.due(driver.id, driver.discoveryWatch?.())) return;
+        this.discoveryWatch.started(driver.id);
         const work = (async () => {
           const sessions = await driver.listSessions(limit);
           if (this.stopping) return;
           for (const session of sessions) this.recordDiscovered(driver.id, session);
           await this.refreshArchives(driver);
+          this.discoveryWatch.finished(driver.id, sessions.some((session) => session.state === "running" || session.state === "waiting"));
+          this.discoveryWorks(driver.id);
         })();
         work.catch(() => {});
         const refresh = withBulkheadTimeout(work, timeoutMs, `${driver.id} discovery`).catch((error: unknown) => {
-          if (!this.stopping) this.log(`[hub] ${driver.id} discovery failed: ${error instanceof Error ? error.message : String(error)}`);
+          this.discoveryWatch.finished(driver.id, undefined);
+          if (!this.stopping) this.discoveryFailed(driver.id, error instanceof Error ? error.message : String(error));
         });
         this.discovering.set(driver.id, refresh);
         try { await refresh; } finally {
@@ -359,6 +381,27 @@ export class SessionHub {
         }
       }),
     );
+  }
+
+  /**
+   * A failing listing (an agent signed out: "Authentication required") fails
+   * the same way on every tick. It is logged when its message changes, and
+   * tried again after 30 s, 1, 2, 4 and then every 5 minutes, or at once when
+   * the agent's login changes (refreshAuth).
+   */
+  private discoveryFailed(agent: string, message: string): void {
+    const previous = this.discoveryFailures.get(agent);
+    const count = (previous?.count ?? 0) + 1;
+    const delayMs = Math.min(DISCOVERY_RETRY_MAX_MS, DISCOVERY_RETRY_BASE_MS * 2 ** Math.min(count - 1, 8));
+    this.discoveryFailures.set(agent, { message, count, nextAt: Date.now() + delayMs });
+    if (previous?.message !== message) this.log(`[hub] ${agent} discovery failed: ${message} (logged again only when this changes)`);
+  }
+
+  private discoveryWorks(agent: string): void {
+    const failure = this.discoveryFailures.get(agent);
+    if (!failure) return;
+    this.discoveryFailures.delete(agent);
+    this.log(`[hub] ${agent} discovery works again (failed ${failure.count} time${failure.count === 1 ? "" : "s"})`);
   }
 
   private async refreshArchives(driver: AgentDriver): Promise<void> {
@@ -438,6 +481,7 @@ export class SessionHub {
   async stop(): Promise<void> {
     this.stopping = true;
     if (this.discoveryTimer) clearInterval(this.discoveryTimer);
+    this.discoveryWatch.close();
     for (const timer of this.idleTimers.values()) clearTimeout(timer);
     this.idleTimers.clear();
     for (const timer of this.compactionTimers.values()) clearTimeout(timer);
@@ -505,6 +549,11 @@ export class SessionHub {
       }
     }
     return { sessionActive, goalActive };
+  }
+
+  /** Sessions attached right now (a client or a driver may be reading their log). */
+  liveSessionIds(): Set<string> {
+    return new Set(this.live.keys());
   }
 
   /** Flushes deferred post-turn chunk compaction for sessions without active subscribers. */
@@ -608,7 +657,7 @@ export class SessionHub {
   onAgent(listener: (agent: AgentInfo) => void): () => void { this.agentListeners.add(listener); return () => { this.agentListeners.delete(listener); }; }
 
   searchMessages(query: string, limit?: number) {
-    return this.store.searchMessages(query, limit);
+    return this.store.searchMessagesAsync(query, limit);
   }
 
   async acpInfo(agent: string, sessionId?: string) {
@@ -749,11 +798,15 @@ export class SessionHub {
 
   private async refreshAuth(driver: AgentDriver): Promise<void> {
     if (!driver.authStatus) return;
+    const before = JSON.stringify(this.auth.get(driver.id)?.value);
     try {
       this.auth.set(driver.id, { value: await driver.authStatus(), checkedAt: Date.now() });
     } catch {
       this.auth.set(driver.id, { value: { state: "unknown" }, checkedAt: Date.now() });
     }
+    // A login that changed may be what a failing listing waited for.
+    const failure = this.discoveryFailures.get(driver.id);
+    if (failure && JSON.stringify(this.auth.get(driver.id)?.value) !== before) failure.nextAt = 0;
   }
 
   onSummary(listener: (summary: SessionSummary) => void): () => void {

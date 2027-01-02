@@ -228,3 +228,42 @@ export function capStoredUpdate(update: SessionUpdate): SessionUpdate {
   const tightest = capStrings(tighter, 2 * 1024, 1536);
   return tightest as SessionUpdate;
 }
+
+/** Raw results shorter than this are left alone: not worth a rewrite. */
+const REDUNDANT_RAW_MIN = 1024;
+
+function anthropicImage(block: unknown): block is { type: "image"; source: { type: string; media_type?: unknown } } {
+  const b = block as { type?: unknown; source?: { type?: unknown } } | undefined;
+  return b?.type === "image" && (b.source?.type === "base64" || b.source?.type === "linkshell-blob");
+}
+
+/**
+ * For slimming a finished call in a cold session, what its raw result repeats of its content. Clients read
+ * a string `rawOutput` only when the call's content has no text (`toolOutput` in client-core), and never read
+ * pictures in it. So a raw string the content already says in full is cut to a stub, and Claude's raw picture
+ * blocks (the originals of what content shows) keep their type but lose the picture. The caller must know no
+ * later update of the call changes its content; the key stays, so a client merging updates never falls back
+ * to an older raw result.
+ */
+export function dropRedundantRawOutput(update: SessionUpdate): SessionUpdate {
+  if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return update;
+  const raw = update.rawOutput;
+  const content = update.content ?? [];
+  if (typeof raw === "string") {
+    if (raw.length <= REDUNDANT_RAW_MIN) return update;
+    const said = content
+      .map((entry) => (entry.type === "content" && entry.content.type === "text" ? entry.content.text : ""))
+      .filter(Boolean)
+      .join("\n");
+    const kept = raw.trim();
+    if (!kept || !said.includes(kept)) return update;
+    return { ...update, rawOutput: `${raw.slice(0, 200)}…` };
+  }
+  if (Array.isArray(raw) && raw.some(anthropicImage) && content.some((entry) => entry.type === "content" && entry.content.type === "image")) {
+    const rawOutput = raw.map((block) =>
+      anthropicImage(block) ? { ...block, source: { type: "omitted", media_type: block.source.media_type } } : block,
+    );
+    return { ...update, rawOutput };
+  }
+  return update;
+}

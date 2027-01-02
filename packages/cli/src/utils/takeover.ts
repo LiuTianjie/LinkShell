@@ -19,13 +19,14 @@ import {
   extractHostHelperOwnerPid,
   hostPaths,
   inspectProcessInventory,
+  instanceLockHeld,
   normalizeHomePath,
   reapOrphans,
   samePhysicalPath,
   type ClassifiedProcess,
   type LinkShellProcessKind,
   type ProcessInventory,
-} from "@linkshell/host";
+} from "@linkshell/host/core";
 import { ensureHostRunning, resolveHostMode, withRunningHost, type HostMode, type HostModeStatus } from "../commands/host.js";
 import {
   startManagedHostService,
@@ -707,7 +708,10 @@ export async function executeCleanTakeover(
     }
 
     const sweptPids = new Set<number>([...report.gracefullyStoppedPids, ...report.forceKilledPids]);
-    report.cleanedArtifacts = cleanStaleFiles(home, platform, sweptPids);
+    // A host that took the home after the sweep (a launchd respawn, a terminal's `linkshell claude`) owns these
+    // files now; deleting its socket and lock is what left hosts running but unreachable.
+    const homeOwned = await instanceLockHeld(home, hostPaths(home).runDir).catch(() => false);
+    report.cleanedArtifacts = homeOwned ? [] : cleanStaleFiles(home, platform, sweptPids);
 
     try {
       report.reapedOrphanCount = await reapHostOrphans(hostPaths(home).runDir, log);

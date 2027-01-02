@@ -12,6 +12,7 @@ import { AcpDriver, inOrder } from "../acp/driver.js";
 import { configEpochHash, shellProfileFingerprint } from "../provider-config.js";
 import { AcpItemTracker, modelOption, toConfigOptions, toHistory, type SourcedConfigOption } from "../acp/mapper.js";
 import { parseClaudeAuthStatus, runStatusCommand } from "../auth.js";
+import type { DiscoveryWatch } from "../../discovery-watch.js";
 import type { AttachContext, DesktopLaunch, DesktopLaunchContext, DiscoveredSession, ForkOptions, HistoryItem, LaunchSpec, NativeSessionAvailability, SessionLineage, SideOutput, SideRequest } from "../types.js";
 import type { DriverBehavior } from "../behavior.js";
 import { settledCalls, settledSpawnCards, settledSubturns } from "../settle.js";
@@ -67,6 +68,14 @@ const LOST_AGENT_QUIET_MS = 2 * 60_000;
 const LOST_AGENTS = "lostAgents";
 /** Driver state: the sub-agent ends this session's log may lack were sent (see settledSubturns, settledSpawnCards). */
 const SUBAGENTS_SETTLED = "subagentsSettled";
+/**
+ * Driver state: the Agent calls whose agents ran as ACP child sessions. Each has its card from the
+ * child session (`acp:subagent:<id>`), so the transcript's copy of the same agent (the call, its
+ * work, its end) is left out: one agent, one card, in the count, the list and the detail.
+ */
+const ACP_AGENTS = "acpAgents";
+/** What Claude answers an Agent call that started in the background: internal, never shown. */
+const ASYNC_LAUNCH = /^Async agent launched\b/;
 
 function lostAgents(store: { get(key: string): string | undefined }): Set<string> {
   try {
@@ -358,12 +367,17 @@ export class ClaudeDriver extends AcpDriver {
   private readonly seenLines = new Map<string, Set<string>>();
   /** Native message times and ids covered by this host's ACP stream, including late disk flushes. */
   private readonly streamedTranscripts = new Map<string, StreamWindow[]>();
+  /** Per session: the Agent calls that ran as ACP child sessions (see ACP_AGENTS). */
+  private readonly acpAgentCalls = new Map<string, Set<string>>();
+  /** Per session: the transcript's tool calls under those agents, left out with them. */
+  private readonly acpAgentCopies = new Map<string, Set<string>>();
   private readonly claudeCommand: string;
   private readonly configDir: string;
   private readonly transcriptIndex: ClaudeTranscriptIndex;
   private readonly lateCwds = new ClaudeLateCwds();
   /** The desktop app's records: which session started, or was forked from, which, and which it has archived. */
   private readonly appSessions: ClaudeAppSessions;
+  private readonly appSessionRoots: string[];
   private readonly busyWindowMs: number;
   private readonly holderCheckMs: number;
   private claudePath?: string;
@@ -397,7 +411,8 @@ export class ClaudeDriver extends AcpDriver {
     this.resolvedRef = resolvedRef;
     this.configDir = claudeConfigDir(env);
     this.transcriptIndex = new ClaudeTranscriptIndex(this.configDir);
-    this.appSessions = new ClaudeAppSessions(options.appSessionRoots ?? claudeAppSessionRoots(env), (ids) => this.host?.nativeRecordsChanged?.(this.id, ids));
+    this.appSessionRoots = options.appSessionRoots ?? claudeAppSessionRoots(env);
+    this.appSessions = new ClaudeAppSessions(this.appSessionRoots, (ids) => this.host?.nativeRecordsChanged?.(this.id, ids));
     this.busyWindowMs = options.busyWindowMs ?? 10 * 60_000;
     this.holderCheckMs = options.holderCheckMs ?? 3000;
     this.adapterMissing = adapterMissing;
@@ -578,7 +593,8 @@ export class ClaudeDriver extends AcpDriver {
       const underway: SessionUpdate[] = [];
       const ordered = byTime(nested);
       history = toHistory(mergeByTime(transcript.updates, ordered), state.tracker, (update) => transcriptTimes.get(update), underway)
-        .map((item) => ({ ...item, updates: item.updates.map((update) => this.withPage(nativeId, update)) }));
+        .map((item) => ({ ...item, updates: item.updates.filter((update) => !this.acpAgentCopy(nativeId, update)).map((update) => this.withPage(nativeId, update)) }))
+        .filter((item) => item.updates.length > 0);
       const working = (await this.discoveredState(nativeId, context.cwd)) === "running";
       let fallbackTs: number | undefined;
       try {
@@ -589,7 +605,9 @@ export class ClaudeDriver extends AcpDriver {
       // Background agents already ended as gone (see settleLostAgents) stay ended.
       const gone = this.host ? lostAgents(this.host.state(this.id, nativeId)) : new Set<string>();
       for (const call of gone) transcript.agents.delete(call);
+      for (const call of this.acpAgentsOf(nativeId)) transcript.agents.delete(call);
       for (const update of underway) {
+        if (this.acpAgentCopy(nativeId, update)) continue;
         const call = (update as { parentToolCallId?: string; toolCallId?: string }).parentToolCallId ?? (update as { toolCallId?: string }).toolCallId;
         const own = (update as { toolCallId?: string }).toolCallId;
         if ((call && gone.has(call)) || (own && gone.has(own))) continue;
@@ -608,15 +626,17 @@ export class ClaudeDriver extends AcpDriver {
         if (update.sessionUpdate === "ls_turn" && update.parentToolCallId && calls.has(update.parentToolCallId)) turns.set(update.parentToolCallId, update);
       }
       for (const update of [...snapshots, ...turns.values()]) {
+        if (this.acpAgentCopy(nativeId, update)) continue;
         this.host?.update(this.id, nativeId, update, undefined, transcriptTimes.get(update) ?? fallbackTs);
       }
       for (const update of settledCalls(history, this.host?.openToolCalls?.(this.id, nativeId))) {
+        if (this.acpAgentCopy(nativeId, update.update)) continue;
         this.host?.update(this.id, nativeId, update.update, undefined, update.ts ?? fallbackTs);
       }
       // Logs written before foreground agents' ends were read lack them: once per session, send what the history ends.
       const store = this.host?.state(this.id, nativeId);
       if (store && store.get(SUBAGENTS_SETTLED) !== "1") {
-        for (const update of [...settledSpawnCards(history, calls), ...settledSubturns(history)]) this.host?.update(this.id, nativeId, update.update, undefined, update.ts ?? fallbackTs);
+        for (const update of [...settledSpawnCards(history, calls), ...settledSubturns(history)]) if (!this.acpAgentCopy(nativeId, update.update)) this.host?.update(this.id, nativeId, update.update, undefined, update.ts ?? fallbackTs);
         store.set(SUBAGENTS_SETTLED, "1");
       }
       offset = transcript.size;
@@ -637,7 +657,7 @@ export class ClaudeDriver extends AcpDriver {
     this.startTail(nativeId, state.cwd, offset);
     activity.start();
     const mode = this.modes.get(nativeId) ?? "idle";
-    this.host?.update(this.id, nativeId, { sessionUpdate: "ls_driver", driver: driverOf(mode) });
+    this.reportDriver(nativeId, mode);
     this.reportState(nativeId, await this.discoveredState(nativeId, state.cwd));
     // (Forced: the turn just replayed as under way cleared what the hub had.)
     await this.reportQuestions(nativeId, true);
@@ -691,6 +711,16 @@ export class ClaudeDriver extends AcpDriver {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Transcripts (what session/list and the index read), the running Claudes'
+   * records (who holds a session, and whether it waits) and the desktop app's
+   * records. A folder not there yet is left out; none there: listed every tick.
+   */
+  override discoveryWatch(): DiscoveryWatch[] | undefined {
+    const dirs = [join(this.configDir, "projects"), join(this.configDir, "sessions"), ...this.appSessionRoots].filter((dir) => existsSync(dir));
+    return dirs.length ? dirs.map((dir) => ({ dir })) : undefined;
   }
 
   /** With the questions Claudes on the computer wait on, so lists, the watch and Live Activities can answer them unopened. */
@@ -1512,6 +1542,53 @@ export class ClaudeDriver extends AcpDriver {
     return { _meta: { claudeCode: { emitRawSDKMessages: [{ type: "active_goal" }] } } };
   }
 
+  protected override childSpawnCall(parent: string, _child: string, toolCallId: string): void {
+    const calls = this.acpAgentsOf(parent);
+    if (calls.has(toolCallId)) return;
+    calls.add(toolCallId);
+    this.backgroundAgents.get(parent)?.delete(toolCallId);
+    this.host?.state(this.id, parent).set(ACP_AGENTS, JSON.stringify([...calls]));
+  }
+
+  protected override recordedSpawnCall(parent: string, toolCallId: string): boolean {
+    return this.acpAgentsOf(parent).has(toolCallId);
+  }
+
+  protected override internalSessionMessage(update: Extract<SessionUpdate, { sessionUpdate: "ls_message" }>): boolean {
+    const text = (update.content ?? []).map((block) => (block.type === "text" ? block.text : "")).join("");
+    return ASYNC_LAUNCH.test(text.trimStart());
+  }
+
+  private acpAgentsOf(nativeId: string): Set<string> {
+    let calls = this.acpAgentCalls.get(nativeId);
+    if (calls) return calls;
+    calls = new Set();
+    try {
+      const stored: unknown = JSON.parse(this.host?.state(this.id, nativeId).get(ACP_AGENTS) ?? "[]");
+      if (Array.isArray(stored)) for (const entry of stored) if (typeof entry === "string") calls.add(entry);
+    } catch {
+      // Unreadable: the transcript's copies show, as before this was kept.
+    }
+    this.acpAgentCalls.set(nativeId, calls);
+    return calls;
+  }
+
+  /** The transcript's update of an agent whose card is its ACP child session's (see ACP_AGENTS). */
+  private acpAgentCopy(nativeId: string, update: SessionUpdate): boolean {
+    const calls = this.acpAgentsOf(nativeId);
+    if (calls.size === 0) return false;
+    const own = update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update" ? update.toolCallId : undefined;
+    if (own && calls.has(own)) return true;
+    const parent = (update as { parentToolCallId?: string }).parentToolCallId;
+    const copies = this.acpAgentCopies.get(nativeId);
+    if (!parent || !(calls.has(parent) || copies?.has(parent))) return false;
+    if (own) {
+      if (copies) copies.add(own);
+      else this.acpAgentCopies.set(nativeId, new Set([own]));
+    }
+    return true;
+  }
+
   protected override exemptNote(): string {
     return "当前是「跳过所有确认」，Claude 仍要求确认这一步：删除类命令、受保护的目录（如 .git、.claude）和 Claude 设置里的 ask 规则不受这个模式影响。";
   }
@@ -1740,10 +1817,23 @@ export class ClaudeDriver extends AcpDriver {
     this.host?.state(this.id, nativeId).set("writer", writer);
   }
 
-  private setMode(nativeId: string, mode: Mode): void {
+  private setMode(nativeId: string, mode: Mode, handedOver = false): void {
     if (this.modes.get(nativeId) === mode) return;
     this.modes.set(nativeId, mode);
-    this.host?.update(this.id, nativeId, { sessionUpdate: "ls_driver", driver: driverOf(mode) });
+    this.reportDriver(nativeId, mode, handedOver);
+  }
+
+  /**
+   * Says who drives the session. This host's own Claude closing (the session went idle, settings
+   * or the account changed, the host restarted) leaves the session LinkShell's: that is not a
+   * handoff, so it is not reported as one. Only the terminal taking the session or giving it back,
+   * or another Claude writing to it (`handedOver`), changes hands.
+   */
+  private reportDriver(nativeId: string, mode: Mode, handedOver = false): void {
+    const driver = driverOf(mode);
+    const last = this.host?.sessionDriver?.(this.id, nativeId);
+    if (last === driver || (driver === "none" && !handedOver && last === "remote")) return;
+    this.host?.update(this.id, nativeId, { sessionUpdate: "ls_driver", driver });
   }
 
   private startTail(nativeId: string, cwd: string, offset: number): void {
@@ -2192,7 +2282,7 @@ export class ClaudeDriver extends AcpDriver {
     if (pending) return pending;
     if (this.modes.get(nativeId) !== "remote" || this.host?.desktop(this.id, nativeId)
       || !this.tails.get(nativeId)?.writtenMeanwhile(writtenByAnotherClaude)) return Promise.resolve();
-    const handoff = this.leaveRemote(nativeId).then(() => {
+    const handoff = this.leaveRemote(nativeId, true).then(() => {
       this.emit(nativeId, {
         sessionUpdate: "ls_notice",
         level: "info",
@@ -2336,7 +2426,7 @@ export class ClaudeDriver extends AcpDriver {
   }
 
   /** Hands the session back: stop remote driving and resume following the transcript. */
-  private async leaveRemote(nativeId: string): Promise<void> {
+  private async leaveRemote(nativeId: string, handedOver = false): Promise<void> {
     if (this.modes.get(nativeId) !== "remote") return;
     const state = this.sessions.get(nativeId);
     if (state?.turnActive) {
@@ -2352,7 +2442,7 @@ export class ClaudeDriver extends AcpDriver {
     }
     await super.detach(nativeId);
     this.endTranscriptStream(nativeId);
-    this.setMode(nativeId, "idle");
+    this.setMode(nativeId, "idle", handedOver);
     // What the remote turns wrote was already streamed live; anything another
     // Claude wrote in between (it was reopened on the computer) is new.
     this.tails.get(nativeId)?.resumeSkipping(() => false);
@@ -2519,6 +2609,7 @@ export class ClaudeDriver extends AcpDriver {
 
   /** Mirrors remote progress to the terminal that stepped aside. */
   protected override emit(nativeId: string, update: SessionUpdate): void {
+    if (this.acpAgentCopy(nativeId, update)) return;
     update = this.withPage(nativeId, update);
     this.recordStreamedUpdate(nativeId, update);
     super.emit(nativeId, update);

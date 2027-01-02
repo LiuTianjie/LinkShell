@@ -8,6 +8,7 @@ export default defineConfig({
     },
   },
   test: {
+    setupFiles: ["./test/setup-home.ts"],
     testTimeout: 15_000,
     maxWorkers: 4,
   },

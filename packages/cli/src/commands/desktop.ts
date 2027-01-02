@@ -200,7 +200,7 @@ export async function openDesktop(): Promise<void> {
   }
   if (process.platform !== "darwin") throw new Error("LinkShell.app is available on macOS only");
   silenceSqliteWarning();
-  const { shippedApp } = await import("@linkshell/host");
+  const { shippedApp } = await import("@linkshell/host/core");
   const app = shippedApp();
   if (!app) throw new Error("LinkShell.app is missing; reinstall linkshell-cli with optional dependencies enabled");
   // Pass the exact Node and CLI pair: Finder's PATH need not contain the user's package manager.

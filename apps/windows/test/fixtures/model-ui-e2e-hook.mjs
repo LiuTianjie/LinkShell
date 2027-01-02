@@ -2,6 +2,7 @@
 import { app, BrowserWindow, clipboard, ipcMain } from 'electron';
 import { appendFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
+import { installLocalWsTap } from './local-ws-tap.mjs';
 
 const root = process.env.LINKSHELL_QA_ROOT;
 const profile = process.env.LINKSHELL_QA_PROFILE;
@@ -11,6 +12,8 @@ if (process.platform !== 'win32' || process.env.GITHUB_ACTIONS !== 'true' || !ro
   || relative(root, profile).startsWith('..') || isAbsolute(relative(root, profile))) {
   throw new Error('The model UI hook requires its disposable Windows CI fixture.');
 }
+// The renderer's local Host RPC travels over IPC, out of CDP's sight; model-ui-e2e.mjs reads and sanitizes this file.
+installLocalWsTap({ app, ipcMain, path: join(root, 'local-ws-tap.jsonl') });
 const record = event => appendFileSync(join(root, 'app-events.jsonl'), JSON.stringify({ pid: process.pid, ...event }) + '\n');
 let savedClipboard, quitRestore;
 let clipboardQueue = Promise.resolve(), pendingClipboard = 0, clipboardClosing = false;

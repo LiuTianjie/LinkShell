@@ -1,6 +1,6 @@
 import type { AsyncQuestion, ContentBlock, QuestionAnswer, SessionConfigOption } from "@linkshell/wire";
 import { ComputerPreviewVisible, setComputerPreviewMode, useComputerPreview } from "@/lib/use-computer-preview";
-import { transcriptAdapter, transcriptCopy, type TranscriptMode, answeredQuestions, liveTurnMode, shownQueue, workflowIsLive, unchangedTimelinePrefix, type ClientState, type SessionView, type TimelineItem } from "@linkshell/client-core";
+import { transcriptAdapter, transcriptCopy, type TranscriptMode, answeredQuestions, goalBar, subagentCounts, liveTurnMode, shownQueue, workflowIsLive, unchangedTimelinePrefix, type ClientState, type SessionView, type TimelineItem } from "@linkshell/client-core";
 import * as Clipboard from "expo-clipboard";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { confirmDelete, renameSession, toggleArchived } from "@/lib/session-actions";
@@ -65,7 +65,7 @@ import { useSessionCommands } from "@/lib/use-session-commands";
 import { useSwarmProbe } from "@/lib/use-swarm";
 import { fadeEntering, fadeExiting } from "@/lib/motion";
 import { showToast } from "@/lib/toast";
-import { GoalCard } from "@/components/goal-card";
+import { ComposerGoal } from "@/components/goal-card";
 import { turnActivity } from "@/lib/turn-activity";
 
 /** The outline is a list of turns, not a search; sub-agents are workers, not the Projects tab's stack. */
@@ -333,8 +333,15 @@ export const SessionContent = memo(function SessionContent({
   const tasksRunning = Object.values(tasks ?? {}).filter((task) => task.state === "running").length;
   const subagentsListed = subagents?.length ?? 0;
   const hasWorkflows = Object.keys(workflows ?? {}).length > 0;
+  // The host's tally: reloads the list when it moves. What is shown is counted from that list.
   const subagentsTotal = summary?.subagents?.total ?? 0;
-  const subagentsRunning = summary?.subagents?.running ?? 0;
+  const hostSubagentsRunning = summary?.subagents?.running ?? 0;
+  const rawItems = useClient((state) => state.views[id]?.items);
+  const summarySubagents = summary?.subagents;
+  const subagentsRunning = useMemo(
+    () => subagentCounts(rawItems ? { items: rawItems } : undefined, subagents, summarySubagents).running,
+    [rawItems, subagents, summarySubagents],
+  );
   const hasSubagents = taskCount > 0 || (summary?.tasks?.total ?? 0) > 0 || hasWorkflows || subagentsTotal > 0 || subagentsListed > 0;
   const agentInfo = useClient((state) => state.machine?.agents.find((agent) => agent.id === summary?.agent));
   const sideCount = useClient((state) => state.sides[id]?.length ?? 0);
@@ -461,7 +468,7 @@ export const SessionContent = memo(function SessionContent({
   useSessionSubscription(id, !embedded || active);
   useEffect(() => {
     if (ready && focused) void actions.loadSubagents(id).catch(() => {});
-  }, [actions, id, ready, focused, subagentsTotal, subagentsRunning]);
+  }, [actions, id, ready, focused, subagentsTotal, hostSubagentsRunning]);
 
   const items = view?.items ?? NO_ITEMS;
   const derived = projection.derived(store.getState());
@@ -781,7 +788,8 @@ export const SessionContent = memo(function SessionContent({
 
   const [transcriptMode, setTranscriptMode] = useState<TranscriptMode>("normal");
   const transcriptModes = transcriptAdapter(summary?.agent).modes;
-  const goalShown = Boolean(view?.goal);
+  // A met goal leaves only a note that can be closed: the menu offers setting the next one.
+  const goalShown = goalBar(view?.goal) === "goal";
   const openTerminal = useCallback(() => {
     if (paneOpenTerminal) {
       paneOpenTerminal();
@@ -1167,7 +1175,7 @@ export const SessionContent = memo(function SessionContent({
           {summaryAsyncQuestions?.length ? (
             <AsyncQuestionCard sessionId={id} questions={summaryAsyncQuestions} agentName={look.name} disabled={!online} />
           ) : null}
-          {viewGoal ? <GoalCard sessionId={id} goal={viewGoal} /> : null}
+          <ComposerGoal sessionId={id} goal={viewGoal} />
           {swarm?.live ? <SwarmLiveBar sessionId={id} swarm={swarm} insetHorizontal={0} /> : null}
           {tasksRunning > 0 || subagentsRunning > 0 || hasLiveWorkflow ? (
             <LiveWorkflowsBar sessionId={id} subagentsRunning={subagentsRunning} />

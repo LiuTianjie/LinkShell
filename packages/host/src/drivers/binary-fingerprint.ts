@@ -139,3 +139,16 @@ export function binaryFingerprint(command: string, env: NodeJS.ProcessEnv = proc
 export function candidateSignature(commands: readonly string[], env: NodeJS.ProcessEnv = process.env): string {
   return commands.map((cmd) => `${cmd}=${binaryFingerprint(cmd, env).fingerprint ?? "missing"}`).join("\n");
 }
+
+/**
+ * Whether a background re-check should run the agent's version command. The
+ * signature already sees a binary installed, replaced, retargeted or shadowed
+ * on PATH, so running the command again on a timer only learns what it saw: it
+ * runs then when the signature changed, or when a binary is there and the last
+ * run gave no version (a slow or failed first probe).
+ */
+export function installRecheckDue(signature: string | undefined, previous: string | undefined, installed: boolean): boolean {
+  if (signature === undefined) return false;
+  if (signature !== previous) return true;
+  return !installed && signature.split("\n").some((line) => !line.endsWith("=missing"));
+}

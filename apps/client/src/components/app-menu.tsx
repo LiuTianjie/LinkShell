@@ -1,4 +1,5 @@
 import { BlurView } from "expo-blur";
+import { fitMenuDepth } from "@linkshell/client-core";
 import { MenuView, type MenuAction, type NativeActionEvent } from "@react-native-menu/menu";
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { Modal, Platform, Pressable, ScrollView, StyleSheet, useColorScheme, View, type StyleProp, type ViewStyle } from "react-native";
@@ -57,13 +58,16 @@ function tinted(actions: MenuAction[], dark: boolean): MenuAction[] {
   }));
 }
 
+/** Fabric's MenuView carries actions and one level of subactions; a deeper row arrives as one that does nothing. */
+const FABRIC_MENU_DEPTH = 2;
+
 export function AppMenu(props: AppMenuProps) {
   const dark = useColorScheme() === "dark";
   if (Platform.OS === "ios") {
     return (
       <MenuView
         title={props.title}
-        actions={tinted(props.actions, dark)}
+        actions={tinted(fitMenuDepth(props.actions, FABRIC_MENU_DEPTH), dark)}
         onPressAction={props.onPressAction}
         onOpenMenu={props.onOpenMenu}
         shouldOpenOnLongPress={props.shouldOpenOnLongPress ?? false}

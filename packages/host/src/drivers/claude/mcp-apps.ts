@@ -1,10 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+// Types only: the SDK (and the JSON-schema validator it brings) loads when a session first opens an MCP server.
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { RpcError, type McpApp, type MethodParams, type MethodResult, type ToolDetail } from "@linkshell/wire";
 import { trackPid } from "../../children.js";
 import type { McpAppsSupport } from "../types.js";
@@ -341,6 +339,12 @@ export class ClaudeMcpApps implements McpAppsSupport {
   private async open(connection: Connection): Promise<Client> {
     if (this.options.connect) return this.options.connect(connection.config);
     const { config } = connection;
+    const [{ Client }, { StdioClientTransport }, { StreamableHTTPClientTransport }, { SSEClientTransport }] = await Promise.all([
+      import("@modelcontextprotocol/sdk/client/index.js"),
+      import("@modelcontextprotocol/sdk/client/stdio.js"),
+      import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
+      import("@modelcontextprotocol/sdk/client/sse.js"),
+    ]);
     const client = new Client(
       { name: "linkshell", version: "1" },
       // Tells servers that render pages that this client shows them.

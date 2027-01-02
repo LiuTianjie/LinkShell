@@ -156,36 +156,6 @@ export function endCapture(capture: ChildProcess, now = false): void {
   }, 800).unref();
 }
 
-/** What marks a process as one of our captures: the stream options no other use of ffmpeg combines. */
-const CAPTURE_MARK = "-bsf:v h264_metadata=aud=insert -f h264 -";
-
-/**
- * Captures a host left behind when it was killed (nothing reads them, and they
- * keep the screen recorder busy): ours by their arguments, orphaned by their parent.
- */
-async function reapOrphanCaptures(log: (message: string) => void): Promise<number> {
-  try {
-    const { stdout } = await run("ps", ["-axo", "pid=,ppid=,command="], { maxBuffer: 8 * 1024 * 1024 });
-    let reaped = 0;
-    for (const line of stdout.split("\n")) {
-      const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-      if (!match || match[2] !== "1") continue;
-      const command = match[3]!;
-      if (!/(^|\/)ffmpeg /.test(command) || !command.trimEnd().endsWith(CAPTURE_MARK)) continue;
-      try {
-        process.kill(Number(match[1]), "SIGKILL");
-        reaped += 1;
-      } catch {
-        // Gone already, or not ours to end.
-      }
-    }
-    if (reaped > 0) log(`[screen] ended ${reaped} screen capture${reaped === 1 ? "" : "s"} left by an earlier host`);
-    return reaped;
-  } catch {
-    return 0;
-  }
-}
-
 /**
  * The widest picture a viewer asks the video track for (`?width=`), or undefined for the app's own
  * choice. "native" is the display's own width: the app never sends more than the display has.
@@ -381,8 +351,8 @@ export class ScreenShare {
     private readonly relayServers: () => Promise<TurnCredentials | undefined> | undefined = () => undefined,
     private readonly onLockScreen?: () => void | Promise<void>,
   ) {
+    // Captures an earlier host left behind are ended at host startup (screen-orphans.ts), before this loads.
     this.desktopUnlock = new ScreenDesktopUnlock({ log });
-    void reapOrphanCaptures(log);
   }
 
   lockState(): Promise<ScreenLockState> {

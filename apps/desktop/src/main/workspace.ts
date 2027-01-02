@@ -341,6 +341,9 @@ export class WorkspaceServer {
   private child?: ChildProcess;
   private generation = 0;
   private sidecarUrl?: URL;
+  private listener?: { onReady: (url: URL) => void; onFail: (failure: Error) => void };
+  /** What the sidecar answered before anyone listened. */
+  private early?: { url: URL } | { failure: Error };
   private readonly protocolHandler: (request: Request) => Promise<Response>;
   /** Page entry URL loaded by BrowserWindow & FusionHub (`linkshell-app://workspace/` by default). */
   url?: URL;
@@ -357,8 +360,34 @@ export class WorkspaceServer {
     return this.protocolHandler(request);
   }
 
+  /** True once the sidecar has answered and until it stops. */
+  get ready(): boolean { return this.sidecarUrl !== undefined; }
+
+  /**
+   * Spawns the sidecar before anything asks for it: the app starts it first, because it takes longer to start than
+   * the window. What it answers waits for `start`.
+   */
+  prestart(): void {
+    if (!this.child && !this.early) this.spawn();
+  }
+
+  /** `onFail` also hears of a sidecar that exits later. */
   start(onReady: (url: URL) => void, onFail: (failure: Error) => void): void {
-    if (this.child) return;
+    this.listener = { onReady, onFail };
+    const early = this.early;
+    this.early = undefined;
+    if (early) this.report(early);
+    else if (!this.child) this.spawn();
+  }
+
+  private report(outcome: { url: URL } | { failure: Error }): void {
+    const listener = this.listener;
+    if (!listener) { this.early = outcome; return; }
+    if ("url" in outcome) listener.onReady(outcome.url);
+    else listener.onFail(outcome.failure);
+  }
+
+  private spawn(): void {
     const generation = ++this.generation;
     const child = this.runtime.spawnCLI(["desktop-workspace", "--assets", this.runtime.workspaceAssets]);
     this.child = child;
@@ -370,9 +399,9 @@ export class WorkspaceServer {
       if (generation !== this.generation) return;
       clearTimeout(deadline);
       void this.stop();
-      if (!(failure instanceof DesktopError)) return onFail(new Error(hide(failure.message)));
+      if (!(failure instanceof DesktopError)) return this.report({ failure: new Error(hide(failure.message)) });
       const params = failure.params?.detail === undefined ? failure.params : { ...failure.params, detail: hide(String(failure.params.detail)) };
-      onFail(desktopError(failure.code, hide(failure.message), params));
+      this.report({ failure: desktopError(failure.code, hide(failure.message), params) });
     };
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
@@ -388,7 +417,7 @@ export class WorkspaceServer {
         this.sidecarUrl = sidecarUrl;
         this.policy = policy;
         this.url = policy.origin;
-        onReady(this.url);
+        this.report({ url: this.url });
       } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
     });
     child.stderr?.setEncoding("utf8");
@@ -501,8 +530,33 @@ export class WorkspaceServer {
     return this.request<{ text: string; path: string }>("GET", "/desktop/log", undefined, 10_000);
   }
 
+  /**
+   * Leaves stopping the host to the sidecar and lets go of it, so the app can exit at once: the sidecar reads the
+   * action from its stdin, finishes it after the app is gone, and exits. False when there is no sidecar to ask.
+   */
+  handOffQuit(action: "quit-host" | "quit-all"): boolean {
+    const child = this.child;
+    if (!child || child.exitCode !== null || child.signalCode !== null || !child.stdin?.writable) return false;
+    this.generation++;
+    this.child = undefined;
+    this.early = undefined;
+    this.sidecarUrl = undefined;
+    this.url = undefined;
+    this.policy = undefined;
+    child.removeAllListeners("exit");
+    try {
+      child.stdin.end(`${action}\n`);
+    } catch {
+      return false;
+    }
+    for (const stream of [child.stdout, child.stderr] as Array<(NodeJS.ReadableStream & { unref?: () => void }) | null>) stream?.unref?.();
+    child.unref();
+    return true;
+  }
+
   stop(): Promise<void> {
     this.generation++;
+    this.early = undefined;
     const child = this.child;
     this.child = undefined;
     this.sidecarUrl = undefined;
@@ -521,7 +575,8 @@ export class WorkspaceServer {
       };
       child.once("exit", done);
       // EOF gives the sidecar time to flush drafts and close its proxies. A wedged owned child must not outlive the app.
-      try { child.stdin?.end(); } catch { /* Already closed. */ }
+      // "keep": this is a restart of the sidecar (or an update relaunch), not the app quitting; the host stays.
+      try { child.stdin?.end("keep\n"); } catch { /* Already closed. */ }
       const termTimer = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) {
           try { child.kill("SIGTERM"); } catch { /* Already gone. */ }

@@ -437,25 +437,70 @@ export function assertHostRuntime(): void {
   process.exit(1);
 }
 
+/** What commands use to find, reach and stop a host: the host package's light entry, not the host itself. */
 async function loadHost() {
+  assertHostRuntime();
+  silenceSqliteWarning();
+  return import("@linkshell/host/core");
+}
+
+/** The host itself: only for the process that runs one. */
+async function loadHostDaemon() {
   assertHostRuntime();
   silenceSqliteWarning();
   return import("@linkshell/host");
 }
 
+/** The environment a parent wrote on stdin as one JSON object of strings; undefined when it wrote none. */
+async function readEnvFromStdin(timeoutMs = 15_000): Promise<NodeJS.ProcessEnv | undefined> {
+  const text = await new Promise<string>((resolve) => {
+    let data = "";
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off("data", onData);
+      process.stdin.pause();
+      resolve(data);
+    };
+    const onData = (chunk: string) => { data += chunk; if (data.length > 16 * 1024 * 1024) { data = ""; done(); } };
+    const timer = setTimeout(() => { data = ""; done(); }, timeoutMs);
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", onData);
+    process.stdin.once("end", done);
+    process.stdin.once("error", () => { data = ""; done(); });
+  });
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const env: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(parsed)) if (typeof value === "string") env[key] = value;
+    return env.PATH ? env : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Runs the host in this process until SIGINT/SIGTERM/SIGHUP. */
 export async function runHostForeground(version: string): Promise<void> {
   process.env.LINKSHELL_HOST_VERSION = version;
-  const host = await loadHost();
+  // The login shell (often half a second, up to the 8 s budget) is read while the host package loads and the host
+  // takes its lock; it is only needed once agents are constructed.
+  let envLog: (message: string) => void = () => {};
+  const fromStdin = process.env.LINKSHELL_ENV_FROM_STDIN === "1";
+  delete process.env.LINKSHELL_ENV_FROM_STDIN;
+  const readShellEnv = () =>
+    import("@linkshell/host/shell-env").then((mod) => mod.resolveLoginShellEnv(undefined, (message) => envLog(message)));
+  const envReady = process.env.LINKSHELL_ENV_FROM_TERMINAL === "1"
+    ? Promise.resolve(process.env)
+    // The desktop read it while its window loaded (spawnDaemon's `loginShellEnv`); without it, as always.
+    : fromStdin
+      ? readEnvFromStdin().then((given) => (given ? { ...process.env, ...given } : readShellEnv()))
+      : readShellEnv();
+  const host = await loadHostDaemon();
   const home = host.defaultHome();
   daemon.ensurePrivateDir(home);
-  // Stamp cold-start launch state immediately (even when launched directly by launchd/systemd/schtasks)
-  // so concurrent startHost/startup probes recognize this cold-starting Host instead of sweeping it.
-  try {
-    daemon.saveHostLaunchState(process.pid, version, home);
-  } catch {
-    // Non-fatal: cold-start indicator is advisory.
-  }
   const log = (message: string) => {
     try {
       process.stderr.write(`${new Date().toISOString()} ${message}\n`);
@@ -512,7 +557,8 @@ export async function runHostForeground(version: string): Promise<void> {
   );
   // Started from a terminal (by `linkshell`): use that environment as is.
   // Otherwise (launchd, systemd, a bare process) recover the login shell's.
-  const env = process.env.LINKSHELL_ENV_FROM_TERMINAL === "1" ? process.env : await host.resolveLoginShellEnv(undefined, log);
+  envLog = log;
+  const env = envReady;
   const adapter = process.env.LINKSHELL_CLAUDE_ADAPTER;
   const devPort = process.env.LINKSHELL_DEV_PORT ? Number(process.env.LINKSHELL_DEV_PORT) : undefined;
   const stopLogRotation = daemon.startPeriodicLogRotation(daemon.getLogFile("host"));
@@ -523,6 +569,16 @@ export async function runHostForeground(version: string): Promise<void> {
     running = await host.startHost({
       version,
       backgroundAgentStartup: true,
+      // Only the process that owns the home records itself: a duplicate that lost the lock must not overwrite the
+      // pid and cold-start state older CLIs and desktops read to find the real host.
+      onInstanceLocked: () => {
+        try {
+          daemon.savePid("host", process.pid);
+          daemon.saveHostLaunchState(process.pid, version, home);
+        } catch {
+          // Advisory for older clients only.
+        }
+      },
       onListening: (port) => {
         daemon.savePid("host", process.pid);
         daemon.saveHostLaunch(process.pid, port);
@@ -534,12 +590,12 @@ export async function runHostForeground(version: string): Promise<void> {
       upgrade: async ({ action, force, activeTurns, gateway }) => {
         const { checkRemoteUpgrade, getRemoteUpgradeStatus, startRemoteUpgrade } = await import("./remote-upgrade.js");
         if (action === "start") {
-          return startRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway, force }, { env });
+          return startRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway, force }, { env: await env });
         }
         if (action === "status") {
-          return getRemoteUpgradeStatus({ home, currentVersion: version, activeTurns, gateway }, { env });
+          return getRemoteUpgradeStatus({ home, currentVersion: version, activeTurns, gateway }, { env: await env });
         }
-        return checkRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway }, { env });
+        return checkRemoteUpgrade({ home, currentVersion: version, activeTurns, gateway }, { env: await env });
       },
       gateway: {
         // Asked before each connection, so a LAN gateway that isn't up (after a restart) is started first.
@@ -564,6 +620,12 @@ export async function runHostForeground(version: string): Promise<void> {
   } catch (error) {
     if (earlyHardDeadline) clearTimeout(earlyHardDeadline);
     stopLogRotation();
+    if (error instanceof host.HostAlreadyRunningError) {
+      // Exit 0: launchd (KeepAlive SuccessfulExit=false) and systemd (on-failure) then don't respawn a duplicate
+      // every few seconds; the running host's own supervisor owns it.
+      log(`[host] ${error.message}; this process exits`);
+      process.exit(0);
+    }
     daemon.clearHostLaunchState(home, process.pid);
     throw error;
   }
@@ -732,6 +794,10 @@ export async function sweepStrayHostsForHome(
         liveHostRespawned = true;
       }
     }
+    if (!liveHostRespawned && (await hostOwnsHome(await loadHost(), home).catch(() => false))) {
+      // A host took the home meanwhile (launchd respawn, a terminal's `linkshell claude`): these files are its.
+      liveHostRespawned = true;
+    }
     if (!liveHostRespawned) {
       const runDir = resolveHostRunDir(home);
       const staleFiles = new Set<string>([
@@ -751,13 +817,24 @@ export async function sweepStrayHostsForHome(
   return { stoppedPids };
 }
 
-let startingHost: Promise<string> | undefined;
-/** Concurrent startup/recovery from the same workspace joins one launch. */
-export function ensureHostRunning(env?: NodeJS.ProcessEnv): Promise<string> {
-  return startingHost ??= startOrJoinHost(env).finally(() => { startingHost = undefined; });
+/** True while a host holding the instance lock owns `home` (hosts from 0.10.190 and earlier don't take it). */
+async function hostOwnsHome(host: Awaited<ReturnType<typeof loadHost>>, home: string): Promise<boolean> {
+  if (typeof host.instanceLockHeld !== "function") return false;
+  return host.instanceLockHeld(home, host.hostPaths(home).runDir);
 }
 
-async function startOrJoinHost(env?: NodeJS.ProcessEnv): Promise<string> {
+let startingHost: Promise<string> | undefined;
+/** Concurrent startup/recovery from the same workspace joins one launch. */
+/** `loginShellEnv`: the login shell's environment, being read already (the desktop reads it while its window loads). */
+interface HostSpawnOptions {
+  loginShellEnv?: Promise<NodeJS.ProcessEnv | undefined>;
+}
+
+export function ensureHostRunning(env?: NodeJS.ProcessEnv, options: HostSpawnOptions = {}): Promise<string> {
+  return startingHost ??= startOrJoinHost(env, options).finally(() => { startingHost = undefined; });
+}
+
+async function startOrJoinHost(env: NodeJS.ProcessEnv | undefined, options: HostSpawnOptions): Promise<string> {
   const host = await loadHost();
   const { hostSocket } = host.hostPaths();
   if (await host.isHostRunning(hostSocket)) return hostSocket;
@@ -766,7 +843,10 @@ async function startOrJoinHost(env?: NodeJS.ProcessEnv): Promise<string> {
   // if an old/untracked host is stuck or holds `host.lock` past the startup window, sweep it first.
   const home = daemon.linkshellDir();
   const existingPid = daemon.readPid("host");
-  if (!daemon.isHostStarting(home, { expectedPid: existingPid })) {
+  // A host that holds the instance lock owns this home: it is starting, running or busy, and the only right move
+  // is to wait for its socket. Sweeping is only for hosts from before the lock (0.10.190 and earlier).
+  const lockedByLiveHost = await hostOwnsHome(host, home);
+  if (!lockedByLiveHost && !daemon.isHostStarting(home, { expectedPid: existingPid })) {
     let sweptAny = false;
     if (existingPid) {
       await daemon.stopDaemonAndWait("host", 10_000, existingPid).catch(() => undefined);
@@ -779,14 +859,33 @@ async function startOrJoinHost(env?: NodeJS.ProcessEnv): Promise<string> {
   }
   let spawnedPid: number | undefined;
   let spawnedAt = 0;
-  if (!daemon.readPid("host")) {
-    spawnedPid = daemon.spawnDaemon("host", ["host", "--_foreground-host"], env);
+  if (!lockedByLiveHost && !daemon.readPid("host")) {
+    spawnedPid = daemon.spawnDaemon("host", ["host", "--_foreground-host"], env, { loginShellEnv: options.loginShellEnv });
     spawnedAt = Date.now();
   }
-  const deadline = Date.now() + 40_000;
+  let deadline = Date.now() + 40_000;
   let waitMs = 25;
+  // A host that holds the lock starts serving within a second, or within its login-shell budget (8 s) at worst.
+  // One that still hasn't answered after 20 s is hung, and nobody else will ever free the home: end it, start ours.
+  let lockedSince = lockedByLiveHost ? Date.now() : undefined;
   while (Date.now() < deadline) {
     if (await host.isHostRunning(hostSocket)) return hostSocket;
+    // A host binds host.sock only once it is ready, so a socket that exists and stays silent for 6 s is a hung
+    // host, not a starting one; one that hasn't bound yet gets the full 20 s.
+    const silentFor = lockedSince === undefined ? 0 : Date.now() - lockedSince;
+    if (lockedSince !== undefined && (silentFor >= 20_000 || (silentFor >= 6_000 && existsSync(hostSocket)))) {
+      lockedSince = undefined;
+      const stuck = readHostLockPid(home);
+      if (stuck && stuck !== process.pid && daemon.verifyDaemonIdentity("host", stuck, { home })) {
+        daemon.appendHostDiagnosticLog(home, `[cli] host pid ${stuck} held this home for ${Math.round(silentFor / 1000)} s without answering; ending it`);
+        try { process.kill(stuck, "SIGKILL"); } catch {}
+        const freed = Date.now() + 3_000;
+        while (Date.now() < freed && (await hostOwnsHome(host, home))) await new Promise((resolve) => setTimeout(resolve, 50));
+        spawnedPid = daemon.spawnDaemon("host", ["host", "--_foreground-host"], env, { loginShellEnv: options.loginShellEnv });
+        spawnedAt = Date.now();
+        deadline = Date.now() + 40_000;
+      }
+    }
     if (
       spawnedPid &&
       Date.now() - spawnedAt >= 1_500 &&
@@ -807,7 +906,7 @@ async function startOrJoinHost(env?: NodeJS.ProcessEnv): Promise<string> {
  * Starts the host cleanly via its OS service manager (`launchd` / `systemd` / Task Scheduler) when
  * in `service` mode and the service is installed for this home, otherwise starts a background daemon.
  */
-export async function startHost(env?: NodeJS.ProcessEnv): Promise<{ managed: boolean; socket: string }> {
+export async function startHost(env?: NodeJS.ProcessEnv, options: HostSpawnOptions = {}): Promise<{ managed: boolean; socket: string }> {
   const host = await loadHost();
   const { hostSocket } = host.hostPaths();
   const home = daemon.linkshellDir();
@@ -832,7 +931,7 @@ export async function startHost(env?: NodeJS.ProcessEnv): Promise<{ managed: boo
       return { managed: true, socket: hostSocket };
     }
   }
-  const socket = await ensureHostRunning(env);
+  const socket = await ensureHostRunning(env, options);
   return { managed: false, socket };
 }
 

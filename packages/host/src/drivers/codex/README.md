@@ -43,15 +43,20 @@ No file found, no zstd, a compressed file over 64 MB (tail reads) or content ove
 - **Change detection:** no stamp counts as changed, so the thread is read again through the app-server.
 - **Usage:** the file is left out and the report's `warnings` say how many were; what was counted before a file was compressed stays counted while the host runs. Both forms of one file are counted once.
 
+## Copies of other agents' sessions
+
+Codex (the desktop app) imports Claude Code sessions as Codex threads: same title, same first message, the session's creation time. LinkShell lists the original under Claude, so the copy would be a second entry for one conversation. `imports.ts` reads Codex's ledger of copies, `<CODEX_HOME>/external_agent_session_imports.json` (`records[].imported_thread_id`), and `nativeSessionAvailability` answers `missing` for a copied thread, which hides it (already stored ones too) without deleting anything. A copy opened in LinkShell before (its history was imported here or a turn was run, `DriverHost.sessionLogged`; not just a status line the host wrote) is `available` and stays listed: the user chose it there. Once a turn of Codex's own is run in a copy (its rollout's latest `turn_id` is not `external-import-turn-<n>`), it is `available` too, a Codex conversation, and listed again. A thread joined here is `unknown`. No ledger, or one that can't be parsed: no copies known.
+
 ## Undocumented details this relies on
 
 - The rollout layout, file naming and line types above (`session_meta`, `turn_context`, `event_msg` with `task_started` / `task_complete` / `turn_aborted` / `token_count`, `response_item`).
+- `external_agent_session_imports.json` and the `external-import-turn-<n>` turn ids of imported threads (`imports.ts`).
 - `thread-writer-locks/<id>.lock` held open by the process that has a thread loaded (`holders.ts`).
 - Error texts: `already has an active writer`, `no rollout found for thread id`, `session … is archived`.
 - `thread/closed` also following this host's own `thread/unsubscribe` (it is ignored unless the thread is still joined).
 
 ## Not done
 
-- `nativeSessionAvailability`: the app-server answers `no rollout found` both for a deleted thread and for one that has had no turn yet, so it is no proof of deletion; `thread/list` with `includedThreadIds` could be, once checked against a real server.
+- `nativeSessionAvailability` for deleted threads: the app-server answers `no rollout found` both for a deleted thread and for one that has had no turn yet, so it is no proof of deletion; `thread/list` with `includedThreadIds` could be, once checked against a real server. It answers only for copies (below), `unknown` for every other thread.
 - A reverted thread's removed turns stay in the host's log (the log only grows).
 - `item/autoApprovalReview/*`, `account/rateLimits/read`, calling `thread/revert` / `thread/shellCommand` / `thread/settings/update`.

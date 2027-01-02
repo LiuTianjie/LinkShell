@@ -1505,3 +1505,85 @@ describe("SessionHub discovery refresh", () => {
     }
   });
 });
+
+describe("SessionHub periodic discovery", () => {
+  it.runIf(process.platform === "darwin" || process.platform === "win32")("lists a watched agent again only after its records change or while a session is in a turn", async () => {
+    const watched = join(dir, "agent-records");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(watched);
+    const agent = new FakeDriver("watched");
+    let lists = 0;
+    const list = agent.listSessions.bind(agent);
+    agent.listSessions = async () => { lists += 1; return list(); };
+    (agent as AgentDriver).discoveryWatch = () => [{ dir: watched }];
+    const quiet = new SessionHub(store, [agent]);
+    await quiet.start({ discoveryIntervalMs: 0 });
+    try {
+      const before = lists;
+      await quiet.refreshDiscovery(50, 5_000, true);
+      expect(lists).toBe(before + 1);
+      await quiet.refreshDiscovery(50, 5_000, true);
+      await quiet.refreshDiscovery(50, 5_000, true);
+      expect(lists).toBe(before + 1);
+      // An explicit refresh always lists.
+      await quiet.refreshDiscovery();
+      expect(lists).toBe(before + 2);
+      agent.sessions = [{ nativeId: "s1", cwd: "/w/app", createdAt: 1, updatedAt: 3, state: "running" }];
+      writeFileSync(join(watched, "s1.jsonl"), "{}\n");
+      await vi.waitFor(async () => {
+        await quiet.refreshDiscovery(50, 5_000, true);
+        expect(lists).toBeGreaterThan(before + 2);
+        // FSEvents can take several seconds to deliver under a fully loaded machine.
+      }, { timeout: 15_000, interval: 100 });
+      // In a turn: listed on every tick, until the listing shows it ended.
+      const running = lists;
+      await quiet.refreshDiscovery(50, 5_000, true);
+      expect(lists).toBe(running + 1);
+      agent.sessions = [{ nativeId: "s1", cwd: "/w/app", createdAt: 1, updatedAt: 3, state: "idle" }];
+      await quiet.refreshDiscovery(50, 5_000, true);
+      await quiet.refreshDiscovery(50, 5_000, true);
+      expect(lists).toBe(running + 2);
+    } finally {
+      await quiet.stop();
+    }
+  }, 30_000);
+
+  it("logs a failing discovery once per message and tries it less often", async () => {
+    const failing = new FakeDriver("failing");
+    let lists = 0;
+    let message = "Authentication required";
+    failing.listSessions = async () => { lists += 1; throw new Error(message); };
+    const logs: string[] = [];
+    const quiet = new SessionHub(store, [failing], (line) => logs.push(line));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await quiet.start({ discoveryIntervalMs: 0 });
+      const failures = () => logs.filter((line) => line.includes("discovery failed"));
+      expect(failures()).toHaveLength(0);
+      await quiet.refreshDiscovery(50, 5_000, true);
+      const first = lists;
+      expect(failures()).toHaveLength(1);
+      await quiet.refreshDiscovery(50, 5_000, true);
+      expect(lists).toBe(first);
+      for (let tick = 0; tick < 40; tick++) {
+        vi.setSystemTime(Date.now() + 30_000);
+        await quiet.refreshDiscovery(50, 5_000, true);
+      }
+      // 20 minutes of ticks: retried after 30 s, 1, 2, 4, then every 5 minutes, and said once.
+      expect(lists - first).toBeGreaterThanOrEqual(5);
+      expect(lists - first).toBeLessThanOrEqual(8);
+      expect(failures()).toHaveLength(1);
+      message = "other";
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+      await quiet.refreshDiscovery(50, 5_000, true);
+      expect(failures()).toHaveLength(2);
+      failing.listSessions = async () => { lists += 1; return []; };
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+      await quiet.refreshDiscovery(50, 5_000, true);
+      expect(logs.some((line) => line.includes("failing discovery works again"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      await quiet.stop();
+    }
+  });
+});

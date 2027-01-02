@@ -30,7 +30,7 @@ function ask(question: string): Promise<string> {
 }
 
 async function home(): Promise<string> {
-  const { defaultHome } = await import("@linkshell/host");
+  const { defaultHome } = await import("@linkshell/host/core");
   return defaultHome();
 }
 

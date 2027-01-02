@@ -192,9 +192,11 @@ describe("who says how a sub-agent is doing", () => {
     expect(subagentStatus(call({}), undefined, "paused")).toEqual({ phase: "paused", live: true });
   });
 
-  it("counts with the host's live numbers first, then its records joined with the timeline", () => {
+  it("counts the list it shows (records joined with the timeline), else the host's live numbers", () => {
     const view = { items: [call({})] };
-    expect(subagentCounts(view, [record], { total: 4, running: 2 })).toEqual({ total: 4, running: 2 });
+    // A count the list doesn't back is what showed "2 running" over an empty sheet.
+    expect(subagentCounts(view, [record], { total: 4, running: 2 })).toEqual({ total: 1, running: 1 });
+    expect(subagentCounts(view, undefined, { total: 4, running: 2 })).toEqual({ total: 4, running: 2 });
     expect(subagentCounts(view, [record, { ...record, toolCallId: "y", running: false }])).toEqual({ total: 2, running: 1 });
     expect(subagentCounts(view)).toEqual({ total: 1, running: 0 });
   });

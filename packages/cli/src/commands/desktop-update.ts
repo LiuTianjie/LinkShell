@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { hostPaths, inspectProcessInventory, reapOrphans } from "@linkshell/host";
+import { hostPaths, inspectProcessInventory, reapOrphans } from "@linkshell/host/core";
 import {
   resolveHostMode,
   stopHost,

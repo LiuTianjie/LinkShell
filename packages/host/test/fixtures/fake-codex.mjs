@@ -157,13 +157,22 @@ for (let index = 1; index <= Number(process.env.FAKE_CODEX_SEED_THREADS ?? 0); i
   old.turns.push({ id: randomUUID(), status: "completed", items: [{ type: "agentMessage", id: `old-${index}`, text: `old answer ${index}` }] });
 }
 
+// FAKE_CODEX_SEED_THREADS_AT (JSON: [{ id, name, preview, path }]) preloads finished threads with
+// those ids whose rollout is at `path`, as Codex reports a thread it copied in from another agent.
+for (const seed of JSON.parse(process.env.FAKE_CODEX_SEED_THREADS_AT ?? "[]")) {
+  const copied = newThread("/seed/copies", { id: seed.id, name: seed.name, preview: seed.preview, rolloutPath: seed.path });
+  copied.loaded = false;
+  copied.turns.push({ id: "external-import-turn-1", status: "completed", items: [{ type: "agentMessage", id: `${seed.id}-answer`, text: "copied answer" }] });
+}
+
 function view(thread, withTurns) {
   const status = thread.active
     ? { type: "active", activeFlags: thread.pendingApproval ? ["waitingOnApproval"] : [] }
     : thread.loaded
       ? { type: "idle" }
       : { type: "notLoaded" };
-  return { ...thread.meta, status, path: DISK ? filePath(thread.meta.id) : null, turns: withTurns ? thread.turns : [] };
+  const { rolloutPath, ...meta } = thread.meta;
+  return { ...meta, status, path: rolloutPath ?? (DISK ? filePath(thread.meta.id) : null), turns: withTurns ? thread.turns : [] };
 }
 /**
  * What thread/resume returns. Like Codex, a turn that is running is given

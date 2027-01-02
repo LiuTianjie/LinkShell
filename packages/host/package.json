@@ -1,6 +1,6 @@
 {
   "name": "@linkshell/host",
-  "version": "0.4.181",
+  "version": "0.4.182",
   "description": "LinkShell v2 host daemon: owns agent sessions and terminals on your computer, serves them to your devices.",
   "license": "MIT",
   "repository": {
@@ -20,6 +20,14 @@
     "./local-transport": {
       "types": "./dist/host/src/local-transport.d.ts",
       "import": "./dist/host/src/local-transport.js"
+    },
+    "./shell-env": {
+      "types": "./dist/host/src/shell-env.d.ts",
+      "import": "./dist/host/src/shell-env.js"
+    },
+    "./core": {
+      "types": "./dist/host/src/core.d.ts",
+      "import": "./dist/host/src/core.js"
     }
   },
   "files": [

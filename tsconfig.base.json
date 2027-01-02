@@ -11,6 +11,9 @@
       "@linkshell/host": [
         "packages/host/src/index.ts"
       ],
+      "@linkshell/host/core": [
+        "packages/host/src/core.ts"
+      ],
       "@linkshell/client-core": [
         "packages/client-core/src/index.ts"
       ],

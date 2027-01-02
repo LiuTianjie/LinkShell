@@ -3,16 +3,18 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { archivedThreadIds } from "./archives.js";
+import { CodexImports, hasOwnTurns } from "./imports.js";
 import { readRolloutTail, resolveRollout, rolloutStamp, type RolloutFile } from "./rollout-file.js";
 import { codexPreview } from "./computer-preview.js";
 import { ABANDON, RpcError, questionReplies, type ToolDetail, updateAsyncQuestions, type AsyncQuestion, sessionGoalSchema, type GoalChange, type SessionGoal, type ContentBlock, type QuestionAnswer, type RpcId, type SessionState, type SessionUpdate } from "@linkshell/wire";
 import { RPC_METHOD_NOT_FOUND, type AgentAuth, type BackgroundTask } from "@linkshell/wire";
 import { parseCodexAccountStatus, parseCodexLoginStatus, runStatusCommand } from "../auth.js";
-import type { AgentDriver, DiscoveredSession, DriverHost, DriverStatus, ForkOptions, HistoryItem, LaunchSpec, SideOutput, SideRequest } from "../types.js";
+import type { DiscoveryWatch } from "../../discovery-watch.js";
+import type { AgentDriver, DiscoveredSession, DriverHost, DriverStatus, ForkOptions, HistoryItem, LaunchSpec, NativeSessionAvailability, SideOutput, SideRequest } from "../types.js";
 import { behaviorCapabilities, type DriverBehavior } from "../behavior.js";
 import { CodexAppServer, CodexSharedServer, findCodex, sharedServerSocket } from "./app-server.js";
 import { macAppCodexCandidates, windowsDesktopCodexCandidates } from "./installation.js";
-import { binaryFingerprint, candidateSignature, envWithLiveUserPaths } from "../binary-fingerprint.js";
+import { binaryFingerprint, candidateSignature, envWithLiveUserPaths, installRecheckDue } from "../binary-fingerprint.js";
 import { codexConfigFingerprint, configEpochHash, mergeRefreshedShellEnv, refreshLoginShellEnvOnChange, shellProfileFingerprint } from "../provider-config.js";
 import {
   APPROVAL_METHODS,
@@ -293,6 +295,14 @@ interface PendingApproval {
   abandon: () => void;
 }
 
+/** Under CODEX_HOME, what changes whenever Codex runs and never says anything about its threads. */
+const CODEX_NOISE = /^(?:tmp|log|logs_[^\\/]*|shell_snapshots|\.tmp[^\\/]*)(?:[\\/]|$)|\.lock$|-shm$/;
+
+/** Whether a file under CODEX_HOME (relative path) may be one Codex's session list is read from. */
+export function codexListingFile(file: string): boolean {
+  return !CODEX_NOISE.test(file);
+}
+
 /**
  * Codex, tier multi_client: LinkShell and the desktop TUI (`codex --remote`)
  * are both clients of one app-server, so every thread is live on both sides.
@@ -335,6 +345,10 @@ export class CodexDriver implements AgentDriver {
   private current: DriverStatus = { installed: false };
   private readonly threads = new Map<string, CodexThreadState>();
   private readonly attached = new Set<string>();
+  /** Threads Codex copied in from another agent's session (see imports.ts). */
+  private readonly imports = new CodexImports(() => this.codexHome());
+  /** Per copied thread: whether its rollout, as of `stamp`, has a turn of Codex's own. */
+  private readonly copiedTurns = new Map<string, { stamp: string; own?: boolean }>();
   /** Threads this connection started: already subscribed, and not on disk until their first turn. */
   private readonly startedHere = new Set<string>();
   /** Threads this connection forked: suppress `thread/started` from misclassifying them as external TUI threads. */
@@ -499,7 +513,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   refreshInstallation(options?: { force?: boolean }): Promise<boolean> {
-    const install = this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs);
+    const install = this.maybeCheckInstallation(Boolean(options?.force), this.installCheckIntervalMs, true);
     const provider = this.maybeCheckProviderConfig();
     if (!install && !provider) return Promise.resolve(false);
     return Promise.all([install ?? Promise.resolve(false), provider ?? Promise.resolve(false)]).then(
@@ -591,14 +605,16 @@ export class CodexDriver implements AgentDriver {
    * Synchronous fast-path: returns `undefined` (zero microtask overhead) when the driver has not
    * been started or neither disk metadata nor the probe cooldown require checking.
    */
-  private maybeCheckInstallation(force: boolean, cooldownMs: number): Promise<boolean> | undefined {
+  /** `background`: the hub's periodic look, which runs `codex --version` only when `installRecheckDue`. */
+  private maybeCheckInstallation(force: boolean, cooldownMs: number, background = false): Promise<boolean> | undefined {
     if (!this.started || !this.host || this.stopped) return undefined;
     if (this.upgrading) return this.upgrading.then(() => false);
     if (this.installCheckInFlight) return this.installCheckInFlight;
     const env = this.runtimeEnv();
     const signature = candidateSignature(this.candidateCommands(env), env);
     const signatureChanged = signature !== this.lastCandidateSignature;
-    const cooldownElapsed = Date.now() - this.lastInstallCheckAt >= cooldownMs;
+    const cooldownElapsed = Date.now() - this.lastInstallCheckAt >= cooldownMs
+      && (!background || installRecheckDue(signature, this.lastCandidateSignature, this.current.installed));
     if (!force && !signatureChanged && !cooldownElapsed) {
       return this.pendingInstall ? this.applyPendingInstallIfQuiescent() : undefined;
     }
@@ -939,6 +955,7 @@ export class CodexDriver implements AgentDriver {
     // Other interactive clients can also be using a different provider, or an older active thread.
     void this.connectShared(); // Also receive thread/started when the desktop uses its local daemon.
     const result = await this.listThreads(limit);
+    await this.readCopiedTurns(result.data);
     const listed: DiscoveredSession[] = [];
     for (const thread of result.data) {
       const discovered = { ...this.discoveredOf(thread), archived: false };
@@ -948,6 +965,37 @@ export class CodexDriver implements AgentDriver {
     await this.settleOrphanedTurns(result.data.map((thread) => thread.id));
     this.reportOlderThreads(result.nextCursor);
     return listed.map((discovered) => this.withLiveState(discovered));
+  }
+
+  /** For the listed threads Codex copied in from another agent: whether each has had a turn of its own since. */
+  private async readCopiedTurns(threads: CodexThread[]): Promise<void> {
+    for (const thread of threads) {
+      if (!this.imports.importOf(thread.id) || !thread.path) continue;
+      const file = resolveRollout(thread.path, this.codexHome());
+      if (!file) continue;
+      const stamp = rolloutStamp(file);
+      if (this.copiedTurns.get(thread.id)?.stamp === stamp) continue;
+      this.copiedTurns.set(thread.id, { stamp, own: await hasOwnTurns(file) });
+    }
+  }
+
+  /**
+   * Codex's copy of another agent's session is not a Codex session: the original is listed
+   * under its own agent, and the copy would be a second entry with the same title and first
+   * message. It is one once a turn has been run in it, or once it was opened in LinkShell (the
+   * user chose it there). Every other thread: Codex's records can't tell a deleted thread from
+   * one without a turn yet (README.md), so "unknown".
+   */
+  nativeSessionAvailability(nativeId: string): NativeSessionAvailability {
+    if (!this.imports.importOf(nativeId)) return "unknown";
+    // Joined here: someone is using it in LinkShell right now.
+    if (this.attached.has(nativeId)) return "unknown";
+    if (this.host?.sessionLogged?.(this.id, nativeId)) return "available";
+    const own = this.copiedTurns.get(nativeId)?.own;
+    if (own === true) return "available";
+    // Hidden only when its rollout was read and is an untouched copy: a thread outside the listed page,
+    // without a path, or with a rollout that couldn't be read may have been continued in Codex.
+    return own === false ? "missing" : "unknown";
   }
 
   /** A listed thread with what this host knows of its state beyond the listing server's own. */
@@ -1005,6 +1053,17 @@ export class CodexDriver implements AgentDriver {
 
   private codexHome(): string {
     return (this.options.env ?? process.env).CODEX_HOME || join(homedir(), ".codex");
+  }
+
+  /**
+   * CODEX_HOME: `thread/list` reads its state database, the archive, the
+   * rollouts and the ledger of imported copies from it. Logs, locks and
+   * temporary files change whenever Codex runs and say nothing about the list;
+   * a `-shm` file is written by readers too, this host's own app-server among them.
+   */
+  discoveryWatch(): DiscoveryWatch[] | undefined {
+    const dir = this.codexHome();
+    return [{ dir, relevant: codexListingFile }];
   }
 
   /**

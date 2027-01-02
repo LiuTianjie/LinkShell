@@ -321,6 +321,31 @@ def check_credentials() -> None:
     print("LinkShell OSS + ESA credentials and origin verified.")
 
 
+WINDOWS_BINARY = re.compile(r"LinkShell-(?:Setup-)?\d+\.\d+\.\d+-windows-(?:x64|arm64)\.(?:exe|zip)")
+
+
+def ensure_windows_checksum_sidecars(files: dict[str, Path]) -> None:
+    # Windows builds 0.10.81-0.10.185 (and the GitHub fallback of later ones) only offer a release that has
+    # `<installer>.sha256` next to the installer; 0.10.189 shipped without them and those users stalled at 0.10.186.
+    sidecar_dir: Path | None = None
+    for name, path in sorted(files.items()):
+        if not WINDOWS_BINARY.fullmatch(name):
+            continue
+        digest = sha256_path(path)
+        sidecar = f"{name}.sha256"
+        if sidecar in files:
+            recorded = files[sidecar].read_text("utf-8").split()
+            if not recorded or recorded[0].lower() != digest:
+                raise ValueError(f"{sidecar} does not match {name}")
+            continue
+        if sidecar_dir is None:
+            sidecar_dir = Path(tempfile.mkdtemp(prefix="linkshell-sha256-"))
+        out = sidecar_dir / sidecar
+        out.write_text(f"{digest}  {name}\n", "utf-8")
+        files[sidecar] = out
+        print(f"Generated {sidecar}", flush=True)
+
+
 def publish(args: argparse.Namespace) -> None:
     semver_key(args.version)
     files: dict[str, Path] = {}
@@ -335,6 +360,7 @@ def publish(args: argparse.Namespace) -> None:
         files[path.name] = path
     if not files:
         raise ValueError("Provide at least one --file to upload")
+    ensure_windows_checksum_sidecars(files)
 
     mutable_feeds: dict[str, tuple[bytes, str]] = {}
     mac_refs: dict[str, set[str]] = {}

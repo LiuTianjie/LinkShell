@@ -10,13 +10,59 @@ import type {
   SessionSummary,
   SessionUpdate,
 } from "@linkshell/wire";
-import { attachBlobStore, BlobStore } from "./blob-store.js";
-import { capStoredUpdate } from "./slim.js";
+import { attachBlobStore, BLOB_URI_PREFIX, BlobStore, blobRefsIn } from "./blob-store.js";
+import { capStoredUpdate, dropRedundantRawOutput } from "./slim.js";
+import {
+  deriveMetadataBackupPath,
+  restoreMetadataBackup,
+  writeMetadataBackup,
+  type MetadataRestoreResult,
+} from "./store-backup.js";
+import { StoreReadWorker } from "./store-worker.js";
+import {
+  classifyTerminalSqliteError,
+  deriveTerminalsDbPath,
+  TerminalStore,
+  type TerminalRecord,
+  type TerminalStoreStats,
+} from "./terminal-store.js";
+
+export type { TerminalRecord, TerminalStoreStats };
+
+export interface StoreRuntimeError {
+  kind: "corrupt" | "full" | "io";
+  db: "state" | "terminals";
+  message: string;
+}
+
+export interface StoreDbStats {
+  exists: boolean;
+  sizeBytes?: number;
+  walBytes?: number;
+  shmBytes?: number;
+  sessionCount?: number;
+  eventCount?: number;
+  queuedMessageCount?: number;
+  quickCheck?: string;
+  degraded?: boolean;
+  recoveredFromCorruption?: boolean;
+  restoredMetadataFromBackup?: boolean;
+  terminals?: TerminalStoreStats;
+}
+
+/** Rows per query while scanning the log for blob references. */
+const BLOB_SCAN_BATCH = 2_000;
+/** Cold slimming reads only rows at least this large: pictures and long tool results. */
+const COLD_SLIM_MIN_BYTES = 8 * 1024;
+/** Heavy rows per query and transaction while slimming. */
+const COLD_SLIM_BATCH = 32;
+/** Free pages returned per `incremental_vacuum` step (1 MB of 4 KB pages). */
+const VACUUM_STEP_PAGES = 256;
 
 const SCHEMA = `
 PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
+PRAGMA synchronous = FULL;
 PRAGMA busy_timeout = 5000;
 PRAGMA cache_size = -32000;
 PRAGMA temp_store = MEMORY;
@@ -173,22 +219,6 @@ function parseQueuedContent(raw: string): ContentBlock[] | undefined {
   } catch {
     return undefined;
   }
-}
-
-export interface TerminalRecord {
-  id: string;
-  cwd: string;
-  title: string;
-  command?: string;
-  cols: number;
-  rows: number;
-  createdAt: number;
-  activeAt: number;
-  exitCode: number | null;
-  ended: boolean;
-  buffer: string;
-  /** The session it was opened for, if any. */
-  sessionId?: string;
 }
 
 interface SessionRow {
@@ -419,13 +449,6 @@ interface PreparedStatements {
   getAgentState: StatementSync;
   setAgentState: StatementSync;
   clearAgentState: StatementSync;
-  saveTerminal: StatementSync;
-  appendTerminalFrame: StatementSync;
-  lastTerminalFrame: StatementSync;
-  saveTerminalSnapshot: StatementSync;
-  terminalSnapshot: StatementSync;
-  terminalFrameCandidates: StatementSync;
-  terminalFramesRange: StatementSync;
   hasBusySession: StatementSync;
 }
 
@@ -495,15 +518,34 @@ function quarantineCorruptDatabase(path: string, reason: string, log?: (message:
  */
 export class HostStore {
   readonly blobs: BlobStore;
+  readonly terminals: TerminalStore;
+  readonly backupPath?: string;
   readonly recoveredFromCorruption: boolean;
   readonly quarantinedPath?: string;
+  readonly restoredMetadataFromBackup: boolean;
+  readonly restoredMetadataCounts?: MetadataRestoreResult;
   private readonly path: string;
   private readonly db: DatabaseSync;
   private readonly stmts: PreparedStatements;
+  private readonly readWorker: StoreReadWorker;
+  private readonly log?: (message: string) => void;
+  private readonly onRuntimeError?: (info: StoreRuntimeError) => void;
   /** Read-through caches for hot-path streaming (`ingest`/`applyToSummary`) invalidated on every write. */
   private readonly sessionsCache = new Map<string, SessionSummary>();
   private readonly nativeMissingCache = new Map<string, boolean>();
   private closed = false;
+  private stateDegraded: "corrupt" | "full" | "io" | undefined;
+  private metadataDirty = false;
+  private metadataBackupTimer?: ReturnType<typeof setTimeout>;
+  private lastRuntimeErrorLogAt = 0;
+  /**
+   * Every blob the event log names, from the last complete scan plus everything written since (a blob named
+   * by a row deleted after the scan stays until the next one). Undefined until a scan has finished: until then
+   * no blob is pruned.
+   */
+  private blobRefs?: Set<string>;
+  /** A scan in progress: what it has found, and the last row it read. */
+  private blobScan?: { refs: Set<string>; after?: { sessionId: string; seq: number } };
 
   constructor(
     path: string,
@@ -513,9 +555,21 @@ export class HostStore {
       log?: (message: string) => void;
       skipIntegrityCheck?: boolean;
       fullIntegrityCheck?: boolean;
+      /** Override isolated terminal SQLite path (defaults to sibling `terminals.db`). */
+      terminalsDatabase?: string;
+      /** Override or disable (`false`) metadata backup snapshot path. */
+      metadataBackupPath?: string | false;
+      /** Runtime SQLite error hook (disk full, corruption, I/O failure). */
+      onRuntimeError?: (info: StoreRuntimeError) => void;
     },
   ) {
     this.path = path;
+    this.log = options?.log;
+    this.onRuntimeError = options?.onRuntimeError;
+    this.backupPath =
+      options?.metadataBackupPath === false
+        ? undefined
+        : (options?.metadataBackupPath ?? deriveMetadataBackupPath(path));
     const blobsDir = options?.blobsDir ?? (path && path !== ":memory:" ? join(dirname(path), "blobs") : undefined);
     this.blobs = new BlobStore(blobsDir, options?.maxBlobBytes !== undefined ? { maxBytes: options.maxBlobBytes } : undefined);
 
@@ -574,12 +628,99 @@ export class HostStore {
     }
     this.recoveredFromCorruption = recovered;
     this.quarantinedPath = quarantined;
+
+    let restoredCounts: MetadataRestoreResult | undefined;
+    if (recovered && this.backupPath) {
+      restoredCounts = restoreMetadataBackup(this.db, this.backupPath, options?.log);
+    }
+    this.restoredMetadataCounts = restoredCounts;
+    this.restoredMetadataFromBackup = Boolean(restoredCounts?.restored);
+
     enforcePrivateDbPermissions(path);
     this.stmts = this.prepareStatements();
+
+    const terminalsPath = options?.terminalsDatabase ?? deriveTerminalsDbPath(path);
+    this.terminals = new TerminalStore(terminalsPath, {
+      log: options?.log,
+      fullIntegrityCheck: options?.fullIntegrityCheck,
+      skipIntegrityCheck: options?.skipIntegrityCheck,
+      onRuntimeError: (info) => {
+        this.onRuntimeError?.({ ...info, db: "terminals" });
+      },
+    });
+    this.terminals.migrateFromLegacyStateDb(this.db);
+    this.readWorker = new StoreReadWorker(path);
   }
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get isDegraded(): boolean {
+    return this.stateDegraded !== undefined;
+  }
+
+  get degradedReason(): "corrupt" | "full" | "io" | undefined {
+    return this.stateDegraded;
+  }
+
+  private markMetadataDirty(): void {
+    if (this.closed || !this.backupPath) return;
+    this.metadataDirty = true;
+    if (this.metadataBackupTimer) return;
+    this.metadataBackupTimer = setTimeout(() => {
+      this.metadataBackupTimer = undefined;
+      if (!this.closed && this.metadataDirty) {
+        this.flushMetadataBackup();
+      }
+    }, 3_000);
+    this.metadataBackupTimer.unref?.();
+  }
+
+  /** Atomically writes the compact metadata backup snapshot (`state-meta.backup.json`). */
+  flushMetadataBackup(): boolean {
+    if (this.closed || this.stateDegraded || !this.backupPath) return false;
+    if (this.metadataBackupTimer) {
+      clearTimeout(this.metadataBackupTimer);
+      this.metadataBackupTimer = undefined;
+    }
+    const written = writeMetadataBackup(this.db, this.backupPath, this.log);
+    if (written) this.metadataDirty = false;
+    return written;
+  }
+
+  /**
+   * The seq to count on from. While the disk was full, events went to subscribers with seqs that were never
+   * stored; continuing from the database's `last_seq` afterwards would reuse seqs clients already hold, and they
+   * would drop the real events as duplicates. The gap that leaves in the log is harmless.
+   */
+  private nextSeqBase(sessionId: string, storedLastSeq: number): number {
+    return Math.max(storedLastSeq, this.sessionsCache.get(sessionId)?.lastSeq ?? 0);
+  }
+
+  /**
+   * The seq base for events that could not be stored. A session missing from the cache is read into it
+   * (reads still work on a full disk), so its `last_seq` counts and the next unstored event continues from
+   * this one instead of restarting at 1.
+   */
+  private unstoredSeqBase(sessionId: string, storedLastSeq: number | undefined): number {
+    try { this.getSession(sessionId); } catch {}
+    return this.nextSeqBase(sessionId, storedLastSeq ?? 0);
+  }
+
+  private reportStateRuntimeError(op: string, error: unknown): "corrupt" | "full" | "io" | "transient" | "other" {
+    const kind = classifyTerminalSqliteError(error);
+    if (kind === "corrupt" || kind === "full" || kind === "io") {
+      this.stateDegraded = kind;
+      const message = error instanceof Error ? error.message : String(error);
+      const now = Date.now();
+      if (now - this.lastRuntimeErrorLogAt >= 10_000) {
+        this.lastRuntimeErrorLogAt = now;
+        this.log?.(`[store] ${op} failed (${kind}): ${message}`);
+      }
+      this.onRuntimeError?.({ kind, db: "state", message });
+    }
+    return kind;
   }
 
   /** Runs `fn` inside a single SQLite write transaction (no-op wrapper if already inside one). */
@@ -591,7 +732,11 @@ export class HostStore {
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      // On SQLITE_FULL / IOERR SQLite may already have rolled the transaction back itself; a ROLLBACK then
+      // throws "no transaction is active", which must not replace the error callers classify (disk-full fallback).
+      if (this.db.isTransaction) {
+        try { this.db.exec("ROLLBACK"); } catch {}
+      }
       throw error;
     }
   }
@@ -747,26 +892,6 @@ export class HostStore {
         "INSERT INTO agent_state (agent, key, value) VALUES (?, ?, ?) ON CONFLICT (agent, key) DO UPDATE SET value = excluded.value",
       ),
       clearAgentState: this.db.prepare("DELETE FROM agent_state WHERE agent = ?"),
-      saveTerminal: this.db.prepare(
-        `INSERT INTO terminals (id, cwd, title, command, cols, rows, created_at, active_at, exit_code, ended, buffer, session_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET title = excluded.title, cols = excluded.cols, rows = excluded.rows,
-           active_at = excluded.active_at, exit_code = excluded.exit_code, ended = excluded.ended, buffer = excluded.buffer`,
-      ),
-      appendTerminalFrame: this.db.prepare(
-        "INSERT INTO terminal_frames (terminal_id, frame, cols, rows, data) VALUES (?, ?, ?, ?, ?)",
-      ),
-      lastTerminalFrame: this.db.prepare("SELECT MAX(frame) AS frame FROM terminal_frames WHERE terminal_id = ?"),
-      saveTerminalSnapshot: this.db.prepare(
-        "INSERT OR REPLACE INTO terminal_snapshots (terminal_id, frame, cols, rows, data) VALUES (?, ?, ?, ?, ?)",
-      ),
-      terminalSnapshot: this.db.prepare("SELECT frame, cols, rows, data FROM terminal_snapshots WHERE terminal_id = ?"),
-      terminalFrameCandidates: this.db.prepare(
-        "SELECT frame, octet_length(data) AS bytes FROM terminal_frames WHERE terminal_id = ? AND frame > ? AND frame <= ? ORDER BY frame LIMIT 256",
-      ),
-      terminalFramesRange: this.db.prepare(
-        "SELECT frame, cols, rows, data FROM terminal_frames WHERE terminal_id = ? AND frame > ? AND frame <= ? ORDER BY frame",
-      ),
       hasBusySession: this.db.prepare(
         `SELECT 1 FROM sessions
          WHERE archived = 0
@@ -842,6 +967,7 @@ export class HostStore {
       this.db.exec("COMMIT");
       this.sessionsCache.delete(id);
       this.nativeMissingCache.delete(id);
+      this.markMetadataDirty();
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -864,6 +990,7 @@ export class HostStore {
   restoreRemoved(id: string): void {
     if (this.closed) return;
     this.db.prepare("DELETE FROM removed_sessions WHERE id = ?").run(id);
+    this.markMetadataDirty();
   }
 
   /** Missing native history is reversible; never use the user's deletion tombstone. */
@@ -872,6 +999,7 @@ export class HostStore {
     if (missing) this.setDriverState(id, "native-missing", "1");
     else this.stmts.deleteDriverState.run(id, "native-missing");
     this.nativeMissingCache.set(id, missing);
+    this.markMetadataDirty();
   }
 
   isNativeMissing(id: string): boolean {
@@ -944,60 +1072,47 @@ export class HostStore {
 
   close(): void {
     if (this.closed) return;
+    if (this.metadataBackupTimer) {
+      clearTimeout(this.metadataBackupTimer);
+      this.metadataBackupTimer = undefined;
+    }
+    if (this.metadataDirty && !this.stateDegraded && this.backupPath) {
+      writeMetadataBackup(this.db, this.backupPath, this.log);
+      this.metadataDirty = false;
+    }
     this.closed = true;
     this.sessionsCache.clear();
     this.nativeMissingCache.clear();
+    this.readWorker.close();
+    this.terminals.close();
     try {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     } catch {
       // Ignore checkpoint failure on in-memory, read-only, or busy databases.
     }
-    this.db.close();
+    try {
+      this.db.close();
+    } catch {
+      // Ignore close failure if already broken.
+    }
     enforcePrivateDbPermissions(this.path);
   }
 
-  // ── terminals ─────────────────────────────────────────────────────
+  // ── terminals (delegated to isolated terminals.db) ────────────────
 
   saveTerminal(t: TerminalRecord): void {
     if (this.closed) return;
-    this.stmts.saveTerminal.run(
-      t.id,
-      t.cwd,
-      t.title,
-      t.command ?? null,
-      t.cols,
-      t.rows,
-      t.createdAt,
-      t.activeAt,
-      t.exitCode,
-      t.ended ? 1 : 0,
-      t.buffer,
-      t.sessionId ?? null,
-    );
+    this.terminals.saveTerminal(t);
   }
 
   listTerminals(): TerminalRecord[] {
     if (this.closed) return [];
-    const rows = this.db.prepare("SELECT * FROM terminals ORDER BY active_at DESC").all() as Record<string, unknown>[];
-    return rows.map((row) => ({
-      id: String(row.id),
-      cwd: String(row.cwd),
-      title: String(row.title),
-      command: row.command ? String(row.command) : undefined,
-      cols: Number(row.cols),
-      rows: Number(row.rows),
-      createdAt: Number(row.created_at),
-      activeAt: Number(row.active_at),
-      exitCode: row.exit_code === null ? null : Number(row.exit_code),
-      ended: Number(row.ended) === 1,
-      buffer: String(row.buffer),
-      sessionId: row.session_id ? String(row.session_id) : undefined,
-    }));
+    return this.terminals.listTerminals();
   }
 
   appendTerminalFrame(id: string, frame: number, cols: number, rows: number, data: string): void {
     if (this.closed) return;
-    this.stmts.appendTerminalFrame.run(id, frame, cols, rows, data);
+    this.terminals.appendTerminalFrame(id, frame, cols, rows, data);
   }
 
   appendTerminalFrames(
@@ -1005,58 +1120,32 @@ export class HostStore {
     frames: readonly { frame: number; cols: number; rows: number; data: string }[],
   ): void {
     if (this.closed || frames.length === 0) return;
-    if (frames.length === 1) {
-      const f = frames[0]!;
-      this.stmts.appendTerminalFrame.run(id, f.frame, f.cols, f.rows, f.data);
-      return;
-    }
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      for (const f of frames) {
-        this.stmts.appendTerminalFrame.run(id, f.frame, f.cols, f.rows, f.data);
-      }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    this.terminals.appendTerminalFrames(id, frames);
   }
 
   lastTerminalFrame(id: string): number {
     if (this.closed) return 0;
-    const row = this.stmts.lastTerminalFrame.get(id) as { frame: number | null };
-    return row.frame ?? 0;
+    return this.terminals.lastTerminalFrame(id);
   }
 
   saveTerminalSnapshot(id: string, snapshot: { frame: number; cols: number; rows: number; data: string }): void {
     if (this.closed) return;
-    this.stmts.saveTerminalSnapshot.run(id, snapshot.frame, snapshot.cols, snapshot.rows, snapshot.data);
+    this.terminals.saveTerminalSnapshot(id, snapshot);
   }
 
   terminalSnapshot(id: string): { frame: number; cols: number; rows: number; data: string } | undefined {
     if (this.closed) return undefined;
-    return this.stmts.terminalSnapshot.get(id) as { frame: number; cols: number; rows: number; data: string } | undefined;
+    return this.terminals.terminalSnapshot(id);
   }
 
   terminalFrames(id: string, after: number, through: number): { frame: number; cols: number; rows: number; data: string }[] {
     if (this.closed) return [];
-    // Tiny PTY writes must not cost one network round trip per eight frames.
-    // Read lengths first so large frames don't inflate the database read just
-    // to decide where the bounded response ends.
-    const candidates = this.stmts.terminalFrameCandidates.all(id, after, through) as { frame: number; bytes: number }[];
-    let end = after, bytes = 0;
-    for (const candidate of candidates) {
-      if (end > after && bytes + candidate.bytes > 512 * 1024) break;
-      bytes += candidate.bytes; end = candidate.frame;
-    }
-    return this.stmts.terminalFramesRange.all(id, after, end) as { frame: number; cols: number; rows: number; data: string }[];
+    return this.terminals.terminalFrames(id, after, through);
   }
 
   deleteTerminal(id: string): void {
     if (this.closed) return;
-    this.db.prepare("DELETE FROM terminal_snapshots WHERE terminal_id = ?").run(id);
-    this.db.prepare("DELETE FROM terminal_frames WHERE terminal_id = ?").run(id);
-    this.db.prepare("DELETE FROM terminals WHERE id = ?").run(id);
+    this.terminals.deleteTerminal(id);
   }
 
   /** Inserts a session, or refreshes discovery fields of an existing one. */
@@ -1095,6 +1184,7 @@ export class HostStore {
         input.createdAt,
         input.updatedAt,
       );
+      this.markMetadataDirty();
       return { summary: this.getSession(input.id)!, created: true };
     }
     const patch: SessionPatch = {};
@@ -1139,6 +1229,15 @@ export class HostStore {
     if (sets.length > 0) {
       this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
       this.sessionsCache.delete(id);
+      if (
+        patch.customTitle !== undefined ||
+        patch.archived !== undefined ||
+        patch.title !== undefined ||
+        patch.model !== undefined ||
+        patch.cwd !== undefined
+      ) {
+        this.markMetadataDirty();
+      }
     }
     const summary = this.getSession(id);
     if (!summary) throw new Error(`unknown session ${id}`);
@@ -1221,6 +1320,7 @@ export class HostStore {
     this.db
       .prepare("INSERT OR REPLACE INTO worktrees (path, branch, source, source_cwd, base, created_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run(worktree.path, worktree.branch, worktree.source, worktree.sourceCwd, worktree.base, worktree.createdAt);
+    this.markMetadataDirty();
   }
 
   listWorktrees(): WorktreeRecord[] {
@@ -1239,6 +1339,7 @@ export class HostStore {
   deleteWorktree(path: string): void {
     if (this.closed) return;
     this.db.prepare("DELETE FROM worktrees WHERE path = ?").run(path);
+    this.markMetadataDirty();
   }
 
   /** Sessions whose directory is `path` or inside it. */
@@ -1290,15 +1391,18 @@ export class HostStore {
       ? update
       : attachBlobStore(capStoredUpdate(this.blobs.externalizeUpdate(update)), this.blobs);
     const inOuterTx = this.db.isTransaction;
+    let storedLastSeq: number | undefined;
     if (!inOuterTx) this.db.exec("BEGIN IMMEDIATE");
     try {
       const row = this.stmts.selectLastSeq.get(sessionId) as
         | { last_seq: number }
         | undefined;
       if (!row) throw new Error(`unknown session ${sessionId}`);
-      const seq = row.last_seq + 1;
+      storedLastSeq = row.last_seq;
+      const seq = this.nextSeqBase(sessionId, row.last_seq) + 1;
       const body = JSON.stringify(stored);
       this.stmts.insertEvent.run(sessionId, seq, ts, body);
+      if (!plainSmallChunk) this.noteBlobRefs(body);
       const fields = stored as { toolCallId?: string; parentToolCallId?: string };
       const userMessage = stored.sessionUpdate === "user_message_chunk" || stored.sessionUpdate === "ls_message" && stored.role === "user" && !stored.parentToolCallId;
       const messageKey = userMessage && stored.messageId ? `ls:user-present:${stored.messageId}` : undefined;
@@ -1326,9 +1430,25 @@ export class HostStore {
           updatedAt: activity ? Math.max(cached.updatedAt, ts) : cached.updatedAt,
         });
       }
+      if (this.stateDegraded === "full") this.stateDegraded = undefined;
       return { sessionId, seq, ts, update: stored };
     } catch (error) {
-      if (!inOuterTx) this.db.exec("ROLLBACK");
+      if (!inOuterTx) {
+        try { this.db.exec("ROLLBACK"); } catch {}
+      }
+      const kind = this.reportStateRuntimeError("appendEvent", error);
+      if (kind === "full" || kind === "io") {
+        const seq = this.unstoredSeqBase(sessionId, storedLastSeq) + 1;
+        const cached = this.sessionsCache.get(sessionId);
+        if (cached) {
+          this.sessionsCache.set(sessionId, {
+            ...cached,
+            lastSeq: seq,
+            updatedAt: activity ? Math.max(cached.updatedAt, ts) : cached.updatedAt,
+          });
+        }
+        return { sessionId, seq, ts, update: stored };
+      }
       throw error;
     }
   }
@@ -1378,57 +1498,85 @@ export class HostStore {
       };
     });
 
-    return this.transaction(() => {
-      const row = this.stmts.selectLastSeq.get(sessionId) as { last_seq: number } | undefined;
-      if (!row) throw new Error(`unknown session ${sessionId}`);
-      let seq = row.last_seq;
-      let maxActivityTs = 0;
-      const out: SessionEvent[] = new Array(prepared.length);
-      for (let i = 0; i < prepared.length; i++) {
-        const item = prepared[i]!;
-        const stored = item.stored;
-        seq += 1;
-        this.stmts.insertEvent.run(sessionId, seq, item.ts, item.body);
-        const fields = stored as { toolCallId?: string; parentToolCallId?: string };
-        const userMessage =
-          stored.sessionUpdate === "user_message_chunk" ||
-          (stored.sessionUpdate === "ls_message" && stored.role === "user" && !stored.parentToolCallId);
-        const messageKey = userMessage && stored.messageId ? `ls:user-present:${stored.messageId}` : undefined;
-        const newUser =
-          userMessage &&
-          (stored.sessionUpdate === "user_message_chunk" || !messageKey || !this.isItemLogged(sessionId, messageKey));
-        const opensTurn =
-          newUser || (stored.sessionUpdate === "ls_turn" && stored.state === "started" && !fields.parentToolCallId);
-        if (messageKey) this.markItemLogged(sessionId, messageKey);
-        const spawns =
-          stored.sessionUpdate === "tool_call" &&
-          stored.detail?.type === "subagent" &&
-          (stored.detail.action ?? "spawn") === "spawn";
-        this.stmts.insertEventMeta.run(
-          sessionId,
-          seq,
-          stored.sessionUpdate,
-          Buffer.byteLength(item.body),
-          opensTurn ? 1 : 0,
-          fields.toolCallId ?? null,
-          fields.parentToolCallId ?? null,
-          spawns ? 1 : 0,
-        );
-        if (item.itemId) this.markItemLogged(sessionId, item.itemId);
-        if (item.activity && item.ts > maxActivityTs) maxActivityTs = item.ts;
-        out[i] = { sessionId, seq, ts: item.ts, update: stored };
-      }
-      this.stmts.updateSessionSeq.run(seq, maxActivityTs, sessionId);
-      const cached = this.sessionsCache.get(sessionId);
-      if (cached) {
-        this.sessionsCache.set(sessionId, {
-          ...cached,
-          lastSeq: seq,
-          updatedAt: maxActivityTs > 0 ? Math.max(cached.updatedAt, maxActivityTs) : cached.updatedAt,
+    let storedLastSeq: number | undefined;
+    try {
+      const result = this.transaction(() => {
+        const row = this.stmts.selectLastSeq.get(sessionId) as { last_seq: number } | undefined;
+        if (!row) throw new Error(`unknown session ${sessionId}`);
+        storedLastSeq = row.last_seq;
+        let seq = this.nextSeqBase(sessionId, row.last_seq);
+        let maxActivityTs = 0;
+        const out: SessionEvent[] = new Array(prepared.length);
+        for (let i = 0; i < prepared.length; i++) {
+          const item = prepared[i]!;
+          const stored = item.stored;
+          seq += 1;
+          this.stmts.insertEvent.run(sessionId, seq, item.ts, item.body);
+          this.noteBlobRefs(item.body);
+          const fields = stored as { toolCallId?: string; parentToolCallId?: string };
+          const userMessage =
+            stored.sessionUpdate === "user_message_chunk" ||
+            (stored.sessionUpdate === "ls_message" && stored.role === "user" && !stored.parentToolCallId);
+          const messageKey = userMessage && stored.messageId ? `ls:user-present:${stored.messageId}` : undefined;
+          const newUser =
+            userMessage &&
+            (stored.sessionUpdate === "user_message_chunk" || !messageKey || !this.isItemLogged(sessionId, messageKey));
+          const opensTurn =
+            newUser || (stored.sessionUpdate === "ls_turn" && stored.state === "started" && !fields.parentToolCallId);
+          if (messageKey) this.markItemLogged(sessionId, messageKey);
+          const spawns =
+            stored.sessionUpdate === "tool_call" &&
+            stored.detail?.type === "subagent" &&
+            (stored.detail.action ?? "spawn") === "spawn";
+          this.stmts.insertEventMeta.run(
+            sessionId,
+            seq,
+            stored.sessionUpdate,
+            Buffer.byteLength(item.body),
+            opensTurn ? 1 : 0,
+            fields.toolCallId ?? null,
+            fields.parentToolCallId ?? null,
+            spawns ? 1 : 0,
+          );
+          if (item.itemId) this.markItemLogged(sessionId, item.itemId);
+          if (item.activity && item.ts > maxActivityTs) maxActivityTs = item.ts;
+          out[i] = { sessionId, seq, ts: item.ts, update: stored };
+        }
+        this.stmts.updateSessionSeq.run(seq, maxActivityTs, sessionId);
+        const cached = this.sessionsCache.get(sessionId);
+        if (cached) {
+          this.sessionsCache.set(sessionId, {
+            ...cached,
+            lastSeq: seq,
+            updatedAt: maxActivityTs > 0 ? Math.max(cached.updatedAt, maxActivityTs) : cached.updatedAt,
+          });
+        }
+        return out;
+      });
+      if (this.stateDegraded === "full") this.stateDegraded = undefined;
+      return result;
+    } catch (error) {
+      const kind = this.reportStateRuntimeError("appendEventsBatch", error);
+      if (kind === "full" || kind === "io") {
+        let seq = this.unstoredSeqBase(sessionId, storedLastSeq);
+        const cached = this.sessionsCache.get(sessionId);
+        let maxActivityTs = 0;
+        const out = prepared.map((item) => {
+          seq += 1;
+          if (item.activity && item.ts > maxActivityTs) maxActivityTs = item.ts;
+          return { sessionId, seq, ts: item.ts, update: item.stored };
         });
+        if (cached) {
+          this.sessionsCache.set(sessionId, {
+            ...cached,
+            lastSeq: seq,
+            updatedAt: maxActivityTs > 0 ? Math.max(cached.updatedAt, maxActivityTs) : cached.updatedAt,
+          });
+        }
+        return out;
       }
-      return out;
-    });
+      throw error;
+    }
   }
 
   /** Events after `afterSeq`, up to and including `upToSeq` when given. */
@@ -1610,6 +1758,110 @@ export class HostStore {
   }
 
   /**
+   * Non-blocking variant of `searchMessages` that offloads the read-only scan to a lazily spawned
+   * worker thread so large histories never stall the Node.js event loop. Falls back synchronously
+   * for `:memory:` stores or if the worker is unavailable.
+   */
+  async searchMessagesAsync(
+    query: string,
+    limit = 20,
+    budgetMs = 400,
+  ): Promise<{ results: MessageHit[]; truncated: boolean }> {
+    if (this.closed || !query) return { results: [], truncated: false };
+    if (!this.readWorker.usable) {
+      return this.searchMessages(query, limit, budgetMs);
+    }
+    try {
+      return await this.readWorker.searchMessages(query, limit, budgetMs);
+    } catch {
+      if (this.closed) return { results: [], truncated: false };
+      return this.searchMessages(query, limit, budgetMs);
+    }
+  }
+
+  /**
+   * Collects safe, metadata-only database stats for `state.db` and `terminals.db` inside the
+   * owning Host process so external tools (`support-bundle`, `doctor`) never open a second file
+   * handle on Windows or interfere with WAL checkpoints.
+   */
+  dbStats(options?: { includeQuickCheck?: boolean }): StoreDbStats {
+    const fileSize = (p: string): number | undefined => {
+      try {
+        return existsSync(p) ? statSync(p).size : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const isFile = Boolean(this.path && this.path !== ":memory:");
+    const sizeBytes = isFile ? fileSize(this.path) : undefined;
+    const walBytes = isFile ? (fileSize(`${this.path}-wal`) ?? 0) : undefined;
+    const shmBytes = isFile ? (fileSize(`${this.path}-shm`) ?? 0) : undefined;
+
+    if (this.closed) {
+      return {
+        exists: isFile ? sizeBytes !== undefined : false,
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        ...(walBytes !== undefined ? { walBytes } : {}),
+        ...(shmBytes !== undefined ? { shmBytes } : {}),
+        degraded: this.isDegraded,
+        recoveredFromCorruption: this.recoveredFromCorruption,
+        restoredMetadataFromBackup: this.restoredMetadataFromBackup,
+        terminals: this.terminals.stats(),
+      };
+    }
+
+    let sessionCount: number | undefined;
+    let eventCount: number | undefined;
+    let queuedMessageCount: number | undefined;
+    let quickCheck: string | undefined;
+    try {
+      sessionCount = Number((this.db.prepare("SELECT COUNT(*) AS count FROM sessions").get() as { count?: unknown } | undefined)?.count ?? 0);
+      eventCount = Number((this.db.prepare("SELECT COUNT(*) AS count FROM events").get() as { count?: unknown } | undefined)?.count ?? 0);
+      queuedMessageCount = Number(
+        (this.db.prepare("SELECT COUNT(*) AS count FROM queued_messages").get() as { count?: unknown } | undefined)?.count ?? 0,
+      );
+      if (options?.includeQuickCheck) {
+        const quickRows = this.db.prepare("PRAGMA quick_check(1)").all() as Array<Record<string, unknown>>;
+        const firstVal = quickRows[0] ? Object.values(quickRows[0])[0] : undefined;
+        quickCheck = typeof firstVal === "string" ? firstVal : "unknown";
+      }
+    } catch (error) {
+      this.reportStateRuntimeError("dbStats", error);
+      quickCheck = error instanceof Error ? error.message : String(error);
+    }
+
+    return {
+      exists: isFile ? sizeBytes !== undefined : true,
+      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+      ...(walBytes !== undefined ? { walBytes } : {}),
+      ...(shmBytes !== undefined ? { shmBytes } : {}),
+      ...(sessionCount !== undefined ? { sessionCount } : {}),
+      ...(eventCount !== undefined ? { eventCount } : {}),
+      ...(queuedMessageCount !== undefined ? { queuedMessageCount } : {}),
+      ...(quickCheck !== undefined ? { quickCheck } : {}),
+      degraded: this.isDegraded,
+      recoveredFromCorruption: this.recoveredFromCorruption,
+      restoredMetadataFromBackup: this.restoredMetadataFromBackup,
+      terminals: this.terminals.stats(),
+    };
+  }
+
+  /** Non-blocking variant of `dbStats()` that runs `PRAGMA quick_check(1)` on the read worker. */
+  async dbStatsAsync(): Promise<StoreDbStats> {
+    const base = this.dbStats({ includeQuickCheck: false });
+    if (this.closed) return base;
+    if (this.readWorker.usable) {
+      try {
+        base.quickCheck = await this.readWorker.quickCheck();
+        return base;
+      } catch {
+        // Fall through to lightweight synchronous quick_check if worker failed.
+      }
+    }
+    return this.dbStats({ includeQuickCheck: true });
+  }
+
+  /**
    * Tool calls whose latest status in one session's log is still pending or in progress. Walks
    * that session's tool events through `event_meta_by_tool` and reads only `$.status` inside
    * SQLite: no event body reaches JavaScript.
@@ -1706,6 +1958,7 @@ export class HostStore {
       const position = next?.next_pos ?? 0;
       this.stmts.insertClientMessage.run(sessionId, clientMessageId, ts, "queued");
       this.stmts.insertQueuedMessage.run(sessionId, clientMessageId, position, JSON.stringify(content), ts, ts);
+      this.markMetadataDirty();
       return "queued";
     });
   }
@@ -1728,6 +1981,7 @@ export class HostStore {
       this.stmts.updateClientMessageStatus.run("delivered", sessionId, clientMessageId);
       this.stmts.deleteQueuedMessage.run(sessionId, clientMessageId);
     });
+    this.markMetadataDirty();
   }
 
   /** Reverts an in-flight queued prompt back to `queued` when dispatch failed before acceptance. */
@@ -1751,6 +2005,7 @@ export class HostStore {
       if (!row || row.status !== "queued") return { removed: false };
       this.stmts.deleteQueuedMessage.run(sessionId, clientMessageId);
       this.stmts.releaseClientMessage.run(sessionId, clientMessageId);
+      this.markMetadataDirty();
       const content = parseQueuedContent(row.content);
       return content ? { removed: true, content } : { removed: true };
     });
@@ -1778,6 +2033,7 @@ export class HostStore {
       for (let index = 0; index < ordered.length; index += 1) {
         this.stmts.updateQueuedPosition.run(index, ts, sessionId, ordered[index]!.client_message_id);
       }
+      this.markMetadataDirty();
     });
   }
 
@@ -1876,6 +2132,9 @@ export class HostStore {
   setDriverState(sessionId: string, key: string, value: string): void {
     if (this.closed) return;
     this.stmts.setDriverState.run(sessionId, key, value);
+    if (key !== "archived-slimmed" && key !== "asyncQuestions") {
+      this.markMetadataDirty();
+    }
   }
 
   /** Small values a driver keeps for the agent as a whole across restarts (what it last said its models were). */
@@ -1888,12 +2147,14 @@ export class HostStore {
   setAgentState(agent: string, key: string, value: string): void {
     if (this.closed) return;
     this.stmts.setAgentState.run(agent, key, value);
+    this.markMetadataDirty();
   }
 
   /** Forgets what was kept for an agent: another agent may come to have its id. */
   clearAgentState(agent: string): void {
     if (this.closed) return;
     this.stmts.clearAgentState.run(agent);
+    this.markMetadataDirty();
   }
 
   releaseClientMessage(sessionId: string, clientMessageId: string): void {
@@ -1902,6 +2163,7 @@ export class HostStore {
       this.stmts.deleteQueuedMessage.run(sessionId, clientMessageId);
       this.stmts.releaseClientMessage.run(sessionId, clientMessageId);
     });
+    this.markMetadataDirty();
   }
 
   /**
@@ -2141,76 +2403,214 @@ export class HostStore {
     return { sessionsCompacted, removedRows };
   }
 
+  private noteBlobRefs(body: string): void {
+    if (!this.blobRefs && !this.blobScan) return;
+    for (const sha of blobRefsIn(body)) {
+      this.blobRefs?.add(sha);
+      this.blobScan?.refs.add(sha);
+    }
+  }
+
   /**
-   * Slims heavy inline media and large `rawOutput`/`rawInput` payloads in archived sessions older
-   * than `maxAgeMs` (default `LINKSHELL_ARCHIVED_SLIM_DAYS` or 30 days) so legacy DBs shrink over time.
+   * Reads which blobs the event log names, a bounded batch at a time from where the last call stopped
+   * (SQLite tests each body; only those naming a blob come back to JS). True when a full pass has finished.
    */
-  slimArchivedSessions(
+  private scanBlobRefs(deadlineMs: number): boolean {
+    const scan = (this.blobScan ??= { refs: new Set() });
+    const first = this.db.prepare(
+      `SELECT session_id, seq, CASE WHEN instr(body, '${BLOB_URI_PREFIX}') > 0 THEN body END AS body
+       FROM events ORDER BY session_id, seq LIMIT ?`,
+    );
+    const next = this.db.prepare(
+      `SELECT session_id, seq, CASE WHEN instr(body, '${BLOB_URI_PREFIX}') > 0 THEN body END AS body
+       FROM events WHERE (session_id, seq) > (?, ?) ORDER BY session_id, seq LIMIT ?`,
+    );
+    for (;;) {
+      const rows = (scan.after ? next.all(scan.after.sessionId, scan.after.seq, BLOB_SCAN_BATCH) : first.all(BLOB_SCAN_BATCH)) as {
+        session_id: string;
+        seq: number;
+        body: string | null;
+      }[];
+      for (const row of rows) if (row.body) for (const sha of blobRefsIn(row.body)) scan.refs.add(sha);
+      const last = rows.at(-1);
+      if (last) scan.after = { sessionId: last.session_id, seq: last.seq };
+      if (rows.length < BLOB_SCAN_BATCH) {
+        this.blobRefs = scan.refs;
+        this.blobScan = undefined;
+        return true;
+      }
+      if (Date.now() >= deadlineMs) return false;
+    }
+  }
+
+  /**
+   * Slims the stored rows of cold sessions: archived ones, and ones nothing has happened in for
+   * `coldAgeMs` (default `LINKSHELL_COLD_SLIM_DAYS` or 7 days) that are not running, waiting or in
+   * `excludeIds` (attached). Only what no client shows changes: inline pictures move to the blob store,
+   * rows are capped as new writes are (`capStoredUpdate`), and a raw result that repeats its call's final
+   * content is cut (`dropRedundantRawOutput`). Rows, seqs and everything else a client reads stay.
+   *
+   * Resumable and idempotent: each session keeps `slimmed-seq`, the last seq it has been slimmed to, in the
+   * same transaction as the rows; a session is a candidate again only once it has newer events.
+   */
+  slimColdSessions(
     now = Date.now(),
-    options: { maxAgeMs?: number; maxSessions?: number; budgetMs?: number } = {},
-  ): { slimmedSessions: number; slimmedRows: number } {
-    if (this.closed) return { slimmedSessions: 0, slimmedRows: 0 };
-    const envDays = Number(process.env.LINKSHELL_ARCHIVED_SLIM_DAYS);
-    const defaultDays = Number.isFinite(envDays) && envDays > 0 ? envDays : 30;
-    const cutoff = now - (options.maxAgeMs ?? defaultDays * 24 * 60 * 60 * 1000);
-    const maxSessions = Math.max(1, Math.trunc(options.maxSessions ?? 10));
+    options: { coldAgeMs?: number; archivedAgeMs?: number; maxSessions?: number; budgetMs?: number; excludeIds?: ReadonlySet<string> } = {},
+  ): { slimmedSessions: number; slimmedRows: number; more: boolean } {
+    if (this.closed) return { slimmedSessions: 0, slimmedRows: 0, more: false };
+    const envDays = Number(process.env.LINKSHELL_COLD_SLIM_DAYS);
+    const coldDays = Number.isFinite(envDays) && envDays > 0 ? envDays : 7;
+    const coldCutoff = now - (options.coldAgeMs ?? coldDays * 24 * 60 * 60 * 1000);
+    const archivedCutoff = now - (options.archivedAgeMs ?? 0);
+    const maxSessions = Math.max(1, Math.trunc(options.maxSessions ?? 50));
     const budgetMs = options.budgetMs ?? 150;
-    const deadlineMs = Number.isFinite(budgetMs) ? Date.now() + Math.max(1, budgetMs) : undefined;
-    const sessions = this.db
+    const deadlineMs = Number.isFinite(budgetMs) ? Date.now() + Math.max(1, budgetMs) : Infinity;
+    const candidates = this.db
       .prepare(
-        `SELECT s.id FROM sessions s
-         WHERE s.archived = 1 AND s.updated_at < ?
-           AND NOT EXISTS (SELECT 1 FROM driver_state d WHERE d.session_id = s.id AND d.key = 'archived-slimmed' AND d.value = '1')
+        `SELECT s.id, s.last_seq, COALESCE(CAST(d.value AS INTEGER), 0) AS slimmed
+         FROM sessions s
+         LEFT JOIN driver_state d ON d.session_id = s.id AND d.key = 'slimmed-seq'
+         WHERE s.last_seq > COALESCE(CAST(d.value AS INTEGER), 0)
+           AND ((s.archived = 1 AND s.updated_at <= ?)
+             OR (s.archived = 0 AND s.updated_at < ? AND s.state NOT IN ('running', 'waiting')))
          ORDER BY s.updated_at ASC
          LIMIT ?`,
       )
-      .all(cutoff, maxSessions) as { id: string }[];
-    if (sessions.length === 0) return { slimmedSessions: 0, slimmedRows: 0 };
-
-    const heavyRowsStmt = this.db.prepare(
-      `SELECT e.seq, e.body FROM event_meta m
-       JOIN events e ON e.session_id = m.session_id AND e.seq = m.seq
-       WHERE m.session_id = ? AND m.bytes > 16384
-       ORDER BY m.seq ASC`,
+      .all(archivedCutoff, coldCutoff, maxSessions + (options.excludeIds?.size ?? 0)) as { id: string; last_seq: number; slimmed: number }[];
+    // Which rows first (small index reads), then each body on its own: a deadline is then never more than
+    // one row away, however large the rows of a batch are.
+    const heavyRows = this.db.prepare(
+      `SELECT seq, tool FROM event_meta
+       WHERE session_id = ? AND seq > ? AND seq <= ? AND bytes > ?
+       ORDER BY seq ASC
+       LIMIT ?`,
     );
+    const rowBody = this.db.prepare("SELECT body FROM events WHERE session_id = ? AND seq = ?");
+    const laterForTool = this.db.prepare("SELECT 1 FROM event_meta WHERE session_id = ? AND tool = ? AND seq > ? LIMIT 1");
     const updEvent = this.db.prepare("UPDATE events SET body = ? WHERE session_id = ? AND seq = ?");
-    const updMeta = this.db.prepare("UPDATE event_meta SET bytes = ? WHERE session_id = ? AND seq = ?");
     let slimmedSessions = 0;
     let slimmedRows = 0;
+    let more = false;
 
-    for (const { id } of sessions) {
-      if (slimmedSessions > 0 && deadlineMs !== undefined && Date.now() >= deadlineMs) break;
-      const heavy = heavyRowsStmt.all(id) as { seq: number; body: string }[];
-      this.transaction(() => {
-        for (const row of heavy) {
-          let parsed: SessionUpdate;
-          try {
-            parsed = JSON.parse(row.body) as SessionUpdate;
-          } catch {
-            continue;
-          }
-          // Externalize any legacy inline images/blobs and drop heavy rawOutput/rawInput fields on old archived turns.
-          const externalized = this.blobs.externalizeUpdate(parsed);
-          let slimmed: SessionUpdate = capStoredUpdate(externalized);
-          if (slimmed.sessionUpdate === "tool_call" || slimmed.sessionUpdate === "tool_call_update") {
-            const rec = slimmed as Record<string, unknown>;
-            if (rec.rawOutput !== undefined || rec.rawInput !== undefined) {
-              const { rawOutput: _ro, rawInput: _ri, ...rest } = rec;
-              slimmed = rest as SessionUpdate;
+    let visited = 0;
+    let progressed = false;
+    for (const session of candidates) {
+      if (options.excludeIds?.has(session.id)) continue;
+      if (visited++ >= maxSessions) {
+        more = true;
+        break;
+      }
+      let cursor = session.slimmed;
+      let done = false;
+      while (!done) {
+        if (progressed && Date.now() >= deadlineMs) break;
+        progressed = true;
+        const rows = heavyRows.all(session.id, cursor, session.last_seq, COLD_SLIM_MIN_BYTES, COLD_SLIM_BATCH) as {
+          seq: number;
+          tool: string | null;
+        }[];
+        this.transaction(() => {
+          let processed = 0;
+          for (const row of rows) {
+            // Past the deadline only after at least one row, so every call makes progress.
+            if (processed > 0 && Date.now() >= deadlineMs) break;
+            processed++;
+            cursor = row.seq;
+            const body = (rowBody.get(session.id, row.seq) as { body: string } | undefined)?.body;
+            if (body === undefined) continue;
+            let parsed: SessionUpdate;
+            try {
+              parsed = JSON.parse(body) as SessionUpdate;
+            } catch {
+              continue;
             }
-          }
-          const nextBody = JSON.stringify(slimmed);
-          if (nextBody.length < row.body.length) {
-            updEvent.run(nextBody, id, row.seq);
-            updMeta.run(Buffer.byteLength(nextBody, "utf8"), id, row.seq);
+            // Before externalizing, so a picture about to be dropped is never written to the blob store.
+            const final = row.tool !== null && laterForTool.get(session.id, row.tool, row.seq) === undefined;
+            const slimmed = capStoredUpdate(this.blobs.externalizeUpdate(final ? dropRedundantRawOutput(parsed) : parsed));
+            if (slimmed === parsed) continue;
+            const nextBody = JSON.stringify(slimmed);
+            if (nextBody.length >= body.length) continue;
+            // `event_meta.bytes` stays: it is what pages are measured in, and a client paging back
+            // through this session mid-slim must get the same page boundaries.
+            updEvent.run(nextBody, session.id, row.seq);
+            this.noteBlobRefs(nextBody);
             slimmedRows++;
           }
-        }
-        this.setDriverState(id, "archived-slimmed", "1");
-      });
+          if (processed === rows.length && rows.length < COLD_SLIM_BATCH) {
+            cursor = session.last_seq;
+            done = true;
+          }
+          if (cursor > session.slimmed) this.stmts.setDriverState.run(session.id, "slimmed-seq", String(cursor));
+        });
+      }
+      if (!done) {
+        more = true;
+        break;
+      }
       slimmedSessions++;
     }
-    return { slimmedSessions, slimmedRows };
+    return { slimmedSessions, slimmedRows, more };
+  }
+
+  /**
+   * One bounded slice of giving disk space back: learn which blobs the log names, slim cold sessions, then
+   * (when the database is incremental) return free pages to the file system. `more` when work is left; the
+   * host calls again soon while idle instead of waiting for the next periodic maintenance.
+   */
+  reclaimStorage(
+    now = Date.now(),
+    options: { budgetMs?: number; excludeIds?: ReadonlySet<string>; coldAgeMs?: number; archivedAgeMs?: number } = {},
+  ): { slimmedRows: number; vacuumedPages: number; more: boolean } {
+    if (this.closed || this.stateDegraded) return { slimmedRows: 0, vacuumedPages: 0, more: false };
+    const budgetMs = options.budgetMs ?? 100;
+    const deadlineMs = Number.isFinite(budgetMs) ? Date.now() + Math.max(1, budgetMs) : Infinity;
+    let more = false;
+    if (!this.blobRefs || this.blobScan) {
+      try {
+        if (!this.scanBlobRefs(deadlineMs)) more = true;
+      } catch (error) {
+        this.reportStateRuntimeError("scanBlobRefs", error);
+      }
+    }
+    let slimmedRows = 0;
+    if (Date.now() < deadlineMs) {
+      try {
+        const slim = this.slimColdSessions(now, {
+          budgetMs: deadlineMs - Date.now(),
+          excludeIds: options.excludeIds,
+          coldAgeMs: options.coldAgeMs,
+          archivedAgeMs: options.archivedAgeMs,
+        });
+        slimmedRows = slim.slimmedRows;
+        if (slim.more) more = true;
+      } catch (error) {
+        this.reportStateRuntimeError("slimColdSessions", error);
+      }
+    } else {
+      more = true;
+    }
+    let vacuumedPages = 0;
+    try {
+      const { auto_vacuum: mode } = this.db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number };
+      if (mode === 2) {
+        const page = this.db.prepare("PRAGMA freelist_count");
+        let free = (page.get() as { freelist_count: number }).freelist_count;
+        while (free > 0 && Date.now() < deadlineMs) {
+          this.db.exec(`PRAGMA incremental_vacuum(${VACUUM_STEP_PAGES})`);
+          const left = (page.get() as { freelist_count: number }).freelist_count;
+          vacuumedPages += free - left;
+          if (left >= free) break;
+          free = left;
+        }
+        // Left only for lack of time (no progress means a reader holds the pages: try at the next maintenance).
+        if (free > 0 && vacuumedPages > 0) more = true;
+        // The file shrinks when the WAL is checkpointed; PASSIVE never waits on a reader.
+        if (vacuumedPages > 0) this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+      }
+    } catch {
+      // Best-effort: free pages are reused by later writes anyway.
+    }
+    return { slimmedRows, vacuumedPages, more };
   }
 
   /**
@@ -2220,9 +2620,10 @@ export class HostStore {
    *   without ever pruning past `terminal_snapshots.frame`.
    * - Prunes `client_messages` older than 30 days.
    * - Retains `removed_sessions` tombstones by count cap (default latest 50,000) so deleted sessions never resurrect.
-   * - Prunes external media blobs over budget (LRU).
-   * - When idle, compacts cold/archived sessions, slims aged archived sessions, runs `PRAGMA incremental_vacuum(512)`
-   *   and `PRAGMA wal_checkpoint(TRUNCATE)`; when active, runs non-blocking `PRAGMA wal_checkpoint(PASSIVE)`.
+   * - Removes external media blobs no event names any more (never one that is still named).
+   * - When idle, compacts cold/archived sessions, runs a `reclaimStorage` slice (blob references, cold-session
+   *   slimming, `incremental_vacuum`) and `PRAGMA wal_checkpoint(TRUNCATE)`; when active, runs non-blocking
+   *   `PRAGMA wal_checkpoint(PASSIVE)`.
    */
   runMaintenance(
     now = Date.now(),
@@ -2231,9 +2632,11 @@ export class HostStore {
       ephemeralMaxAgeMs?: number;
       maxTerminalFrames?: number;
       maxRemovedSessions?: number;
-      archivedSlimAgeMs?: number;
+      coldSlimAgeMs?: number;
       compactCold?: boolean;
-      slimArchived?: boolean;
+      slimCold?: boolean;
+      /** Attached sessions: never slimmed while a client may be reading them. */
+      excludeIds?: ReadonlySet<string>;
       idle?: boolean;
       budgetMs?: number;
       checkpointMode?: "auto" | "passive";
@@ -2244,7 +2647,9 @@ export class HostStore {
     prunedRemovedSessions: number;
     prunedBlobs: number;
     compactedRows: number;
-    slimmedArchivedRows: number;
+    slimmedRows: number;
+    /** Reclaiming has work left: call `reclaimStorage` again soon. */
+    reclaimPending: boolean;
   } {
     if (this.closed) {
       return {
@@ -2253,7 +2658,8 @@ export class HostStore {
         prunedRemovedSessions: 0,
         prunedBlobs: 0,
         compactedRows: 0,
-        slimmedArchivedRows: 0,
+        slimmedRows: 0,
+        reclaimPending: false,
       };
     }
     const terminalCutoff = now - (options.terminalFramesMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000);
@@ -2261,109 +2667,87 @@ export class HostStore {
     const maxTerminalFrames = Math.max(1, Math.trunc(options.maxTerminalFrames ?? 8_192));
     const maxRemovedSessions = Math.max(0, Math.trunc(options.maxRemovedSessions ?? 50_000));
 
-    let prunedTerminalFrames = 0;
-    let prunedClientMessages: number;
+    let prunedClientMessages = 0;
     let prunedRemovedSessions = 0;
 
-    this.db.exec("BEGIN IMMEDIATE");
     try {
-      prunedTerminalFrames += Number(
-        this.db
-          .prepare(
-            `DELETE FROM terminal_frames
-             WHERE terminal_id IN (SELECT id FROM terminals WHERE ended = 1 AND active_at < ?)`,
-          )
-          .run(terminalCutoff).changes,
-      );
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        prunedClientMessages = Number(
+          this.db.prepare("DELETE FROM client_messages WHERE ts < ? AND status NOT IN ('queued', 'dispatching')").run(ephemeralCutoff).changes,
+        );
+        this.db.prepare("DELETE FROM queued_messages WHERE status = 'indeterminate' AND updated_at < ?").run(ephemeralCutoff);
 
-      const oversizedTerminals = this.db
-        .prepare(
-          `SELECT terminal_id
-           FROM terminal_frames
-           GROUP BY terminal_id
-           HAVING COUNT(*) > ?`,
-        )
-        .all(maxTerminalFrames) as { terminal_id: string }[];
-      if (oversizedTerminals.length > 0) {
-        const windowCutoffStmt = this.db.prepare(
-          `SELECT frame FROM terminal_frames
-           WHERE terminal_id = ?
-           ORDER BY frame DESC
-           LIMIT 1 OFFSET ?`,
-        );
-        const pruneWindowStmt = this.db.prepare(
-          "DELETE FROM terminal_frames WHERE terminal_id = ? AND frame < ?",
-        );
-        for (const { terminal_id: terminalId } of oversizedTerminals) {
-          const row = windowCutoffStmt.get(terminalId, maxTerminalFrames - 1) as { frame: number } | undefined;
-          if (row !== undefined) {
-            // Never prune past `terminal_snapshots.frame` or replay from the snapshot would have a gap.
-            const snap = this.stmts.terminalSnapshot.get(terminalId) as { frame: number } | undefined;
-            const cutoff = snap ? Math.min(row.frame, snap.frame + 1) : row.frame;
-            if (cutoff > 1) {
-              prunedTerminalFrames += Number(pruneWindowStmt.run(terminalId, cutoff).changes);
-            }
-          }
+        const { total: totalRemoved } = this.db
+          .prepare("SELECT COUNT(*) AS total FROM removed_sessions")
+          .get() as { total: number };
+        if (totalRemoved > maxRemovedSessions) {
+          prunedRemovedSessions = Number(
+            this.db
+              .prepare(
+                `DELETE FROM removed_sessions
+                 WHERE id IN (
+                   SELECT id FROM removed_sessions
+                   ORDER BY ts ASC, id ASC
+                   LIMIT ?
+                 )`,
+              )
+              .run(totalRemoved - maxRemovedSessions).changes,
+          );
         }
+
+        this.db.exec("COMMIT");
+      } catch (error) {
+        try { this.db.exec("ROLLBACK"); } catch {}
+        throw error;
       }
-
-      prunedClientMessages = Number(
-        this.db.prepare("DELETE FROM client_messages WHERE ts < ? AND status NOT IN ('queued', 'dispatching')").run(ephemeralCutoff).changes,
-      );
-      this.db.prepare("DELETE FROM queued_messages WHERE status = 'indeterminate' AND updated_at < ?").run(ephemeralCutoff);
-
-      const { total: totalRemoved } = this.db
-        .prepare("SELECT COUNT(*) AS total FROM removed_sessions")
-        .get() as { total: number };
-      if (totalRemoved > maxRemovedSessions) {
-        prunedRemovedSessions = Number(
-          this.db
-            .prepare(
-              `DELETE FROM removed_sessions
-               WHERE id IN (
-                 SELECT id FROM removed_sessions
-                 ORDER BY ts ASC, id ASC
-                 LIMIT ?
-               )`,
-            )
-            .run(totalRemoved - maxRemovedSessions).changes,
-        );
-      }
-
-      this.db.exec("COMMIT");
     } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
+      const kind = this.reportStateRuntimeError("runMaintenance", error);
+      if (kind !== "full" && kind !== "io" && kind !== "corrupt") throw error;
     }
 
     const budgetMs = options.budgetMs ?? 250;
     const deadlineMs = Number.isFinite(budgetMs) ? Date.now() + Math.max(1, budgetMs) : Infinity;
-    const prunedBlobs = this.blobs.prune().removedFiles;
+    const prunedBlobs = this.pruneBlobs();
     const isIdle = options.idle ?? !this.hasBusySession();
     let compactedRows = 0;
-    let slimmedArchivedRows = 0;
+    let slimmedRows = 0;
+    let reclaimPending = false;
 
-    if (isIdle) {
+    const useTruncate = isIdle && options.checkpointMode !== "passive" && Date.now() < deadlineMs;
+    const prunedTerminalFrames = this.terminals.prune({
+      terminalCutoff,
+      maxTerminalFrames,
+      idle: isIdle,
+      useTruncate,
+    });
+
+    if (isIdle && !this.stateDegraded) {
       if (options.compactCold !== false && Date.now() < deadlineMs) {
         const remaining = Number.isFinite(deadlineMs) ? Math.max(10, deadlineMs - Date.now()) : Infinity;
-        compactedRows = this.compactPendingSessions({ budgetMs: remaining }).removedRows;
-      }
-      if (options.slimArchived !== false && Date.now() < deadlineMs) {
-        const remaining = Number.isFinite(deadlineMs) ? Math.max(10, deadlineMs - Date.now()) : Infinity;
-        slimmedArchivedRows = this.slimArchivedSessions(now, { maxAgeMs: options.archivedSlimAgeMs, budgetMs: remaining }).slimmedRows;
-      }
-      if (Date.now() < deadlineMs) {
         try {
-          this.db.exec("PRAGMA incremental_vacuum(512)");
-        } catch {
-          // Best-effort freelist reclamation.
+          compactedRows = this.compactPendingSessions({ budgetMs: remaining }).removedRows;
+        } catch (error) {
+          this.reportStateRuntimeError("compactPendingSessions", error);
         }
+      }
+      if (options.slimCold !== false) {
+        // A new scan each run, so blobs of sessions removed since the last one become orphans.
+        if (this.blobRefs && !this.blobScan) this.blobScan = { refs: new Set() };
+        const remaining = Number.isFinite(deadlineMs) ? Math.max(10, deadlineMs - Date.now()) : Infinity;
+        const reclaimed = this.reclaimStorage(now, { budgetMs: remaining, excludeIds: options.excludeIds, coldAgeMs: options.coldSlimAgeMs });
+        slimmedRows = reclaimed.slimmedRows;
+        reclaimPending = reclaimed.more;
       }
     }
 
-    const useTruncate = isIdle && options.checkpointMode !== "passive" && Date.now() < deadlineMs;
+    if (!this.stateDegraded && this.backupPath && (this.metadataDirty || !existsSync(this.backupPath))) {
+      this.flushMetadataBackup();
+    }
+
+    const finalUseTruncate = isIdle && options.checkpointMode !== "passive" && Date.now() < deadlineMs;
     try {
-      this.db.exec(`PRAGMA wal_checkpoint(${useTruncate ? "TRUNCATE" : "PASSIVE"})`);
+      this.db.exec(`PRAGMA wal_checkpoint(${finalUseTruncate ? "TRUNCATE" : "PASSIVE"})`);
     } catch {
       // Checkpoint is best-effort and never fails maintenance if another handle holds the WAL.
     }
@@ -2375,8 +2759,17 @@ export class HostStore {
       prunedRemovedSessions,
       prunedBlobs,
       compactedRows,
-      slimmedArchivedRows,
+      slimmedRows,
+      reclaimPending,
     };
+  }
+
+  /** Deletes blobs no event names (after a grace period); before the first complete scan, none. */
+  private pruneBlobs(): number {
+    const refs = this.blobRefs;
+    // A database recovered from corruption lost its events; the quarantined copy may still name these blobs.
+    const keepAll = !refs || this.recoveredFromCorruption;
+    return this.blobs.prune(undefined, { isReferenced: keepAll ? () => true : (sha) => refs.has(sha) }).removedFiles;
   }
 
   /** Fast check for any non-archived stored session in `running` or `waiting` state. */

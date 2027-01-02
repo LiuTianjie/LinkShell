@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
-import sharp from "sharp";
 import { encodePreviewFrame, PREVIEW_MAX_BYTES, previewFrameSchema, type PreviewFrame } from "@linkshell/wire";
 import { z } from "zod";
+import { encodeImage } from "./image-worker.js";
 
 export const previewCaptureSchema = z.object({ bundleId: z.string().max(256).regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/), title: z.string().min(1).max(512).optional(), app: z.boolean().optional() });
 export type PreviewCaptureTarget = z.infer<typeof previewCaptureSchema>;
@@ -86,17 +86,19 @@ export class ComputerPreviews {
         if (!input.dataUrl || input.dataUrl.length > 4 * 1024 * 1024 || !/^data:image\/(jpeg|png|webp);base64,/.test(input.dataUrl)) continue;
         const source = Buffer.from(input.dataUrl.slice(input.dataUrl.indexOf(",") + 1), "base64");
         // Stay within the frame size older decoders accept, even on detailed screens.
-        const encode = (width: number, quality: number) => sharp(source, { limitInputPixels: 16_000_000, animated: false })
-          .rotate().resize({ width, height: width * 1.5, fit: "inside", withoutEnlargement: true })
-          .webp({ quality, effort: 2 }).toBuffer({ resolveWithObject: true });
-        let result = await encode(960, 80);
-        if (result.data.length > PREVIEW_MAX_BYTES) result = await encode(640, 60);
-        if (result.data.length > PREVIEW_MAX_BYTES) result = await encode(320, 35);
-        if (this.closed || !this.persistence.exists(id) || result.data.length > PREVIEW_MAX_BYTES || this.pending.has(id)) continue;
+        let encoded;
+        try {
+          const result = await encodeImage({ op: "preview", input: source, maxBytes: PREVIEW_MAX_BYTES, widths: [{ width: 960, quality: 80 }, { width: 640, quality: 60 }, { width: 320, quality: 35 }] });
+          encoded = { data: result.data, info: { width: result.width ?? 0, height: result.height ?? 0 } };
+        } catch (error) {
+          this.persistence.log(`[computer-preview] encoding skipped: ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+        if (this.closed || !this.persistence.exists(id) || encoded.data.length > PREVIEW_MAX_BYTES || this.pending.has(id)) continue;
         const frame: PreviewFrame = {
-          id: createHash("sha256").update(input.target).update(result.data).digest("hex"),
-          target: input.target, capturedAt: input.capturedAt, width: result.info.width, height: result.info.height,
-          mimeType: "image/webp", bytes: result.data,
+          id: createHash("sha256").update(input.target).update(encoded.data).digest("hex"),
+          target: input.target, capturedAt: input.capturedAt, width: encoded.info.width, height: encoded.info.height,
+          mimeType: "image/webp", bytes: encoded.data,
         };
         const changed = this.read(id)?.frame?.id !== frame.id;
         const toolSourceId = input.sourceId.startsWith("capture:") ? this.read(id)?.toolSourceId : input.sourceId;

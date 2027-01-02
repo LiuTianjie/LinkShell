@@ -1,4 +1,4 @@
-import { subagentDisplay } from "@linkshell/client-core";
+import { sessionSubagents, subagentDisplay } from "@linkshell/client-core";
 import type { BackgroundTask, SubagentInfo } from "@linkshell/wire";
 import { router, useLocalSearchParams } from "expo-router";
 import { useIsFocused } from "expo-router/react-navigation";
@@ -158,7 +158,13 @@ export function SubagentsScreen() {
   const records = useClient((state) => state.tasks[id]);
   const taskCounts = useClient((state) => state.sessions[id]?.tasks);
   const tasks = useMemo(() => Object.values(records ?? {}).sort((a, b) => b.startedAt - a.startedAt), [records]);
-  const listed = useClient((state) => state.subagents[id]);
+  const subagentRecords = useClient((state) => state.subagents[id]);
+  const timelineItems = useClient((state) => state.views[id]?.items);
+  // The computer's list and what the timeline already shows, as one: the count above the composer is counted from the same entries.
+  const listed = useMemo(() => {
+    const entries = sessionSubagents(timelineItems ? { items: timelineItems } : undefined, subagentRecords);
+    return subagentRecords || entries.length ? entries : undefined;
+  }, [subagentRecords, timelineItems]);
   const workflows = useClient((state) => state.workflows[id]);
   const runs = useMemo(() => Object.values(workflows ?? {}).sort((a, b) => b.startedAt - a.startedAt), [workflows]);
   // Keep parent → child hierarchy visible for Boost / Teamwork / Swarm trees while surfacing running branches first.

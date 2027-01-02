@@ -8,6 +8,7 @@ import type { Readable } from "node:stream";
 import type { Socket } from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
 import { localWebSocket } from "@linkshell/host/local-transport";
+import { hostPaths } from "@linkshell/host/core";
 import { gatewayStatusSchema, isMethodName, machineInfoSchema, type GatewayStatus, type MachineEntry, type MachineInfo } from "@linkshell/wire";
 import { ACCOUNT_ANON_KEY, ACCOUNT_URL, drainAccountRefreshOnExit, getValidToken, loadAuth } from "../auth.js";
 import { cachedMembership, cacheMembership } from "../pro-membership.js";
@@ -21,7 +22,7 @@ import { LoginError } from "./login-error.js";
 import { runLogout } from "./logout.js";
 import { appendHostDiagnosticLog, findRecentMacCrashReport, isHostStarting } from "../utils/daemon.js";
 import { parsePid } from "../utils/pid.js";
-import { followAccountGateway, refreshGateway, resolveHostMode, restartHost, silenceSqliteWarning, startHost } from "./host.js";
+import { followAccountGateway, normalizeHostMode, readHostConfig, refreshGateway, resolveHostMode, restartHost, silenceSqliteWarning, startHost, type HostModeStatus } from "./host.js";
 import { DesktopClientState, validStorageKey } from "./desktop-workspace-state.js";
 import { HostControlWatcher, type HostLiveState } from "./desktop-host-watcher.js";
 import { HostSelfHealer } from "./desktop-host-healer.js";
@@ -493,6 +494,29 @@ function localComputerFromLive(live: HostLiveState | undefined, home: string): L
   };
 }
 
+const HOST_MODE_REUSE_MS = 1_000;
+const hostModeQueries = new Map<string, { query: Promise<HostModeStatus>; settledAt?: number }>();
+
+/**
+ * Snapshots asked for within a second of each other (a launch asks for several) share one service-manager query.
+ * An action can change the answer, so it forgets the last one (`forgetHostMode`).
+ */
+function currentHostMode(home: string): Promise<HostModeStatus> {
+  const last = hostModeQueries.get(home);
+  if (last && (last.settledAt === undefined || Date.now() - last.settledAt < HOST_MODE_REUSE_MS)) return last.query;
+  const entry: { query: Promise<HostModeStatus>; settledAt?: number } = {
+    query: Promise.resolve(resolveHostMode(home))
+      .catch(() => ({ hostMode: "app" as const, serviceInstalled: false, serviceRunning: false }))
+      .finally(() => { entry.settledAt = Date.now(); }),
+  };
+  hostModeQueries.set(home, entry);
+  return entry.query;
+}
+
+function forgetHostMode(home: string): void {
+  hostModeQueries.delete(home);
+}
+
 async function workspaceSnapshot(
   home: string,
   hostSocket: string,
@@ -514,13 +538,13 @@ async function workspaceSnapshot(
   const [live, modeStatus] = await Promise.all([
     cachedLive === null ? Promise.resolve(undefined) : (cachedLive ? Promise.resolve(cachedLive) : hostSnapshotRpc(hostSocket, upstreams)),
     typeof resolveHostMode === "function"
-      ? Promise.resolve(resolveHostMode(home)).catch(() => ({ hostMode: "app" as const, serviceInstalled: false, serviceRunning: false }))
+      ? currentHostMode(home)
       : Promise.resolve({ hostMode: "app" as const, serviceInstalled: false, serviceRunning: false }),
   ]);
   let password = live?.accessPassword;
   if (typeof password !== "boolean") {
     try {
-      const { AccessControl } = await import("@linkshell/host");
+      const { AccessControl } = await import("@linkshell/host/core");
       password = new AccessControl(home).enabled;
     } catch {
       password = false;
@@ -563,12 +587,23 @@ export async function startDesktopWorkspace(options: {
   silenceSqliteWarning();
   const home = options.home ?? process.env.LINKSHELL_HOME ?? join(homedir(), ".linkshell");
   const version = options.version ?? "";
-  const [assets, state, hostModule] = await Promise.all([
+  // A standalone app's host reads the login shell's environment before it answers (half a second, up to 8 s on a
+  // heavy profile). When this launch is the one that starts the host, read it here while the window loads: the
+  // startup action spawns the host at once and passes it on its stdin. Memory only: it carries the user's API keys.
+  let loginShellEnv: Promise<NodeJS.ProcessEnv | undefined> | undefined;
+  if (options.hostSocket === undefined && process.platform === "darwin" && process.env.LINKSHELL_APP_BUNDLE &&
+      !existsSync(join(home, "host.pid")) && normalizeHostMode(readHostConfig(home).hostMode) !== "service") {
+    loginShellEnv = import("@linkshell/host/shell-env")
+      // Unreadable, it is what the host would have ended with too (common install paths), after the same budget.
+      .then(({ resolveLoginShellEnv }) => resolveLoginShellEnv(undefined, (message) => appendHostDiagnosticLog(home, message)))
+      .catch(() => undefined);
+  }
+  // Not the host module itself: loading it takes longer than everything else before the window's first page.
+  const [assets, state] = await Promise.all([
     openAssetStore(options.assets),
     DesktopClientState.open(home),
-    import("@linkshell/host"),
   ]);
-  const paths = hostModule.hostPaths(home);
+  const paths = hostPaths(home);
   const hostSocket = options.hostSocket ?? paths.hostSocket;
   const autoHealEnabled = options.autoHeal ?? options.hostSocket === undefined;
   const capability = randomBytes(32).toString("base64url");
@@ -708,7 +743,8 @@ export async function startDesktopWorkspace(options: {
           if (kind === "wedged") {
             await restartHost();
           } else {
-            await hostModule.reapOrphans?.(paths.runDir, (msg) => appendHostDiagnosticLog(home, msg)).catch(() => undefined);
+            const { reapOrphans } = await import("@linkshell/host/core");
+            await reapOrphans(paths.runDir, (msg) => appendHostDiagnosticLog(home, msg)).catch(() => undefined);
             await startHost();
           }
         },
@@ -879,7 +915,9 @@ export async function startDesktopWorkspace(options: {
           let actionResult;
           hostHealer?.beginAction(name);
           try {
-            actionResult = await runDesktopSidecarAction(version, name, params);
+            const hooks = name === "startup" ? { loginShellEnv } : {};
+            if (name === "startup") loginShellEnv = undefined;
+            actionResult = await runDesktopSidecarAction(version, name, params, hooks);
           } catch (error) {
             throw new HttpError(409, error instanceof Error ? error.message : String(error));
           } finally {
@@ -902,6 +940,7 @@ export async function startDesktopWorkspace(options: {
             "quit-all",
           ]).has(name);
           hostWatcher.nudge(forceWatcherReconnect);
+          forgetHostMode(home);
           const rev = nextRevision();
           const freshLive = (await hostSnapshotRpc(hostSocket, upstreams)) ?? null;
           const snap = await workspaceSnapshot(home, hostSocket, upstreams, version, rev, freshLive);
@@ -1116,6 +1155,22 @@ export async function runDesktopWorkspace(assets: string, input: Readable = proc
     process.stderr.write(`[desktop-workspace] unhandled rejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}\n`);
   };
   process.on("unhandledRejection", onUnhandledRejection);
+  // The app hands over stopping the host on its way out ("quit-host" / "quit-all" on stdin, then EOF), so it can
+  // exit at once; this process finishes that after the app is gone.
+  // The app says on stdin what its going away means before it closes it: "keep" (a restart of this process, an
+  // update relaunch) or a quit. Silence means the app died without a word (Force Quit, a crash): that is a quit
+  // too, so the host doesn't run on without its app.
+  let handedOff: "quit-host" | "quit-all" | "keep" | undefined;
+  let buffered = "";
+  input.setEncoding?.("utf8");
+  input.on("data", (chunk: string | Buffer) => {
+    buffered = (buffered + String(chunk)).slice(-256);
+    const line = /(?:^|\n)(quit-host|quit-all|keep)\n/.exec(buffered)?.[1];
+    if (line === "quit-host" || line === "quit-all" || line === "keep") handedOff = line;
+  });
+  let appGone = false;
+  input.once("end", () => { appGone = true; });
+  input.once("close", () => { appGone = true; });
   input.once("end", close);
   input.once("close", close);
   input.once("error", close);
@@ -1126,7 +1181,8 @@ export async function runDesktopWorkspace(assets: string, input: Readable = proc
   let workspace: DesktopWorkspace | undefined;
   try {
     workspace = await startDesktopWorkspace({ assets, version });
-    process.stdout.write(`${JSON.stringify({ url: workspace.url })}\n`);
+    // The window's first call is the startup action, which needs the host package: load it while the page loads.
+    process.stdout.write(`${JSON.stringify({ url: workspace.url })}\n`, () => { void import("./desktop-actions.js").catch(() => undefined); });
     await ended;
   } finally {
     input.off("end", close); input.off("close", close); input.off("error", close);
@@ -1134,5 +1190,13 @@ export async function runDesktopWorkspace(assets: string, input: Readable = proc
     process.off("SIGINT", close); process.off("SIGTERM", close);
     process.off("unhandledRejection", onUnhandledRejection);
     await workspace?.stop();
+    const quitAction = handedOff === "keep" ? undefined : handedOff ?? (appGone ? "quit-host" : undefined);
+    if (quitAction) {
+      const { runDesktopSidecarAction } = await import("./desktop-actions.js");
+      await Promise.race([
+        runDesktopSidecarAction(version ?? "", quitAction, {}).catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 60_000).unref()),
+      ]);
+    }
   }
 }

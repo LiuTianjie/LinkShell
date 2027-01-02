@@ -1,7 +1,6 @@
-import { readMachineHardware } from "./machine-form-factor.js";
+import { readMachineHardware, useHardwareCache } from "./machine-form-factor.js";
 import { UsageStatistics } from "./usage.js";
 import {
-  accessSync,
   chmodSync,
   closeSync,
   constants as fsConstants,
@@ -17,32 +16,39 @@ import {
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { homedir, hostname, platform } from "node:os";
 import { join } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { DEFAULT_ICE_SERVERS, HOST_PROTOCOL, type GatewayStatus, type HostFeatureCapabilities, type MachineInfo, type MachineUpgradeStatus } from "@linkshell/wire";
 import { defaultDrivers, remoteDriver } from "./drivers/registry.js";
 import { AcpSettingsStore } from "./acp-settings.js";
 import type { AgentDriver } from "./drivers/types.js";
 import { SessionHub } from "./hub.js";
-import { connectHost } from "./rpc/client.js";
 import { AccessControl } from "./access.js";
 import { HostRpcServer } from "./rpc/server.js";
 import { ensureIdentity, GatewayLink } from "./gateway.js";
 import { HostStore } from "./store.js";
+import { vacuumStateDbAtStartup } from "./store-vacuum.js";
 import { removeLegacyCopilotHooks } from "./legacy.js";
 import { withoutClaudeSession } from "./shell-env.js";
 import { TerminalManager } from "./terminals.js";
 import { LiveActivityRelay } from "./live-activities.js";
-import { isNamedPipe, windowsPipe } from "./local-transport.js";
+import { defaultHome, hostPaths, type HostPaths } from "./paths.js";
+import { HostAlreadyRunningError, isHostRunning } from "./running.js";
 import { MachineName } from "./machine-name.js";
 import { openChildRegistry, reapOrphans } from "./children.js";
+import { acquireInstanceLockWithin } from "./instance-lock.js";
+import { isNamedPipe } from "./local-transport.js";
 import { KeepAwakeManager, type SpawnAssertion } from "./keep-awake.js";
 import { MdnsAdvertiser, hostFingerprint } from "./mdns.js";
 import { writePrivateFileAtomic } from "./private-file.js";
 
-/** macOS sun_path is 104 bytes including the terminator. */
-const MAX_SOCKET_PATH = 100;
+export { defaultHome, hostPaths, HostAlreadyRunningError, isHostRunning, type HostPaths };
+
 const STARTUP_MAINTENANCE_DELAY_MS = 1_500;
 const MAINTENANCE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+/** While reclaiming has work left: one slice of this budget, this often when idle (about 5% of a core). */
+const RECLAIM_SLICE_MS = 100;
+const RECLAIM_IDLE_INTERVAL_MS = 2_000;
+const RECLAIM_BUSY_INTERVAL_MS = 60_000;
 
 const HOST_CAPABILITIES: HostFeatureCapabilities = {
   sideChat: true,
@@ -64,58 +70,6 @@ const HOST_CAPABILITIES: HostFeatureCapabilities = {
   screenUnlock: true,
 };
 
-export interface HostPaths {
-  home: string;
-  runDir: string;
-  hostSocket: string;
-  codexSocket: string;
-  database: string;
-}
-
-/** `~/.linkshell`, or `$LINKSHELL_HOME` (tests, multiple instances). */
-export function defaultHome(): string {
-  return process.env.LINKSHELL_HOME || join(homedir(), ".linkshell");
-}
-
-function usableXdgRuntimeDir(xdg: string | undefined, tag: string): string | undefined {
-  const trimmed = xdg?.trim();
-  if (!trimmed) return undefined;
-  try {
-    const stat = lstatSync(trimmed);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
-    accessSync(trimmed, fsConstants.W_OK);
-  } catch {
-    return undefined;
-  }
-  const candidate = join(trimmed, `linkshell-${tag}`);
-  return Buffer.byteLength(join(candidate, "codex.sock")) <= MAX_SOCKET_PATH ? candidate : undefined;
-}
-
-export function hostPaths(
-  home = defaultHome(),
-  options?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; uid?: number },
-): HostPaths {
-  const targetPlatform = options?.platform ?? process.platform;
-  const targetEnv = options?.env ?? process.env;
-  const uid = options?.uid ?? process.getuid?.();
-  let runDir = join(home, "run");
-  if (targetPlatform !== "win32" && Buffer.byteLength(join(runDir, "codex.sock")) > MAX_SOCKET_PATH) {
-    // Very long home directories: on Linux prefer `$XDG_RUNTIME_DIR` (survives systemd-tmpfiles-clean)
-    // before falling back to `/tmp`, using one short user-scoped directory per home.
-    const tag = createHash("sha256").update(home).digest("hex").slice(0, 8);
-    runDir =
-      (targetPlatform === "linux" ? usableXdgRuntimeDir(targetEnv.XDG_RUNTIME_DIR, tag) : undefined) ??
-      join("/tmp", `linkshell-${uid ?? "user"}-${tag}`);
-  }
-  return {
-    home,
-    runDir,
-    hostSocket: targetPlatform === "win32" ? windowsPipe(home, "host") : join(runDir, "host.sock"),
-    codexSocket: targetPlatform === "win32" ? windowsPipe(home, "codex") : join(runDir, "codex.sock"),
-    database: join(home, "state.db"),
-  };
-}
-
 function loadMachineId(home: string): string {
   const path = join(home, "machine.json");
   try {
@@ -133,7 +87,8 @@ export interface HostOptions {
   home?: string;
   version: string;
   /** Environment agents run with — should be the user's login-shell environment. */
-  env?: NodeJS.ProcessEnv;
+  /** The agents' environment. A promise lets the login shell be read while the host takes its lock and opens. */
+  env?: NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
   /**
    * STUN servers for the direct channel (bulk streams peer to peer instead of
    * through the gateway). Default: `LINKSHELL_ICE_SERVERS`, or a built-in
@@ -145,6 +100,10 @@ export interface HostOptions {
   backgroundAgentStartup?: boolean;
   /** Delay after RPC socket bind before initial SQLite maintenance runs (default 1500ms). */
   startupMaintenanceDelayMs?: number;
+  /** How long to wait for another host to release this home before giving up as a duplicate (default 10 s). */
+  instanceLockWaitMs?: number;
+  /** Called once this process owns the home (instance lock held), before the store or any agent starts. */
+  onInstanceLocked?(): void;
   onListening?(tcpPort?: number): void;
   codexCommand?: string;
   claudeCommand?: string;
@@ -189,18 +148,6 @@ export interface RunningHost {
   readonly gateway?: GatewayLink;
   machineInfo(): MachineInfo;
   stop(): Promise<void>;
-}
-
-/** True when another host already answers on the socket. */
-export async function isHostRunning(socketPath: string): Promise<boolean> {
-  if (!isNamedPipe(socketPath) && !existsSync(socketPath)) return false;
-  try {
-    const client = await connectHost(socketPath, { timeoutMs: 2_000 });
-    client.close();
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function iceServersFromEnv(value: string | undefined): string[] | false {
@@ -437,10 +384,28 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     chmodSync(paths.home, 0o700);
   }
   ensureSecureRunDir(paths.runDir);
-  if (await isHostRunning(paths.hostSocket)) {
-    throw new Error(`a LinkShell host is already running (${paths.hostSocket})`);
+  // The kernel decides which host owns this home; everything below runs only in the winner.
+  const instance = await acquireInstanceLockWithin(paths.home, paths.runDir, options.instanceLockWaitMs ?? 10_000, () => isHostRunning(paths.hostSocket));
+  if (!instance) {
+    throw new HostAlreadyRunningError(`a LinkShell host is already running for ${paths.home}`);
   }
-  const releaseHostLock = acquireHostLock(join(paths.runDir, "host.lock"), { socketReachable: false });
+  if (instance.degraded) log("[host] this filesystem has no file locks; relying on host.lock only");
+  let releaseHostLock: () => void;
+  try {
+    // A host from 0.10.190 or earlier doesn't take the instance lock; it still answers the socket or holds host.lock.
+    if (await isHostRunning(paths.hostSocket)) {
+      throw new HostAlreadyRunningError(`a LinkShell host is already running (${paths.hostSocket})`);
+    }
+    // Nobody answers on it and we own the home: the file is a dead host's. Removed now so that, from here on,
+    // host.sock existing means this host is serving (clients use that to tell a hung host from a starting one).
+    if (!isNamedPipe(paths.hostSocket)) rmSync(paths.hostSocket, { force: true });
+    // Kept for older CLIs and desktops, which read host.lock to find and stop the host.
+    releaseHostLock = acquireHostLock(join(paths.runDir, "host.lock"), { socketReachable: false });
+  } catch (error) {
+    instance.release();
+    throw error;
+  }
+  options.onInstanceLocked?.();
 
   let children: ReturnType<typeof openChildRegistry> | undefined;
   let store: HostStore | undefined;
@@ -448,6 +413,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
   let hub: SessionHub | undefined;
   let startupMaintenanceTimer: ReturnType<typeof setTimeout> | undefined;
   let maintenanceTimer: ReturnType<typeof setInterval> | undefined;
+  let reclaimTimer: ReturnType<typeof setTimeout> | undefined;
   let eventLoopWatchdog: ReturnType<typeof setInterval> | undefined;
   let stopped = false;
   let keepAwake: KeepAwakeManager | undefined;
@@ -472,7 +438,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     const hostIdentity = ensureIdentity(paths.home);
     const machineName = new MachineName(paths.home, options.gateway?.name ?? (process.env.LINKSHELL_MACHINE_NAME || hostname()).replace(/\.local$/, ""));
     // Agents and terminals start clean even when LinkShell ran inside a Claude Code session.
-    const env = withoutClaudeSession(options.env ?? process.env);
+    const env = withoutClaudeSession((await options.env) ?? process.env);
     const acpSettings = new AcpSettingsStore(join(paths.home, "acp.json"));
     if (!options.drivers) removeLegacyCopilotHooks(join(homedir(), ".copilot", "hooks"), log);
     const drivers = options.drivers
@@ -493,7 +459,30 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       try { rmSync(fullCheckFlag, { force: true }); } catch {}
       log("[store] running full database integrity check requested by self-heal");
     }
-    const hostStore = new HostStore(paths.database, { log, fullIntegrityCheck });
+    // Before anything opens state.db: usually a few pragmas and no VACUUM (see store-vacuum.ts).
+    if (!fullIntegrityCheck) await vacuumStateDbAtStartup(paths.database, { log });
+    let corruptionShutdownRequested = false;
+    const hostStore = new HostStore(paths.database, {
+      log,
+      fullIntegrityCheck,
+      onRuntimeError: (info) => {
+        if (info.db === "state" && info.kind === "corrupt" && !corruptionShutdownRequested) {
+          corruptionShutdownRequested = true;
+          log(`[store] runtime SQLite corruption detected (${info.message}); requesting self-heal restart with full integrity check`);
+          try {
+            mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
+            writePrivateFileAtomic(fullCheckFlag, `${new Date().toISOString()} runtime-corrupt\n`);
+          } catch {
+            // Best-effort flag write before restart.
+          }
+          if (options.shutdown) {
+            setTimeout(() => options.shutdown?.(), 100).unref();
+          }
+        } else if (info.kind === "full") {
+          log(`[store] disk full while writing ${info.db}.db; entering degraded in-memory mode (${info.message})`);
+        }
+      },
+    });
     store = hostStore;
     const terminalManager = new TerminalManager(env, hostStore);
     terminals = terminalManager;
@@ -511,14 +500,33 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       },
     });
     hub = sessionHub;
+    useHardwareCache(paths.home);
     const [hardware] = await Promise.all([readMachineHardware(), sessionHub.start({ discoveryIntervalMs: options.discoveryIntervalMs, background: options.backgroundAgentStartup })]);
+    // Slimming cold sessions and returning pages to the disk, in short slices until nothing is left.
+    const scheduleReclaim = (delayMs: number) => {
+      if (reclaimTimer || stopped) return;
+      reclaimTimer = setTimeout(() => {
+        reclaimTimer = undefined;
+        if (stopped || hostStore.isClosed) return;
+        const idle = !sessionHub.activeWorkDemand().sessionActive;
+        if (!idle) return scheduleReclaim(RECLAIM_BUSY_INTERVAL_MS);
+        try {
+          const { more } = hostStore.reclaimStorage(Date.now(), { budgetMs: RECLAIM_SLICE_MS, excludeIds: sessionHub.liveSessionIds() });
+          if (more) scheduleReclaim(RECLAIM_IDLE_INTERVAL_MS);
+        } catch (error) {
+          log(`[store] reclaiming space failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }, delayMs);
+      reclaimTimer.unref?.();
+    };
     maintenanceTimer = setInterval(() => {
       if (stopped || hostStore.isClosed) return;
       try {
         const idle = !sessionHub.activeWorkDemand().sessionActive;
         if (idle) sessionHub.compactIdleSessions();
         // Always checkpoint WAL (PASSIVE while active) and prune external blobs even during long sessions.
-        hostStore.runMaintenance(Date.now(), { idle, budgetMs: 250 });
+        const result = hostStore.runMaintenance(Date.now(), { idle, budgetMs: 250, excludeIds: sessionHub.liveSessionIds() });
+        if (result.reclaimPending) scheduleReclaim(RECLAIM_IDLE_INTERVAL_MS);
       } catch (error) {
         log(`[store] periodic maintenance failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -633,6 +641,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       socketPath: paths.hostSocket,
       runDir: paths.runDir,
       shutdown: options.shutdown,
+      dbStats: () => hostStore.dbStatsAsync(),
       tcpPort: options.tcpPort,
       log,
       liveActivities: liveActivityRelay,
@@ -656,7 +665,13 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       if (stopped || hostStore.isClosed) return;
       try {
         const idle = !sessionHub.activeWorkDemand().sessionActive;
-        hostStore.runMaintenance(Date.now(), { idle, budgetMs: 200, checkpointMode: "passive" });
+        const result = hostStore.runMaintenance(Date.now(), {
+          idle,
+          budgetMs: 200,
+          checkpointMode: "passive",
+          excludeIds: sessionHub.liveSessionIds(),
+        });
+        if (result.reclaimPending || !idle) scheduleReclaim(RECLAIM_IDLE_INTERVAL_MS);
       } catch (error) {
         log(`[store] startup maintenance failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -753,6 +768,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
             startupMaintenanceTimer = undefined;
           }
           if (maintenanceTimer) clearInterval(maintenanceTimer);
+          if (reclaimTimer) clearTimeout(reclaimTimer);
           if (eventLoopWatchdog) {
             clearInterval(eventLoopWatchdog);
             eventLoopWatchdog = undefined;
@@ -769,6 +785,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
           await activeChildren.close(log);
           hostStore.close();
           releaseHostLock();
+          instance.release();
         })();
         return stopping;
       },
@@ -780,6 +797,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       startupMaintenanceTimer = undefined;
     }
     if (maintenanceTimer) clearInterval(maintenanceTimer);
+    if (reclaimTimer) clearTimeout(reclaimTimer);
     if (eventLoopWatchdog) {
       clearInterval(eventLoopWatchdog);
       eventLoopWatchdog = undefined;
@@ -796,6 +814,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     await children?.close(log).catch(() => {});
     store?.close();
     releaseHostLock();
+    instance.release();
     throw error;
   }
 }

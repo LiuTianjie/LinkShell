@@ -3,7 +3,7 @@ import { homedir, release as osRelease } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
-import { inspectProcessInventory, type ProcessInventory } from "@linkshell/host";
+import { inspectProcessInventory, type ProcessInventory } from "@linkshell/host/core";
 import * as daemon from "../utils/daemon.js";
 import {
   EXCLUDED_SUPPORT_FILES,
@@ -102,6 +102,19 @@ export interface DbStatsReport {
   eventCount?: number;
   queuedMessageCount?: number;
   quickCheck?: string;
+  degraded?: boolean;
+  recoveredFromCorruption?: boolean;
+  restoredMetadataFromBackup?: boolean;
+  source?: "host-rpc" | "offline-sqlite" | "stat-only";
+  terminals?: {
+    exists: boolean;
+    sizeBytes?: number;
+    walBytes?: number;
+    shmBytes?: number;
+    terminalCount?: number;
+    recoveredFromCorruption?: boolean;
+    degraded?: boolean;
+  };
   error?: string;
 }
 
@@ -147,6 +160,7 @@ export interface LiveHostProbe {
   gatewayUrl?: string;
   pairedDevicesCount?: number;
   keepAwake?: unknown;
+  dbStats?: DbStatsReport;
 }
 
 export interface SupportBundleResult {
@@ -280,21 +294,50 @@ export function collectLiveActivitiesMeta(home: string, now = Date.now()): LiveA
 }
 
 /**
- * Inspects `<home>/state.db` read-only for sizes, row counts, and `PRAGMA quick_check`.
+ * Inspects `<home>/state.db` (and `<home>/terminals.db`) read-only for sizes, row counts, and `PRAGMA quick_check`.
  * NEVER reads or exports session titles, prompts, paths, or message events.
+ * When `skipSqliteOpen` is true (e.g. an older Host is online and owns the file handles), only file
+ * sizes are collected via `statSync` so Windows file locks and WAL checkpoints are never disturbed.
  */
-export function collectDbStats(home: string): DbStatsReport {
+export function collectDbStats(home: string, options?: { skipSqliteOpen?: boolean }): DbStatsReport {
   const dbPath = join(home, "state.db");
   const sizeBytes = safeFileSize(dbPath);
-  if (sizeBytes === undefined) {
+  const terminalsDbPath = join(home, "terminals.db");
+  const terminalsSize = safeFileSize(terminalsDbPath);
+  const terminalsBase =
+    terminalsSize !== undefined
+      ? {
+          exists: true,
+          sizeBytes: terminalsSize,
+          walBytes: safeFileSize(`${terminalsDbPath}-wal`) ?? 0,
+          shmBytes: safeFileSize(`${terminalsDbPath}-shm`) ?? 0,
+        }
+      : { exists: false };
+
+  if (sizeBytes === undefined && terminalsSize === undefined) {
     return { exists: false };
+  }
+  if (sizeBytes === undefined) {
+    return { exists: false, source: options?.skipSqliteOpen ? "stat-only" : "offline-sqlite", terminals: terminalsBase };
   }
   const walBytes = safeFileSize(`${dbPath}-wal`) ?? 0;
   const shmBytes = safeFileSize(`${dbPath}-shm`) ?? 0;
 
+  if (options?.skipSqliteOpen) {
+    return {
+      exists: true,
+      sizeBytes,
+      walBytes,
+      shmBytes,
+      source: "stat-only",
+      terminals: terminalsBase,
+    };
+  }
+
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA mmap_size = 0;");
     const tables = new Set<string>(
       (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name?: unknown }>)
         .map((row) => String(row.name ?? "")),
@@ -321,6 +364,8 @@ export function collectDbStats(home: string): DbStatsReport {
       eventCount,
       queuedMessageCount,
       quickCheck,
+      source: "offline-sqlite",
+      terminals: terminalsBase,
     };
   } catch (error) {
     return {
@@ -328,6 +373,8 @@ export function collectDbStats(home: string): DbStatsReport {
       sizeBytes,
       walBytes,
       shmBytes,
+      source: "offline-sqlite",
+      terminals: terminalsBase,
       error: error instanceof Error ? error.message : String(error),
     };
   } finally {
@@ -343,11 +390,12 @@ async function defaultQueryHost(): Promise<LiveHostProbe | undefined> {
   if (!hostRuntimeOk()) return undefined;
   return withRunningHost(async (client) => {
     const info = await client.call("machine.info", {});
-    const [{ sessions }, terminalsRes, gateway, metrics] = await Promise.all([
+    const [{ sessions }, terminalsRes, gateway, metrics, rpcDbStats] = await Promise.all([
       client.call("sessions.list", { limit: 200 }).catch(() => ({ sessions: [] })),
       client.call("terminals.list", {}, 3000).catch(() => undefined),
       client.call("gateway.status", {}).catch(() => undefined),
       client.call("machine.metrics", {}, 3000).catch(() => undefined),
+      client.call("desktop.dbStats", {}, 5000).catch(() => undefined),
     ]);
     return {
       hostVersion: info.hostVersion,
@@ -366,6 +414,7 @@ async function defaultQueryHost(): Promise<LiveHostProbe | undefined> {
       gatewayUrl: gateway?.url,
       pairedDevicesCount: gateway?.devices?.length,
       keepAwake: metrics?.keepAwake,
+      ...(rpcDbStats ? { dbStats: { ...rpcDbStats, source: "host-rpc" as const } } : {}),
     };
   }).catch(() => undefined);
 }
@@ -581,7 +630,12 @@ export async function collectSupportBundle(options: SupportBundleOptions): Promi
 
   const lastTakeover = readRedactedJsonFile(lastTakeoverPath(home), redactOpts);
   const liveActivitiesMeta = collectLiveActivitiesMeta(home, nowMs);
-  const dbStats = redactValue(collectDbStats(home), redactOpts);
+  // Prefer Host-owned stats over local RPC while Host is running. On Windows, never open a second
+  // SQLite handle against a live legacy Host to avoid file-lock interference with WAL/upgrades.
+  const dbStats = redactValue(
+    hostProbe?.dbStats ?? collectDbStats(home, { skipSqliteOpen: Boolean(hostProbe) && process.platform === "win32" }),
+    redactOpts,
+  );
 
   const logs: Record<string, string> = {};
   const logSpecs: Array<[string, string, boolean]> = [

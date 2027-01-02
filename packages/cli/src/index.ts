@@ -1,11 +1,6 @@
 #!/usr/bin/env node
 import { standaloneBundle } from "./utils/standalone.js";
 import { Command, Option } from "commander";
-import { runDoctor } from "./commands/doctor.js";
-import { runSetup } from "./commands/setup.js";
-import { runUpgrade } from "./commands/upgrade.js";
-import { runLogin } from "./commands/login.js";
-import { runLogout } from "./commands/logout.js";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -97,7 +92,7 @@ const hostCmd = program
     const parsedLan = options.lan !== undefined ? parseLanOption(options.lan) : undefined;
     let gatewayUpdated = Boolean(options.gateway);
     if (options.gateway || parsedKeepAwake !== undefined || parsedLan !== undefined) {
-      const { defaultHome } = await import("@linkshell/host");
+      const { defaultHome } = await import("@linkshell/host/core");
       const home = defaultHome();
       if (parsedLan !== undefined) {
         const lanResult = configureLanGateway(home, parsedLan);
@@ -527,6 +522,7 @@ program
   .option("--gateway <url>", "Also check that this gateway answers")
   .option("--json", "Output diagnostics as JSON")
   .action(async (options: { gateway?: string; json?: boolean }) => {
+    const { runDoctor } = await import("./commands/doctor.js");
     await runDoctor(pkg.version, options.gateway, { json: options.json === true });
   });
 
@@ -550,6 +546,7 @@ program
   .command("setup")
   .description("Set this computer up, once: the host, the screen's permissions, and your phone")
   .action(async () => {
+    const { runSetup } = await import("./commands/setup.js");
     await runSetup(pkg.version);
     process.exit(process.exitCode ?? 0);
   });
@@ -565,6 +562,7 @@ program
       await runDetachedRemoteUpgrade(pkg.version);
       return;
     }
+    const { runUpgrade } = await import("./commands/upgrade.js");
     await runUpgrade(pkg.version, { check: options.check === true });
   });
 
@@ -575,6 +573,7 @@ program
   .option("--password-stdin", "Read account password from stdin (use with --email <address>)")
   .option("--no-browser", "Print the sign-in URL without launching a local browser")
   .action(async (options: { email?: string | boolean; passwordStdin?: boolean; browser?: boolean }) => {
+    const { runLogin } = await import("./commands/login.js");
     const result = await runLogin({
       email: options.email,
       passwordStdin: options.passwordStdin === true,
@@ -594,6 +593,7 @@ program
   .command("logout")
   .description("Log out of LinkShell")
   .action(async () => {
+    const { runLogout } = await import("./commands/logout.js");
     await runLogout();
   });
 
@@ -612,7 +612,7 @@ program
 
 // `linkshell` by itself, on a computer where nothing has been set up yet: the setup, rather than a page of help.
 program.action(async () => {
-  const { setupDone } = await import("./commands/setup.js");
+  const { runSetup, setupDone } = await import("./commands/setup.js");
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true || (await setupDone())) return program.help();
   await runSetup(pkg.version);
   process.exit(process.exitCode ?? 0);

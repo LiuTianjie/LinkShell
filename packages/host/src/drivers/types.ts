@@ -25,6 +25,7 @@ import type {
 } from "@linkshell/wire";
 import type { PreviewInput } from "../computer-preview.js";
 import type { DriverBehavior } from "./behavior.js";
+import type { DiscoveryWatch } from "../discovery-watch.js";
 
 /**
  * What an agent's own records say of a session. `available`: it is there.
@@ -141,6 +142,8 @@ export interface DriverHost {
    * outside `attach` (after a reconnect) asks first.
    */
   itemLogged?(agent: string, nativeId: string, itemId: string): boolean;
+  /** Whether the session was opened or used in LinkShell: its history was imported here, or a turn was run. */
+  sessionLogged?(agent: string, nativeId: string): boolean;
   /** The terminal currently driving a handoff session, if any. */
   desktop(agent: string, nativeId: string): DesktopController | undefined;
   /** Persisted `driver` currently stored on the session summary, if any. */
@@ -242,6 +245,13 @@ export interface AgentDriver {
   readonly mcpApps?: McpAppsSupport;
 
   listSessions(limit: number): Promise<DiscoveredSession[]>;
+  /**
+   * The folders `listSessions` and `archivedSessions` read from, directly or
+   * through the agent's own process. The host lists an agent that has them
+   * again only when they change or a listed session is in a turn; without
+   * them, on every discovery tick.
+   */
+  discoveryWatch?(): DiscoveryWatch[] | undefined;
   /** Native archives, including sessions that disappeared from recent discovery. Never implies deletion. */
   archivedSessions?(): Promise<string[]>;
   /**

@@ -12,6 +12,7 @@ export const BLOB_URI_PREFIX = "linkshell-blob:";
 export const INLINE_BLOB_THRESHOLD = 16 * 1024;
 const DEFAULT_MAX_BLOB_MB = 256;
 const BLOB_URI_RE = /^linkshell-blob:([a-f0-9]{64})$/;
+const BLOB_REF_RE = /linkshell-blob:([a-f0-9]{64})/g;
 const DATA_URL_RE = /^data:((?:image|audio)\/[^;,]+);base64,/i;
 
 const updateBlobStores = new WeakMap<object, BlobStore>();
@@ -31,6 +32,14 @@ export function blobStoreOf(update: unknown): BlobStore | undefined {
 export function parseBlobUri(uri: string): string | undefined {
   const match = BLOB_URI_RE.exec(uri);
   return match?.[1];
+}
+
+/** Every blob a stored event body names, without duplicates. */
+export function blobRefsIn(body: string): string[] {
+  if (!body.includes(BLOB_URI_PREFIX)) return [];
+  const refs = new Set<string>();
+  for (const match of body.matchAll(BLOB_REF_RE)) refs.add(match[1]!);
+  return [...refs];
 }
 
 /** Reads PNG / GIF / JPEG / WebP intrinsic dimensions from the leading bytes of a base64 payload. */
@@ -145,6 +154,16 @@ export interface BlobStoreOptions {
   maxBytes?: number;
 }
 
+export interface BlobPruneOptions {
+  /**
+   * Whether a stored event still names the blob. Given, pruning removes only blobs nothing names (older than
+   * `orphanGraceMs`) and never a named one, whatever the budget: evicting one would lose a picture the log still shows.
+   */
+  isReferenced?: (sha256: string) => boolean;
+  /** An unnamed blob younger than this may belong to an event being written. Default 1 hour. */
+  orphanGraceMs?: number;
+}
+
 export interface BlobPutResult {
   uri: string;
   sha256: string;
@@ -242,16 +261,28 @@ export class BlobStore {
     }
   }
 
-  /** Evicts least-recently-used blobs until total size is at or below `budgetBytes`. */
-  prune(budgetBytes = this.maxBytes): { removedFiles: number; reclaimedBytes: number; remainingBytes: number } {
+  /**
+   * Without `isReferenced`: evicts least-recently-used blobs until total size is at or below `budgetBytes`.
+   * With it: removes unnamed blobs only (see `BlobPruneOptions`).
+   */
+  prune(
+    budgetBytes = this.maxBytes,
+    options: BlobPruneOptions = {},
+  ): { removedFiles: number; reclaimedBytes: number; remainingBytes: number } {
     const cap = Math.max(0, Math.trunc(budgetBytes));
+    const { isReferenced } = options;
+    const orphanBefore = Date.now() - (options.orphanGraceMs ?? 60 * 60_000);
+    // With references known, only orphans go; otherwise plain LRU down to the budget.
+    const evictable = (sha: string, mtimeMs: number, total: number): boolean =>
+      isReferenced ? mtimeMs < orphanBefore && !isReferenced(sha) : total > cap;
     if (!this.dir) {
       const entries = [...this.memory.entries()].sort((a, b) => a[1].mtimeMs - b[1].mtimeMs);
       let total = entries.reduce((sum, [, entry]) => sum + entry.bytes, 0);
       let removedFiles = 0;
       let reclaimedBytes = 0;
       for (const [sha, entry] of entries) {
-        if (total <= cap) break;
+        if (!isReferenced && total <= cap) break;
+        if (!evictable(sha, entry.mtimeMs, total)) continue;
         this.memory.delete(sha);
         total -= entry.bytes;
         removedFiles++;
@@ -266,7 +297,7 @@ export class BlobStore {
     } catch {
       return { removedFiles: 0, reclaimedBytes: 0, remainingBytes: 0 };
     }
-    const entries: { path: string; size: number; mtimeMs: number }[] = [];
+    const entries: { sha: string; path: string; size: number; mtimeMs: number }[] = [];
     let total = 0;
     const now = Date.now();
     for (const name of names) {
@@ -285,18 +316,19 @@ export class BlobStore {
       try {
         const st = statSync(full);
         if (!st.isFile()) continue;
-        entries.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+        entries.push({ sha: name, path: full, size: st.size, mtimeMs: st.mtimeMs });
         total += st.size;
       } catch {
         // Ignore files removed concurrently.
       }
     }
-    if (total <= cap) return { removedFiles: 0, reclaimedBytes: 0, remainingBytes: total };
+    if (!isReferenced && total <= cap) return { removedFiles: 0, reclaimedBytes: 0, remainingBytes: total };
     entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
     let removedFiles = 0;
     let reclaimedBytes = 0;
     for (const entry of entries) {
-      if (total <= cap) break;
+      if (!isReferenced && total <= cap) break;
+      if (!evictable(entry.sha, entry.mtimeMs, total)) continue;
       try {
         unlinkSync(entry.path);
         total -= entry.size;
@@ -357,6 +389,16 @@ export class BlobStore {
       }
     }
 
+    // Anthropic's content block (Claude's tool results in `rawOutput`): {type:"image", source:{type:"base64", media_type, data}}.
+    if (record.type === "image" && record.source && typeof record.source === "object") {
+      const source = record.source as Record<string, unknown>;
+      if (source.type === "base64" && typeof source.data === "string" && source.data.length > INLINE_BLOB_THRESHOLD) {
+        const { uri } = this.putBase64(source.data);
+        const { data: _data, type: _type, ...rest } = source;
+        return { ...record, source: { ...rest, type: "linkshell-blob", uri } };
+      }
+    }
+
     if (record.type === "resource" && record.resource && typeof record.resource === "object") {
       const resource = record.resource as Record<string, unknown>;
       if (typeof resource.blob === "string" && resource.blob.length > INLINE_BLOB_THRESHOLD) {
@@ -368,8 +410,40 @@ export class BlobStore {
 
     let out: Record<string, unknown> | undefined;
     for (const [key, entry] of Object.entries(record)) {
-      const next = this.walkExternalize(entry);
+      const next = key === "rawOutput" ? this.walkRawOutput(entry) : this.walkExternalize(entry);
       if (next !== entry) (out ??= { ...record })[key] = next;
+    }
+    return out ?? value;
+  }
+
+  /**
+   * A tool's raw result is the agent's own JSON, read by no client for its pictures: besides the shapes above,
+   * any large `data:` URL in it (Codex's browser screenshots under `_meta`) becomes a bare blob URI.
+   */
+  private walkRawOutput(value: unknown): unknown {
+    return this.externalizeDataUrls(this.walkExternalize(value));
+  }
+
+  private externalizeDataUrls(value: unknown): unknown {
+    if (typeof value === "string") {
+      if (value.length <= INLINE_BLOB_THRESHOLD) return value;
+      const match = DATA_URL_RE.exec(value);
+      if (!match || value.length - match[0].length <= INLINE_BLOB_THRESHOLD) return value;
+      return this.putBase64(value.slice(match[0].length)).uri;
+    }
+    if (Array.isArray(value)) {
+      let out: unknown[] | undefined;
+      for (let i = 0; i < value.length; i++) {
+        const next = this.externalizeDataUrls(value[i]);
+        if (next !== value[i]) (out ??= value.slice())[i] = next;
+      }
+      return out ?? value;
+    }
+    if (!value || typeof value !== "object") return value;
+    let out: Record<string, unknown> | undefined;
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      const next = this.externalizeDataUrls(entry);
+      if (next !== entry) (out ??= { ...(value as Record<string, unknown>) })[key] = next;
     }
     return out ?? value;
   }
