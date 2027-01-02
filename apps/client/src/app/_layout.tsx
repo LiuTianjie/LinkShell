@@ -214,6 +214,7 @@ export default function RootLayout() {
                 <Stack.Screen name="archived" options={{ title: t("nav.archived") }} />
                 <Stack.Screen name="rename-computer" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.5]), sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
                 <Stack.Screen name="unlock" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.5]), sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
+                <Stack.Screen name="desktop-unlock" options={{ presentation: "formSheet", sheetGrabberVisible: !isPad, ...padDetents([0.65, 0.92], 0), sheetCornerRadius: radius.panel, contentStyle: sheetContent, headerShown: true }} />
                 <Stack.Screen
                   name="screen"
                   options={{

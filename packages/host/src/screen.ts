@@ -6,8 +6,9 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
 import { WebSocketServer, type WebSocket } from "ws";
-import { RpcError, type RelayIceServer, type ScreenMicStatus, type ScreenPrivacyState, type TurnCredentials } from "@linkshell/wire";
+import { RpcError, type RelayIceServer, type ScreenLockState, type ScreenMicStatus, type ScreenPrivacyState, type ScreenUnlockDesktopResult, type TurnCredentials } from "@linkshell/wire";
 import { closeInputApp, inputApp, InputControl, macAppSupported, NO_APP, videoSignal, type ControlState, type NativeVideoOffer, type ScreenMatch, type StreamProfile, type VideoConfigured, type VideoSignal } from "./input.js";
+import { ScreenDesktopUnlock } from "./screen-unlock.js";
 import { buildLinuxCapturePlan, buildX11CaptureArgs, JpegFrameSplitter, listLinuxDisplays, probeLinuxScreen, spawnLinuxCapture } from "./linux-screen.js";
 import { needsMutterScreenCast, openMutterScreenCast } from "./linux-mutter.js";
 import { LADDER, Pacer, rung } from "./screen-pacer.js";
@@ -366,6 +367,7 @@ export class ScreenShare {
   private readonly controls = new Set<InputControl>();
   private readonly viewers = new Map<WebSocket, () => void>();
   private readonly viewerListeners = new Set<() => void>();
+  private readonly desktopUnlock: ScreenDesktopUnlock;
   private privacyState: { curtain: boolean; lockOnDisconnect: boolean } = {
     curtain: false,
     lockOnDisconnect: false,
@@ -379,7 +381,16 @@ export class ScreenShare {
     private readonly relayServers: () => Promise<TurnCredentials | undefined> | undefined = () => undefined,
     private readonly onLockScreen?: () => void | Promise<void>,
   ) {
+    this.desktopUnlock = new ScreenDesktopUnlock({ log });
     void reapOrphanCaptures(log);
+  }
+
+  lockState(): Promise<ScreenLockState> {
+    return this.desktopUnlock.lockState();
+  }
+
+  unlockDesktop(password: string): Promise<ScreenUnlockDesktopResult> {
+    return this.desktopUnlock.unlockDesktop(password);
   }
 
   /** The computer's clipboard, as the viewer page's buttons use it. Replaced in tests. */

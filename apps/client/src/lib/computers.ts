@@ -147,11 +147,14 @@ export function accessTokenSecretKey(computerKey: string): string {
   return `linkshell.access.${computerKey.replace(/[^A-Za-z0-9._-]/g, "_")}`;
 }
 
-/** Best-effort removal of a computer's cached access-password unlock token from Keychain. */
+/** Best-effort removal of a computer's cached access-password unlock token and saved OS lock-screen password from Keychain. */
 function clearComputerAccessToken(computerKey: string): void {
   if (!computerKey || computerKey === "none") return;
   void import("./secure")
     .then(({ deleteSecret }) => deleteSecret(accessTokenSecretKey(computerKey)))
+    .catch(() => {});
+  void import("./desktop-unlock")
+    .then(({ clearDesktopUnlockPassword }) => clearDesktopUnlockPassword(computerKey))
     .catch(() => {});
 }
 

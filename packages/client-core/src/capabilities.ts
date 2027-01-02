@@ -36,6 +36,8 @@ export const MIN_HOST_PROTOCOL: Record<keyof HostFeatureCapabilities, number> = 
   remoteUpgrade: Number.POSITIVE_INFINITY,
   // Added post-v5: hosts supporting zero-network `machine.upgrade` `status` polling, live progress phases, and push notifications.
   remoteUpgradeProgress: Number.POSITIVE_INFINITY,
+  // Added post-v5: hosts supporting OS lock screen detection & biometric-backed desktop unlock (`screen.lockState`, `screen.unlockDesktop`).
+  screenUnlock: Number.POSITIVE_INFINITY,
 };
 
 /**

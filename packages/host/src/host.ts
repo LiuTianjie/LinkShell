@@ -61,6 +61,7 @@ const HOST_CAPABILITIES: HostFeatureCapabilities = {
   externalLockObservation: true,
   contentSearch: true,
   live: process.platform === "darwin",
+  screenUnlock: true,
 };
 
 export interface HostPaths {

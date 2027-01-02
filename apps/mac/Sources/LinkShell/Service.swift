@@ -106,6 +106,32 @@ final class Service {
     case "lock", "screen.lock":
       ScreenPrivacy.shared.lockNow()
       return link.emit(["t": "locked", "ok": true])
+    case "lock.state", "screen.lockState":
+      let locked = Launch.dryRun ? false : ScreenPrivacy.isScreenLocked()
+      let trusted = Permissions.trusted()
+      var response: [String: Any] = [
+        "t": "lock.state",
+        "locked": locked,
+        "canUnlock": trusted,
+        "platform": "darwin",
+      ]
+      if !trusted { response["reason"] = "accessibility_required" }
+      if let requestId = command["requestId"] { response["requestId"] = requestId }
+      return link.emit(response)
+    case "unlock.desktop", "screen.unlockDesktop":
+      let requestId = command["requestId"]
+      guard let password = command["password"] as? String, !password.isEmpty else {
+        var response: [String: Any] = ["t": "unlock.desktop", "ok": false, "unlocked": false, "reason": "failed"]
+        if let requestId { response["requestId"] = requestId }
+        return link.emit(response)
+      }
+      ScreenPrivacy.unlockDesktop(password: password) { [weak self] result in
+        var response = result
+        response["t"] = "unlock.desktop"
+        if let requestId { response["requestId"] = requestId }
+        self?.link.emit(response)
+      }
+      return
     case "clipboard.read":
       let text = Launch.dryRun ? "" : (NSPasteboard.general.string(forType: .string) ?? "")
       var response: [String: Any] = ["t": "clipboard", "text": text]

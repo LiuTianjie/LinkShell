@@ -5,7 +5,8 @@ import { router, Stack, useIsFocused, useNavigation, type NativeStackNavigationP
 import { useHeaderHeight, type ParamListBase } from "expo-router/react-navigation";
 import { StatusBar } from "expo-status-bar";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Alert, BackHandler, Platform, ScrollView, View } from "react-native";
+import { Alert, AppState, BackHandler, Platform, ScrollView, View } from "react-native";
+import type { ScreenLockState } from "@linkshell/wire";
 import { Text } from "@/components/fixed-text";
 import { useAppWindowDimensions as useWindowDimensions } from "@/lib/window-dimensions";
 import { useKeyboardState, useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
@@ -17,9 +18,23 @@ import { safeContentInsets } from "@/lib/adaptive-insets";
 import { Button } from "@/components/button";
 import { hasHostFeature, isLiveSessionActive } from "@linkshell/client-core";
 import { HeaderActions, type HeaderAction } from "@/components/header-actions";
+import { DesktopUnlockBanner } from "@/components/desktop-unlock-banner";
 import { Icon } from "@/components/icon";
 import { LiveHud, shouldShowLiveEntry } from "@/components/live-hud";
 import { useActions, useClient, useConnection, useConnectionStatus } from "@/lib/client";
+import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
+import {
+  detectDeviceAuthKind,
+  unlockAndReadDesktopPassword,
+  useDesktopUnlockStore,
+  type DeviceAuthKind,
+} from "@/lib/desktop-unlock";
+import {
+  describeLockUnavailableReason,
+  deviceAuthKindLabel,
+  resolveDesktopUnlockPollInterval,
+  shouldAutoPromptDesktopUnlock,
+} from "@/lib/desktop-unlock-policy";
 import { useDiveAccess } from "@/lib/dive-access";
 import { SCREEN_IDLE, screenFailureText, useScreenSession, type ScreenPageMessage, type ScreenPresentation, type ScreenViewport } from "@/lib/screen-session";
 import { formatScreenConnectionPath } from "@/lib/screen-playback";
@@ -65,7 +80,24 @@ export function ScreenScreen() {
   const liveProfiles = useClient((state) => state.live.profiles);
   const liveDefaultProfileId = useClient((state) => state.live.defaultProfileId);
   const liveSupported = hasHostFeature(machine, "live");
+  const screenUnlockSupported = hasHostFeature(machine, "screenUnlock");
   const liveActive = isLiveSessionActive({ state: liveState, liveId });
+  const names = useComputerNames((state) => state.names);
+  const computerName = computerDisplayName(computer, names);
+  const desktopUnlockMeta = useDesktopUnlockStore((state) => state.entries[computer.key]);
+  const desktopUnlockConfigured = Boolean(desktopUnlockMeta?.configured);
+  const desktopUnlockAutoPrompt = desktopUnlockMeta ? desktopUnlockMeta.autoPrompt : true;
+  const [appForeground, setAppForeground] = useState(AppState.currentState !== "background");
+  const [deviceAuthKind, setDeviceAuthKind] = useState<DeviceAuthKind>("none");
+  const [osLockState, setOsLockState] = useState<ScreenLockState | null>(null);
+  const [unlockingDesktop, setUnlockingDesktop] = useState(false);
+  const [justUnlockedDesktop, setJustUnlockedDesktop] = useState(false);
+  const [desktopUnlockError, setDesktopUnlockError] = useState<string | null>(null);
+  const [dismissedLockBanner, setDismissedLockBanner] = useState(false);
+  const promptedForLockEpisodeRef = useRef(false);
+  const unlockingDesktopRef = useRef(false);
+  const prevOsLockedRef = useRef(false);
+  const justUnlockedTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const diveAccess = useDiveAccess();
   const { t, pick, locale } = useLocale();
   const {
@@ -269,6 +301,236 @@ export function ScreenScreen() {
   keyboardUp.current = keyboardOpen;
   const keyboardRetry = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(keyboardRetry.current), []);
+  useEffect(() => () => clearTimeout(justUnlockedTimerRef.current), []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (next) => {
+      setAppForeground(next !== "background");
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    const refreshAuth = () => {
+      void detectDeviceAuthKind().then((kind) => {
+        if (alive) setDeviceAuthKind(kind);
+      });
+    };
+    refreshAuth();
+    const sub = AppState.addEventListener("change", (next) => {
+      if (next === "active") refreshAuth();
+    });
+    return () => {
+      alive = false;
+      sub.remove();
+    };
+  }, []);
+
+  // Reset per-computer lock-screen unlock state whenever switching computers.
+  useEffect(() => {
+    promptedForLockEpisodeRef.current = false;
+    unlockingDesktopRef.current = false;
+    prevOsLockedRef.current = false;
+    setOsLockState(null);
+    setUnlockingDesktop(false);
+    setJustUnlockedDesktop(false);
+    setDesktopUnlockError(null);
+    setDismissedLockBanner(false);
+  }, [computer.key]);
+
+  // Poll remote OS lock screen state while viewing; invisible & idle when the computer is unlocked.
+  useEffect(() => {
+    const pollMs = resolveDesktopUnlockPollInterval({
+      supported: screenUnlockSupported,
+      focused,
+      foreground: appForeground,
+      online: linkStatus === "online",
+      hasViewer: Boolean(viewer),
+      hasFailure: Boolean(failure),
+      locked: osLockState?.locked === true,
+    });
+    if (pollMs === null) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const probe = async () => {
+      try {
+        const next = await link.call("screen.lockState", {}, 4_000);
+        if (!alive) return;
+        const wasLocked = prevOsLockedRef.current;
+        prevOsLockedRef.current = next.locked;
+        if (wasLocked !== next.locked) {
+          promptedForLockEpisodeRef.current = false;
+          setDismissedLockBanner(false);
+          setDesktopUnlockError(null);
+        }
+        setOsLockState((previous) => {
+          if (
+            previous &&
+            previous.locked === next.locked &&
+            previous.canUnlock === next.canUnlock &&
+            previous.platform === next.platform &&
+            previous.reason === next.reason
+          ) {
+            return previous;
+          }
+          return next;
+        });
+      } catch {
+        // Older host or transient RPC failure: stay silent and keep normal screen behavior.
+      }
+      if (alive) {
+        timer = setTimeout(() => void probe(), pollMs);
+      }
+    };
+
+    void probe();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [screenUnlockSupported, focused, appForeground, linkStatus, viewer, failure, osLockState?.locked, link]);
+
+  const runDesktopUnlock = useCallback(async () => {
+    if (unlockingDesktopRef.current || !osLockState?.locked || !osLockState.canUnlock || deviceAuthKind === "none") return;
+    unlockingDesktopRef.current = true;
+    promptedForLockEpisodeRef.current = true;
+    setDesktopUnlockError(null);
+    const authName = pick(deviceAuthKindLabel(deviceAuthKind));
+    try {
+      const auth = await unlockAndReadDesktopPassword(computer.key, {
+        promptMessage: pick({
+          zh: `使用${authName}解锁 ${computerName}`,
+          en: `Unlock ${computerName} with ${authName}`,
+          ja: `${authName} で ${computerName} のロックを解除`,
+        }),
+        cancelLabel: t("common.cancel"),
+        fallbackLabel: pick({ zh: "使用手机密码", en: "Use Passcode", ja: "パスコードを使う" }),
+      });
+      if (!auth.ok) {
+        if (auth.notConfigured) {
+          setDeviceAuthKind("none");
+          return;
+        }
+        if (!auth.cancelled && !auth.missing) {
+          setDesktopUnlockError(
+            pick({
+              zh: `${authName}验证未通过，请重试`,
+              en: `${authName} authentication failed. Try again.`,
+              ja: `${authName} 認証に失敗しました。再試行してください。`,
+            }),
+          );
+        }
+        return;
+      }
+
+      setUnlockingDesktop(true);
+      const result = await link.call("screen.unlockDesktop", { password: auth.password }, 15_000);
+      if (result.unlocked) {
+        haptics.success();
+        prevOsLockedRef.current = false;
+        promptedForLockEpisodeRef.current = false;
+        setDesktopUnlockError(null);
+        setDismissedLockBanner(false);
+        setOsLockState((prev) => (prev ? { ...prev, locked: false } : prev));
+        setJustUnlockedDesktop(true);
+        clearTimeout(justUnlockedTimerRef.current);
+        justUnlockedTimerRef.current = setTimeout(() => setJustUnlockedDesktop(false), 1600);
+      } else {
+        haptics.error();
+        setDesktopUnlockError(
+          result.message ||
+            pick(describeLockUnavailableReason(result.reason ?? "still_locked", osLockState.platform)),
+        );
+      }
+    } catch {
+      haptics.error();
+      setDesktopUnlockError(pick(describeLockUnavailableReason("failed", osLockState.platform)));
+    } finally {
+      unlockingDesktopRef.current = false;
+      setUnlockingDesktop(false);
+    }
+  }, [osLockState, deviceAuthKind, computer.key, computerName, link, pick, t]);
+
+  // Automatically prompt the phone's configured unlock method once per lock episode when the remote computer is on its OS login screen.
+  useEffect(() => {
+    if (
+      shouldAutoPromptDesktopUnlock({
+        focused,
+        foreground: appForeground,
+        online: linkStatus === "online",
+        pictureReady,
+        hasFailure: Boolean(failure),
+        deviceAuthKind,
+        lockState: osLockState,
+        configured: desktopUnlockConfigured,
+        autoPrompt: desktopUnlockAutoPrompt,
+        unlocking: unlockingDesktop,
+        promptedForLockEpisode: promptedForLockEpisodeRef.current,
+        dismissedForLockEpisode: dismissedLockBanner,
+      })
+    ) {
+      void runDesktopUnlock();
+    }
+  }, [
+    focused,
+    appForeground,
+    linkStatus,
+    pictureReady,
+    failure,
+    deviceAuthKind,
+    osLockState,
+    desktopUnlockConfigured,
+    desktopUnlockAutoPrompt,
+    unlockingDesktop,
+    dismissedLockBanner,
+    runDesktopUnlock,
+  ]);
+
+  const openDesktopUnlockSetup = useCallback(() => {
+    router.push({ pathname: "/desktop-unlock", params: { unlockNow: "1" } });
+  }, []);
+
+  const unlockOverlay = useMemo(
+    () =>
+      screenUnlockSupported && pictureReady && !failure ? (
+        <DesktopUnlockBanner
+          topInset={fullscreen ? insets.top : topInset}
+          leftInset={fullscreen ? insets.left : 0}
+          rightInset={fullscreen ? insets.right : 0}
+          lockState={osLockState}
+          configured={desktopUnlockConfigured}
+          deviceAuthKind={deviceAuthKind}
+          unlocking={unlockingDesktop}
+          justUnlocked={justUnlockedDesktop}
+          errorMessage={desktopUnlockError}
+          dismissed={dismissedLockBanner}
+          onUnlock={() => void runDesktopUnlock()}
+          onConfigure={openDesktopUnlockSetup}
+          onDismiss={() => setDismissedLockBanner(true)}
+        />
+      ) : null,
+    [
+      screenUnlockSupported,
+      pictureReady,
+      failure,
+      fullscreen,
+      insets.top,
+      insets.left,
+      insets.right,
+      topInset,
+      osLockState,
+      desktopUnlockConfigured,
+      deviceAuthKind,
+      unlockingDesktop,
+      justUnlockedDesktop,
+      desktopUnlockError,
+      dismissedLockBanner,
+      runDesktopUnlock,
+      openDesktopUnlockSetup,
+    ],
+  );
   // What the page is told about the display it has: under the header only the sides and the bottom are the phone's edges.
   const chrome = useMemo(
     () =>
@@ -349,7 +611,7 @@ export function ScreenScreen() {
   const { height: keyboardHeight } = useReanimatedKeyboardAnimation();
   const lift = useAnimatedStyle(() => ({ paddingBottom: Math.max(-keyboardHeight.value, 0) }));
   const routePresentation = useRef<ScreenPresentation>(null!);
-  routePresentation.current = { viewport, clipInsets, bottomInset: insets.bottom, chrome, keyboardLift: lift, onMessage, onCancel: exitScreen };
+  routePresentation.current = { viewport, clipInsets, bottomInset: insets.bottom, chrome, keyboardLift: lift, overlay: unlockOverlay, onMessage, onCancel: exitScreen };
   useLayoutEffect(() => {
     if (!focused) return;
     const resume = () => {
@@ -402,8 +664,8 @@ export function ScreenScreen() {
   useLayoutEffect(() => {
     if (!focused || !routeActive.current) return;
     measureAnchor();
-    publishPresentation(owner, { viewport, clipInsets, bottomInset: insets.bottom, chrome, keyboardLift: lift, onMessage, onCancel: exitScreen });
-  }, [focused, measureAnchor, publishPresentation, owner, viewport, clipInsets, insets.bottom, chrome, lift, onMessage, exitScreen]);
+    publishPresentation(owner, { viewport, clipInsets, bottomInset: insets.bottom, chrome, keyboardLift: lift, overlay: unlockOverlay, onMessage, onCancel: exitScreen });
+  }, [focused, measureAnchor, publishPresentation, owner, viewport, clipInsets, insets.bottom, chrome, lift, unlockOverlay, onMessage, exitScreen]);
   const current = viewer?.displays.find((entry) => entry.index === display);
   const streamVia = viewer?.via;
 

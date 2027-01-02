@@ -7,6 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
+import { screenLockStateSchema, screenUnlockDesktopResultSchema, type ScreenLockState, type ScreenUnlockDesktopResult } from "@linkshell/wire";
 import { windowsHelper } from "./windows-screen.js";
 import { LinuxInputControl } from "./linux-screen.js";
 
@@ -471,6 +472,8 @@ export class HelperApp {
   private readonly routes = new Map<string, Route>();
   private readonly watchers = new Set<(status: HelperStatus) => void>();
   private readonly configuring = new Map<string, Map<number, { resolve(value: VideoConfigured): void; reject(error: Error): void }>>();
+  private nextRequestId = 1;
+  private readonly pendingRequests = new Map<number, { resolve(value: Record<string, unknown>): void; reject(error: Error): void }>();
   private waiting: { resolve(status: HelperStatus): void; reject(error: Error): void }[] = [];
   private listing: { resolve(displays: AppDisplay[]): void; reject(error: Error): void }[] = [];
 
@@ -529,6 +532,8 @@ export class HelperApp {
       this.status = undefined;
       this.statusAt = 0;
       for (const id of this.configuring.keys()) this.cancelConfigurations(id);
+      for (const request of this.pendingRequests.values()) request.reject(new Error("LinkShell.app went before it answered"));
+      this.pendingRequests.clear();
       // The app went (quit, or crashed): each viewer hears it, and the next one to ask opens it again.
       for (const route of this.routes.values()) route({ t: "gone" });
       this.routes.clear();
@@ -557,6 +562,12 @@ export class HelperApp {
       } else if (message.t === "displays") {
         const displays = displaysOf(message.list);
         for (const waiter of this.listing.splice(0)) waiter.resolve(displays);
+      } else if ((message.t === "lock.state" || message.t === "unlock.desktop") && typeof message.requestId === "number") {
+        const pending = this.pendingRequests.get(message.requestId);
+        if (pending) {
+          this.pendingRequests.delete(message.requestId);
+          pending.resolve(message);
+        }
       } else if (typeof message.v === "string") {
         const waiting = typeof message.requestId === "number" ? this.configuring.get(message.v)?.get(message.requestId) : undefined;
         if (
@@ -896,6 +907,51 @@ export class HelperApp {
       return true;
     }
     return false;
+  }
+
+  private async request(payload: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
+    const socket = await this.link();
+    const requestId = this.nextRequestId++;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRequests.delete(requestId);
+        reject(new Error("LinkShell.app request timed out"));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingRequests.set(requestId, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+      try {
+        socket.write(`${JSON.stringify({ ...payload, requestId })}\n`);
+      } catch (error) {
+        clearTimeout(timer);
+        this.pendingRequests.delete(requestId);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  /** Queries macOS lock screen state (`CGSSessionScreenIsLocked`) via LinkShell.app. */
+  async lockState(timeoutMs = 3000): Promise<ScreenLockState> {
+    const raw = await this.request({ t: "screen.lockState" }, timeoutMs);
+    const parsed = screenLockStateSchema.safeParse(raw);
+    if (parsed.success) return parsed.data;
+    return { locked: false, canUnlock: false, platform: "darwin", reason: "unsupported" };
+  }
+
+  /** Submits the OS login password to macOS lock screen via LinkShell.app (never logged). */
+  async unlockDesktop(password: string, timeoutMs = 10_000): Promise<ScreenUnlockDesktopResult> {
+    const raw = await this.request({ t: "screen.unlockDesktop", password }, timeoutMs);
+    const parsed = screenUnlockDesktopResultSchema.safeParse(raw);
+    if (parsed.success) return parsed.data;
+    return { ok: false, unlocked: false, reason: "failed" };
   }
 
   endVideo(id: string): void {

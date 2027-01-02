@@ -4,6 +4,7 @@
 #include <knownfolders.h>
 #include <sddl.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -449,7 +450,7 @@ void HandleElevatedServiceClient(HANDLE client_pipe, HANDLE stop_event) {
     return;
   }
 
-  if (mode != "displays" && mode != "control" && mode != "capture-raw" && mode != "capture-jpeg") {
+  if (mode != "displays" && mode != "control" && mode != "capture-raw" && mode != "capture-jpeg" && mode != "unlock") {
     return;
   }
 
@@ -817,6 +818,187 @@ void RunServiceControlWorker(HANDLE pipe, int screen, const std::wstring& home, 
   if (wake) CloseHandle(wake);
 }
 
+bool HasProcessInSession(const wchar_t* exe_name, DWORD session_id) {
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return false;
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  bool found = false;
+  if (Process32FirstW(snap, &entry)) {
+    do {
+      if (_wcsicmp(entry.szExeFile, exe_name) == 0) {
+        DWORD proc_sid = 0;
+        if (ProcessIdToSessionId(entry.th32ProcessID, &proc_sid) && proc_sid == session_id) {
+          found = true;
+          break;
+        }
+      }
+    } while (Process32NextW(snap, &entry));
+  }
+  CloseHandle(snap);
+  return found;
+}
+
+bool IsForegroundProcessNamed(const wchar_t* exe_name) {
+  HWND fg = GetForegroundWindow();
+  if (!fg) return false;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(fg, &pid);
+  if (pid == 0) return false;
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!proc) return false;
+  wchar_t path[MAX_PATH * 2]{};
+  DWORD len = static_cast<DWORD>(std::size(path));
+  bool match = false;
+  if (QueryFullProcessImageNameW(proc, 0, path, &len) && len > 0) {
+    const wchar_t* base = wcsrchr(path, L'\\');
+    base = base ? (base + 1) : path;
+    match = (_wcsicmp(base, exe_name) == 0);
+  }
+  CloseHandle(proc);
+  return match;
+}
+
+void SendUnlockKey(WORD vk, bool up, bool extended = false) {
+  INPUT in{};
+  in.type = INPUT_KEYBOARD;
+  in.ki.wVk = vk;
+  in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+  in.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
+  SendInput(1, &in, sizeof(INPUT));
+}
+
+void SendUnlockUnicode(wchar_t ch) {
+  INPUT inputs[2]{};
+  inputs[0].type = INPUT_KEYBOARD;
+  inputs[0].ki.wScan = static_cast<WORD>(ch);
+  inputs[0].ki.dwFlags = KEYEVENTF_UNICODE;
+  inputs[1].type = INPUT_KEYBOARD;
+  inputs[1].ki.wScan = static_cast<WORD>(ch);
+  inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+  SendInput(2, inputs, sizeof(INPUT));
+}
+
+void ScrubString(std::string& value) {
+  if (!value.empty()) {
+    SecureZeroMemory(value.data(), value.size());
+    value.clear();
+  }
+}
+
+void ScrubWString(std::wstring& value) {
+  if (!value.empty()) {
+    SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t));
+    value.clear();
+  }
+}
+
+void RunServiceUnlockWorker(HANDLE pipe, const std::wstring& home, HDESK* h_desk, std::wstring* desk_name) {
+  auto reply = [&](const json& payload) {
+    std::string out = payload.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+    PipeWriteAll(pipe, out.data(), out.size(), nullptr, 3000);
+    FlushFileBuffers(pipe);
+  };
+
+  if (!IsServiceSharingEnabledWide(home)) {
+    reply({{"ok", false}, {"unlocked", false}, {"reason", "failed"}, {"message", "Windows 端未允许远程屏幕控制"}});
+    return;
+  }
+
+  std::string line;
+  if (!PipeReadLine(pipe, &line, 4096, nullptr, 5000) || line.empty()) {
+    reply({{"ok", false}, {"unlocked", false}, {"reason", "failed"}});
+    return;
+  }
+  auto parsed = json::parse(line, nullptr, false);
+  ScrubString(line);
+  if (!parsed.is_object() || !parsed.contains("password") || !parsed["password"].is_string()) {
+    reply({{"ok", false}, {"unlocked", false}, {"reason", "failed"}});
+    return;
+  }
+
+  std::string password_utf8 = parsed["password"].get<std::string>();
+  parsed.clear();
+  if (password_utf8.empty() || password_utf8.size() > 512) {
+    ScrubString(password_utf8);
+    reply({{"ok", false}, {"unlocked", false}, {"reason", "failed"}});
+    return;
+  }
+
+  ServiceAttachActiveDesktop(h_desk, desk_name);
+  if (!IsWindowsLockScreenActive()) {
+    ScrubString(password_utf8);
+    reply({{"ok", true}, {"unlocked", true}, {"reason", "not_locked"}});
+    return;
+  }
+
+  // Wake display and dismiss the Windows 10/11 LockApp curtain if it is covering LogonUI.
+  SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+  INPUT nudge{};
+  nudge.type = INPUT_MOUSE;
+  nudge.mi.dx = 1;
+  nudge.mi.dy = 0;
+  nudge.mi.dwFlags = MOUSEEVENTF_MOVE;
+  SendInput(1, &nudge, sizeof(INPUT));
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+  ServiceAttachActiveDesktop(h_desk, desk_name);
+  if (IsForegroundProcessNamed(L"LockApp.exe")) {
+    SendUnlockKey(VK_SPACE, false);
+    SendUnlockKey(VK_SPACE, true);
+    int64_t curtain_deadline = MonotonicMs() + 900;
+    while (MonotonicMs() < curtain_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      ServiceAttachActiveDesktop(h_desk, desk_name);
+      if (!IsForegroundProcessNamed(L"LockApp.exe")) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+  }
+
+  // Clear any partial input sitting in the password/PIN box before typing.
+  SendUnlockKey(VK_CONTROL, false);
+  SendUnlockKey('A', false);
+  SendUnlockKey('A', true);
+  SendUnlockKey(VK_CONTROL, true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  SendUnlockKey(VK_BACK, false);
+  SendUnlockKey(VK_BACK, true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+  std::wstring password_wide = Utf8ToWide(password_utf8);
+  ScrubString(password_utf8);
+  for (wchar_t ch : password_wide) {
+    if (ch == L'\r' || ch == L'\n') continue;
+    if (!IsWindowsLockScreenActive()) break;
+    SendUnlockUnicode(ch);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  ScrubWString(password_wide);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  if (IsWindowsLockScreenActive()) {
+    SendUnlockKey(VK_RETURN, false);
+    SendUnlockKey(VK_RETURN, true);
+  }
+
+  // Wait up to 3.2s for Windows to transition back to the Default user desktop.
+  bool unlocked = false;
+  int64_t unlock_deadline = MonotonicMs() + 3200;
+  while (MonotonicMs() < unlock_deadline) {
+    if (!IsWindowsLockScreenActive()) {
+      unlocked = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  }
+
+  if (unlocked) {
+    reply({{"ok", true}, {"unlocked", true}});
+  } else {
+    reply({{"ok", true}, {"unlocked", false}, {"reason", "still_locked"}});
+  }
+}
+
 void RunServiceCaptureWorkerCommon(
     HANDLE pipe,
     int screen,
@@ -954,6 +1136,109 @@ bool IsElevatedServiceAvailable(bool dry_run) {
   bool installed = false, running = false;
   if (!QueryElevatedServiceState(&installed, &running) || !installed || !running) return false;
   return !ReadUserServiceToken().empty();
+}
+
+bool IsWindowsLockScreenActive() {
+  if (IsDefaultDesktopActive(false)) return false;
+  DWORD sid = WTSGetActiveConsoleSessionId();
+  if (sid == 0xFFFFFFFF) return false;
+  return HasProcessInSession(L"LogonUI.exe", sid);
+}
+
+void PrintLockState(bool dry_run) {
+  bool locked = dry_run ? false : IsWindowsLockScreenActive();
+  bool svc = IsElevatedServiceAvailable(dry_run);
+  json out = {
+      {"locked", locked},
+      {"canUnlock", svc},
+      {"platform", "win32"},
+  };
+  if (!svc) {
+    out["reason"] = "windows_service_required";
+  }
+  WriteStdoutJson(out);
+}
+
+void RunUnlockDesktopMode(bool dry_run) {
+  if (!dry_run && !IsServiceSharingEnabledWide(UserHomeDirWide())) {
+    WriteStdoutJson({
+        {"ok", false},
+        {"unlocked", false},
+        {"reason", "failed"},
+        {"message", "请在 LinkShell 桌面版设置中允许远程屏幕"},
+    });
+    return;
+  }
+  std::string line;
+  if (!std::getline(std::cin, line)) {
+    WriteStdoutJson({{"ok", false}, {"unlocked", false}, {"reason", "failed"}});
+    return;
+  }
+  if (!line.empty() && line.back() == '\r') line.pop_back();
+  auto parsed = json::parse(line, nullptr, false);
+  ScrubString(line);
+  if (!parsed.is_object() || !parsed.contains("password") || !parsed["password"].is_string()) {
+    WriteStdoutJson({{"ok", false}, {"unlocked", false}, {"reason", "failed"}});
+    return;
+  }
+  std::string password = parsed["password"].get<std::string>();
+  parsed.clear();
+  if (password.empty() || password.size() > 512) {
+    ScrubString(password);
+    WriteStdoutJson({{"ok", false}, {"unlocked", false}, {"reason", "failed"}});
+    return;
+  }
+
+  if (dry_run) {
+    ScrubString(password);
+    WriteStdoutJson({{"ok", true}, {"unlocked", true}, {"reason", "not_locked"}});
+    return;
+  }
+  if (!IsWindowsLockScreenActive()) {
+    ScrubString(password);
+    WriteStdoutJson({{"ok", true}, {"unlocked", true}, {"reason", "not_locked"}});
+    return;
+  }
+  if (!IsElevatedServiceAvailable(false)) {
+    ScrubString(password);
+    WriteStdoutJson({
+        {"ok", false},
+        {"unlocked", false},
+        {"reason", "windows_service_required"},
+        {"message", "请在 Windows 电脑的 LinkShell「设置 › 远程屏幕」中启用「系统控制服务」"},
+    });
+    return;
+  }
+
+  HANDLE pipe = ConnectElevatedServicePipe("unlock", 0, 640, 480, 1, 75);
+  if (pipe == INVALID_HANDLE_VALUE) {
+    ScrubString(password);
+    WriteStdoutJson({
+        {"ok", false},
+        {"unlocked", false},
+        {"reason", "windows_service_required"},
+        {"message", "无法连接 Windows 系统控制服务，请在电脑端确认服务正在运行"},
+    });
+    return;
+  }
+
+  std::string req = json({{"password", password}}).dump() + "\n";
+  ScrubString(password);
+  bool sent = PipeWriteAll(pipe, req.data(), req.size(), nullptr, 3000);
+  ScrubString(req);
+
+  std::string resp_line;
+  bool got = sent && PipeReadLine(pipe, &resp_line, 8192, nullptr, 12000) && !resp_line.empty();
+  CloseHandle(pipe);
+
+  if (got) {
+    auto resp = json::parse(resp_line, nullptr, false);
+    if (resp.is_object()) {
+      WriteStdoutJson(resp);
+      return;
+    }
+  }
+  WriteStdoutJson({{"ok", false}, {"unlocked", false}, {"reason", "failed"}});
 }
 
 void PrintElevatedServiceStatus() {
@@ -1209,6 +1494,8 @@ void RunElevatedServiceWorker(
         FlushFileBuffers(pipe);
       } else if (mode == "control") {
         RunServiceControlWorker(pipe, screen, home, &h_desk, &desk_name);
+      } else if (mode == "unlock") {
+        RunServiceUnlockWorker(pipe, home, &h_desk, &desk_name);
       } else if (mode == "capture-raw") {
         RunServiceCaptureWorkerCommon(pipe, screen, w, h, fps, quality, false, home, &h_desk, &desk_name);
       } else if (mode == "capture-jpeg") {

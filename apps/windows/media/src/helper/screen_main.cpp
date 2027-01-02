@@ -107,6 +107,14 @@ int wmain(int argc, wchar_t** argv) {
       PrintElevatedServiceStatus();
       return 0;
     }
+    if (args.size() == 1 && args[0] == L"--lock-state") {
+      PrintLockState(dry_run);
+      return 0;
+    }
+    if (args.size() == 1 && args[0] == L"--unlock-desktop") {
+      RunUnlockDesktopMode(dry_run);
+      return 0;
+    }
     if (args.size() == 1 && args[0] == L"--vdd-status") {
       PrintVddStatus();
       return 0;

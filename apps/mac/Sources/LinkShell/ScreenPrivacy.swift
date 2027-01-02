@@ -248,4 +248,127 @@ final class ScreenPrivacy {
     sleepTask.standardError = FileHandle.nullDevice
     try? sleepTask.run()
   }
+
+  /// True when macOS is currently showing its login / lock screen (`CGSSessionScreenIsLocked`).
+  static func isScreenLocked() -> Bool {
+    guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+    if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+    if let locked = dict["CGSSessionScreenIsLocked"] as? Int { return locked != 0 }
+    return false
+  }
+
+  /// Shifted US-layout symbols mapped to their base unshifted character so lock-screen keystrokes
+  /// carry authentic virtual keycodes rather than `virtualKey: 0` unicode-only events.
+  private static let shiftedSymbols: [Character: String] = [
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+    "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "~": "`",
+  ]
+
+  private static let unlockQueue = DispatchQueue(label: "com.bd.linkshell.desktop-unlock", qos: .userInitiated)
+
+  /// Wakes the display and submits the OS login password to the macOS lock screen off the main queue.
+  /// Never logs the password or touches the clipboard.
+  static func unlockDesktop(password: String, completion: @escaping ([String: Any]) -> Void) {
+    if Launch.dryRun {
+      DispatchQueue.main.async {
+        completion(["ok": true, "unlocked": true, "reason": "not_locked"])
+      }
+      return
+    }
+    guard isScreenLocked() else {
+      DispatchQueue.main.async {
+        completion(["ok": true, "unlocked": true, "reason": "not_locked"])
+      }
+      return
+    }
+    guard Permissions.trusted() else {
+      DispatchQueue.main.async {
+        completion(["ok": false, "unlocked": false, "reason": "accessibility_required"])
+      }
+      return
+    }
+
+    Keys.warmLayout()
+    unlockQueue.async {
+      // Wake the display / user activity assertion so the login password field is focused.
+      let wake = Process()
+      wake.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+      wake.arguments = ["-u", "-t", "2"]
+      wake.standardOutput = FileHandle.nullDevice
+      wake.standardError = FileHandle.nullDevice
+      try? wake.run()
+
+      Thread.sleep(forTimeInterval: 0.25)
+
+      let source = CGEventSource(stateID: .hidSystemState)
+      source?.localEventsSuppressionInterval = 0
+
+      func postKey(_ code: CGKeyCode, flags: CGEventFlags = []) {
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true) {
+          down.flags = flags
+          down.post(tap: .cghidEventTap)
+        }
+        if let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
+          up.flags = flags
+          up.post(tap: .cghidEventTap)
+        }
+      }
+
+      // Clear any stray characters already sitting in the lock-screen password box.
+      if let aCode = Keys.code("a") {
+        postKey(aCode, flags: .maskCommand)
+      }
+      Thread.sleep(forTimeInterval: 0.03)
+      postKey(51) // Backspace
+      Thread.sleep(forTimeInterval: 0.05)
+
+      for ch in password {
+        if !isScreenLocked() { break }
+        if ch == "\n" || ch == "\r" { continue }
+        let str = String(ch)
+        if ch == " " {
+          postKey(49)
+        } else if ch.isASCII, ch.isUppercase, let code = Keys.code(str.lowercased()) {
+          postKey(code, flags: .maskShift)
+        } else if let base = shiftedSymbols[ch], let code = Keys.code(base) {
+          postKey(code, flags: .maskShift)
+        } else if ch.isASCII, let code = Keys.code(str) {
+          postKey(code)
+        } else {
+          let units = Array(str.utf16)
+          if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
+            down.flags = []
+            down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            down.post(tap: .cghidEventTap)
+          }
+          if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+            up.flags = []
+            up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            up.post(tap: .cghidEventTap)
+          }
+        }
+        Thread.sleep(forTimeInterval: 0.02)
+      }
+
+      Thread.sleep(forTimeInterval: 0.08)
+      if isScreenLocked() {
+        postKey(36) // Return
+      }
+
+      // Poll up to 3.0s for macOS to leave the lock screen.
+      var unlocked = !isScreenLocked()
+      let deadline = Date().addingTimeInterval(3.0)
+      while !unlocked && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.15)
+        unlocked = !isScreenLocked()
+      }
+
+      let result: [String: Any] = unlocked
+        ? ["ok": true, "unlocked": true]
+        : ["ok": true, "unlocked": false, "reason": "still_locked"]
+      DispatchQueue.main.async {
+        completion(result)
+      }
+    }
+  }
 }

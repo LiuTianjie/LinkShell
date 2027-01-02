@@ -159,6 +159,36 @@ export const screenPrivacyStateSchema = z.object({
 });
 export type ScreenPrivacyState = z.infer<typeof screenPrivacyStateSchema>;
 
+export const screenLockStateSchema = z.object({
+  /** True when the remote OS is currently showing its login / lock screen. */
+  locked: z.boolean(),
+  /** True when this host has the system path needed to submit a password on the lock screen. */
+  canUnlock: z.boolean(),
+  /** Host OS platform (`win32`, `darwin`, `linux`, etc.). */
+  platform: z.string(),
+  /** Optional machine-readable reason when `canUnlock` is false. */
+  reason: z.enum(["windows_service_required", "accessibility_required", "unsupported", "input_unavailable"]).optional(),
+});
+export type ScreenLockState = z.infer<typeof screenLockStateSchema>;
+
+export const screenUnlockDesktopResultSchema = z.object({
+  ok: z.boolean(),
+  /** True when the host verified the OS exited the lock screen after submitting the password. */
+  unlocked: z.boolean(),
+  reason: z.enum([
+    "not_locked",
+    "still_locked",
+    "windows_service_required",
+    "accessibility_required",
+    "unsupported",
+    "input_unavailable",
+    "busy",
+    "failed",
+  ]).optional(),
+  message: z.string().optional(),
+});
+export type ScreenUnlockDesktopResult = z.infer<typeof screenUnlockDesktopResultSchema>;
+
 export const directoryEntrySchema = z.object({
   name: z.string(),
   path: z.string(),
@@ -1039,6 +1069,18 @@ const coreMethods = {
       lockOnDisconnect: z.boolean().optional(),
     }),
     result: screenPrivacyStateSchema,
+  },
+  /** Reports whether the remote computer's OS is currently on its lock / login screen. */
+  "screen.lockState": {
+    params: empty,
+    result: screenLockStateSchema,
+  },
+  /** Submits the computer's OS login password directly to its lock screen over the E2E tunnel (never logged or persisted). */
+  "screen.unlockDesktop": {
+    params: z.object({
+      password: z.string().min(1).max(256),
+    }),
+    result: screenUnlockDesktopResultSchema,
   },
   /** Starts Fusion Mode's remote half on this computer and returns its control endpoint (docs/v2/fusion.md). */
   "fusion.start": {

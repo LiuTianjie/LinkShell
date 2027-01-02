@@ -463,6 +463,8 @@ export const hostFeatureCapabilitiesSchema = z.object({
   remoteUpgrade: z.boolean().optional(),
   /** Host supports zero-network `machine.upgrade` `status` polling, live progress phases, and push notifications. */
   remoteUpgradeProgress: z.boolean().optional(),
+  /** Host supports querying OS lock screen state (`screen.lockState`) and unlocking the OS lock screen (`screen.unlockDesktop`). */
+  screenUnlock: z.boolean().optional(),
 });
 export type HostFeatureCapabilities = z.infer<typeof hostFeatureCapabilitiesSchema>;
 

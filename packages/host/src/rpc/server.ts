@@ -900,6 +900,8 @@ export class HostRpcServer {
       "screen.start": () => this.screen.start(),
       "screen.access": (params: P<"screen.access">) => this.screen.access(params.ask === true),
       "screen.privacy": (params: P<"screen.privacy">) => this.screen.privacy(params),
+      "screen.lockState": () => this.screen.lockState(),
+      "screen.unlockDesktop": (params: P<"screen.unlockDesktop">) => this.screen.unlockDesktop(params.password),
       "fusion.start": () => this.fusion.start(),
       "fusion.stop": () => {
         this.fusion.stop();

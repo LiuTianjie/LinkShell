@@ -37,6 +37,7 @@ import {
   useMobileRemoteUpgrade,
 } from "@/lib/remote-upgrade-store";
 import { haptics } from "@/lib/haptics";
+import { useDesktopUnlockStore } from "@/lib/desktop-unlock";
 import { deviceIdentity } from "@/lib/identity";
 import { useLocale } from "@/lib/locale";
 import { useMachineMetrics } from "@/lib/machine-metrics";
@@ -862,6 +863,12 @@ function Details() {
     upgradeEntry?.stage !== "interactive" &&
     isRemoteUpgradeInFlight(upgradeEntry?.stage);
   const supportsRemoteUpgrade = online && hasHostFeature(machine, "remoteUpgrade");
+  const desktopUnlockMeta = useDesktopUnlockStore((s) => s.entries[computer.key]);
+  const desktopUnlockDetail = desktopUnlockMeta?.configured
+    ? desktopUnlockMeta.autoPrompt
+      ? pick({ zh: "自动唤起", en: "Auto", ja: "自動" })
+      : pick({ zh: "已保存", en: "Saved", ja: "保存済み" })
+    : pick({ zh: "未设置", en: "Off", ja: "未設定" });
 
   useEffect(() => {
     return observeMobileRemoteUpgrade({
@@ -1005,6 +1012,13 @@ function Details() {
             detail={transport}
             icon={{ sf: "link", md: "link" }}
             onPress={() => router.push("/connect")}
+          />
+          <SettingsDivider inset={TEXT_INSET} />
+          <ComputerAction
+            label={pick({ zh: "锁屏自动解锁", en: "Auto-unlock lock screen", ja: "ロック画面の自動解除" })}
+            detail={desktopUnlockDetail}
+            icon={{ sf: "faceid", md: "fingerprint" }}
+            onPress={() => router.push("/desktop-unlock")}
           />
           {online ? <DevicesSection defaultExpanded={false} /> : null}
           {online && hasHostFeature(machine, "live") ? (

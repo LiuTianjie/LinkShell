@@ -23,7 +23,8 @@
         "UIBackgroundModes": [
           "fetch"
         ],
-        "NSMicrophoneUsageDescription": "LinkShell 需要使用麦克风，才能通过语音向 Agent 发送消息。"
+        "NSMicrophoneUsageDescription": "LinkShell 需要使用麦克风，才能通过语音向 Agent 发送消息。",
+        "NSFaceIDUsageDescription": "LinkShell 需要使用面容 ID，以安全验证身份并自动解锁远程电脑。"
       },
       "buildNumber": "20327"
     },
@@ -117,7 +118,18 @@
           "recordAudioAndroid": false
         }
       ],
-      "expo-secure-store",
+      [
+        "expo-secure-store",
+        {
+          "faceIDPermission": "LinkShell 需要使用面容 ID，以安全验证身份并自动解锁远程电脑。"
+        }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "LinkShell 需要使用面容 ID，以安全验证身份并自动解锁远程电脑。"
+        }
+      ],
       [
         "expo-splash-screen",
         {

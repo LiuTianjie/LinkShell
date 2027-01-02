@@ -84,6 +84,8 @@ export interface ScreenPresentation {
   bottomInset?: number;
   chrome: string;
   keyboardLift: ComponentProps<typeof Animated.View>["style"];
+  /** Optional native RN overlay rendered above the persistent screen surface (e.g. desktop lock-screen unlock pill). */
+  overlay?: ReactNode;
   onMessage(message: ScreenPageMessage, generation: number): void;
   onCancel?: () => void;
 }
@@ -927,6 +929,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         {/* Keep the receiver's full frame so clipping never changes video or pointer coordinates. */}
         <Animated.View style={[{ position: "absolute", left: -clipLeft, top: -clipTop, width: viewport?.width ?? 1, height: viewport?.height ?? 1, backgroundColor: "#000000" }, presentation?.keyboardLift]}>
           {viewer ? <PersistentScreenSurface key={viewer.generation} viewer={viewer} active={active} audio={audio} mic={liveActive ? false : micEnabled} micAutoSwitch={micAutoSwitch} micInstallToken={micInstallToken} liveVoice={liveActive} liveMode={liveMode} liveVoiceMode={liveVoiceMode} liveTalking={liveTalking} liveBargeInToken={liveBargeInToken} liveSpeechEndToken={liveSpeechEndToken} liveOverlayEpoch={liveEpoch} web={web} onMessage={onMessage} onNativeState={(state) => onNativeState(viewer, state)} onUnavailable={unavailable} onLoaded={onLoaded} onLoading={onLoading} /> : null}
+          {presentation?.overlay}
           <ScreenConnectionLoadingOverlay
             active={showLoading}
             fadeOut={overlay.fadeOutOnHide}
