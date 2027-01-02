@@ -1,3 +1,8 @@
+import {
+  parseScreenRouteHints,
+  recordScreenRouteHint,
+  type ScreenRouteHint,
+} from "@linkshell/client-core";
 import Storage from "@/lib/storage";
 
 /** The development default: a host started with `linkshell host --dev-port 7878` on this Mac. */
@@ -180,5 +185,24 @@ export function saveScreenMatch(enabled: boolean): void {
     Storage.setItemSync(SCREEN_MATCH_KEY, enabled ? "1" : "0");
   } catch {
     // Default back to matched resolution if storage write fails.
+  }
+}
+
+const SCREEN_ROUTE_HINTS_KEY = "screen.routeHints";
+
+export function loadScreenRouteHint(computerKey: string): ScreenRouteHint | undefined {
+  if (!computerKey) return undefined;
+  return parseScreenRouteHints(read(SCREEN_ROUTE_HINTS_KEY))[computerKey];
+}
+
+export function saveScreenRouteHint(computerKey: string, hint: ScreenRouteHint): void {
+  if (!computerKey) return;
+  try {
+    const current = parseScreenRouteHints(read(SCREEN_ROUTE_HINTS_KEY));
+    const next = recordScreenRouteHint(current, computerKey, hint);
+    if (next === current) return;
+    Storage.setItemSync(SCREEN_ROUTE_HINTS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage write failure.
   }
 }

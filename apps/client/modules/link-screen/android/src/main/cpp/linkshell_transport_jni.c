@@ -424,6 +424,30 @@ Java_expo_modules_linkscreen_NativeTransportAndroid_nativeConnectOfferJson(
 }
 
 JNIEXPORT jint JNICALL
+Java_expo_modules_linkscreen_NativeTransportAndroid_nativeEnableRelayFastStart(
+    JNIEnv *env,
+    jobject thiz,
+    jlong ptr) {
+  (void)env;
+  (void)thiz;
+  JniTransportContext *ctx = ctx_from_handle(ptr);
+  if (ctx == NULL || ctx->handle == NULL) return -1;
+  return (jint)ls_transport_enable_relay_fast_start(ctx->handle);
+}
+
+JNIEXPORT jint JNICALL
+Java_expo_modules_linkscreen_NativeTransportAndroid_nativeReprobeDirect(
+    JNIEnv *env,
+    jobject thiz,
+    jlong ptr) {
+  (void)env;
+  (void)thiz;
+  JniTransportContext *ctx = ctx_from_handle(ptr);
+  if (ctx == NULL || ctx->handle == NULL) return -1;
+  return (jint)ls_transport_reprobe_direct(ctx->handle);
+}
+
+JNIEXPORT jint JNICALL
 Java_expo_modules_linkscreen_NativeTransportAndroid_nativeAddRemoteCandidateJson(
     JNIEnv *env,
     jobject thiz,

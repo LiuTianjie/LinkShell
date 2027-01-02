@@ -475,6 +475,12 @@ export function RemoteScreenWorkspace({
     },
     [computerKey],
   );
+  const handleRouteHintChange = useCallback(
+    (nextHint: "direct" | "relay") => {
+      screenPreferencesStore.getState().setComputerRouteHint(computerKey, nextHint);
+    },
+    [computerKey],
+  );
   const handleStageFallback = useCallback((reason: string) => {
     setFallbackReason(reason);
   }, []);
@@ -535,6 +541,7 @@ export function RemoteScreenWorkspace({
   const useNativeMetal = canUseNativeMetal && !fallbackReason;
   const nativeLiveAudio = useNativeMetal && isMacClient;
   const selectedDisplay = prefs.byComputer[computerKey]?.display ?? 0;
+  const rememberedFastRelay = prefs.byComputer[computerKey]?.routeHint === "relay";
   const liveSupported = Boolean(
     machineInfo?.capabilities?.live || liveStoreSupported,
   );
@@ -1747,8 +1754,10 @@ export function RemoteScreenWorkspace({
               controlWanted={prefs.control}
               audioEnabled={audioEnabled}
               remotePlatform={remotePlatform}
+              fastRelay={rememberedFastRelay}
               revision={revision}
               onDisplayChange={handleDisplayChange}
+              onRouteHintChange={handleRouteHintChange}
               onExitFullScreen={() => setFullscreenEnabled(false)}
               onHudAction={(action) => {
                 if (action === "toggleControl") prefs.setControl(!prefs.control);
@@ -1781,8 +1790,10 @@ export function RemoteScreenWorkspace({
               controlWanted={prefs.control}
               audioEnabled={audioEnabled}
               remotePlatform={remotePlatform}
+              fastRelay={rememberedFastRelay}
               revision={revision}
               onDisplayChange={handleDisplayChange}
+              onRouteHintChange={handleRouteHintChange}
               onExitFullScreen={() => setFullscreenEnabled(false)}
               onHudAction={(action) => {
                 if (action === "toggleControl") prefs.setControl(!prefs.control);

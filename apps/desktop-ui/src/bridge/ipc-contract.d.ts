@@ -178,6 +178,8 @@ export interface DesktopUpdateState {
   available: boolean;
   message: string;
   version?: string;
+  notes?: string;
+  releaseDate?: string;
   checkedAt?: number;
 }
 

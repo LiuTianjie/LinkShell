@@ -624,6 +624,142 @@ pub fn discover_local_ipv6_lan_prefixes() -> Vec<[u16; 4]> {
     prefixes
 }
 
+fn is_usable_local_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast() {
+        return false;
+    }
+    // Exclude RFC 2544 benchmark / Clash & Surge Fake-IP range (198.18.0.0/15).
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    true
+}
+
+fn is_rfc1918_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+/// Discovers active local non-loopback IPv4 addresses so mid-session network switches
+/// (e.g. leaving hotel AP-isolated Wi-Fi for home LAN) can advertise fresh direct candidates.
+#[cfg(unix)]
+pub fn discover_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    const AF_INET: u16 = 2;
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+
+    #[repr(C)]
+    struct IfAddrs {
+        ifa_next: *mut IfAddrs,
+        ifa_name: *mut core::ffi::c_char,
+        ifa_flags: u32,
+        ifa_addr: *mut core::ffi::c_void,
+        ifa_netmask: *mut core::ffi::c_void,
+        ifa_dstaddr: *mut core::ffi::c_void,
+        ifa_data: *mut core::ffi::c_void,
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    struct SockAddrHdr {
+        sa_len: u8,
+        sa_family: u8,
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    struct SockAddrHdr {
+        sa_family: u16,
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockAddrIn {
+        sin_len: u8,
+        sin_family: u8,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+
+    extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> i32;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
+
+    let mut head: *mut IfAddrs = std::ptr::null_mut();
+    let mut entries: Vec<(Ipv4Addr, bool)> = Vec::new();
+    unsafe {
+        if getifaddrs(&mut head) == 0 && !head.is_null() {
+            let mut cur = head;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if (ifa.ifa_flags & IFF_UP) != 0
+                    && (ifa.ifa_flags & IFF_LOOPBACK) == 0
+                    && !ifa.ifa_addr.is_null()
+                {
+                    let hdr = &*(ifa.ifa_addr as *const SockAddrHdr);
+                    if (hdr.sa_family as u16) == AF_INET {
+                        let sin = &*(ifa.ifa_addr as *const SockAddrIn);
+                        let ip = Ipv4Addr::from(sin.sin_addr);
+                        if is_usable_local_ipv4(ip) {
+                            let name = if !ifa.ifa_name.is_null() {
+                                std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                            } else {
+                                String::new()
+                            };
+                            let is_virtual = name.starts_with("docker")
+                                || name.starts_with("br-")
+                                || name.starts_with("virbr")
+                                || name.starts_with("veth")
+                                || name.starts_with("awdl")
+                                || name.starts_with("llw")
+                                || name.starts_with("bridge");
+                            if !is_virtual && !entries.iter().any(|(e, _)| *e == ip) {
+                                entries.push((ip, is_rfc1918_v4(ip)));
+                            }
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            freeifaddrs(head);
+        }
+    }
+    entries.sort_by_key(|(_, is_lan)| !*is_lan);
+    entries.into_iter().take(4).map(|(ip, _)| ip).collect()
+}
+
+#[cfg(not(unix))]
+pub fn discover_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for target in ["1.1.1.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+                    let ip = *v4.ip();
+                    if is_usable_local_ipv4(ip) && !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Dual-STUN Port-Stride Prediction (linear symmetric NAT, <= 12 ports, NO spraying)
 // ---------------------------------------------------------------------------

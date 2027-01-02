@@ -7,7 +7,7 @@ import {
   type ScreenUnlockDesktopResult,
 } from "@linkshell/wire";
 import { inputApp, type HelperApp } from "./input.js";
-import { LinuxInputControl, probeLinuxScreen } from "./linux-screen.js";
+import { probeLinuxScreen } from "./linux-screen.js";
 import { windowsHelper, windowsScreenSharingEnabled } from "./windows-screen.js";
 
 const runExecFile = promisify(execFile);
@@ -89,27 +89,67 @@ async function queryLinuxLocked(
   }
 }
 
+function spawnStdinCommand(command: string, args: string[], stdinText: string, timeoutMs = 5_000): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ["pipe", "ignore", "ignore"] });
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish(() => reject(new Error(`${command} timed out`)));
+    }, timeoutMs);
+    timer.unref?.();
+    child.on("error", (error) => finish(() => reject(error)));
+    child.on("close", (code) => {
+      if (code === 0) finish(resolve);
+      else finish(() => reject(new Error(`${command} exited ${code ?? -1}`)));
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(stdinText, "utf8");
+  });
+}
+
 async function defaultTypeLinuxUnlock(password: string): Promise<void> {
-  const control = new LinuxInputControl(
-    {
-      state: () => {},
-      cursor: () => {},
-    },
-    () => {},
-  );
-  try {
-    await control.start(0);
-    control.send({ t: "key", k: "a", m: ["ctrl"] });
-    await defaultSleep(40);
-    control.send({ t: "key", k: "backspace" });
-    await defaultSleep(60);
-    control.send({ t: "text", s: password });
-    await defaultSleep(80);
-    control.send({ t: "key", k: "return" });
-    await defaultSleep(120);
-  } finally {
-    control.stop();
+  const probe = await probeLinuxScreen();
+  const has = (cmd: string) =>
+    runExecFile("which", [cmd], { encoding: "utf8", timeout: 1500 }).then(() => true, () => false);
+  const runKey = (cmd: string, args: string[]) => runExecFile(cmd, args, { encoding: "utf8", timeout: 3000 });
+
+  // Password is ONLY piped via stdin (never argv / /proc/<pid>/cmdline) and every step is awaited.
+  if (probe.displayServer === "x11" && (await has("xdotool"))) {
+    await runKey("xdotool", ["key", "--clearmodifiers", "ctrl+a"]).catch(() => {});
+    await runKey("xdotool", ["key", "--clearmodifiers", "BackSpace"]).catch(() => {});
+    await spawnStdinCommand("xdotool", ["type", "--clearmodifiers", "--delay", "0", "--file", "-"], password);
+    await runKey("xdotool", ["key", "--clearmodifiers", "Return"]);
+    return;
   }
+  if (await has("ydotool")) {
+    await runKey("ydotool", ["key", "29:1", "30:1", "30:0", "29:0"]).catch(() => {});
+    await runKey("ydotool", ["key", "14:1", "14:0"]).catch(() => {});
+    await spawnStdinCommand("ydotool", ["type", "--file", "-"], password);
+    await runKey("ydotool", ["key", "28:1", "28:0"]);
+    return;
+  }
+  if (await has("wtype")) {
+    await runKey("wtype", ["-M", "ctrl", "a", "-m", "ctrl"]).catch(() => {});
+    await runKey("wtype", ["-k", "BackSpace"]).catch(() => {});
+    await spawnStdinCommand("wtype", ["-"], password);
+    await runKey("wtype", ["-k", "Return"]);
+    return;
+  }
+  if (await has("xdotool")) {
+    await runKey("xdotool", ["key", "--clearmodifiers", "ctrl+a"]).catch(() => {});
+    await runKey("xdotool", ["key", "--clearmodifiers", "BackSpace"]).catch(() => {});
+    await spawnStdinCommand("xdotool", ["type", "--clearmodifiers", "--delay", "0", "--file", "-"], password);
+    await runKey("xdotool", ["key", "--clearmodifiers", "Return"]);
+    return;
+  }
+  throw new Error("No stdin-capable Linux input tool available for unlock");
 }
 
 export class ScreenDesktopUnlock {

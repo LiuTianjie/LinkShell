@@ -598,6 +598,28 @@ internal class NativeTransportAndroid private constructor(
     }
   }
 
+  fun enableRelayFastStart(): Boolean {
+    rwLock.readLock().lock()
+    try {
+      val ptr = nativePtr
+      if (ptr == 0L) return false
+      return nativeEnableRelayFastStart(ptr) == 0
+    } finally {
+      rwLock.readLock().unlock()
+    }
+  }
+
+  fun reprobeDirect(): Boolean {
+    rwLock.readLock().lock()
+    try {
+      val ptr = nativePtr
+      if (ptr == 0L) return false
+      return nativeReprobeDirect(ptr) == 0
+    } finally {
+      rwLock.readLock().unlock()
+    }
+  }
+
   fun addRemoteCandidateJson(candidateJson: String): Boolean {
     val bytes = candidateJson.toByteArray(Charsets.UTF_8)
     if (bytes.isEmpty()) return false
@@ -870,6 +892,8 @@ internal class NativeTransportAndroid private constructor(
   ): Long
 
   private external fun nativeConnectOfferJson(ptr: Long, offerJsonUtf8: ByteArray): ByteArray?
+  private external fun nativeEnableRelayFastStart(ptr: Long): Int
+  private external fun nativeReprobeDirect(ptr: Long): Int
   private external fun nativeAddRemoteCandidateJson(ptr: Long, candidateJsonUtf8: ByteArray): Int
   private external fun nativeSendPointer(
     ptr: Long,

@@ -18,6 +18,7 @@ import { OptionPreview } from "../option-preview";
 import { DiffStat } from "@/components/diff-stat";
 import { colors } from "@/theme/colors";
 import { mono, radius, type } from "@/theme/type";
+import { normalizeToolOutput } from "@/lib/tool-output";
 import { Icon } from "../icon";
 import { Attachments } from "./attachments";
 import { useTimelineWaiting, useTimelineWrapUp } from "./context";
@@ -89,7 +90,7 @@ function exitCodeOf(item: ToolItem): number | undefined {
 }
 
 function tail(text: string, limit: number): { text: string; hidden: number } {
-  const lines = text.replace(/\n+$/, "").split("\n");
+  const lines = normalizeToolOutput(text).replace(/\n+$/, "").split("\n");
   if (lines.length <= limit) return { text: lines.join("\n"), hidden: 0 };
   return { text: lines.slice(-limit).join("\n"), hidden: lines.length - limit };
 }
@@ -516,14 +517,17 @@ function ParamsBlock({ entries, prose }: { entries: [string, string][]; prose?: 
 function CommandBlock({ item, command, output }: { item: ToolItem; command: string; output: string }) {
   const { locale } = useLocale();
   const ended = exitResult(item, locale);
+  const normalizedCommand = useMemo(() => normalizeToolOutput(command), [command]);
   return (
     <View style={{ gap: 4 }}>
-      <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", paddingVertical: 8, gap: 6 }}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-          <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText, paddingHorizontal: 10 }}>
-            <Text style={{ color: colors.tertiaryLabel }}>$ </Text>
-            {command}
-          </Text>
+      <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", paddingVertical: 8, gap: 6, overflow: "hidden" }}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ flexGrow: 1, minWidth: "100%" }}>
+          <View style={{ flexGrow: 1, minWidth: "100%", paddingHorizontal: 10 }}>
+            <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText, flexShrink: 0 }}>
+              <Text style={{ color: colors.tertiaryLabel }}>$ </Text>
+              {normalizedCommand}
+            </Text>
+          </View>
         </ScrollView>
         {output ? <OutputLines text={output} /> : null}
       </View>
@@ -545,10 +549,12 @@ function OutputLines({ text }: { text: string }) {
           </Text>
         </Pressable>
       ) : null}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-        <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText, paddingHorizontal: 10 }}>
-          {shown}
-        </Text>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ flexGrow: 1, minWidth: "100%" }}>
+        <View style={{ flexGrow: 1, minWidth: "100%", paddingHorizontal: 10 }}>
+          <Text selectable style={{ fontFamily: mono, fontSize: 12, lineHeight: 18, color: colors.codeText, flexShrink: 0 }}>
+            {shown}
+          </Text>
+        </View>
       </ScrollView>
     </>
   );
@@ -556,7 +562,7 @@ function OutputLines({ text }: { text: string }) {
 
 function OutputBlock({ text }: { text: string }) {
   return (
-    <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", paddingVertical: 8 }}>
+    <View style={{ backgroundColor: colors.code, borderRadius: radius.control, borderCurve: "continuous", paddingVertical: 8, overflow: "hidden" }}>
       <OutputLines text={text} />
     </View>
   );

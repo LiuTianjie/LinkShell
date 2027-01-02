@@ -155,6 +155,10 @@ const DEFAULT_TURN_MAX_KBPS: u32 = 6_000;
 /// a 380ms head start before punching Tier 4 TURN relay so direct paths always win first.
 const TURN_PUNCH_HEADSTART_US: u64 = 380_000;
 const PATH_PROBE_INTERVAL_US: u64 = 3_000_000;
+const PATH_REPROBE_BURST_US: u64 = 2_000_000;
+const PATH_REPROBE_BURST_INTERVAL_US: u64 = 500_000;
+const AUTO_RELAY_REPROBE_INTERVAL_US: u64 = 20_000_000;
+const REPROBE_SCAN_DEBOUNCE_US: u64 = 1_000_000;
 const PATH_PROBE_BACKUP_ON_LAN_INTERVAL_US: u64 = 10_000_000;
 const PATH_SILENCE_EMERGENCY_PROBE_US: u64 = 1_200_000;
 const PATH_EMERGENCY_PROBE_INTERVAL_US: u64 = 500_000;
@@ -493,6 +497,7 @@ pub(crate) struct PathTable {
     active: Option<PathKey>,
     active_switched_us: u64,
     switch_backoff_level: u8,
+    reprobe_burst_until_us: u64,
     local_v6_lan_prefixes: Vec<[u16; 4]>,
 }
 
@@ -522,6 +527,29 @@ impl PathTable {
         self.active = None;
         self.active_switched_us = 0;
         self.switch_backoff_level = 0;
+        self.reprobe_burst_until_us = 0;
+    }
+
+    /// Triggers an immediate background direct-path reprobe burst (2s window) with zero cooldown,
+    /// resetting probe timers on all non-relayed candidates so stale/recovered direct paths are
+    /// measured immediately without interrupting the active relayed session.
+    pub fn trigger_direct_reprobe(&mut self, now_us: u64) {
+        self.reprobe_burst_until_us = now_us.saturating_add(PATH_REPROBE_BURST_US);
+        for e in &mut self.entries {
+            if !e.is_relayed() {
+                e.last_probe_tx_us = 0;
+            }
+        }
+    }
+
+    pub fn reset_probe_timer(&mut self, addr: SocketAddr, via_turn: bool) {
+        let key = PathKey {
+            addr: normalize_addr(addr),
+            via_turn,
+        };
+        if let Some(e) = self.entries.iter_mut().find(|e| e.key() == key) {
+            e.last_probe_tx_us = 0;
+        }
     }
 
     #[inline]
@@ -869,6 +897,46 @@ impl PathTable {
         structural_proxy || sustained_degraded || severe_loss_gap
     }
 
+    /// Returns true if a non-relayed candidate `cand` is freshly measured, healthy, and at least
+    /// as good as the active Tier 4 TURN relay `t4` (eliminating relay hop / unlocking full MTU
+    /// when direct is faster or on-par, while refusing to downgrade a fast domestic TURN path to a
+    /// slow overseas proxy exit or lossy direct path).
+    #[inline]
+    fn tier4_can_promote_to_direct(cand: &PathEntry, t4: &PathEntry, now_us: u64) -> bool {
+        let Some(cand_rtt) = cand.measured_rtt_us() else {
+            // Wait for an actual probe RTT before leaving an active TURN path.
+            return false;
+        };
+        if cand.last_rtt_us == 0
+            || now_us.saturating_sub(cand.last_rtt_us) >= PATH_STANDBY_FRESH_RTT_US
+        {
+            return false;
+        }
+        // Reject a lossy direct candidate when TURN is cleaner.
+        if cand.loss_ewma >= 0.08 && cand.loss_ewma > t4.loss_ewma + 0.03 {
+            return false;
+        }
+        match t4.measured_rtt_us() {
+            Some(active_rtt) => {
+                let t4_ref = if t4.min_rtt_us.is_finite() {
+                    active_rtt.min(t4.min_rtt_us * 1.5 + 10_000.0)
+                } else {
+                    active_rtt
+                };
+                if t4.loss_ewma >= 0.12 && cand.loss_ewma < 0.05 {
+                    // Escape a severely lossy TURN path onto any reasonable clean direct path.
+                    cand_rtt <= t4_ref * 1.5 + 30_000.0
+                } else {
+                    // Direct must be faster or comparable (<= 1.2x + 15ms of TURN baseline) so
+                    // healthy LAN/direct WAN promotes immediately while 90-440ms proxy exits stay
+                    // on fast TURN.
+                    cand_rtt <= t4_ref * 1.2 + 15_000.0
+                }
+            }
+            None => true,
+        }
+    }
+
     pub fn select_best_key(&mut self, now_us: u64) -> Option<PathKey> {
         // Pick the best candidate within each priority tier independently (ranking measured
         // RTT ahead of unmeasured, then by `score_us()`), preferring fresh (<2.5s) paths over
@@ -967,11 +1035,12 @@ impl PathTable {
         }
         let hold_elapsed = since_switch_us >= effective_hold_us;
 
-        // 1. Healthy RFC1918/local/same-/64 IPv6 LAN (Tier 0) beats non-Tier-0 paths immediately,
+        // 1. Healthy RFC1918/local/same-/64 IPv6 LAN (Tier 0) beats non-Tier-0 direct paths immediately,
         //    EXCEPT never let an idle same-/64 Global IPv6 probe hijack a fresh RFC1918 IPv4 LAN
         //    path that transiently dipped into Tier 1 during a Wi-Fi burst/AWDL pause (dead IPv4
-        //    still fails over immediately via `cur_stale` above).
-        if cur_tier > 0 {
+        //    still fails over immediately via `cur_stale` above). Tier 4 TURN is handled in step 2
+        //    with explicit RTT/loss quality gating.
+        if cur_tier > 0 && cur_tier < 4 {
             if let Some(i0) = best_t0 {
                 let e0 = &self.entries[i0];
                 let k0 = e0.key();
@@ -1005,9 +1074,45 @@ impl PathTable {
             }
         }
 
-        // 2. Active Tier 4 TURN Relay immediately roams UP to ANY live non-relayed path!
+        // 2. Active Tier 4 TURN Relay roams UP to a direct/LAN/Tailscale path ONLY once that
+        //    non-relayed candidate is freshly measured and passes the quality gate vs TURN.
         if cur_tier == 4 {
-            if let Some(up_idx) = best_t0.or(best_t1).or(best_wan_idx) {
+            let pick_qualified_tier = |tier_want: u8| -> Option<usize> {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        !e.is_relayed()
+                            && e.tier() == tier_want
+                            && e.is_fresh(now_us)
+                            && Self::tier4_can_promote_to_direct(e, cur, now_us)
+                    })
+                    .min_by(|(_, a), (_, b)| {
+                        (tier_want <= 1 && a.is_same_lan_v6)
+                            .cmp(&(tier_want <= 1 && b.is_same_lan_v6))
+                            .then_with(|| a.score_us().total_cmp(&b.score_us()))
+                    })
+                    .map(|(i, _)| i)
+            };
+            let q0 = pick_qualified_tier(0);
+            let q1 = pick_qualified_tier(1);
+            let q2 = pick_qualified_tier(2);
+            let q3 = pick_qualified_tier(3);
+            let q_wan = match (q2, q3) {
+                (Some(i2), Some(i3)) => {
+                    let e2 = &self.entries[i2];
+                    let e3 = &self.entries[i3];
+                    if !Self::tier2_can_promote_over_tier3(e2, e3, now_us) {
+                        Some(i3)
+                    } else {
+                        Some(i2)
+                    }
+                }
+                (Some(i2), None) => Some(i2),
+                (None, Some(i3)) => Some(i3),
+                (None, None) => None,
+            };
+            if let Some(up_idx) = q0.or(q1).or(q_wan) {
                 let up_key = self.entries[up_idx].key();
                 if up_key != cur_key {
                     self.active = Some(up_key);
@@ -1018,8 +1123,8 @@ impl PathTable {
         }
 
         // 3. Degraded private/on-link LAN (Tier 1) still beats WAN/Tailscale (after hold) unless
-        //    already on Tier 0/1; Tier 0/1 LAN paths NEVER demote to Tier 3 Tailscale while alive!
-        if cur_tier > 1 && hold_elapsed {
+        //    already on Tier 0/1; Tier 4 TURN is governed solely by Step 2's RTT/loss quality gate.
+        if cur_tier > 1 && cur_tier < 4 && hold_elapsed {
             if let Some(i1) = best_t1 {
                 let k1 = self.entries[i1].key();
                 if k1 != cur_key {
@@ -1134,12 +1239,13 @@ impl PathTable {
         let active_rfc1918_tier0_fresh = active_entry
             .map(|e| e.tier() == 0 && !e.is_same_lan_v6 && e.is_fresh(now_us))
             .unwrap_or(false);
+        let in_reprobe_burst = now_us < self.reprobe_burst_until_us;
         let mut out = Vec::new();
         for e in &mut self.entries {
             if Some(e.key()) == self.active {
                 continue;
             }
-            if e.is_predicted && e.last_rx_us == 0 {
+            if e.is_predicted && e.last_rx_us == 0 && !(in_reprobe_burst && !e.is_relayed()) {
                 continue;
             }
             if !active_silent && active_non_relayed_fresh && e.is_relayed() {
@@ -1147,6 +1253,8 @@ impl PathTable {
             }
             let interval = if active_silent {
                 PATH_EMERGENCY_PROBE_INTERVAL_US
+            } else if in_reprobe_burst && !e.is_relayed() {
+                PATH_REPROBE_BURST_INTERVAL_US
             } else if (active_tier0_fresh && e.tier() > 0)
                 || (active_rfc1918_tier0_fresh && e.is_same_lan_v6)
             {
@@ -1376,6 +1484,13 @@ struct SharedState {
     remote_box_pub: Option<[u8; 32]>,
     remote_eph_pub: Option<[u8; 32]>,
     paths: PathTable,
+    /// When true (last session to this peer used relay), punch TURN and direct in parallel from
+    /// t=0 for fast reuse while direct paths still race and promote seamlessly if better.
+    prefer_relay_fast_start: bool,
+    /// Debounce timestamp for local interface + STUN reprobe scans (`0` before first scan).
+    last_reprobe_scan_us: u64,
+    /// Periodic automatic direct-refresh timer while running on Tier 4 TURN (`0` when direct).
+    last_auto_reprobe_us: u64,
     /// Monotonic timestamp of the most recent active path switch (`0` before any switch).
     last_path_switch_us: u64,
     /// First `PKT_VIDEO_SHARD.send_us` transmitted after `last_path_switch_us` (`0` until sent).
@@ -2075,6 +2190,10 @@ impl SharedState {
 
 pub struct TransportEngine {
     local_port: u16,
+    socket_is_v6: bool,
+    is_offline_test: bool,
+    stun_servers: Vec<String>,
+    reprobe_socket: Option<UdpSocket>,
     shared: Arc<Mutex<SharedState>>,
     stun_notify: Arc<(Mutex<bool>, Condvar)>,
     stun_started: Instant,
@@ -3191,6 +3310,9 @@ impl TransportEngine {
             remote_box_pub: None,
             remote_eph_pub: None,
             paths: initial_paths,
+            prefer_relay_fast_start: false,
+            last_reprobe_scan_us: 0,
+            last_auto_reprobe_us: 0,
             last_path_switch_us: 0,
             first_post_switch_shard_send_us: 0,
             last_notified_connected: None,
@@ -3288,83 +3410,24 @@ impl TransportEngine {
 
         let running = Arc::new(AtomicBool::new(true));
 
+        let reprobe_socket = socket.try_clone().ok();
+        let reprobe_stun_servers = stun_servers.clone();
+        let io_stun_servers = stun_servers.clone();
+
         // Fire non-blocking dual-server IPv4 + IPv6 RFC 5389 STUN Binding probes from the exact
         // same bound UDP socket on a detached helper thread (zero LAN stall; enables linear-stride
         // symmetric NAT prediction + IPv6 reflexive discovery).
         if let Some((v4_tx_ids, v6_tx_ids)) = stun_tx_ids {
             if let Ok(stun_sock) = socket.try_clone() {
-                let s_shared = Arc::clone(&shared);
-                let s_notify = Arc::clone(&stun_notify);
-                let _ = thread::Builder::new()
-                    .name("linkshell-stun-probe".to_string())
-                    .spawn(move || {
-                        let mut v4_targets: Vec<SocketAddr> = Vec::new();
-                        let mut v6_targets: Vec<SocketAddr> = Vec::new();
-                        for server in stun_servers {
-                            if let Ok(addrs) = server.to_socket_addrs() {
-                                let mut added_v4_for_server = false;
-                                let mut added_v6_for_server = false;
-                                for raw_addr in addrs {
-                                    let norm = normalize_addr(raw_addr);
-                                    match norm {
-                                        SocketAddr::V4(_) if !added_v4_for_server => {
-                                            if v4_targets.len() < 4 && !v4_targets.contains(&norm) {
-                                                v4_targets.push(norm);
-                                                added_v4_for_server = true;
-                                            }
-                                        }
-                                        SocketAddr::V6(_) if socket_is_v6 && !added_v6_for_server => {
-                                            if v6_targets.len() < 2 && !v6_targets.contains(&norm) {
-                                                v6_targets.push(norm);
-                                                added_v6_for_server = true;
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        if v4_targets.is_empty() && v6_targets.is_empty() {
-                            if let Ok(mut s) = s_shared.lock() {
-                                s.stun_done = true;
-                            }
-                            let (lock, cvar) = &*s_notify;
-                            if let Ok(mut done) = lock.lock() {
-                                *done = true;
-                                cvar.notify_all();
-                            }
-                            return;
-                        }
-                        if let Ok(mut s) = s_shared.lock() {
-                            if let Some(ds) = s.dual_stun.as_mut() {
-                                ds.set_expected_probes(v4_targets.len(), v6_targets.len());
-                            }
-                        }
-                        // Wave 1 (t = 0ms): send primary China/custom target (slot 0) + secondary
-                        // global target (slot 2) + IPv6 probes immediately so both China and global
-                        // hosts get low-latency responses without waiting on distant servers.
-                        for idx in [0usize, 2usize] {
-                            if let Some(&target) = v4_targets.get(idx) {
-                                let req = stun::build_binding_request(&v4_tx_ids[idx]);
-                                let _ = send_udp_to(&stun_sock, socket_is_v6, &req, target);
-                            }
-                        }
-                        for (idx, &t6) in v6_targets.iter().enumerate().take(2) {
-                            let req6 = stun::build_binding_request(&v6_tx_ids[idx]);
-                            let _ = send_udp_to(&stun_sock, socket_is_v6, &req6, t6);
-                        }
-                        // Wave 2 (t = +12ms): send companion STUN servers (slot 1, slot 3) so NAT
-                        // allocates wave-1 mappings strictly before wave-2 for deterministic linear stride.
-                        if v4_targets.len() >= 2 {
-                            thread::sleep(Duration::from_millis(12));
-                            for idx in [1usize, 3usize] {
-                                if let Some(&target) = v4_targets.get(idx) {
-                                    let req = stun::build_binding_request(&v4_tx_ids[idx]);
-                                    let _ = send_udp_to(&stun_sock, socket_is_v6, &req, target);
-                                }
-                            }
-                        }
-                    });
+                spawn_dual_stun_probe(
+                    stun_sock,
+                    socket_is_v6,
+                    stun_servers,
+                    v4_tx_ids,
+                    v6_tx_ids,
+                    Arc::clone(&shared),
+                    Arc::clone(&stun_notify),
+                );
             }
         }
 
@@ -3493,6 +3556,9 @@ impl TransportEngine {
                 io_loop(
                     socket,
                     socket_is_v6,
+                    is_offline_test,
+                    local_port,
+                    io_stun_servers,
                     t_shared,
                     t_stun,
                     t_turn,
@@ -3505,6 +3571,10 @@ impl TransportEngine {
 
         Ok(Self {
             local_port,
+            socket_is_v6,
+            is_offline_test,
+            stun_servers: reprobe_stun_servers,
+            reprobe_socket,
             shared,
             stun_notify,
             stun_started,
@@ -3569,12 +3639,52 @@ impl TransportEngine {
         }
     }
 
+    pub fn enable_relay_fast_start(&self) -> Result<(), String> {
+        {
+            let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
+            s.prefer_relay_fast_start = true;
+            if s.state == TransportState::Connecting {
+                if s.role == Role::Receiver {
+                    s.last_hello_tx_us = 0;
+                } else {
+                    s.last_punch_tx_us = 0;
+                }
+            }
+        }
+        self.wake_io();
+        Ok(())
+    }
+
+    /// Triggers an immediate zero-cooldown background direct-path reprobe (local LAN/IPv6
+    /// re-discovery + fresh Dual-STUN reflexive scan + PathTable probe burst) without disturbing
+    /// an active relayed session.
+    pub fn reprobe_direct(&self) -> Result<(), String> {
+        let emitted = trigger_reprobe_scan(
+            &self.shared,
+            &self.stun_notify,
+            self.reprobe_socket.as_ref(),
+            self.socket_is_v6,
+            self.is_offline_test,
+            self.local_port,
+            &self.stun_servers,
+            false,
+        );
+        for cand in emitted {
+            self.callbacks.on_local_candidate(&cand);
+        }
+        self.wake_io();
+        Ok(())
+    }
+
     pub fn add_remote_candidate_json(&self, json: &str) -> Result<(), String> {
         let (addr, relayed, predicted) = turn::parse_candidate_json_ex(json)
             .ok_or_else(|| "invalid remote candidate JSON".to_string())?;
         let state_event = {
             let mut s = self.shared.lock().map_err(|_| "lock poisoned")?;
             let (added, became_relayed) = s.add_remote_endpoint(addr, relayed, predicted);
+            if !relayed {
+                s.paths.reset_probe_timer(addr, false);
+            }
             if added && s.state == TransportState::Connecting {
                 if s.role == Role::Receiver {
                     s.last_hello_tx_us = 0;
@@ -4447,9 +4557,174 @@ fn handle_incoming_hello(
     }
 }
 
+fn spawn_dual_stun_probe(
+    stun_sock: UdpSocket,
+    socket_is_v6: bool,
+    stun_servers: Vec<String>,
+    v4_tx_ids: [[u8; 12]; 4],
+    v6_tx_ids: [[u8; 12]; 2],
+    s_shared: Arc<Mutex<SharedState>>,
+    s_notify: Arc<(Mutex<bool>, Condvar)>,
+) {
+    let _ = thread::Builder::new()
+        .name("linkshell-stun-probe".to_string())
+        .spawn(move || {
+            let mut v4_targets: Vec<SocketAddr> = Vec::new();
+            let mut v6_targets: Vec<SocketAddr> = Vec::new();
+            for server in stun_servers {
+                if let Ok(addrs) = server.to_socket_addrs() {
+                    let mut added_v4_for_server = false;
+                    let mut added_v6_for_server = false;
+                    for raw_addr in addrs {
+                        let norm = normalize_addr(raw_addr);
+                        match norm {
+                            SocketAddr::V4(_) if !added_v4_for_server => {
+                                if v4_targets.len() < 4 && !v4_targets.contains(&norm) {
+                                    v4_targets.push(norm);
+                                    added_v4_for_server = true;
+                                }
+                            }
+                            SocketAddr::V6(_) if socket_is_v6 && !added_v6_for_server => {
+                                if v6_targets.len() < 2 && !v6_targets.contains(&norm) {
+                                    v6_targets.push(norm);
+                                    added_v6_for_server = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if v4_targets.is_empty() && v6_targets.is_empty() {
+                if let Ok(mut s) = s_shared.lock() {
+                    s.stun_done = true;
+                }
+                let (lock, cvar) = &*s_notify;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
+                }
+                return;
+            }
+            if let Ok(mut s) = s_shared.lock() {
+                if let Some(ds) = s.dual_stun.as_mut() {
+                    ds.set_expected_probes(v4_targets.len(), v6_targets.len());
+                }
+            }
+            // Wave 1 (t = 0ms): send primary China/custom target (slot 0) + secondary
+            // global target (slot 2) + IPv6 probes immediately so both China and global
+            // hosts get low-latency responses without waiting on distant servers.
+            for idx in [0usize, 2usize] {
+                if let Some(&target) = v4_targets.get(idx) {
+                    let req = stun::build_binding_request(&v4_tx_ids[idx]);
+                    let _ = send_udp_to(&stun_sock, socket_is_v6, &req, target);
+                }
+            }
+            for (idx, &t6) in v6_targets.iter().enumerate().take(2) {
+                let req6 = stun::build_binding_request(&v6_tx_ids[idx]);
+                let _ = send_udp_to(&stun_sock, socket_is_v6, &req6, t6);
+            }
+            // Wave 2 (t = +12ms): send companion STUN servers (slot 1, slot 3) so NAT
+            // allocates wave-1 mappings strictly before wave-2 for deterministic linear stride.
+            if v4_targets.len() >= 2 {
+                thread::sleep(Duration::from_millis(12));
+                for idx in [1usize, 3usize] {
+                    if let Some(&target) = v4_targets.get(idx) {
+                        let req = stun::build_binding_request(&v4_tx_ids[idx]);
+                        let _ = send_udp_to(&stun_sock, socket_is_v6, &req, target);
+                    }
+                }
+            }
+        });
+}
+
+fn trigger_reprobe_scan(
+    shared: &Arc<Mutex<SharedState>>,
+    stun_notify: &Arc<(Mutex<bool>, Condvar)>,
+    socket: Option<&UdpSocket>,
+    socket_is_v6: bool,
+    is_offline_test: bool,
+    local_port: u16,
+    stun_servers: &[String],
+    auto_triggered: bool,
+) -> Vec<String> {
+    let mut emitted_cands = Vec::new();
+    let mut stun_launch: Option<([[u8; 12]; 4], [[u8; 12]; 2])> = None;
+    if let Ok(mut s) = shared.lock() {
+        let now_us = s.now_us();
+        s.paths.trigger_direct_reprobe(now_us);
+        if auto_triggered {
+            s.last_auto_reprobe_us = now_us.max(1);
+        }
+        let debounced = s.last_reprobe_scan_us > 0
+            && now_us.saturating_sub(s.last_reprobe_scan_us) < REPROBE_SCAN_DEBOUNCE_US;
+        if !debounced {
+            s.last_reprobe_scan_us = now_us.max(1);
+            if !is_offline_test {
+                for v4 in stun::discover_local_ipv4_addrs() {
+                    let addr = SocketAddr::new(IpAddr::V4(v4), local_port);
+                    let ep = format_socket_addr(addr);
+                    if !s.local_endpoints.contains(&ep) {
+                        s.local_endpoints.push(ep);
+                        let cand = turn::format_local_candidate_json(addr, false);
+                        if s.offer_or_answer_emitted {
+                            emitted_cands.push(cand);
+                        } else {
+                            s.pending_local_candidates.push_back(cand);
+                        }
+                    }
+                }
+                if socket_is_v6 {
+                    let prefixes = stun::discover_local_ipv6_lan_prefixes();
+                    if !prefixes.is_empty() {
+                        s.paths.set_local_v6_lan_prefixes(prefixes);
+                    }
+                    for v6 in stun::discover_local_global_ipv6_addrs() {
+                        let addr = SocketAddr::new(IpAddr::V6(v6), local_port);
+                        let ep = format_socket_addr(addr);
+                        if !s.local_endpoints.contains(&ep) {
+                            s.local_endpoints.push(ep);
+                            let cand = turn::format_local_candidate_json(addr, false);
+                            if s.offer_or_answer_emitted {
+                                emitted_cands.push(cand);
+                            } else {
+                                s.pending_local_candidates.push_back(cand);
+                            }
+                        }
+                    }
+                }
+                sort_local_endpoints(&mut s.local_endpoints);
+            }
+            if !stun_servers.is_empty() && socket.is_some() {
+                let ds = DualStunTracker::new(stun_servers.len().min(2));
+                stun_launch = Some((ds.v4_tx_ids, ds.v6_tx_ids));
+                s.dual_stun = Some(ds);
+                s.stun_done = false;
+            }
+        }
+    }
+    if let (Some((v4_tx_ids, v6_tx_ids)), Some(sock)) = (stun_launch, socket) {
+        if let Ok(stun_sock) = sock.try_clone() {
+            spawn_dual_stun_probe(
+                stun_sock,
+                socket_is_v6,
+                stun_servers.to_vec(),
+                v4_tx_ids,
+                v6_tx_ids,
+                Arc::clone(shared),
+                Arc::clone(stun_notify),
+            );
+        }
+    }
+    emitted_cands
+}
+
 fn io_loop(
     socket: UdpSocket,
     socket_is_v6: bool,
+    is_offline_test: bool,
+    local_port: u16,
+    stun_servers: Vec<String>,
     shared: Arc<Mutex<SharedState>>,
     stun_notify: Arc<(Mutex<bool>, Condvar)>,
     turn_notify: Arc<(Mutex<bool>, Condvar)>,
@@ -5358,6 +5633,7 @@ fn io_loop(
         let mut loop_state_event = None;
         let mut loop_advice = None;
         let mut loop_local_candidates: Vec<String> = Vec::new();
+        let mut loop_auto_reprobe = false;
         let mut loop_stream_events: Vec<StreamEvent> = Vec::new();
         let mut loop_turn_failed = false;
         let mut loop_turn_outbound: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
@@ -5382,7 +5658,8 @@ fn io_loop(
 
             // 2a. Handshake fanout (Receiver 0-RTT HELLO + Sender NAT hole-punch) & timeout.
             if s.state == TransportState::Connecting {
-                let include_relayed = !s.paths.has_non_relayed_candidate()
+                let include_relayed = s.prefer_relay_fast_start
+                    || !s.paths.has_non_relayed_candidate()
                     || now_us.saturating_sub(s.handshake_started_us) >= TURN_PUNCH_HEADSTART_US;
                 if s.role == Role::Receiver {
                     if s.hello_packet_bytes.is_some()
@@ -5522,6 +5799,19 @@ fn io_loop(
                     // Periodic multi-path roaming probes every 3s (isolated probe_seq namespace)
                     // so a session on TURN/Tailscale/WAN seamlessly roams UP to Direct/LAN!
                     if s.peer_supports_v2 {
+                        if s.is_active_relayed() {
+                            if s.last_auto_reprobe_us == 0 {
+                                s.last_auto_reprobe_us = now_us.max(1);
+                            } else if !is_offline_test
+                                && now_us.saturating_sub(s.last_auto_reprobe_us)
+                                    >= AUTO_RELAY_REPROBE_INTERVAL_US
+                            {
+                                s.last_auto_reprobe_us = now_us.max(1);
+                                loop_auto_reprobe = true;
+                            }
+                        } else {
+                            s.last_auto_reprobe_us = 0;
+                        }
                         let due_probes = s.paths.take_due_probes_keys(now_us);
                         if !due_probes.is_empty() {
                             let mut ping = [0u8; 9];
@@ -6283,6 +6573,20 @@ fn io_loop(
                 *done = true;
                 cvar.notify_all();
             }
+        }
+        if loop_auto_reprobe {
+            let extra = trigger_reprobe_scan(
+                &shared,
+                &stun_notify,
+                Some(&socket),
+                socket_is_v6,
+                is_offline_test,
+                local_port,
+                &stun_servers,
+                true,
+            );
+            loop_local_candidates.extend(extra);
+            did_work = true;
         }
         for cand in loop_local_candidates {
             callbacks.on_local_candidate(&cand);
@@ -12429,6 +12733,9 @@ mod tests {
             remote_box_pub: Some(recv_id.box_public),
             remote_eph_pub: Some(recv_eph.public),
             paths: PathTable::default(),
+            prefer_relay_fast_start: false,
+            last_reprobe_scan_us: 0,
+            last_auto_reprobe_us: 0,
             last_path_switch_us: 0,
             first_post_switch_shard_send_us: 0,
             last_notified_connected: None,
@@ -12587,5 +12894,197 @@ mod tests {
             &mut turn_scratch,
         );
         assert_eq!(s.replay_rejects, before_rejects + 1);
+    }
+
+    #[test]
+    fn tier4_turn_quality_gate_blocks_slow_or_lossy_direct_and_promotes_better_direct() {
+        let mut pt = PathTable::default();
+        let relay_key = PathKey {
+            addr: "198.51.100.1:49160".parse().unwrap(),
+            via_turn: true,
+        };
+        let proxy_direct_key = PathKey {
+            addr: "203.0.113.20:50000".parse().unwrap(),
+            via_turn: false,
+        };
+        let fast_direct_key = PathKey {
+            addr: "203.0.113.30:50001".parse().unwrap(),
+            via_turn: false,
+        };
+        let lan_key = PathKey {
+            addr: "192.168.1.44:50002".parse().unwrap(),
+            via_turn: false,
+        };
+        pt.add_candidate_ex(relay_key.addr, true, true, false);
+        pt.add_candidate_ex(proxy_direct_key.addr, false, false, false);
+        pt.add_candidate_ex(fast_direct_key.addr, false, false, false);
+        pt.add_candidate_ex(lan_key.addr, false, false, false);
+
+        // Active healthy domestic TURN at 25ms.
+        assert_eq!(pt.on_rtt_key(relay_key, 25_000, 100_000), Some(relay_key));
+        assert!(pt.active_entry().unwrap().is_relayed());
+
+        // Unmeasured direct packet must NOT blindly hijack measured TURN before RTT is known.
+        assert_eq!(pt.on_rx_key(fast_direct_key, 120_000), None);
+        assert_eq!(pt.active_key(), Some(relay_key));
+
+        // Unmeasured LAN packet also waits for RTT sample when TURN is already measured.
+        assert_eq!(pt.on_rx_key(lan_key, 125_000), None);
+        assert_eq!(pt.active_key(), Some(relay_key));
+
+        // Slow direct (e.g. 120ms / 440ms overseas proxy exit) must NOT downgrade 25ms TURN!
+        assert_eq!(pt.on_rtt_key(proxy_direct_key, 120_000, 150_000), None);
+        assert_eq!(pt.on_rtt_key(proxy_direct_key, 440_000, 200_000), None);
+        assert_eq!(pt.active_key(), Some(relay_key));
+
+        // Lossy direct candidate (20% loss) must NOT downgrade clean TURN even at lower RTT.
+        let _ = pt.on_rtt_key(fast_direct_key, 20_000, 210_000);
+        // Reset back to relay first to test lossy direct rejection explicitly:
+        let mut pt_loss = PathTable::default();
+        pt_loss.add_candidate_ex(relay_key.addr, true, true, false);
+        pt_loss.add_candidate_ex(fast_direct_key.addr, false, false, false);
+        assert_eq!(pt_loss.on_rtt_key(relay_key, 25_000, 100_000), Some(relay_key));
+        pt_loss
+            .entries
+            .iter_mut()
+            .find(|e| e.key() == fast_direct_key)
+            .unwrap()
+            .loss_ewma = 0.20;
+        // Single RTT reply decays loss_ewma by 0.5 -> 0.10, still >= 0.08 and > relay + 0.03!
+        assert_eq!(pt_loss.on_rtt_key(fast_direct_key, 20_000, 150_000), None);
+        assert_eq!(pt_loss.active_key(), Some(relay_key));
+
+        // Clean faster direct (20ms vs 25ms TURN) promotes cleanly!
+        assert_eq!(pt.active_key(), Some(fast_direct_key));
+
+        // Clean LAN (3ms) promotes over active TURN immediately once measured.
+        let mut pt_lan = PathTable::default();
+        pt_lan.add_candidate_ex(relay_key.addr, true, true, false);
+        pt_lan.add_candidate_ex(lan_key.addr, false, false, false);
+        assert_eq!(pt_lan.on_rtt_key(relay_key, 25_000, 100_000), Some(relay_key));
+        assert_eq!(pt_lan.on_rtt_key(lan_key, 3_000, 150_000), Some(lan_key));
+        assert_eq!(pt_lan.active_key(), Some(lan_key));
+
+        // Triggering direct reprobe enables immediate zero-cooldown burst probes even for
+        // previously unresponded predicted ports.
+        let pred_key = PathKey {
+            addr: "203.0.113.55:42010".parse().unwrap(),
+            via_turn: false,
+        };
+        pt_loss.add_candidate_ex(pred_key.addr, false, false, true);
+        pt_loss.trigger_direct_reprobe(500_000);
+        let burst = pt_loss.take_due_probes_keys(500_000);
+        assert!(burst.contains(&fast_direct_key));
+        assert!(burst.contains(&pred_key));
+    }
+
+    #[test]
+    fn relay_fast_start_connects_without_headstart_and_reprobe_upgrades_to_direct() {
+        let coturn = MockCoturnServer::start("1799999999:fast", "fast-secret", false);
+        let turn_json = coturn.turn_servers_json("1799999999:fast", "fast-secret");
+
+        let sender_id = IdentityKeys::generate();
+        let recv_id = IdentityKeys::generate();
+        let sender_cb = Arc::new(TestCallbacks::default());
+        let recv_cb = Arc::new(TestCallbacks::default());
+
+        let sender = TransportEngine::start(
+            EngineConfig {
+                role: Role::Sender,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["198.51.100.250".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: sender_id.clone(),
+                expected_peer_sign_public: Some(recv_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 4000,
+                frame_deadline_ms: 250,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(turn_json.clone()),
+                turn_max_kbps: 20_000,
+            },
+            sender_cb.clone(),
+        )
+        .unwrap();
+
+        let receiver = TransportEngine::start(
+            EngineConfig {
+                role: Role::Receiver,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertised_ips: vec!["198.51.100.251".to_string()],
+                stun_servers: Some("off".to_string()),
+                identity: recv_id.clone(),
+                expected_peer_sign_public: Some(sender_id.sign_public),
+                cc: CcConfig::default(),
+                handshake_timeout_ms: 4000,
+                frame_deadline_ms: 250,
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_ltr: true,
+                turn_servers_json: Some(turn_json),
+                turn_max_kbps: 20_000,
+            },
+            recv_cb.clone(),
+        )
+        .unwrap();
+
+        // Remembered relay route: enable parallel TURN + direct fast-start (no 380ms stall).
+        sender.enable_relay_fast_start().unwrap();
+        receiver.enable_relay_fast_start().unwrap();
+
+        let t0 = Instant::now();
+        let offer = sender.sender_local_offer_json().unwrap();
+        let answer = receiver.receiver_connect_offer_json(&offer).unwrap();
+        sender.sender_accept_answer_json(&answer).unwrap();
+
+        for c in sender_cb.local_candidates.lock().unwrap().iter() {
+            receiver.add_remote_candidate_json(c).unwrap();
+        }
+        for c in recv_cb.local_candidates.lock().unwrap().iter() {
+            sender.add_remote_candidate_json(c).unwrap();
+        }
+
+        while !(sender_cb.connected.load(Ordering::SeqCst)
+            && recv_cb.connected.load(Ordering::SeqCst))
+        {
+            assert!(t0.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 340,
+            "relay fast-start must bypass 380ms direct head-start (connected in {elapsed_ms}ms)"
+        );
+        assert!(sender.stats().unwrap().is_relayed);
+        assert!(receiver.stats().unwrap().is_relayed);
+
+        // Call reprobe_direct repeatedly (must never lock into cooldown), then make direct reachable.
+        receiver.reprobe_direct().unwrap();
+        sender.reprobe_direct().unwrap();
+        let direct_sender = format!(
+            "{{\"ip\":\"127.0.0.1\",\"port\":{},\"relayed\":false}}",
+            sender.local_port()
+        );
+        let direct_recv = format!(
+            "{{\"ip\":\"127.0.0.1\",\"port\":{},\"relayed\":false}}",
+            receiver.local_port()
+        );
+        receiver.add_remote_candidate_json(&direct_sender).unwrap();
+        sender.add_remote_candidate_json(&direct_recv).unwrap();
+        receiver.reprobe_direct().unwrap();
+        sender.reprobe_direct().unwrap();
+
+        let wait_roam = Instant::now();
+        while sender.stats().unwrap().is_relayed || receiver.stats().unwrap().is_relayed {
+            assert!(
+                wait_roam.elapsed() < Duration::from_secs(2),
+                "reprobe_direct must upgrade TURN -> direct cleanly (sender={}, recv={})",
+                sender.stats().unwrap().is_relayed,
+                receiver.stats().unwrap().is_relayed
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

@@ -170,7 +170,17 @@ try {
   const sign = (path, extra = []) => run("/usr/bin/codesign", ["--force", "--sign", identity, ...codesignKeychainArgs(), "--timestamp", "--options", "runtime", ...extra, path]);
   const frameworks = join(contents, "Frameworks");
   const electronFramework = join(frameworks, "Electron Framework.framework");
-  for (const lib of readdirSync(join(electronFramework, "Versions/A/Libraries"))) sign(join(electronFramework, "Versions/A/Libraries", lib));
+  const electronLibsDir = join(electronFramework, "Versions/A/Libraries");
+  for (const lib of readdirSync(electronLibsDir)) {
+    const libPath = join(electronLibsDir, lib);
+    // Only sign Mach-O libraries; signing JSON (e.g. vk_swiftshader_icd.json) attaches
+    // com.apple.cs.* xattrs that Apple discourages and Sparkle BinaryDelta refuses to diff.
+    if (lib.endsWith(".dylib")) {
+      sign(libPath);
+    } else {
+      try { capture("/usr/bin/xattr", ["-c", libPath]); } catch { /* no xattrs */ }
+    }
+  }
   for (const helper of ["chrome_crashpad_handler", "app_shim_loader"]) {
     const path = join(electronFramework, "Versions/A/Helpers", helper);
     if (existsSync(path)) sign(path);

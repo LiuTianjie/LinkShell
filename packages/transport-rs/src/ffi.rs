@@ -844,6 +844,32 @@ pub unsafe extern "C" fn ls_transport_active_peer_addr(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ls_transport_enable_relay_fast_start(handle: *mut LsTransport) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match (*handle).engine.enable_relay_fast_start() {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ls_transport_reprobe_direct(handle: *mut LsTransport) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| match (*handle).engine.reprobe_direct() {
+        Ok(()) => 0,
+        Err(_) => -3,
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ls_transport_add_remote_candidate_json(
     handle: *mut LsTransport,
     json_utf8: *const c_char,

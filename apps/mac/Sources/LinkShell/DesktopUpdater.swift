@@ -115,6 +115,21 @@ import Sparkle
   private var waiting: (() -> Void)?
   private var preparing = false
   private(set) var prepared = false
+  private var usingFallbackFeed = false
+  private var attemptedFallback = false
+
+  private var fallbackFeedURL: String? {
+    guard let value = Bundle.main.object(forInfoDictionaryKey: "LinkShellFallbackFeedURL") as? String else { return nil }
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.hasPrefix("https://") ? trimmed : nil
+  }
+
+  private func shouldRetryWithFallback(_ error: Error) -> Bool {
+    let nsError = error as NSError
+    if nsError.code == 1001 { return false }
+    if nsError.domain == NSURLErrorDomain { return true }
+    return nsError.code == 1000 || nsError.code == 1002
+  }
 
   init(model: DesktopModel) { self.model = model; super.init() }
 
@@ -144,6 +159,8 @@ import Sparkle
 
   func check() {
     guard let updater, updater.canCheckForUpdates, !updater.sessionInProgress else { return }
+    usingFallbackFeed = false
+    attemptedFallback = false
     model?.checking = true
     model?.updateMessage = "正在检查 App 更新…"
     updater.checkForUpdateInformation()
@@ -154,6 +171,8 @@ import Sparkle
     guard let updater, updater.canCheckForUpdates, !updater.sessionInProgress, !installRequested else { return }
     installRequested = true
     prepared = false
+    usingFallbackFeed = false
+    attemptedFallback = false
     model?.updateMessage = "正在准备更新…"
     updater.checkForUpdates()
   }
@@ -178,6 +197,7 @@ import Sparkle
     model?.refresh()
   }
 
+  func feedURLString(for updater: SPUUpdater) -> String? { usingFallbackFeed ? fallbackFeedURL : nil }
   func allowedChannels(for updater: SPUUpdater) -> Set<String> { model?.updateChannel == "beta" ? ["beta"] : [] }
 
   func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
@@ -225,6 +245,21 @@ import Sparkle
     }
   }
   func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+    if let error, !prepared, !attemptedFallback, fallbackFeedURL != nil, shouldRetryWithFallback(error) {
+      attemptedFallback = true
+      usingFallbackFeed = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let active = self.updater, !active.sessionInProgress else { return }
+        if updateCheck == .updates {
+          active.checkForUpdates()
+        } else {
+          active.checkForUpdateInformation()
+        }
+      }
+      return
+    }
+    usingFallbackFeed = false
+    attemptedFallback = false
     model?.checking = false
     installRequested = false
     if let error, (error as NSError).code != 1001 { model?.updateMessage = DesktopText.updateNotFinished(error.localizedDescription) }

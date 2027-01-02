@@ -8,11 +8,13 @@ import {
   isScreenFailureCode,
   normalizeLegacyScreenError,
   parseNativeScreenFailure,
+  shouldUpgradeRelayedPath,
   type HostLink,
   type HostStreams,
   type NativeScreenFailureAction,
   type ScreenFailureCode,
   type ScreenFailureReason,
+  type ScreenRouteHint,
 } from "@linkshell/client-core";
 import {
   isDesktop,
@@ -30,8 +32,10 @@ export {
   evaluateNativeScreenFailure,
   isScreenFailureCode,
   parseNativeScreenFailure,
+  shouldUpgradeRelayedPath,
   type ScreenFailureCode,
   type ScreenFailureReason,
+  type ScreenRouteHint,
 };
 export * from "./screen-input";
 import type { Modifier, MouseButtonName, ScreenInput } from "./screen-input";
@@ -76,7 +80,7 @@ interface UnifiedScreenPreferences {
   mode: ScreenModeChoice;
   /** The computer shows its desktop at this screen's resolution while it is watched (a Mac can). */
   match: boolean;
-  byComputer: Record<string, { display?: number }>;
+  byComputer: Record<string, { display?: number; routeHint?: ScreenRouteHint }>;
 }
 
 interface ScreenPreferencesStoreState extends UnifiedScreenPreferences {
@@ -89,6 +93,7 @@ interface ScreenPreferencesStoreState extends UnifiedScreenPreferences {
   setMode(mode: ScreenModeChoice): void;
   setMatch(match: boolean): void;
   setComputerDisplay(computerKey: string, display: number): void;
+  setComputerRouteHint(computerKey: string, routeHint: ScreenRouteHint): void;
   hydrate(): void;
 }
 
@@ -294,6 +299,15 @@ export function createScreenPreferencesStore() {
             [computerKey]: { ...get().byComputer[computerKey], display },
           },
         }),
+      setComputerRouteHint: (computerKey, routeHint) => {
+        if (!computerKey || get().byComputer[computerKey]?.routeHint === routeHint) return;
+        commit({
+          byComputer: {
+            ...get().byComputer,
+            [computerKey]: { ...get().byComputer[computerKey], routeHint },
+          },
+        });
+      },
       hydrate: () => set(loadUnifiedScreenPreferences()),
     };
   });
@@ -595,7 +609,7 @@ export function nativeScreenQuery(
   match?: string,
   audio = false,
   control = false,
-  options?: { nativeTransport?: boolean; chroma?: ScreenChromaChoice },
+  options?: { nativeTransport?: boolean; chroma?: ScreenChromaChoice; fastRelay?: boolean },
 ): string {
   const query = new URLSearchParams({
     token,
@@ -612,6 +626,7 @@ export function nativeScreenQuery(
   if (match) query.set("match", match);
   if (audio) query.set("audio", "1");
   if (control) query.set("control", "1");
+  if (options?.fastRelay) query.set("fastRelay", "1");
   return `/stream?${query}`;
 }
 
@@ -1048,6 +1063,8 @@ export class ScreenReceiver {
   private connectedOnce = false;
   private gaveUp = false;
   private tried = false;
+  private lastDirectReprobeAt = 0;
+  private reprobingDirect = false;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private usedAt = -Infinity;
   private patience?: ReturnType<typeof setTimeout>;
@@ -1451,7 +1468,11 @@ export class ScreenReceiver {
     if (rtc.t === "offer" && typeof rtc.sdp === "string" && rtc.sdp.length < 128_000) {
       this.tried = true;
       this.answerSent = false;
-      this.patience = this.later(PATIENCE_MS, () => this.patient(pc));
+      this.remoteDescriptionSet = false;
+      const isRenegotiation = this.connectedOnce;
+      if (!isRenegotiation) {
+        this.patience = this.later(PATIENCE_MS, () => this.patient(pc));
+      }
       const offerSdp = this.options.pacing === "smooth" ? stripPlayoutDelayExt(rtc.sdp) : rtc.sdp;
       this.described = pc
         .setRemoteDescription({ type: "offer", sdp: offerSdp })
@@ -1462,7 +1483,7 @@ export class ScreenReceiver {
           for (const candidate of queuedRemote) {
             void pc.addIceCandidate(candidate).catch(() => {});
           }
-          this.preferCodecs(pc);
+          if (!isRenegotiation) this.preferCodecs(pc);
           return pc.createAnswer();
         })
         .then((answer) => (answer && this.pc === pc ? pc.setLocalDescription(answer) : undefined))
@@ -1470,13 +1491,15 @@ export class ScreenReceiver {
           if (this.pc === pc && pc.localDescription) {
             this.sendSocket({ t: "rtc.answer", sdp: pc.localDescription.sdp });
             this.answerSent = true;
+            this.reprobingDirect = false;
             for (const candidate of this.pendingLocalCandidates.splice(0)) {
               this.sendSocket(candidate);
             }
           }
         });
       this.described.catch((error: unknown) => {
-        if (this.pc === pc) {
+        this.reprobingDirect = false;
+        if (this.pc === pc && !isRenegotiation) {
           this.giveUp(
             `the offer could not be answered: ${
               error instanceof Error ? error.message : String(error)
@@ -1924,8 +1947,95 @@ export class ScreenReceiver {
     else if (this.gate.capabilitiesKnown) {
       this.sendSocket({ t: active ? "shown" : "hidden" });
     }
-    if (active) this.askControl();
+    if (active) {
+      this.askControl();
+      if (this.options.streams.path !== "direct") {
+        this.options.streams.connect(true);
+      }
+      if (this.state.transport === "video" && this.state.stats?.path === "relay") {
+        void this.maybeReprobeDirect(true);
+      }
+    }
     this.set({ phase: this.resumedPhase() });
+  }
+
+  /**
+   * Background direct-path reprobe when riding TURN (`relay`): keeps the active relayed video
+   * stream running uninterrupted and triggers an in-place ICE restart (`rtc.reprobe`) only when
+   * no already-measured non-relay candidate pair is known to be worse than the active TURN relay.
+   */
+  private async maybeReprobeDirect(immediate: boolean): Promise<void> {
+    if (
+      this.closed ||
+      !this.active ||
+      this.reprobingDirect ||
+      this.state.transport !== "video" ||
+      !this.pc ||
+      !this.connectedOnce
+    ) {
+      return;
+    }
+    const now = nowClock();
+    if (!immediate && now - this.lastDirectReprobeAt < 20_000) return;
+    const pc = this.pc;
+    let report: RTCStatsReport | undefined;
+    try {
+      report = await pc.getStats();
+    } catch {
+      return;
+    }
+    if (this.closed || !this.active || this.pc !== pc) return;
+    const pairs: Record<string, unknown>[] = [];
+    const ends = new Map<string, Record<string, unknown>>();
+    let selectedId: unknown;
+    report.forEach((entry: Record<string, unknown>) => {
+      if (entry.type === "transport") selectedId = entry.selectedCandidatePairId;
+      else if (entry.type === "candidate-pair") pairs.push(entry);
+      else if (entry.type === "local-candidate" || entry.type === "remote-candidate") {
+        ends.set(String(entry.id), entry);
+      }
+    });
+    const activePair =
+      pairs.find((one) => one.id === selectedId) ??
+      pairs.find((one) => one.nominated && one.state === "succeeded");
+    if (!activePair) return;
+    const activeNear = ends.get(String(activePair.localCandidateId));
+    const activeFar = ends.get(String(activePair.remoteCandidateId));
+    const isRelay =
+      activeNear?.candidateType === "relay" || activeFar?.candidateType === "relay";
+    if (!isRelay) return;
+    const relayRttRaw = asFinite(activePair.currentRoundTripTime);
+    const relayRttMs =
+      relayRttRaw !== undefined && relayRttRaw > 0
+        ? relayRttRaw * 1000
+        : this.state.stats?.rttMs;
+    // If ICE already verified a non-relay direct pair whose RTT is significantly worse than our
+    // active big-bandwidth TURN relay (e.g. overseas proxy exit), stay on TURN instead of downgrading.
+    for (const candidatePair of pairs) {
+      if (candidatePair.state !== "succeeded") continue;
+      const near = ends.get(String(candidatePair.localCandidateId));
+      const far = ends.get(String(candidatePair.remoteCandidateId));
+      if (!near || !far) continue;
+      if (near.candidateType === "relay" || far.candidateType === "relay") continue;
+      const directRttRaw = asFinite(candidatePair.currentRoundTripTime);
+      if (
+        directRttRaw !== undefined &&
+        directRttRaw > 0 &&
+        !shouldUpgradeRelayedPath({
+          relayRttMs,
+          directRttMs: directRttRaw * 1000,
+        })
+      ) {
+        this.lastDirectReprobeAt = now;
+        return;
+      }
+    }
+    this.lastDirectReprobeAt = now;
+    this.reprobingDirect = true;
+    this.sendSocket({ t: "rtc.reprobe" });
+    this.later(6_000, () => {
+      this.reprobingDirect = false;
+    });
   }
 
   get canPause(): boolean {
@@ -2452,6 +2562,13 @@ export class ScreenReceiver {
     this.statsBefore = { at: now, frames: 0, bytes: 0, raw: track };
     const mime = String(codecs.get(String(track.codecId))?.mimeType ?? "").toLowerCase();
     const rtt = asFinite(pair?.currentRoundTripTime);
+    const resolvedPath = types.includes("relay")
+      ? "relay"
+      : near
+        ? privateAddress(near.address) && privateAddress(far?.address)
+          ? "lan"
+          : "direct"
+        : undefined;
     this.set({
       stats: {
         width: asFinite(track.frameWidth) ?? this.state.picture?.width,
@@ -2473,13 +2590,7 @@ export class ScreenReceiver {
                 ? mime.replace("video/", "").toUpperCase()
                 : undefined,
         rttMs: rtt === undefined ? undefined : roundTo(rtt * 1000, 0),
-        path: types.includes("relay")
-          ? "relay"
-          : near
-            ? privateAddress(near.address) && privateAddress(far?.address)
-              ? "lan"
-              : "direct"
-            : undefined,
+        path: resolvedPath,
         decoder:
           typeof track.decoderImplementation === "string"
             ? track.decoderImplementation.slice(0, 60)
@@ -2496,6 +2607,16 @@ export class ScreenReceiver {
             : undefined,
       },
     });
+    if (resolvedPath && resolvedPath !== "relay") {
+      this.lastDirectReprobeAt = 0;
+    } else if (resolvedPath === "relay" && this.active) {
+      if (this.lastDirectReprobeAt === 0) {
+        // Seed the 20 s reprobe cadence on first TURN observation instead of restarting ICE immediately.
+        this.lastDirectReprobeAt = now;
+      } else if (now - this.lastDirectReprobeAt >= 20_000) {
+        void this.maybeReprobeDirect(false);
+      }
+    }
   }
 }
 

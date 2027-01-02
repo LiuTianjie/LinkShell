@@ -95,6 +95,7 @@ final class ScreenConnection {
   private var disconnectedAt: Double?
   private var receivedPicture = false
   private var diagnosing = false
+  private var configuredFastRelay = false
 
   init?(url: String, maxFps: Int, renderer: ScreenMetalView, metrics: ScreenMetrics, audio: Bool = false) {
     guard var target = URLComponents(string: url), target.scheme == "http", target.host == "127.0.0.1", target.port != nil else { return nil }
@@ -366,6 +367,11 @@ final class ScreenConnection {
     hasLastPointer = false
     sendReleaseAll()
     transport?.resetRecovery()
+    let isResume = (configuration["paused"] as? Bool) == false
+    if isResume && effectiveRelayed {
+      transport?.reprobeDirect()
+      signal(["t": "native.reprobe"])
+    }
     requestDecoderReset()
     signal(configuration)
     return true
@@ -729,7 +735,13 @@ final class ScreenConnection {
       case "config":
         receivedNativeConfig = true
         iceConfig = NativeIceConfig.parse(from: native, fallback: iceConfig)
+        if let fast = native["fastRelay"] as? Bool {
+          configuredFastRelay = fast
+        }
       case "offer":
+        if let fast = native["fastRelay"] as? Bool {
+          configuredFastRelay = fast
+        }
         acceptNativeOffer(native)
       case "candidate":
         if let candidate = native["candidate"] as? String, !candidate.isEmpty {
@@ -889,6 +901,9 @@ final class ScreenConnection {
       }
     }
 
+    if configuredFastRelay {
+      session.enableRelayFastStart()
+    }
     guard let answerJson = session.receiverConnectOffer(json: offerJson) else {
       session.close()
       return fail(screenText(zh: "无法应答电脑的视频连接", en: "Couldn't answer the computer's video connection", ja: "コンピュータの映像接続に応答できません"))

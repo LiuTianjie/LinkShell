@@ -37,7 +37,13 @@ app.whenReady().then(() => {
     ['https://api.github.com/repos/LiuTianjie/LinkShell/releases?per_page=100', '/releases'],
     [installer, '/installer'], [installer + '.sha256', '/checksum'],
   ]);
-  session.defaultSession.webRequest.onBeforeRequest({ urls: ['https://api.github.com/repos/LiuTianjie/LinkShell/*', 'https://github.com/LiuTianjie/LinkShell/releases/download/*'] }, (details, done) => {
+  session.defaultSession.webRequest.onBeforeRequest({
+    urls: [
+      'https://downloads.itool.tech/linkshell/*',
+      'https://api.github.com/repos/LiuTianjie/LinkShell/*',
+      'https://github.com/LiuTianjie/LinkShell/releases/download/*',
+    ],
+  }, (details, done) => {
     const route = routes.get(details.url);
     record('fixture-request', { route: route ?? 'rejected' });
     done(route ? { redirectURL: origin.origin + route } : { cancel: true });

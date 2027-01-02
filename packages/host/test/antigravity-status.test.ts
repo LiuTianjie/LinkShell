@@ -303,6 +303,39 @@ describe("Antigravity background commands, plans and goals", () => {
     expect(tasks[2]).toMatchObject({ exitCode: 65, endedAt: Date.parse("2026-12-17T08:44:42Z") });
   });
 
+  it("stops background tasks immediately on manage_task kill without waiting for delayed SYSTEM_MESSAGE", () => {
+    dir = mkdtempSync(join(tmpdir(), "lsh-agy-kill-"));
+    const path = join(dir, "transcript_full.jsonl");
+    const notice = (id: string) =>
+      `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-17T08:45:00Z sender=${id} priority=MESSAGE_PRIORITY_LOW content=Task id "${id}" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>`;
+    writeFileSync(
+      path,
+      line({ step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [
+        { id: "c1", name: "run_command", args: { CommandLine: "host", toolSummary: "Dev host" } },
+        { id: "c2", name: "run_command", args: { CommandLine: "metro", toolSummary: "Metro" } },
+      ] }) +
+      line({ step_index: 2, type: "GENERIC", status: "RUNNING", created_at: "2026-12-17T08:43:55Z", content: "Created At: x\nTool is running as a background task with task id: s/task-185" }) +
+      line({ step_index: 3, type: "GENERIC", status: "RUNNING", created_at: "2026-12-17T08:43:56Z", content: "Created At: x\nTool is running as a background task with task id: s/task-186" }) +
+      line({ step_index: 4, type: "PLANNER_RESPONSE", tool_calls: [
+        { id: "k1", name: "manage_task", args: { Action: '"kill"', TaskId: '"s/task-185"' } },
+        { id: "k2", name: "manage_task", args: { Action: '"kill"', TaskId: '"s/task-186"' } },
+      ] }) +
+      line({ step_index: 5, type: "GENERIC", status: "DONE", created_at: "2026-12-17T08:45:00Z", content: 'Created At: x\nTask "s/task-185" cancelled.' }) +
+      line({ step_index: 6, type: "GENERIC", status: "DONE", created_at: "2026-12-17T08:45:00Z", content: 'Created At: x\nTask "s/task-186" cancelled.' }) +
+      // Delayed low-priority SYSTEM_MESSAGE for task-185 arrives later; task-186's notice hasn't even flushed yet.
+      line({ step_index: 7, type: "SYSTEM_MESSAGE", content: notice("s/task-185") }),
+    );
+    const updates = flat(parseAntigravityTranscript(path, 0).items);
+    const tasks = updates.flatMap((u) => (u.sessionUpdate === "ls_task" ? [u.task] : []));
+    // Both tasks transition to stopped immediately on manage_task kill, and the later SYSTEM_MESSAGE doesn't duplicate it.
+    expect(tasks.map((t) => [t.id, t.state])).toEqual([
+      ["s/task-185", "running"],
+      ["s/task-186", "running"],
+      ["s/task-185", "stopped"],
+      ["s/task-186", "stopped"],
+    ]);
+  });
+
   it("shows the plan exit_plan_mode carries as a plan card", () => {
     dir = mkdtempSync(join(tmpdir(), "lsh-agy-plan-"));
     const path = join(dir, "transcript_full.jsonl");

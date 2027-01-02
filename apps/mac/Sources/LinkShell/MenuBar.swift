@@ -73,7 +73,13 @@ import AppKit
       badge = nextBadge
       item.button?.image = MenuBar.icon(badge: badge)
     }
-    if let tooltip = message["tooltip"] as? String { item.button?.toolTip = tooltip }
+    // Avoid setting NSStatusBarButton.toolTip on macOS: mutating a status item's tooltip while
+    // remote CGEvent pointer events move the cursor triggers an AppKit NSToolTipManager bug that
+    // pops the status-bar tooltip ("LinkShell — N 个会话运行中") at the cursor anywhere on screen.
+    item.button?.toolTip = nil
+    if let tooltip = message["tooltip"] as? String {
+      item.button?.setAccessibilityHelp(tooltip)
+    }
     item.menu = MenuBar.menu(message["items"] as? [[String: Any]] ?? [], target: self)
   }
 

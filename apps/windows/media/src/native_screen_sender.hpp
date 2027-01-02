@@ -45,6 +45,7 @@ class NativeScreenSender {
   bool Open(const json& msg);
   void HandleAnswer(const std::string& answer_json);
   void HandleCandidate(const std::string& candidate_json);
+  void HandleReprobe();
   void HandleConfigure(const json& msg);
   void SetAudio(bool enabled);
   void Close();

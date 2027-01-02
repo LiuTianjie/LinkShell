@@ -130,8 +130,10 @@ export class TrayMenuController {
       const icon = nativeImage.createFromPath(iconPath);
       if (mac) icon.setTemplateImage(true);
       this.tray = new Tray(icon);
-      this.tray.setToolTip("LinkShell");
-      if (!mac) this.tray.on("click", () => this.deps.showWindow());
+      if (!mac) {
+        this.tray.setToolTip("LinkShell");
+        this.tray.on("click", () => this.deps.showWindow());
+      }
       this.updateTray();
     }
   }
@@ -205,7 +207,7 @@ export class TrayMenuController {
     const badge = menuBarBadgeForAttention(this.attention);
     this.menuBar?.show(tooltip, items, badge);
     if (!this.tray) return;
-    this.tray.setToolTip(tooltip);
+    if (!this.deps.mac) this.tray.setToolTip(tooltip);
     this.tray.setContextMenu(Menu.buildFromTemplate(toElectronTrayTemplate(items, (id) => this.trayClicked(id))));
   }
 

@@ -257,13 +257,6 @@ final class ScreenPrivacy {
     return false
   }
 
-  /// Shifted US-layout symbols mapped to their base unshifted character so lock-screen keystrokes
-  /// carry authentic virtual keycodes rather than `virtualKey: 0` unicode-only events.
-  private static let shiftedSymbols: [Character: String] = [
-    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
-    "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "~": "`",
-  ]
-
   private static let unlockQueue = DispatchQueue(label: "com.bd.linkshell.desktop-unlock", qos: .userInitiated)
 
   /// Wakes the display and submits the OS login password to the macOS lock screen off the main queue.
@@ -314,6 +307,20 @@ final class ScreenPrivacy {
         }
       }
 
+      func postUnicode(_ str: String) {
+        let units = Array(str.utf16)
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
+          down.flags = []
+          down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+          down.post(tap: .cghidEventTap)
+        }
+        if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+          up.flags = []
+          up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+          up.post(tap: .cghidEventTap)
+        }
+      }
+
       // Clear any stray characters already sitting in the lock-screen password box.
       if let aCode = Keys.code("a") {
         postKey(aCode, flags: .maskCommand)
@@ -322,30 +329,23 @@ final class ScreenPrivacy {
       postKey(51) // Backspace
       Thread.sleep(forTimeInterval: 0.05)
 
+      let capsLockOn = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
+
       for ch in password {
         if !isScreenLocked() { break }
         if ch == "\n" || ch == "\r" { continue }
         let str = String(ch)
         if ch == " " {
           postKey(49)
-        } else if ch.isASCII, ch.isUppercase, let code = Keys.code(str.lowercased()) {
-          postKey(code, flags: .maskShift)
-        } else if let base = shiftedSymbols[ch], let code = Keys.code(base) {
-          postKey(code, flags: .maskShift)
+        } else if ch.isASCII, ch.isLetter, let code = Keys.code(str.lowercased()) {
+          // Account for Caps Lock so ASCII letters always produce exact case on any layout.
+          let needShift = ch.isUppercase != capsLockOn
+          postKey(code, flags: needShift ? .maskShift : [])
         } else if ch.isASCII, let code = Keys.code(str) {
           postKey(code)
         } else {
-          let units = Array(str.utf16)
-          if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
-            down.flags = []
-            down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-            down.post(tap: .cghidEventTap)
-          }
-          if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
-            up.flags = []
-            up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-            up.post(tap: .cghidEventTap)
-          }
+          // Layout-independent Unicode event avoids US-QWERTY shifted-symbol corruption on JIS/AZERTY/QWERTZ/UK/Dvorak.
+          postUnicode(str)
         }
         Thread.sleep(forTimeInterval: 0.02)
       }

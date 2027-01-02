@@ -59,6 +59,7 @@ export function WebRtcScreenStage({
   remotePlatform,
   revision,
   onDisplayChange,
+  onRouteHintChange,
   onStatusChange,
   onRegisterAudioUnlock,
   liveController,
@@ -179,6 +180,7 @@ export function WebRtcScreenStage({
     controlWanted,
     audioEnabled,
     onDisplayChange,
+    onRouteHintChange,
     onRegisterAudioUnlock,
   });
   latestTargetRef.current = {
@@ -190,6 +192,7 @@ export function WebRtcScreenStage({
     controlWanted,
     audioEnabled,
     onDisplayChange,
+    onRouteHintChange,
     onRegisterAudioUnlock,
   };
 
@@ -217,6 +220,9 @@ export function WebRtcScreenStage({
     let echoClearTimer: ReturnType<typeof setTimeout> | undefined;
     latestShapeRef.current = undefined;
 
+    if (streams.path !== "direct") {
+      streams.connect(true);
+    }
     const receiver = new ScreenReceiver({
       link,
       streams,
@@ -239,6 +245,12 @@ export function WebRtcScreenStage({
         setReceiverState(next);
         if (next.display !== latestTargetRef.current.display && next.displays.length > 0) {
           latestTargetRef.current.onDisplayChange(next.display);
+        }
+        const livePath = next.stats?.path;
+        if (livePath === "relay" || livePath === "direct" || livePath === "lan") {
+          latestTargetRef.current.onRouteHintChange?.(
+            livePath === "relay" ? "relay" : "direct",
+          );
         }
       },
       onShape: (shape) => {

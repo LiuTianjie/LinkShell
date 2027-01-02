@@ -393,9 +393,10 @@ curl -s https://gateway.itool.tech/healthz          # 如果部署了官方网�
 
    使用最终 Developer ID 签名、生产 bundle id 不变的同一 App，实际检查首次打开、连续重复打开 10 次、Cmd+W 关窗重开，并覆盖带 `--connect` 参数的屏幕 helper 与 GUI 均已运行、仅 helper 存活两种启动状态。观察启动瞬态和稳定状态：待发布 App 最多一个 GUI / Dock 入口，重复打开或关窗重开激活、恢复同一 GUI PID；仅 helper 存活时首次打开允许创建新的 GUI PID。helper 不进入 Dock、不抢前台。记录进程路径、参数、PID、activation policy 与实际 Dock / 窗口影像；静态 plist、签名或构建检查不能替代这些行为验收。仅 helper 存活的分支使用隔离实例，不停止或重启承担活跃会话的生产 Host。
 
-5. 使用 `apps/mac/scripts/appcast.mjs` 与 Keychain 中 `linkshell-desktop` 私钥，为两个架构生成独立 appcast。公钥、bundle id 和 Developer ID 保持不变。最终签名后不要再修改 DMG。
-6. 创建 `desktop-v<version>` GitHub release，先上传两个 DMG，再将对应 feed 放到 `docs/site/updates/mac/appcast-arm64.xml`、`appcast-x64.xml` 并部署 Pages。核对线上 feed 的 URL、长度、签名与 SHA-256；不要提前发布指向缺失资源的 feed。
-7. 新版 App 内验证线上“检查更新”；归档与公证通过后清理本轮临时安装和测试数据，保留发布包与校验记录。
+5. 使用 `apps/mac/scripts/appcast.mjs` 与 Keychain 中 `linkshell-desktop` 私钥，为两个架构生成带增量更新（`--prev` 传入前 1–3 个已公证同架构 DMG、`--deltas-out` 输出架构隔离的 `LinkShell-<ver>-from-<prev>-<arch>.delta`）和更新日志（`--notes`）的独立 appcast；下载前缀指向 `https://downloads.itool.tech/linkshell/<version>/`。公钥、bundle id 和 Developer ID 保持不变，最终签名后不要再修改 DMG。
+6. 使用 `scripts/windows-manifest.mjs` 与同一 Ed25519 签名密钥为 Windows `x64` / `arm64` 安装包生成带更新日志与签名的 `latest-win-x64.json`、`latest-win-arm64.json`。
+7. 使用 `/opt/homebrew/bin/uv run --script scripts/publish-desktop-release.py` 将同一份签名制品（Mac DMG、Delta、Windows 安装器/ZIP/`.sha256`）双传至 GitHub Release `desktop-v<version>`（`--github-sync`、`--latest=false`）和阿里云 OSS（`oss://itool-release/linkshell/<version>/`，继承私有 Bucket 权限，一年 `immutable` 缓存）；脚本先通过 `https://downloads.itool.tech/linkshell/<version>/...` 全量下载核对字节数、SHA-256、Range 与 Ed25519 签名，全部通过后才激活 ESA 更新源（`linkshell/appcast-{arm64,x64}.xml` 与 `linkshell/latest-win-{x64,arm64}.json`，60 秒缓存）、同步旧版 GitHub Pages 兼容 feed（`--sync-pages` → `docs/site/updates/mac/`），并按需通过 `scripts/purge-desktop-cdn.py` 刷新 LinkShell 的四个可变清单 URL（`--purge`）。如需先预传与核验再择机切流，使用 `--prepare`。
+8. 核对线上 ESA 清单的 URL、长度、签名、增量包与 SHA-256，以及 GitHub 回退链路；新版 App 内验证“检查更新 → 更新日志弹窗 → 下载/重启/登录态保留”；归档公证后的 DMG 供后续版本生成 Delta，清理本轮临时安装和测试数据。
 
 ### macOS 无人值守发版：不要依赖个人桌面的解锁状态
 
@@ -419,8 +420,8 @@ Windows 当前按未签名方式发布，无需等待 Authenticode 证书。发�
 2. 对已推送的发布 tag 运行 `gh workflow run windows.yml --ref cli-vX.Y.Z`，确认该次运行的提交与发布提交一致，全部 CI 步骤通过。
 3. 自动更新或原生菜单改动必须在同一发布提交的 Windows workflow 中完成对应实际 E2E；打包 smoke 不能替代安装确认、校验失败保护、故障回滚、重试安装和身份/历史保留，也不能替代原生复制、剪切、粘贴、撤销。harness 失败时保留通过的具体场景，修复后重跑，不能将部分通过写成完整更新通过。
 4. 按架构下载 `LinkShell-Windows-x64-unsigned`、`LinkShell-Windows-arm64-unsigned`；分别核对安装器 EXE、便携 ZIP 及各自的 `.sha256`，并核对 ZIP 中 `standalone.json`、`resources/app/package.json` 和内置 CLI 的版本。界面有改动时看一眼 `LinkShell-Windows-window-shots-<arch>` 的三张截图（深色、浅色、本机管理）：打包 smoke 真实启动了 Electron 窗口，但只检查 DOM，看不出排版。
-5. 将每个通过验收的架构的四个文件上传到 `desktop-vX.Y.Z` Release，保留已有 Mac DMG，桌面 Release 仍使用 `--latest=false`，带 APK 的移动版继续作为 latest。
-6. 核对远端文件大小和摘要、实际下载可用性后，清理本轮下载、解压及构建临时目录，保留最终制品与校验记录。原生 ARM64、手机真机与公网屏幕性能不属于 CI 构建或更新 E2E 证明。
+5. 将每个通过验收的架构的四个文件与 macOS 制品一起通过 `scripts/windows-manifest.mjs` 生成签名清单，并由 `scripts/publish-desktop-release.py` 双传至 `desktop-vX.Y.Z` GitHub Release（`--latest=false`，带 APK 的移动版继续作为 latest）和阿里云 OSS（`downloads.itool.tech/linkshell/X.Y.Z/`），通过 ESA 全量下载校验后再激活 `latest-win-{x64,arm64}.json`。
+6. 核对 ESA 与 GitHub 双端文件大小、摘要、签名及实际下载可用性后，清理本轮下载、解压及构建临时目录，保留最终制品与校验记录。原生 ARM64、手机真机与公网屏幕性能不属于 CI 构建或更新 E2E 证明。
 
 Use Luma CLI 0.2.79 or newer. The independent Builder owns the ACR
 registry host, namespace and push credentials; application manifests keep `build:`.

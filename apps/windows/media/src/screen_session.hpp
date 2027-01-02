@@ -54,6 +54,7 @@ class ScreenSession {
   bool Open(const json& request);
   void HandleAnswer(const std::string& sdp);
   void HandleIce(const json& msg);
+  void HandleReprobe();
   void HandleConfigure(const json& msg);
   void HandleExternalInput(const json& event);
   void SetAudio(bool enabled);

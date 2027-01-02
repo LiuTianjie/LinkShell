@@ -595,6 +595,16 @@ void ScreenSession::CreateOffer(bool ice_restart) {
           std::lock_guard<std::mutex> lk2(life->mu);
           if (!life->alive || closed_.load()) return;
           if (!err.ok()) {
+            bool connected = false;
+            {
+              std::lock_guard<std::mutex> lock(mu_);
+              connected = ever_connected_;
+              if (connected) remote_description_set_ = true;
+            }
+            if (connected) {
+              ipc_->Log(std::string("ICE-restart SetLocalDescription skipped: ") + err.message());
+              return;
+            }
             Fail(std::string("SetLocalDescription failed: ") + err.message());
             return;
           }
@@ -614,7 +624,18 @@ void ScreenSession::CreateOffer(bool ice_restart) {
       },
       [this, life, keep_obs](const std::string& err) {
         std::lock_guard<std::mutex> lk(life->mu);
-        if (life->alive && !closed_.load()) Fail("CreateOffer failed: " + err);
+        if (!life->alive || closed_.load()) return;
+        bool connected = false;
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          connected = ever_connected_;
+          if (connected) remote_description_set_ = true;
+        }
+        if (connected) {
+          ipc_->Log("ICE-restart CreateOffer skipped: " + err);
+          return;
+        }
+        Fail("CreateOffer failed: " + err);
       });
   pc->CreateOffer(obs.get(), opts);
 }
@@ -643,6 +664,16 @@ void ScreenSession::HandleAnswer(const std::string& sdp) {
       std::lock_guard<std::mutex> lk(life->mu);
       if (!life->alive || closed_.load()) return;
       if (!err.ok()) {
+        bool connected = false;
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          connected = ever_connected_;
+          if (connected) remote_description_set_ = true;
+        }
+        if (connected) {
+          ipc_->Log(std::string("ICE-restart SetRemoteDescription skipped: ") + err.message());
+          return;
+        }
         Fail(std::string("SetRemoteDescription failed: ") + err.message());
         return;
       }
@@ -685,6 +716,17 @@ void ScreenSession::HandleIce(const json& msg) {
     pc = pc_;
   }
   pc->AddIceCandidate(std::move(ice), [keep_obs](webrtc::RTCError) {});
+}
+
+void ScreenSession::HandleReprobe() {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (closed_.load() || !ever_connected_ || !remote_description_set_ || !pc_) return;
+    if (pc_->signaling_state() != webrtc::PeerConnectionInterface::kStable) return;
+    remote_description_set_ = false;
+  }
+  ipc_->Log("reprobing direct WebRTC path via ICE restart");
+  CreateOffer(true);
 }
 
 void ScreenSession::HandleConfigure(const json& msg) {

@@ -590,7 +590,8 @@ export class ScreenShare {
       const control = url.searchParams.get("control") === "1";
       const nativeTransport = url.searchParams.get("transport") === "native";
       const chroma = videoChroma(url.searchParams.get("chroma"));
-      sockets.handleUpgrade(request, socket, head, (ws) => this.stream(ws, Number(url.searchParams.get("display") ?? NaN), relayed, video, width, maxFps, diagnostics, codec, turn, match, audio, control, nativeTransport, chroma));
+      const fastRelay = url.searchParams.get("fastRelay") === "1";
+      sockets.handleUpgrade(request, socket, head, (ws) => this.stream(ws, Number(url.searchParams.get("display") ?? NaN), relayed, video, width, maxFps, diagnostics, codec, turn, match, audio, control, nativeTransport, chroma, fastRelay));
     });
     this.server = server;
     return new Promise((resolve, reject) => {
@@ -940,6 +941,7 @@ export class ScreenShare {
     chroma: "auto" | "444" | "420" | undefined,
     turn: boolean,
     viewer: VideoViewer,
+    fastRelay = false,
   ): Promise<HostVideoSession | "refused" | undefined> {
     if (process.env.LINKSHELL_SCREEN_VIDEO === "off" || process.env.LINKSHELL_NATIVE_TRANSPORT === "off") return undefined;
 
@@ -953,6 +955,7 @@ export class ScreenShare {
       ...(chroma ? { chroma } : {}),
       ...(viewer.match ? { match: viewer.match } : {}),
       ...(viewer.audio ? { audio: true } : {}),
+      ...(fastRelay ? { fastRelay: true } : {}),
     };
 
     const linuxEngine = process.platform === "linux" ? this.linuxNativeEngine() : undefined;
@@ -1012,6 +1015,7 @@ export class ScreenShare {
           t: "config",
           turnServers,
           ...(relayKbps ? { relayKbps } : {}),
+          ...(fastRelay ? { fastRelay: true } : {}),
         },
       });
       const nativeOfferPayload: NativeVideoOffer = {
@@ -1061,6 +1065,7 @@ export class ScreenShare {
                 ...rest,
                 ...(turnServers.length ? { turnServers } : {}),
                 ...(relayKbps ? { relayKbps } : {}),
+                ...(fastRelay ? { fastRelay: true } : {}),
                 t: "offer",
               },
             });
@@ -1167,6 +1172,7 @@ export class ScreenShare {
         t: "config",
         turnServers,
         ...(relayKbps ? { relayKbps } : {}),
+        ...(fastRelay ? { fastRelay: true } : {}),
       },
     });
     const nativeOfferPayload: NativeVideoOffer = {
@@ -1217,6 +1223,7 @@ export class ScreenShare {
               ...rest,
               ...(turnServers.length ? { turnServers } : {}),
               ...(relayKbps ? { relayKbps } : {}),
+              ...(fastRelay ? { fastRelay: true } : {}),
               t: "offer",
             },
           });
@@ -1576,7 +1583,7 @@ export class ScreenShare {
     };
   }
 
-  private stream(ws: WebSocket, display: number, relayed: boolean, wantsVideo: boolean, width: number | undefined, maxFps?: number, diagnostics = false, codec?: "hevc", turn = false, match?: ScreenMatch, audio = false, controlInit = false, wantsNative = false, chroma?: "auto" | "444" | "420"): void {
+  private stream(ws: WebSocket, display: number, relayed: boolean, wantsVideo: boolean, width: number | undefined, maxFps?: number, diagnostics = false, codec?: "hevc", turn = false, match?: ScreenMatch, audio = false, controlInit = false, wantsNative = false, chroma?: "auto" | "444" | "420", fastRelay = false): void {
     let shown = this.displays.find((entry) => entry.index === display) ?? this.displays[0];
     let desired: ScreenConfiguration = { display: shown?.index ?? 0, width: width ?? 1920, maxFps: maxFps === 30 || maxFps === 60 || maxFps === 120 ? maxFps : undefined, paused: false };
     let desiredAudio = audio;
@@ -1932,6 +1939,9 @@ export class ScreenShare {
             if (!configuration.paused) {
               resumed();
               startReminder();
+              if (video?.native && videoRelayed) {
+                video.signal({ t: "native.reprobe" });
+              }
               if (audioPendingSync) {
                 audioPendingSync = false;
                 video?.setAudio?.(desiredAudio);
@@ -2058,10 +2068,18 @@ export class ScreenShare {
         const paused = kind === "hidden";
         if (desired.paused !== paused) configure({ ...desired, paused });
       } else if (kind === "ack") pacer.ack(Number((message as { n?: unknown }).n), Date.now());
-      else if (kind === "rtc.answer" || kind === "rtc.ice") {
+      else if (kind === "rtc.answer" || kind === "rtc.ice" || kind === "rtc.reprobe") {
         const signal = videoSignal.safeParse(message);
         if (!signal.success) return;
         const data = signal.data;
+        if (data.t === "rtc.reprobe") {
+          signals = signals.then(() => {
+            const target = video;
+            if (!target || target.native || !live()) return;
+            target.signal(data);
+          }).catch(() => {});
+          return;
+        }
         const needsMdns =
           data.t === "rtc.ice" &&
           (candidateAddress(data.candidate)?.toLowerCase().endsWith(".local") ?? false);
@@ -2084,9 +2102,9 @@ export class ScreenShare {
       } else if (kind === "keyframe") {
         const now = Date.now();
         if (!desired.paused && !configuring && running?.key && now - askedForKey >= 500) { askedForKey = now; running.key(); }
-      } else if (kind === "native.answer" || kind === "native.candidate") {
+      } else if (kind === "native.answer" || kind === "native.candidate" || kind === "native.reprobe") {
         const signal = videoSignal.safeParse(message);
-        if (!signal.success || (signal.data.t !== "native.answer" && signal.data.t !== "native.candidate")) return;
+        if (!signal.success || (signal.data.t !== "native.answer" && signal.data.t !== "native.candidate" && signal.data.t !== "native.reprobe")) return;
         const data = signal.data;
         if (nativeOpening && !video) {
           if (pendingNativeSignals.length < 64) pendingNativeSignals.push(data);
@@ -2244,7 +2262,7 @@ export class ScreenShare {
           activity: used,
           input: () => {},
           nativeOff: () => { nativeOffSent = true; },
-        }).then((offered) => {
+        }, fastRelay).then((offered) => {
           nativeOpening = false;
           const queuedSignals = pendingNativeSignals.splice(0);
           const queuedRelayed = pendingNativeRelayed;

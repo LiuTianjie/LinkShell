@@ -1067,6 +1067,7 @@ describe("SessionHub discovery refresh", () => {
         projectFiles: true,
         clipboard: true,
         screenPrivacy: true,
+        screenUnlock: true,
         fileManage: true,
         pushToStart: true,
         durableQueue: true,

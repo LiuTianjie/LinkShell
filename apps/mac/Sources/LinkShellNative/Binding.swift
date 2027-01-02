@@ -226,6 +226,34 @@ final class Callback {
   func showUpdateInFocus() {}
 }
 
+/// Normalizes inline Sparkle `<description>` text (plain text or simple HTML) into clean readable lines.
+private func normalizeSparkleReleaseNotes(_ raw: String?) -> String? {
+  guard let raw else { return nil }
+  let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return nil }
+  var text = trimmed
+  if text.contains("<") && text.contains(">") {
+    text = text.replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
+    text = text.replacingOccurrences(of: "(?i)</(p|div|h[1-6]|ul|ol)>", with: "\n", options: .regularExpression)
+    text = text.replacingOccurrences(of: "(?i)<li[^>]*>", with: "\n- ", options: .regularExpression)
+    text = text.replacingOccurrences(of: "(?i)</li>", with: "", options: .regularExpression)
+    text = text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+    text = text
+      .replacingOccurrences(of: "&amp;", with: "&")
+      .replacingOccurrences(of: "&lt;", with: "<")
+      .replacingOccurrences(of: "&gt;", with: ">")
+      .replacingOccurrences(of: "&quot;", with: "\"")
+      .replacingOccurrences(of: "&#39;", with: "'")
+      .replacingOccurrences(of: "&nbsp;", with: " ")
+  }
+  let normalized = text
+    .replacingOccurrences(of: "\r\n", with: "\n")
+    .replacingOccurrences(of: "\r", with: "\n")
+    .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  return normalized.isEmpty ? nil : String(normalized.prefix(16_384))
+}
+
 /// Sparkle owns signature verification and replacement; the CLI (through main.ts) prepares the Host.
 @MainActor final class NativeUpdater: NSObject, SPUUpdaterDelegate {
   static let shared = NativeUpdater()
@@ -235,6 +263,22 @@ final class Callback {
   private var channel = "stable"
   private var waiting: (() -> Void)?
   private var prepared = false
+  private var usingFallbackFeed = false
+  private var attemptedFallback = false
+
+  private var fallbackFeedURL: String? {
+    guard let value = Bundle.main.object(forInfoDictionaryKey: "LinkShellFallbackFeedURL") as? String else { return nil }
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.hasPrefix("https://") ? trimmed : nil
+  }
+
+  private func shouldRetryWithFallback(_ error: Error) -> Bool {
+    let nsError = error as NSError
+    if nsError.code == 1001 { return false } // SUNoUpdateError
+    if nsError.domain == NSURLErrorDomain { return true }
+    // SUAppcastParseError (1000) or SUAppcastError (1002)
+    return nsError.code == 1000 || nsError.code == 1002
+  }
 
   func start(callback: Callback, channel: String) -> Bool {
     self.callback = callback
@@ -278,6 +322,8 @@ final class Callback {
       emit("finished", [:])
       return
     }
+    usingFallbackFeed = false
+    attemptedFallback = false
     emit("checking", ["message": "正在检查 App 更新…"])
     updater.checkForUpdateInformation()
   }
@@ -300,6 +346,8 @@ final class Callback {
       return
     }
     prepared = false
+    usingFallbackFeed = false
+    attemptedFallback = false
     emit("installing", ["message": "正在准备更新…"])
     updater.checkForUpdates()
   }
@@ -317,12 +365,22 @@ final class Callback {
 
   private func emit(_ name: String, _ detail: [String: Any]) { callback?.call(["name": name, "detail": detail]) }
 
+  nonisolated func feedURLString(for updater: SPUUpdater) -> String? {
+    MainActor.assumeIsolated { usingFallbackFeed ? fallbackFeedURL : nil }
+  }
   nonisolated func allowedChannels(for updater: SPUUpdater) -> Set<String> {
     MainActor.assumeIsolated { channel == "beta" ? ["beta"] : [] }
   }
   nonisolated func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
     let version = item.displayVersionString
-    MainActor.assumeIsolated { emit("available", ["version": version, "message": "可更新至 LinkShell \(version)"]) }
+    let notes = normalizeSparkleReleaseNotes(item.itemDescription)
+    let releaseDate = item.dateString
+    MainActor.assumeIsolated {
+      var detail: [String: Any] = ["version": version, "message": "可更新至 LinkShell \(version)"]
+      if let notes { detail["notes"] = notes }
+      if let releaseDate, !releaseDate.isEmpty { detail["releaseDate"] = releaseDate }
+      emit("available", detail)
+    }
   }
   nonisolated func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
     MainActor.assumeIsolated { emit("current", ["message": "当前已是此通道的最新版本"]) }
@@ -347,8 +405,23 @@ final class Callback {
     return true
   }
   nonisolated func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
-    let message = error.flatMap { ($0 as NSError).code == 1001 ? nil : "更新未完成：\($0.localizedDescription)" }
     MainActor.assumeIsolated {
+      if let error, !prepared, !attemptedFallback, fallbackFeedURL != nil, shouldRetryWithFallback(error) {
+        attemptedFallback = true
+        usingFallbackFeed = true
+        DispatchQueue.main.async { [weak self] in
+          guard let self, let active = self.updater, !active.sessionInProgress else { return }
+          if updateCheck == .updates {
+            active.checkForUpdates()
+          } else {
+            active.checkForUpdateInformation()
+          }
+        }
+        return
+      }
+      usingFallbackFeed = false
+      attemptedFallback = false
+      let message = error.flatMap { ($0 as NSError).code == 1001 ? nil : "更新未完成：\($0.localizedDescription)" }
       if let message { emit("message", ["message": message]) }
       emit("finished", [:])
       let recover = prepared && error != nil

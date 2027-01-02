@@ -14,6 +14,7 @@ interface PlusMenuProps {
   hasCommands: boolean;
   onPickPhoto: () => void;
   onTakePhoto: () => void;
+  onPasteImage?: () => void;
   /** Opens the command picker. */
   onCommands: () => void;
   onPickAudio?: () => void;
@@ -22,13 +23,16 @@ interface PlusMenuProps {
 }
 
 /** The composer's "+": photos, camera and the agent's slash commands. */
-export function PlusMenu({ canAttachImages, canAttachAudio, canAttachFiles, hasCommands, onPickPhoto, onTakePhoto, onPickAudio, onPickFile, onCommands, disabled }: PlusMenuProps) {
+export function PlusMenu({ canAttachImages, canAttachAudio, canAttachFiles, hasCommands, onPickPhoto, onTakePhoto, onPasteImage, onPickAudio, onPickFile, onCommands, disabled }: PlusMenuProps) {
   const { pick } = useLocale();
   const actions: MenuAction[] = [
     ...(canAttachImages
       ? [
           { id: "photo", title: pick({ zh: "照片", en: "Photos", ja: "写真" }), image: "photo.on.rectangle" },
           { id: "camera", title: pick({ zh: "拍照", en: "Camera", ja: "カメラ" }), image: "camera" },
+          ...(onPasteImage
+            ? [{ id: "paste-image", title: pick({ zh: "粘贴图片", en: "Paste Image", ja: "画像を貼り付け" }), image: "doc.on.clipboard" }]
+            : []),
         ]
       : []),
     // A sheet with a search field, not a submenu: an agent can have over a hundred.
@@ -44,6 +48,7 @@ export function PlusMenu({ canAttachImages, canAttachAudio, canAttachFiles, hasC
         const id = nativeEvent.event;
         if (id === "photo") onPickPhoto();
         else if (id === "camera") onTakePhoto();
+        else if (id === "paste-image") onPasteImage?.();
         else if (id === "commands") onCommands();
         else if (id === "audio") onPickAudio?.();
         else if (id === "file") onPickFile?.();

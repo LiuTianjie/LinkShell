@@ -152,3 +152,80 @@ export function evaluateNativeScreenFailure(
   if (state.retries < maxRetries) return "retry";
   return state.canFallBack ? "fallback" : "show";
 }
+
+/** Remembered per-computer screen transport route used for fast-start reuse on next open. */
+export type ScreenRouteHint = "direct" | "relay";
+
+export interface RouteQualitySample {
+  relayRttMs?: number;
+  directRttMs?: number;
+  relayLossRatio?: number;
+  directLossRatio?: number;
+}
+
+/**
+ * Quality gate mirroring Rust `PathTable::tier4_can_promote_to_direct`:
+ * only upgrade a live relayed (TURN) screen path to direct when direct is measured,
+ * healthy, and at least comparable/better than the active relay (blocking slow proxy
+ * exits or lossy direct links from downgrading a fast big-bandwidth TURN relay).
+ */
+export function shouldUpgradeRelayedPath(sample: RouteQualitySample): boolean {
+  const { relayRttMs, directRttMs } = sample;
+  if (typeof directRttMs !== "number" || !Number.isFinite(directRttMs) || directRttMs <= 0) {
+    return false;
+  }
+  const directLoss =
+    typeof sample.directLossRatio === "number" && Number.isFinite(sample.directLossRatio)
+      ? Math.min(1, Math.max(0, sample.directLossRatio))
+      : 0;
+  const relayLoss =
+    typeof sample.relayLossRatio === "number" && Number.isFinite(sample.relayLossRatio)
+      ? Math.min(1, Math.max(0, sample.relayLossRatio))
+      : 0;
+  if (directLoss >= 0.08 && directLoss > relayLoss + 0.03) {
+    return false;
+  }
+  if (typeof relayRttMs === "number" && Number.isFinite(relayRttMs) && relayRttMs > 0) {
+    if (relayLoss >= 0.12 && directLoss < 0.05) {
+      return directRttMs <= relayRttMs * 1.5 + 30;
+    }
+    return directRttMs <= relayRttMs * 1.2 + 15;
+  }
+  return directLoss < 0.08;
+}
+
+const MAX_REMEMBERED_ROUTE_HINTS = 64;
+
+export function parseScreenRouteHints(raw: string | null | undefined): Record<string, ScreenRouteHint> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, ScreenRouteHint> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (key && (value === "direct" || value === "relay")) {
+        out[key] = value;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function recordScreenRouteHint(
+  current: Record<string, ScreenRouteHint>,
+  computerKey: string,
+  hint: ScreenRouteHint,
+): Record<string, ScreenRouteHint> {
+  if (!computerKey || current[computerKey] === hint) return current;
+  const next: Record<string, ScreenRouteHint> = { ...current };
+  delete next[computerKey];
+  next[computerKey] = hint;
+  const keys = Object.keys(next);
+  while (keys.length > MAX_REMEMBERED_ROUTE_HINTS) {
+    const oldest = keys.shift();
+    if (oldest) delete next[oldest];
+  }
+  return next;
+}

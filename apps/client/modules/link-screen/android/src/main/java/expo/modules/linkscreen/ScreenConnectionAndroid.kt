@@ -398,6 +398,7 @@ internal class ScreenConnectionAndroid private constructor(
   private var configuredHasTurnRelay: Boolean = false
   private var configuredStunServersCsv: String? = null
   private var configuredRelayKbps: Int = 0
+  private var configuredFastRelay: Boolean = false
   private var answerSent = false
   private var transportConnected = false
   private var lastTransportState = NativeTransportState.IDLE
@@ -992,6 +993,10 @@ internal class ScreenConnectionAndroid private constructor(
     val configuration = pendingConfiguration ?: return
     if (!session.active && !configuration.optBoolean("paused", false)) return
     pendingConfiguration = null
+    if (!configuration.optBoolean("paused", false) && (lastLocalRelayed || remoteRelayed)) {
+      transport?.reprobeDirect()
+      signal(JSONObject().put("t", "native.reprobe"))
+    }
     signal(configuration)
   }
 
@@ -1115,6 +1120,9 @@ internal class ScreenConnectionAndroid private constructor(
     if (kbps != null && kbps > 0) {
       configuredRelayKbps = kbps
     }
+    if (obj.has("fastRelay") && !obj.isNull("fastRelay")) {
+      configuredFastRelay = obj.optBoolean("fastRelay", configuredFastRelay)
+    }
   }
 
   private fun acceptNativeOffer(native: JSONObject) {
@@ -1151,6 +1159,9 @@ internal class ScreenConnectionAndroid private constructor(
       return
     }
 
+    if (configuredFastRelay) {
+      created.enableRelayFastStart()
+    }
     val answerJson = created.connectOfferJson(offerJson)
     if (answerJson.isNullOrEmpty()) {
       created.close()

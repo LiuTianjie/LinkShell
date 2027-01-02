@@ -96,6 +96,21 @@ describe("automatic screen playback", () => {
     expect(standardQuery.get("transport")).toBeNull();
     expect(standardQuery.get("nativeLoading")).toBe("1");
     expect(standardQuery.get("audio")).toBe("1");
+    expect(standardQuery.get("fastRelay")).toBeNull();
+
+    const fastRelayQuery = buildScreenViewerQuery({
+      token: "tok",
+      playback: "native",
+      display: 0,
+      width: "1920",
+      mode: "trackpad",
+      via: "relay",
+      isDirectComputer: false,
+      pacing: "immediate",
+      audio: false,
+      fastRelay: true,
+    });
+    expect(fastRelayQuery.get("fastRelay")).toBe("1");
   });
 
   it("keeps the same mobile loading guard across document start and load end", () => {

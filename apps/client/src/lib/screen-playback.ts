@@ -111,6 +111,7 @@ export function buildScreenViewerQuery(params: {
   pacing: ScreenPacing;
   audio: boolean;
   match?: string;
+  fastRelay?: boolean;
 }): URLSearchParams {
   const query = new URLSearchParams({
     token: params.token,
@@ -125,6 +126,7 @@ export function buildScreenViewerQuery(params: {
   if (params.pacing === "smooth") query.set("pacing", "smooth");
   if (params.audio && params.playback !== "native") query.set("audio", "1");
   if (params.match) query.set("match", params.match);
+  if (params.fastRelay) query.set("fastRelay", "1");
   query.set("nativeLoading", "1");
   query.set("turn", "1");
   return query;

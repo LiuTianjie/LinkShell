@@ -165,13 +165,11 @@ export default function RootLayout() {
                 <Stack.Screen
                   name="new"
                   options={{
-                    presentation: "formSheet",
-                    sheetExpandsWhenScrolledToEdge: false,
-                    sheetGrabberVisible: !isPad,
-                    ...padDetents([0.92]),
-                    sheetCornerRadius: radius.panel,
-                    contentStyle: sheetContent,
-                    headerShown: true,
+                    title: "",
+                    headerStyle: { backgroundColor: colors.background as string },
+                    headerLargeTitleEnabled: false,
+                    headerTransparent: false,
+                    headerShadowVisible: false,
                   }}
                 />
                 <Stack.Screen

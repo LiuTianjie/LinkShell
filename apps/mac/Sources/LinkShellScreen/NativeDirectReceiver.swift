@@ -126,6 +126,7 @@ public final class NativeDirectReceiver {
   private static let maxPendingRemoteCandidates = 64
   private var configuredTurnServersJson: String?
   private var configuredTurnMaxKbps: UInt32?
+  private var configuredFastRelay = false
   private var pendingRemoteCandidates: [String] = []
   internal var stunServersOverride: String?
 
@@ -687,6 +688,7 @@ public final class NativeDirectReceiver {
       return
     }
     if message["t"] as? String == "screen.configure" {
+      let wasPaused = paused
       if let reqId = DesktopScreenBridge.integer(message["requestId"]) {
         pendingConfigRequestId = reqId
       }
@@ -699,6 +701,10 @@ public final class NativeDirectReceiver {
       controlAsked = false
       controlTrusted = false
       transport?.resetRecovery()
+      if wasPaused && !paused && lastIsRelayed {
+        _ = transport?.reprobeDirect()
+        onSignal?(["t": "native.reprobe"])
+      }
       requestDecoderReset()
       updateControl()
       return
@@ -773,7 +779,13 @@ public final class NativeDirectReceiver {
         if let maxKbps = parsed.turnMaxKbps {
           configuredTurnMaxKbps = maxKbps
         }
+        if let fast = DesktopScreenBridge.boolean(native["fastRelay"]) {
+          configuredFastRelay = fast
+        }
       case "offer":
+        if let fast = DesktopScreenBridge.boolean(native["fastRelay"]) {
+          configuredFastRelay = fast
+        }
         acceptNativeOffer(native)
       case "candidate":
         guard !fellBack, let candidate = native["candidate"] as? String, !candidate.isEmpty else { break }
@@ -1149,6 +1161,9 @@ public final class NativeDirectReceiver {
       return
     }
 
+    if configuredFastRelay {
+      _ = session.enableRelayFastStart()
+    }
     guard let answerJson = session.receiverConnectOffer(json: offerJson) else {
       session.close()
       triggerFallback("native_offer_rejected")

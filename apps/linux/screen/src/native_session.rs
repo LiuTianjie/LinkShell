@@ -331,6 +331,9 @@ impl NativeSession {
             TransportEngine::start(eng_cfg, cbs)
                 .map_err(|e| format!("native UDP transport init failed: {e}"))?,
         );
+        if msg["fastRelay"].as_bool().unwrap_or(false) {
+            let _ = transport.enable_relay_fast_start();
+        }
         let offer_json = transport
             .sender_local_offer_json()
             .map_err(|e| format!("native offer creation failed: {e}"))?;
@@ -417,6 +420,12 @@ impl NativeSession {
     pub fn handle_candidate(&self, candidate_json: &str) {
         if !self.shared.closed.load(Ordering::SeqCst) && !candidate_json.is_empty() {
             let _ = self.transport.add_remote_candidate_json(candidate_json);
+        }
+    }
+
+    pub fn handle_reprobe(&self) {
+        if !self.shared.closed.load(Ordering::SeqCst) {
+            let _ = self.transport.reprobe_direct();
         }
     }
 

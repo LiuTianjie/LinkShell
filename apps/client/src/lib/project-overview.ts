@@ -29,6 +29,7 @@ export function projectOverviewFromPool(
   connection: Connection | undefined,
   offlineSnapshot: ClientSnapshot | undefined,
   signedIn: boolean,
+  pendingAcquire = false,
 ): ProjectOverview {
   if (computer.kind === "relay" && computer.machine.via === "account" && !signedIn) {
     return {
@@ -75,6 +76,16 @@ export function projectOverviewFromPool(
               })
           : undefined),
     };
+  }
+  if (pendingAcquire) {
+    return offlineSnapshot
+      ? {
+          projects: offlineSnapshot.projects,
+          sessions: offlineSnapshot.sessions,
+          loaded: true,
+          partial: Boolean(offlineSnapshot.sessionsNextBefore),
+        }
+      : emptyOverview();
   }
   if (computer.kind === "relay" && computer.machine.locked) {
     return {

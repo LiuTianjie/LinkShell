@@ -1,4 +1,4 @@
-import type { HostLink, HostStreams } from "@linkshell/client-core";
+import type { HostLink, HostStreams, ScreenRouteHint } from "@linkshell/client-core";
 import type {
   ScreenChromaChoice,
   ScreenCodecChoice,
@@ -65,8 +65,11 @@ export interface SharedStageProps {
   controlWanted: boolean;
   audioEnabled?: boolean;
   remotePlatform?: string;
+  /** Hint that the previous session to this computer used relay (parallel TURN + direct fast-start). */
+  fastRelay?: boolean;
   revision: number;
   onDisplayChange: (display: number) => void;
+  onRouteHintChange?: (hint: ScreenRouteHint) => void;
   onExitFullScreen: () => void;
   onHudAction?: (
     action: "toggleControl" | "toggleAudio" | "reconnect" | "disconnect" | "toggleLive" | "liveBargeIn",

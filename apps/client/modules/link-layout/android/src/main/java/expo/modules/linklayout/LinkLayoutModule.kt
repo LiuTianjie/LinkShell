@@ -16,13 +16,22 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.text.InputType
 import android.view.OrientationEventListener
 import android.view.Surface
+import android.view.View
+import android.view.ViewTreeObserver
+import android.webkit.MimeTypeMap
+import android.widget.EditText
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ContentInfoCompat
+import androidx.core.view.OnReceiveContentListener
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.File
+import java.util.UUID
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import androidx.window.layout.WindowLayoutInfo
@@ -70,6 +79,11 @@ class LinkLayoutModule : Module() {
   private var lastWindowLayoutInfo: WindowLayoutInfo? = null
   private var lastLayoutMetrics: Map<String, Any>? = null
 
+  private var composerPasteEnabled = false
+  private var pasteFocusActivity: WeakReference<Activity>? = null
+  private var pasteFocusListener: ViewTreeObserver.OnGlobalFocusChangeListener? = null
+  private var attachedPasteEditText: WeakReference<EditText>? = null
+
   companion object {
     private const val STATUS_NOTIFICATION_ID = ActiveSessionForegroundService.STATUS_NOTIFICATION_ID
     private const val NOTIFICATION_PERMISSION_REQUEST_CODE = 4211
@@ -89,6 +103,7 @@ class LinkLayoutModule : Module() {
       "onLanHosts",
       "onNetworkPathChange",
       "onAndroidLayoutMetrics",
+      "onComposerImagePaste",
     )
     OnCreate {
       NotificationActionQueue.onActionEnqueued = { id ->
@@ -111,6 +126,9 @@ class LinkLayoutModule : Module() {
         appContext.currentActivity?.let { activity ->
           ensureWindowInfoCollector(activity)
         }
+        if (composerPasteEnabled) {
+          installAndroidImagePasteHook()
+        }
         if (lanDiscoveryPausedForBackground && lanDiscoveryRequested) {
           lanDiscoveryPausedForBackground = false
           lanDiscovery?.start()
@@ -132,6 +150,10 @@ class LinkLayoutModule : Module() {
     AsyncFunction("setAppLanguage") { locale: String? ->
       AppLanguage.store(appContext.reactContext ?: throw Exceptions.ReactContextLost(), locale)
     }
+    AsyncFunction("setComposerImagePasteEnabled") { enabled: Boolean ->
+      composerPasteEnabled = enabled
+      if (enabled) installAndroidImagePasteHook() else uninstallAndroidImagePasteHook()
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("dictationAsset") { file: String, action: Int, promise: Promise ->
       val context = appContext.reactContext ?: throw Exceptions.ReactContextLost()
       moduleScope.launch(Dispatchers.IO) {
@@ -212,6 +234,7 @@ class LinkLayoutModule : Module() {
     OnActivityDestroys {
       onMain {
         stopWindowInfoCollector()
+        uninstallAndroidImagePasteHook()
       }
     }
     OnDestroy {
@@ -224,6 +247,7 @@ class LinkLayoutModule : Module() {
       moduleScope.cancel()
       onMain {
         stopWindowInfoCollector()
+        uninstallAndroidImagePasteHook()
         fullscreenOrientation = null
         fullscreenActivity = null
         clearRequest()
@@ -602,6 +626,106 @@ class LinkLayoutModule : Module() {
       orientationReleaseTask = release
       mainHandler.postDelayed(release, autoReleaseMs)
     }
+  }
+
+  private fun isPasswordEditText(editText: EditText): Boolean {
+    val inputType = editText.inputType
+    val klass = inputType and InputType.TYPE_MASK_CLASS
+    val variation = inputType and InputType.TYPE_MASK_VARIATION
+    if (klass == InputType.TYPE_CLASS_TEXT) {
+      return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+        variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+        variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+    }
+    if (klass == InputType.TYPE_CLASS_NUMBER) {
+      return variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+    }
+    return false
+  }
+
+  private fun attachImagePasteListener(view: View?) {
+    val previous = attachedPasteEditText?.get()
+    if (previous != null && previous !== view) {
+      ViewCompat.setOnReceiveContentListener(previous, null, null)
+      attachedPasteEditText = null
+    }
+    val editText = view as? EditText ?: return
+    if (!composerPasteEnabled || isPasswordEditText(editText)) return
+    val listener = OnReceiveContentListener { _, payload ->
+      val context = appContext.reactContext
+      val resolver = context?.contentResolver
+      val split = payload.partition { item ->
+        val uri = item.uri ?: return@partition false
+        val mime = resolver?.getType(uri)
+        mime?.startsWith("image/") == true
+      }
+      val uriContent: ContentInfoCompat? = split.first
+      val remaining: ContentInfoCompat? = split.second
+      val clip = uriContent?.clip
+      if (clip != null && context != null && resolver != null) {
+        val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+        if (uris.isNotEmpty()) {
+          moduleScope.launch(Dispatchers.IO) {
+            for (uri in uris) {
+              try {
+                val mime = resolver.getType(uri)?.takeIf { it.startsWith("image/") } ?: continue
+                val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "png"
+                val dir = File(context.cacheDir, "linkshell-paste").apply { mkdirs() }
+                val fileName = "pasted-image-${UUID.randomUUID().toString().take(8)}.$ext"
+                val target = File(dir, fileName)
+                resolver.openInputStream(uri)?.use { input ->
+                  target.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (target.exists() && target.length() > 0L) {
+                  sendEvent(
+                    "onComposerImagePaste",
+                    mapOf(
+                      "uri" to android.net.Uri.fromFile(target).toString(),
+                      "mimeType" to mime,
+                      "fileName" to fileName,
+                    ),
+                  )
+                }
+              } catch (_: Exception) {
+                // Ignore unreadable clipboard URIs.
+              }
+            }
+          }
+        }
+      }
+      remaining
+    }
+    ViewCompat.setOnReceiveContentListener(editText, arrayOf("image/*"), listener)
+    attachedPasteEditText = WeakReference(editText)
+  }
+
+  private fun installAndroidImagePasteHook() {
+    val activity = appContext.currentActivity ?: return
+    if (pasteFocusActivity?.get() === activity && pasteFocusListener != null) {
+      attachImagePasteListener(activity.currentFocus)
+      return
+    }
+    uninstallAndroidImagePasteHook()
+    val decor = activity.window?.decorView ?: return
+    val focusListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, newFocus ->
+      attachImagePasteListener(newFocus)
+    }
+    decor.viewTreeObserver.addOnGlobalFocusChangeListener(focusListener)
+    pasteFocusActivity = WeakReference(activity)
+    pasteFocusListener = focusListener
+    attachImagePasteListener(activity.currentFocus)
+  }
+
+  private fun uninstallAndroidImagePasteHook() {
+    attachedPasteEditText?.get()?.let { ViewCompat.setOnReceiveContentListener(it, null, null) }
+    attachedPasteEditText = null
+    val decor = pasteFocusActivity?.get()?.window?.decorView
+    val listener = pasteFocusListener
+    if (decor != null && listener != null && decor.viewTreeObserver.isAlive) {
+      decor.viewTreeObserver.removeOnGlobalFocusChangeListener(listener)
+    }
+    pasteFocusListener = null
+    pasteFocusActivity = null
   }
 
   private fun clearRequest() {

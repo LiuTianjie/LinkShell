@@ -828,6 +828,7 @@ final class NativeScreenSender {
   private let initialCodec: String
   private let initialChromaPref: String
   private let initialTurnConfig: NativeSenderTurnConfig.Parsed
+  private let initialFastRelay: Bool
   private let matchWanted: ScreenMatch.Wanted?
   private var audioEnabled: Bool
   private var excludesCurrentProcessAudio: Bool
@@ -942,6 +943,9 @@ final class NativeScreenSender {
     let rawChroma = (command["chroma"] as? String)?.lowercased() ?? "auto"
     self.initialChromaPref = ["444", "420", "auto"].contains(rawChroma) ? rawChroma : "auto"
     self.initialTurnConfig = NativeSenderTurnConfig.parse(command: command)
+    self.initialFastRelay = (command["fastRelay"] as? NSNumber).map {
+      CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : false
+    } ?? false
     self.matchWanted = ScreenMatch.Wanted(command["match"])
     self.audioEnabled = (command["audio"] as? Bool) ?? false
     self.excludesCurrentProcessAudio = (command["excludesCurrentProcessAudio"] as? Bool) ?? false
@@ -1027,6 +1031,9 @@ final class NativeScreenSender {
       return
     }
     transport = session
+    if initialFastRelay {
+      _ = session.enableRelayFastStart()
+    }
     guard let offerJson = session.senderOfferJSON() else {
       link.log("native UDP sender offer generation failed")
       emit(["t": "native.state", "state": "failed", "reason": "native_udp_init_failed"])
@@ -1166,6 +1173,11 @@ final class NativeScreenSender {
     } else {
       pendingRemoteCandidates.enqueue(candidateJson)
     }
+  }
+
+  func reprobeDirect() {
+    guard !closed, let transport else { return }
+    _ = transport.reprobeDirect()
   }
 
   func configure(_ message: [String: Any]) {

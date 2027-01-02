@@ -18,6 +18,7 @@ const arch = option('--arch', process.arch);
 if (!['arm64', 'x64'].includes(arch)) throw new Error('Choose --arch arm64 or --arch x64');
 const machineArch = arch === 'x64' ? 'x86_64' : 'arm64';
 const feedURL = config.feedURL.replace('{arch}', arch);
+const fallbackFeedURL = config.fallbackFeedURL ? config.fallbackFeedURL.replace('{arch}', arch) : '';
 const out = resolve(option('--out', join(root, 'artifacts/mac', arch)));
 const run = (command, args, extra = {}) => {
   const isCodesignTs = command === '/usr/bin/codesign' && args.includes('--timestamp');
@@ -125,6 +126,7 @@ try {
   const set = (key, type, value) => { try { capture('/usr/libexec/PlistBuddy', ['-c', `Delete :${key}`, plist]); } catch {} run('/usr/libexec/PlistBuddy', ['-c', `Add :${key} ${type} ${value}`, plist]); };
   set('CFBundleShortVersionString', 'string', version); set('CFBundleVersion', 'string', build);
   set('SUFeedURL', 'string', feedURL); set('SUPublicEDKey', 'string', config.publicEDKey);
+  if (fallbackFeedURL) set('LinkShellFallbackFeedURL', 'string', fallbackFeedURL);
   set('SUEnableAutomaticChecks', 'bool', 'false'); set('SUAllowsAutomaticUpdates', 'bool', 'false');
   set('NSLocalNetworkUsageDescription', 'string', "'LinkShell 需要访问本地网络，以发现局域网内的电脑并建立超低延迟的直连远程桌面与终端通道。'");
   try { capture('/usr/libexec/PlistBuddy', ['-c', 'Delete :NSBonjourServices', plist]); } catch {}
@@ -192,6 +194,6 @@ try {
   // Conversion drops the unused compressed extents left by srcfolder creation.
   run('/usr/bin/hdiutil', ['convert', intermediate, '-format', 'ULMO', '-o', dmg]); sign(dmg);
   if (notary) { run('xcrun', ['notarytool', 'submit', dmg, ...notary, '--wait']); run('xcrun', ['stapler', 'staple', dmg]); }
-  writeFileSync(join(out, 'release.json'), JSON.stringify({ version, build, cliVersion, nodeVersion: config.nodeVersion, architecture: arch, feedURL, notarized: !!notary, artifacts: [dmg].map((file) => ({ name: file.split('/').at(-1), sha256: sha256(file) })) }, null, 2));
+  writeFileSync(join(out, 'release.json'), JSON.stringify({ version, build, cliVersion, nodeVersion: config.nodeVersion, architecture: arch, feedURL, ...(fallbackFeedURL ? { fallbackFeedURL } : {}), notarized: !!notary, artifacts: [dmg].map((file) => ({ name: file.split('/').at(-1), sha256: sha256(file) })) }, null, 2));
   console.log(`Standalone artifacts: ${out}${notary ? '' : ' (signed, NOT notarized)'}`);
 } finally { rmSync(scratch, { recursive: true, force: true }); }

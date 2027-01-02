@@ -31,6 +31,7 @@ import { setAppBackgrounded, useAccount } from "./account";
 import { outboxStorage } from "./outbox-db";
 import { mobileChannelCodec } from "./channel-codec";
 import { homeListLiveSignature } from "./session-list-signature";
+import { resolveRetainedConnections, resolveRetainedPendingKeys } from "./retained-computers";
 import { snapshotStorage } from "./snapshot-db";
 
 export const FOREGROUND_PROBE_MS = 1500;
@@ -842,8 +843,12 @@ function releaseAllRetained(map: Map<string, RetainedEntry>): void {
 }
 
 export interface RetainedComputersState {
+  /** True while this surface is enabled and the app is not backgrounded. */
+  active: boolean;
   /** Live pooled connections keyed by `computer.key` (includes active connection when present). */
   connections: Record<string, Connection>;
+  /** Connectable computer keys whose pooled connection is being acquired on this commit. */
+  pendingKeys: ReadonlySet<string>;
   /** Cached offline snapshots from MMKV for unreachable computers so their sessions remain readable. */
   offlineSnapshots: Record<string, ClientSnapshot | undefined>;
   /** Monotonically bumps when any retained computer's sessions/projects/status/machine metadata updates. */
@@ -887,6 +892,8 @@ export function useRetainedComputers(
     });
     return () => sub.remove();
   }, [enabled]);
+  // Read live AppState synchronously when re-enabling after backgrounding while unfocused.
+  const isForeground = enabled ? (AppState.currentState !== "background" && (appForeground || AppState.currentState === "active")) : appForeground;
 
   const retainedRef = useRef<Map<string, RetainedEntry>>(new Map());
   const mountedRef = useRef<boolean | null>(null);
@@ -895,7 +902,7 @@ export function useRetainedComputers(
     version: 0,
   }));
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     const retained = retainedRef.current;
     return () => {
@@ -904,9 +911,9 @@ export function useRetainedComputers(
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const retained = retainedRef.current;
-    if (!enabled || !appForeground || computers.length === 0) {
+    if (!enabled || !isForeground || computers.length === 0) {
       if (retained.size > 0) {
         releaseAllRetained(retained);
       }
@@ -969,23 +976,51 @@ export function useRetainedComputers(
       nextConnections[activeConnection.key] = activeConnection;
     }
     setState((prev) => ({ connections: nextConnections, version: prev.version + 1 }));
-  }, [computers, enabled, appForeground, signedIn, pool, activeConnection, interest]);
+  }, [computers, enabled, isForeground, signedIn, pool, activeConnection, interest]);
 
   // Also subscribe to activeConnection if it is present in `computers` while not retained (e.g. currently offline selected host).
   useEffect(() => {
     if (!enabled || activeConnection.key === NO_COMPUTER_KEY) return;
     if (retainedRef.current.has(activeConnection.key)) return;
     if (!computers.some((c) => c.key === activeConnection.key)) return;
-    if (!appForeground) return;
+    if (!isForeground) return;
     return subscribeRetained(activeConnection, interest, () => {
       setState((prev) => ({ connections: prev.connections, version: prev.version + 1 }));
     });
-  }, [enabled, activeConnection, computers, appForeground, signedIn, interest]);
+  }, [enabled, activeConnection, computers, isForeground, signedIn, interest]);
+
+  // Synchronously hydrate warm pooled connections & activeConnection during render so returning
+  // from a session or from background never paints a 1-frame empty map (which flashes lock/offline banners).
+  const resolvedConnections = useMemo(
+    () =>
+      resolveRetainedConnections({
+        enabled,
+        appForeground: isForeground,
+        computers,
+        stateConnections: state.connections,
+        activeConnection,
+        noComputerKey: NO_COMPUTER_KEY,
+        getPooled: (key) => pool.get(key),
+      }),
+    [enabled, isForeground, computers, state.connections, activeConnection, pool],
+  );
+
+  const pendingKeys = useMemo(
+    () =>
+      resolveRetainedPendingKeys({
+        enabled,
+        appForeground: isForeground,
+        computers,
+        resolvedConnections,
+        isConnectable: (computer) => isComputerConnectable(computer, signedIn),
+      }),
+    [enabled, isForeground, computers, resolvedConnections, signedIn],
+  );
 
   // Read cached offline snapshots only for computers without a live pooled connection.
   const offlineKeySignature = enabled && interest !== "badge" && interest !== "keepAlive"
     ? computers
-        .filter((c) => !state.connections[c.key] && !(c.kind === "relay" && (c.machine.locked || (c.machine.via === "account" && !signedIn))))
+        .filter((c) => !resolvedConnections[c.key] && !(c.kind === "relay" && (c.machine.locked || (c.machine.via === "account" && !signedIn))))
         .map((c) => c.key)
         .join("\n")
     : "";
@@ -1005,7 +1040,9 @@ export function useRetainedComputers(
   }, [enabled, offlineKeySignature, accountId]);
 
   return {
-    connections: state.connections,
+    active: enabled && isForeground,
+    connections: resolvedConnections,
+    pendingKeys,
     offlineSnapshots,
     version: state.version,
   };

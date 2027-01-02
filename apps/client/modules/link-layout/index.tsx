@@ -135,8 +135,15 @@ interface NativeNetworkPathEvent {
   isConstrained?: boolean;
 }
 
+export interface ComposerPastedImage {
+  uri: string;
+  mimeType?: string;
+  fileName?: string;
+}
+
 interface NativeLayoutModuleType {
   setAppLanguage?: (locale: string | null) => Promise<void>;
+  setComposerImagePasteEnabled?: (enabled: boolean) => Promise<void>;
   requestLandscape?: () => Promise<void>;
   clearOrientationRequest?: () => Promise<void>;
   requestAndroidLayoutMetrics?: () => Promise<LayoutMetrics | null>;
@@ -770,4 +777,36 @@ export function LayoutProbe({ onMetrics, revision = "" }: { onMetrics: (metrics:
     return <AndroidLayoutProbe onMetrics={onMetrics} revision={revision} />;
   }
   return null;
+}
+
+let composerPasteSubscriberCount = 0;
+
+/**
+ * Enables native image (and iOS URL-only) paste directly inside focused text inputs while
+ * a composer accepting image attachments is active, delivering pasted image files here.
+ */
+export function subscribeComposerImagePaste(listener: (image: ComposerPastedImage) => void): () => void {
+  if (!nativeLayout?.addListener) return () => {};
+  composerPasteSubscriberCount += 1;
+  if (composerPasteSubscriberCount === 1) {
+    void nativeLayout.setComposerImagePasteEnabled?.(true).catch(() => {});
+  }
+  let sub: { remove: () => void } | undefined;
+  try {
+    sub = nativeLayout.addListener("onComposerImagePaste", (payload: ComposerPastedImage) => {
+      if (payload?.uri) listener(payload);
+    });
+  } catch {
+    // Older native binary without image paste support.
+  }
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    sub?.remove();
+    composerPasteSubscriberCount = Math.max(0, composerPasteSubscriberCount - 1);
+    if (composerPasteSubscriberCount === 0) {
+      void nativeLayout.setComposerImagePasteEnabled?.(false).catch(() => {});
+    }
+  };
 }

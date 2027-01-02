@@ -11,6 +11,11 @@ import {
 } from "@linkshell/wire";
 import { HostLink } from "../src/host-link.js";
 import { HostStreams, type DirectConnection } from "../src/streams.js";
+import {
+  parseScreenRouteHints,
+  recordScreenRouteHint,
+  shouldUpgradeRelayedPath,
+} from "../src/screen-policy.js";
 import { TunnelSocket } from "../src/tunnel-socket.js";
 
 class FakeRelay {
@@ -238,26 +243,31 @@ describe("HostStreams race cleanup and capped direct.offer retries", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(offers).toBe(2);
 
-    // Backoff 2: 45s -> Attempt 3.
-    await vi.advanceTimersByTimeAsync(44_999);
+    // Backoff 2: 30s -> Attempt 3.
+    await vi.advanceTimersByTimeAsync(29_999);
     expect(offers).toBe(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(offers).toBe(3);
 
-    // Paused after 3 consecutive failures on this link session: even 10 minutes or incidental connect() won't retry.
-    await vi.advanceTimersByTimeAsync(600_000);
+    // Backoff 3: 60s -> Attempt 4 (no 15-minute cooldown lockout; retries keep running cleanly).
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(offers).toBe(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(offers).toBe(4);
+
+    // Unforced connect while backoff timer is pending does not spawn duplicate attempts.
     streams.connect();
     await vi.advanceTimersByTimeAsync(0);
-    expect(offers).toBe(3);
+    expect(offers).toBe(4);
 
-    // Link reconnect resets the 3-attempt cap.
+    // Link reconnect resets backoff immediately.
     link.setStatus("reconnecting");
     link.setStatus("online");
     await vi.advanceTimersByTimeAsync(0);
-    expect(offers).toBe(4);
+    expect(offers).toBe(5);
   });
 
-  it("aligns connectTimeoutMs with direct.offer timeout and recovers via cooldown or forced connect(true)", async () => {
+  it("aligns connectTimeoutMs with direct.offer timeout and wakes immediately on forced connect(true) without cooldown", async () => {
     vi.useFakeTimers();
     const link = fakeOnlineLink();
     const offerTimeouts: number[] = [];
@@ -282,32 +292,65 @@ describe("HostStreams race cleanup and capped direct.offer retries", () => {
       connector,
       iceServers: () => ["stun:stun.example.com:3478"],
       connectTimeoutMs: 18_000,
-      cooldownMs: 120_000,
     });
 
-    // Exhaust all 3 attempts (0s, +15s, +45s).
+    // Bounded retries: 0s, +15s, +30s, +60s — never stuck in cooldown.
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(15_000);
-    await vi.advanceTimersByTimeAsync(45_000);
-    expect(offerTimeouts).toEqual([18_000, 18_000, 18_000]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(offerTimeouts).toEqual([18_000, 18_000, 18_000, 18_000]);
 
-    // Unforced connect during cooldown does not retry.
-    streams.connect();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(offerTimeouts).toHaveLength(3);
-
-    // Forced connect(true) (e.g. network transition) resets the pause immediately.
+    // Forced connect(true) (e.g. reopening remote screen or network transition) probes immediately.
     streams.connect(true);
     await vi.advanceTimersByTimeAsync(0);
-    expect(offerTimeouts).toHaveLength(4);
+    expect(offerTimeouts).toHaveLength(5);
 
-    // Exhaust again (attempt 2 at +15s, attempt 3 at +45s), then verify automatic recovery after cooldownMs.
+    // Subsequent retries keep flowing from the reset 15s -> 30s -> 60s ladder.
     await vi.advanceTimersByTimeAsync(15_000);
-    await vi.advanceTimersByTimeAsync(45_000);
-    expect(offerTimeouts).toHaveLength(6);
-    await vi.advanceTimersByTimeAsync(120_000);
-    expect(offerTimeouts).toHaveLength(7);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(offerTimeouts).toHaveLength(8);
     streams.stop();
+  });
+
+  it("gates relay-to-direct upgrade on measured quality and persists bounded per-computer route hints", () => {
+    // Rejects unmeasured or slower proxy direct links over fast TURN.
+    expect(shouldUpgradeRelayedPath({ relayRttMs: 25 })).toBe(false);
+    expect(shouldUpgradeRelayedPath({ relayRttMs: 25, directRttMs: 120 })).toBe(false);
+    expect(shouldUpgradeRelayedPath({ relayRttMs: 25, directRttMs: 440 })).toBe(false);
+    // Rejects lossy direct link over clean TURN even at lower RTT.
+    expect(
+      shouldUpgradeRelayedPath({
+        relayRttMs: 25,
+        directRttMs: 15,
+        relayLossRatio: 0,
+        directLossRatio: 0.15,
+      }),
+    ).toBe(false);
+    // Promotes healthy LAN / faster or comparable direct WAN.
+    expect(shouldUpgradeRelayedPath({ relayRttMs: 25, directRttMs: 3 })).toBe(true);
+    expect(shouldUpgradeRelayedPath({ relayRttMs: 30, directRttMs: 22 })).toBe(true);
+    expect(shouldUpgradeRelayedPath({ relayRttMs: 25, directRttMs: 30 })).toBe(true);
+    // Escapes severely lossy TURN onto a clean direct link.
+    expect(
+      shouldUpgradeRelayedPath({
+        relayRttMs: 30,
+        directRttMs: 65,
+        relayLossRatio: 0.18,
+        directLossRatio: 0.01,
+      }),
+    ).toBe(true);
+
+    // Per-computer route hint persistence & LRU cap.
+    let hints = parseScreenRouteHints(JSON.stringify({ compA: "relay", compB: "direct", bad: "other" }));
+    expect(hints).toEqual({ compA: "relay", compB: "direct" });
+    hints = recordScreenRouteHint(hints, "compA", "direct");
+    expect(hints.compA).toBe("direct");
+    for (let i = 0; i < 70; i++) {
+      hints = recordScreenRouteHint(hints, `host-${i}`, i % 2 === 0 ? "relay" : "direct");
+    }
+    expect(Object.keys(hints).length).toBe(64);
   });
 
   it("buffers more than 64 early frames losslessly without silent drops", async () => {

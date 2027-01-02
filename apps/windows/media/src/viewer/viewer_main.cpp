@@ -542,14 +542,17 @@ class NativeViewerSession {
     }
 
     if (JsonString(msg, "t") == "screen.configure") {
+      bool should_reprobe = false;
       {
         std::lock_guard<std::mutex> lock(state_mu_);
+        const bool was_paused = paused_;
         if (msg.contains("requestId") && msg["requestId"].is_number_integer()) {
           pending_config_req_ = msg["requestId"].get<int>();
         }
         if (msg.contains("paused") && msg["paused"].is_boolean()) {
           paused_ = msg["paused"].get<bool>();
         }
+        should_reprobe = was_paused && !paused_ && last_is_relayed_.load();
         control_asked_ = false;
         control_trusted_ = false;
       }
@@ -561,7 +564,13 @@ class NativeViewerSession {
       }
       {
         std::lock_guard<std::mutex> lock(transport_mu_);
-        if (transport_) ls_transport_reset_recovery(transport_);
+        if (transport_) {
+          ls_transport_reset_recovery(transport_);
+          if (should_reprobe) ls_transport_reprobe_direct(transport_);
+        }
+      }
+      if (should_reprobe) {
+        ipc_->Emit({{"type", "signal"}, {"message", {{"t", "native.reprobe"}}}});
       }
       decoder_.Reset();
       UpdateControlGate();
@@ -696,6 +705,9 @@ class NativeViewerSession {
       turn_max_kbps_ = linkshell::native_core::SanitizeTurnMaxKbps(
           static_cast<int64_t>(std::llround(native["relayKbps"].get<double>())));
     }
+    if (native.contains("fastRelay") && native["fastRelay"].is_boolean()) {
+      fast_relay_ = native["fastRelay"].get<bool>();
+    }
   }
 
   void HandleRemoteCandidate(const std::string& candidate_json) {
@@ -785,6 +797,15 @@ class NativeViewerSession {
     if (!installed) {
       ls_transport_destroy(tr);
       return;
+    }
+
+    bool use_fast_relay = false;
+    {
+      std::lock_guard<std::mutex> lock(turn_cfg_mu_);
+      use_fast_relay = fast_relay_;
+    }
+    if (use_fast_relay) {
+      ls_transport_enable_relay_fast_start(tr);
     }
 
     char answer_buf[4096] = {};
@@ -1377,6 +1398,7 @@ class NativeViewerSession {
   std::string turn_servers_json_;
   uint32_t turn_max_kbps_ = 0;
   bool has_turn_relay_ = false;
+  bool fast_relay_ = false;
 
   std::mutex local_cand_mu_;
   bool answer_emitted_ = false;

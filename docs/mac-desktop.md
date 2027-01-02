@@ -66,9 +66,9 @@ Host 按需读取 `CODEX_HOME` 下的 `sessions` / `archived_sessions` 和 `CLAU
 
 ## 更新
 
-“更新”页检查独立 App 的版本，提供稳定版 / 测试版通道。自动检查只查版本，不会静默安装。测试版通道可接收标记为 beta 的发布，也会接收稳定版；切换通道不会强制降级。
+“更新”页优先通过阿里云 ESA 加速源（`downloads.itool.tech/linkshell/appcast-{arch}.xml`）检查独立 App 的版本，网络异常时自动回退到 GitHub Pages 备用源，提供稳定版 / 测试版通道。自动检查只查版本，不会静默安装。测试版通道可接收标记为 beta 的发布，也会接收稳定版；切换通道不会强制降级。
 
-点击安装并确认后，App 写入 `desktop-update.json`（v2，兼容从旧版 `0.10.135` 写入的 v1 升级）、按 `hostMode` 优雅停止运行中的 Host（含跨通道 npm/Homebrew Host），交由 Sparkle 验证签名并替换 App。新版打开后通过 Clean-Takeover 恢复并启动新版 Host，强校验版本、本地 `machineId` 与 `identityId` 且确认零残留旧进程，同时移除冗余的 `~/.linkshell/LinkShell.app` 副本。网关暂时离线或配对设备变动仅记录软告警而不再造成恢复标记死锁；超过 24 小时的过期标记自动归档至 `desktop-update.stale.json`。取消或失败会尝试恢复；更新期间正在执行的 Agent 轮次、终端或远程连接可能中断，请先完成重要操作。
+点击“更新并重启”后，会先弹出标准软件更新确认窗口，展示版本变化、发布日期与本次更新内容。确认后才开始下载（支持 Sparkle 增量 Delta 包，显著减小下载体积；若增量校验失败会自动回退全量 DMG），下载期间后台服务保持在线。下载与签名校验完成后，App 写入 `desktop-update.json`（v2，兼容从旧版 `0.10.135` 写入的 v1 升级）、按 `hostMode` 优雅停止运行中的 Host（含跨通道 npm/Homebrew Host），交由 Sparkle 验证签名并替换 App。新版打开后通过 Clean-Takeover 恢复并启动新版 Host，强校验版本、本地 `machineId` 与 `identityId` 且确认零残留旧进程，同时移除冗余的 `~/.linkshell/LinkShell.app` 副本。网关暂时离线或配对设备变动仅记录软告警而不再造成恢复标记死锁；超过 24 小时的过期标记自动归档至 `desktop-update.stale.json`。取消或失败会尝试恢复；更新期间正在执行的 Agent 轮次、终端或远程连接可能中断，请先完成重要操作。
 
 远程升级会中断当前画面。屏幕助手与桌面使用同一个 App，Sparkle 可能在屏幕助手退出时提前完成替换。桌面收到提前退出请求时会停止菜单栏助手的自动重启，等待 Host 停机流程结束。独立恢复进程最多等待 120 秒，确认旧桌面退出且目标版本已安装后，再给正常启动留出 5 秒。如果本次更新标记仍未被接管，恢复进程会从原安装路径重新打开桌面，沿用原状态目录。恢复进程不会直接启动 Host。
 

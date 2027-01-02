@@ -45,14 +45,16 @@ function signal(message) {
   if (message.t === "offer") {
     tried = true;
     clearTimeout(patience);
-    patience = setTimeout(() => connectionPatience(mine), patienceSeconds * 1000);
-    if (failAfter) setTimeout(() => { if (rtc === mine) giveUp("asked to (failAfter)"); }, failAfter * 1000);
+    if (!mine.up) {
+      patience = setTimeout(() => connectionPatience(mine), patienceSeconds * 1000);
+      if (failAfter) setTimeout(() => { if (rtc === mine) giveUp("asked to (failAfter)"); }, failAfter * 1000);
+    }
     // The answer is the browser's own, as it made it: the sender's playout-delay header has to survive in it,
     // unless the viewer chose even pacing, which is not agreeing to that header at all.
     mine.described = mine.pc.setRemoteDescription({ type: "offer", sdp: pacing === "smooth" ? withoutPlayoutDelay(message.sdp) : message.sdp })
       .then(() => {
         // Strip FlexFEC-03 on receiver transceivers so repair packets do not steal video bitrate on clean/LAN links.
-        if (typeof mine.pc.getTransceivers === "function" && typeof RTCRtpReceiver !== "undefined" && typeof RTCRtpReceiver.getCapabilities === "function") {
+        if (!mine.up && typeof mine.pc.getTransceivers === "function" && typeof RTCRtpReceiver !== "undefined" && typeof RTCRtpReceiver.getCapabilities === "function") {
           const caps = RTCRtpReceiver.getCapabilities("video");
           const preferred = caps && Array.isArray(caps.codecs) ? caps.codecs.filter((codec) => codec.mimeType.toLowerCase() !== "video/flexfec-03") : [];
           if (preferred.length > 0) {
@@ -67,7 +69,7 @@ function signal(message) {
       })
       .then((answer) => mine.pc.setLocalDescription(answer))
       .then(() => { if (rtc === mine) send({ t: "rtc.answer", sdp: mine.pc.localDescription.sdp }); });
-    mine.described.catch((error) => { if (rtc === mine) giveUp("the offer could not be answered: " + error.message); });
+    mine.described.catch((error) => { if (rtc === mine && !mine.up) giveUp("the offer could not be answered: " + error.message); });
   } else if (message.t === "ice") {
     // A candidate that comes before the offer is in place waits for it.
     mine.described.then(() => mine.pc.addIceCandidate({ candidate: message.candidate, sdpMid: message.sdpMid, sdpMLineIndex: message.sdpMLineIndex })).catch(() => {});

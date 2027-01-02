@@ -862,6 +862,9 @@ bool NativeScreenSender::Open(const json& msg) {
     Emit({{"t", "native.state"}, {"state", "failed"}, {"reason", "native_udp_init_failed"}});
     return false;
   }
+  if (msg.value("fastRelay", false)) {
+    ls_transport_enable_relay_fast_start(tr);
+  }
 
   char offer_buf[4096] = {};
   int32_t offer_len = ls_transport_sender_local_offer_json(tr, offer_buf, sizeof(offer_buf));
@@ -918,6 +921,14 @@ void NativeScreenSender::HandleCandidate(const std::string& candidate_json) {
     ls_transport_add_remote_candidate_json(transport_, candidate_json.data(), candidate_json.size());
   } else {
     pending_remote_candidates_.Push(candidate_json);
+  }
+}
+
+void NativeScreenSender::HandleReprobe() {
+  if (closed_.load()) return;
+  std::lock_guard<std::mutex> lock(transport_mu_);
+  if (transport_) {
+    ls_transport_reprobe_direct(transport_);
   }
 }
 

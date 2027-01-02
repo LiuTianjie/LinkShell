@@ -52,16 +52,14 @@ interface HostStreamsOptions {
   iceServers: () => string[] | undefined;
   /** How long a connection and its `direct.offer` handshake may take before it is given up (default 20 s). */
   connectTimeoutMs?: number;
-  /** Waits between attempts after a failure (default 15 s, then 45 s; pauses after 3 failed attempts until cooldown, network change, or link reconnect). */
+  /** Waits between retries after a failure (default 15 s, 30 s, then 60 s continuously with no cooldown lockout). */
   retryMs?: number[];
-  /** Cooldown before trying direct again after 3 consecutive failures (default 15 min; 0 disables timed recovery). */
+  /** @deprecated No longer locks out retries after consecutive failures; kept optional for caller compatibility. */
   cooldownMs?: number;
 }
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 20_000;
-const DEFAULT_RETRY_MS = [15_000, 45_000];
-const DEFAULT_COOLDOWN_MS = 15 * 60_000;
-const MAX_DIRECT_ATTEMPTS = 3;
+const DEFAULT_RETRY_MS = [15_000, 30_000, 60_000];
 const MAX_EARLY_STREAMS = 64;
 const MAX_EARLY_FRAMES = 2048;
 const MAX_EARLY_BYTES = 8 * 1024 * 1024;
@@ -112,7 +110,6 @@ export class HostStreams {
   private pathValue: StreamPath = "relay";
   private connection?: DirectConnection;
   private attempt = 0;
-  private pausedAt = 0;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private relayEpoch = 0;
@@ -165,7 +162,6 @@ export class HostStreams {
         this.retryTimer = undefined;
       }
       this.attempt = 0;
-      this.pausedAt = 0;
       // The channel dropped: the computer already closed its ends, and the direct channel was made through it.
       this.dropRelayed("连接已断开");
       const connection = this.connection;
@@ -174,7 +170,6 @@ export class HostStreams {
     });
     link.onOnline(() => {
       this.attempt = 0;
-      this.pausedAt = 0;
       this.connect();
     });
     if (link.status === "online") this.connect();
@@ -190,19 +185,16 @@ export class HostStreams {
   }
 
   /**
-   * Looks for a direct path now (after the machine's info arrived, or the network changed).
-   * Pass `force = true` on network transitions so a previous failure pause resets immediately.
+   * Looks for a direct path now (after the machine's info arrived, on screen open/resume, or on
+   * network changes). Pass `force = true` to cancel any pending backoff wait and probe immediately.
    */
   connect(force = false): void {
     if (this.stopped || !this.options.connector || this.connection || this.link.status !== "online") return;
     if (force) {
       this.attempt = 0;
-      this.pausedAt = 0;
-    } else if (this.attempt >= MAX_DIRECT_ATTEMPTS) {
-      const cooldown = this.options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
-      if (cooldown <= 0 || this.pausedAt === 0 || Date.now() - this.pausedAt < cooldown) return;
-      this.attempt = 0;
-      this.pausedAt = 0;
+    } else if (this.retryTimer) {
+      // A bounded backoff retry is already scheduled; avoid overlapping timers unless forced.
+      return;
     }
     const iceServers = this.options.iceServers();
     if (!iceServers) return;
@@ -224,7 +216,6 @@ export class HostStreams {
         opened = true;
         clearTimeout(give);
         this.attempt = 0;
-        this.pausedAt = 0;
         this.setPath("direct");
       } else {
         clearTimeout(give);
@@ -357,8 +348,7 @@ export class HostStreams {
   start(): void {
     this.stopped = false;
     this.attempt = 0;
-    this.pausedAt = 0;
-    this.connect();
+    this.connect(true);
   }
 
   /** Ends every stream and the direct connection; nothing is tried until `start`. */
@@ -425,30 +415,16 @@ export class HostStreams {
     for (const listener of this.pathListeners) listener(path);
   }
 
-  /** The direct connection failed or ended: its streams end, and another is tried up to 3 times before cooling down. */
+  /** The direct connection failed or ended: its streams end, and direct retries continue with bounded backoff (no cooldown lockout). */
   private lose(connection: DirectConnection): void {
     if (this.connection !== connection) return;
     this.dropDirect();
     connection.close();
     if (this.stopped || this.link.status !== "online") return;
     const waits = this.options.retryMs ?? DEFAULT_RETRY_MS;
+    if (waits.length === 0) return;
     const attemptIndex = this.attempt;
     this.attempt += 1;
-    // Pause after 3 consecutive failed attempts so UDP-blocked networks don't churn,
-    // but recover automatically after cooldown (or immediately on network change / link reconnect).
-    if (this.attempt >= MAX_DIRECT_ATTEMPTS) {
-      this.pausedAt = Date.now();
-      const cooldown = this.options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
-      if (cooldown > 0) {
-        this.retryTimer = setTimeout(() => {
-          this.retryTimer = undefined;
-          this.attempt = 0;
-          this.pausedAt = 0;
-          this.connect();
-        }, cooldown);
-      }
-      return;
-    }
     const wait = waits[Math.min(attemptIndex, waits.length - 1)]!;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;

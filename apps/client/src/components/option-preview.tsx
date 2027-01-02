@@ -42,8 +42,10 @@ export function OptionPreview({ source, label, children }: { source: string; lab
       ) : preview ? (
         <ScrollView nestedScrollEnabled style={{ marginStart: children ? 28 : 0, maxHeight: 216, borderStartWidth: 2, borderColor: colors.separator }}
           contentContainerStyle={{ paddingVertical: 6, paddingHorizontal: 12 }}>
-          <ScrollView horizontal>
-            <Text selectable style={[type.footnote, { fontFamily: mono, color: colors.label }]}>{preview.text}</Text>
+          <ScrollView horizontal contentContainerStyle={{ flexGrow: 1, minWidth: "100%" }}>
+            <View style={{ flexGrow: 1, minWidth: "100%" }}>
+              <Text selectable style={[type.footnote, { fontFamily: mono, color: colors.label, flexShrink: 0 }]}>{preview.text}</Text>
+            </View>
           </ScrollView>
         </ScrollView>
       ) : null}

@@ -73,6 +73,19 @@ export const useDesktopUnlockStore = create<DesktopUnlockStoreState>((set) => ({
     }),
 }));
 
+const recentlyUnlockedAt = new Map<string, number>();
+
+export function markDesktopJustUnlocked(computerKey: string): void {
+  recentlyUnlockedAt.set(computerKey, Date.now());
+}
+
+export function consumeDesktopJustUnlocked(computerKey: string, maxAgeMs = 15_000): boolean {
+  const ts = recentlyUnlockedAt.get(computerKey);
+  if (ts === undefined) return false;
+  recentlyUnlockedAt.delete(computerKey);
+  return Date.now() - ts <= maxAgeMs;
+}
+
 export function getDesktopUnlockMeta(computerKey: string): DesktopUnlockMeta | undefined {
   return useDesktopUnlockStore.getState().entries[computerKey];
 }

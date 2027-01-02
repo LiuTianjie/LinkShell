@@ -195,9 +195,11 @@ enum DesktopHostOwnership {
     NSApp.terminate(nil)
   }
   private func updateStatusIcon() {
-    // Called on every model change (a poll every 5 s): only a different text touches the button.
+    // Keep status-bar accessibility help updated without setting NSStatusBarButton.toolTip, which
+    // triggers macOS NSToolTipManager ghost tooltips at the cursor during remote screen control.
     let tip = DesktopText.statusTooltip(service: model.serviceLabel, pending: model.pending)
-    if statusItem.button?.toolTip != tip { statusItem.button?.toolTip = tip }
+    if statusItem.button?.toolTip != nil { statusItem.button?.toolTip = nil }
+    if statusItem.button?.accessibilityHelp() != tip { statusItem.button?.setAccessibilityHelp(tip) }
   }
   @objc private func handleRequest(_ notification: Notification) {
     if notification.userInfo?["checkUpdates"] as? Bool == true { workspace.setManaging(true); model.selected = "更新"; model.checkUpdates() }

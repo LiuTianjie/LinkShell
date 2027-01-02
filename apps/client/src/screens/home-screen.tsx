@@ -38,6 +38,7 @@ import {
   useRetainedComputers,
 } from "@/lib/client";
 import { listComputers, reconnectRelays, useComputers, type Computer } from "@/lib/computers";
+import { resolveFallbackComputerState } from "@/lib/retained-computers";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import { Welcome } from "@/components/welcome";
 import { haptics } from "@/lib/haptics";
@@ -981,8 +982,9 @@ const HomeList = memo(function HomeList({
   const computerName = computerDisplayName(computer, names);
 
   const frozenInputsRef = useRef<ComputerHomeInput[] | null>(null);
+  const retainedActive = !allScope || retained.active;
   const computerInputs = useMemo<ComputerHomeInput[]>(() => {
-    if (!focused && frozenInputsRef.current !== null) return frozenInputsRef.current;
+    if ((!focused || !retainedActive) && frozenInputsRef.current !== null) return frozenInputsRef.current;
     let next: ComputerHomeInput[];
     if (!allScope) {
       next = [
@@ -1007,7 +1009,7 @@ const HomeList = memo(function HomeList({
           const st = conn.store.getState();
           const compOnline = st.status === "online";
           const compLocked = st.status === "locked";
-          const compConnecting = st.status === "connecting" || st.status === "reconnecting";
+          const compConnecting = st.status === "idle" || st.status === "connecting" || st.status === "reconnecting";
           const compSessions = compLocked
             ? []
             : mergeLiveViewsIntoSessions(Object.values(st.sessions), st.views, st.promptProgress);
@@ -1027,16 +1029,16 @@ const HomeList = memo(function HomeList({
           };
         }
         const snap = retained.offlineSnapshots[entry.key];
-        const compLocked = entry.kind === "relay" && Boolean(entry.machine.locked);
+        const fallback = resolveFallbackComputerState(entry, retained.pendingKeys.has(entry.key));
         return {
           computerKey: entry.key,
           computerName: entryName,
           online: false,
-          connecting: false,
-          locked: compLocked,
+          connecting: fallback.connecting,
+          locked: fallback.locked,
           loaded: Boolean(snap),
           cached: Boolean(snap),
-          sessions: compLocked ? [] : (snap?.sessions ?? []),
+          sessions: fallback.locked ? [] : (snap?.sessions ?? []),
           terminals: [],
         };
       });
@@ -1046,6 +1048,7 @@ const HomeList = memo(function HomeList({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `retained.version` reflects pooled store mutations.
   }, [
     focused,
+    retainedActive,
     allScope,
     computer.key,
     computerName,
@@ -1058,6 +1061,7 @@ const HomeList = memo(function HomeList({
     computers,
     names,
     retained.connections,
+    retained.pendingKeys,
     retained.offlineSnapshots,
     retained.version,
     multiTerminals,

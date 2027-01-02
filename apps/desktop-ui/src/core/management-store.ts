@@ -490,6 +490,8 @@ export interface ManagementState {
     available: boolean;
     version?: string;
     latest?: string;
+    notes?: string;
+    releaseDate?: string;
     message: ManagementMessage;
     checkedAt?: number;
   };
@@ -1689,6 +1691,8 @@ export async function setDesktopSetting<
         ...get().update,
         available: false,
         version: undefined,
+        notes: undefined,
+        releaseDate: undefined,
         message: { key: "updates.channelChanged" },
       },
     });
@@ -1786,8 +1790,13 @@ export function installUpdate(): void {
 
 function receiveUpdate(event: Event) {
   const detail =
-    (event as CustomEvent<{ name?: unknown; message?: unknown; version?: unknown }>)
-      .detail ?? {};
+    (event as CustomEvent<{
+      name?: unknown;
+      message?: unknown;
+      version?: unknown;
+      notes?: unknown;
+      releaseDate?: unknown;
+    }>).detail ?? {};
   const update = get().update;
   const message = typeof detail.message === "string" ? detail.message : update.message;
   switch (detail.name) {
@@ -1801,13 +1810,27 @@ function receiveUpdate(event: Event) {
           available: true,
           version:
             typeof detail.version === "string" ? detail.version : update.version,
+          notes:
+            typeof detail.notes === "string" ? detail.notes : undefined,
+          releaseDate:
+            typeof detail.releaseDate === "string" ? detail.releaseDate : undefined,
           message,
           checkedAt: Date.now(),
         },
       });
       break;
     case "current":
-      set({ update: { ...update, available: false, version: undefined, message, checkedAt: Date.now() } });
+      set({
+        update: {
+          ...update,
+          available: false,
+          version: undefined,
+          notes: undefined,
+          releaseDate: undefined,
+          message,
+          checkedAt: Date.now(),
+        },
+      });
       break;
     case "message":
       set({ update: { ...update, message } });

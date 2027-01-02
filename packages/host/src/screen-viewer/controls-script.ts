@@ -1580,6 +1580,8 @@ if (typeof window.__linkshellReport === "function") {
 }
 
 let reportedVideoPath = null;
+let lastWebRtcReprobeAt = 0;
+let webRtcWasActive = true;
 function normalizeRtcPath(path) {
   if (path === "host") return "lan";
   if (path === "prflx" || path === "srflx") return "direct";
@@ -1592,18 +1594,66 @@ function publishVideoPath(next) {
   reportedVideoPath = value;
   tellApp({ type: "videoPath", path: value });
 }
+async function hasSlowerSucceededDirectPair(pc, relayRttMs) {
+  if (!pc || typeof pc.getStats !== "function" || !(relayRttMs > 0)) return false;
+  try {
+    const report = await pc.getStats();
+    const pairs = [];
+    const ends = new Map();
+    report.forEach((entry) => {
+      if (entry.type === "candidate-pair") pairs.push(entry);
+      else if (entry.type === "local-candidate" || entry.type === "remote-candidate") ends.set(String(entry.id), entry);
+    });
+    for (const pair of pairs) {
+      if (pair.state !== "succeeded") continue;
+      const near = ends.get(String(pair.localCandidateId));
+      const far = ends.get(String(pair.remoteCandidateId));
+      if (!near || !far || near.candidateType === "relay" || far.candidateType === "relay") continue;
+      const directRttMs = Number(pair.currentRoundTripTime) * 1000;
+      if (Number.isFinite(directRttMs) && directRttMs > 0 && directRttMs > relayRttMs * 1.2 + 15) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
 async function syncVideoPath(pc) {
   if (!app || nativePicture || !pc || !rtc || rtc.pc !== pc) return;
   const now = await vitals(pc, null).catch(() => null);
   if (!now || !rtc || rtc.pc !== pc) return;
   const mapped = normalizeRtcPath(now.path);
   if (mapped) publishVideoPath(mapped);
+  const activeNow = typeof session !== "undefined" && typeof session.active === "function" ? session.active() : !document.hidden;
+  const justResumed = activeNow && !webRtcWasActive;
+  webRtcWasActive = activeNow;
+  if (mapped && mapped !== "relay") {
+    lastWebRtcReprobeAt = 0;
+  } else if (mapped === "relay" && activeNow && query.get("ice") !== "relay") {
+    const ts = Date.now();
+    if (!justResumed && lastWebRtcReprobeAt === 0) {
+      // Seed the 20 s reprobe cadence on initial TURN observation instead of restarting ICE immediately.
+      lastWebRtcReprobeAt = ts;
+    } else if (justResumed || ts - lastWebRtcReprobeAt >= 20000) {
+      lastWebRtcReprobeAt = ts;
+      const slowerDirect = await hasSlowerSucceededDirectPair(pc, now.rttMs);
+      if (!slowerDirect && rtc && rtc.pc === pc) {
+        send({ t: "rtc.reprobe" });
+      }
+    }
+  }
 }
 if (app && !nativePicture) {
+  const onVisibilityChange = () => {
+    if (document.hidden) webRtcWasActive = false;
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
   const pathTimer = setInterval(() => {
     if (!document.hidden && live && rtc && rtc.pc) void syncVideoPath(rtc.pc);
   }, 3000);
-  addEventListener("pagehide", () => clearInterval(pathTimer), { once: true });
+  addEventListener("pagehide", () => {
+    clearInterval(pathTimer);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, { once: true });
 }
 
 /** Connection details are requested separately from the control mode. */

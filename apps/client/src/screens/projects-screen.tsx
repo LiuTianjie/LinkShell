@@ -232,12 +232,18 @@ export function ProjectsScreen() {
     return scopeComputers.map((computer) => {
       const overview = computer.key === selected.key
         ? currentOverview
-        : projectOverviewFromPool(computer, retained.connections[computer.key], retained.offlineSnapshots[computer.key], signedIn);
+        : projectOverviewFromPool(
+            computer,
+            retained.connections[computer.key],
+            retained.offlineSnapshots[computer.key],
+            signedIn,
+            retained.pendingKeys.has(computer.key),
+          );
       const name = computerDisplayName(computer, names);
       return { computer, name, overview, projects: groupProjects(overview.projects, overview.sessions) };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- pooled stores mutate independently of membership.
-  }, [effectiveScope, computers, selected, currentOverview, names, retained.connections, retained.offlineSnapshots, retained.version, signedIn]);
+  }, [effectiveScope, computers, selected, currentOverview, names, retained.connections, retained.pendingKeys, retained.offlineSnapshots, retained.version, signedIn]);
 
   const currentSort = sortOptions.find((option) => option.value === sort) ?? sortOptions[0];
   // A computer whose projects loaded is one that answered.

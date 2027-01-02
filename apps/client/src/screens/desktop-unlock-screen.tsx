@@ -13,6 +13,7 @@ import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import {
   clearDesktopUnlockPassword,
   detectDeviceAuthKind,
+  markDesktopJustUnlocked,
   saveDesktopUnlockPassword,
   setDesktopUnlockAutoPrompt,
   useDesktopUnlockStore,
@@ -112,22 +113,25 @@ export function DesktopUnlockScreen() {
         return;
       }
 
-      await saveDesktopUnlockPassword(computer.key, password, { autoPrompt: nextAutoPrompt });
       if (unlockNow && status === "online") {
+        // Verify the password unlocks the remote OS BEFORE persisting it to Keychain.
         const result = await link.call("screen.unlockDesktop", { password }, 15_000);
-        if (result.unlocked) {
-          haptics.success();
-          setPassword("");
-          router.back();
+        if (!result.unlocked) {
+          haptics.error();
+          setError(
+            result.message ||
+              pick(describeLockUnavailableReason(result.reason ?? "still_locked", machine?.platform)),
+          );
           return;
         }
-        haptics.error();
-        setError(
-          result.message ||
-            pick(describeLockUnavailableReason(result.reason ?? "still_locked", machine?.platform)),
-        );
+        await saveDesktopUnlockPassword(computer.key, password, { autoPrompt: nextAutoPrompt });
+        markDesktopJustUnlocked(computer.key);
+        haptics.success();
+        setPassword("");
+        router.back();
         return;
       }
+      await saveDesktopUnlockPassword(computer.key, password, { autoPrompt: nextAutoPrompt });
       haptics.success();
       setPassword("");
       router.back();

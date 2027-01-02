@@ -45,12 +45,14 @@ import {
   loadScreenMicAutoSwitch,
   loadScreenMode,
   loadScreenPacing,
+  loadScreenRouteHint,
   loadScreenWidth,
   saveScreenAudio,
   saveScreenMatch,
   saveScreenMicAutoSwitch,
   saveScreenMode,
   saveScreenPacing,
+  saveScreenRouteHint,
   saveScreenWidth,
   type ScreenMode,
 } from "./settings";
@@ -604,6 +606,9 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     const generation = snapshot.generation;
     if (starting.current === generation || !lease.isCurrent(generation) || !lease.getSnapshot().active) return;
     starting.current = generation;
+    if (streams.path !== "direct") {
+      streams.connect(true);
+    }
     const via = playback === "relay" || path !== "direct" ? "relay" : "direct";
     // Start immediately without stalling on unrelated bulk channels: screen.start is tiny JSON
     // over the open RPC tunnel and the native receiver opens its own UDP + TURN media transport in parallel.
@@ -638,6 +643,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
         pacing: pacing.current,
         audio: audioRef.current,
         match: matchRef.current ? mobileScreenMatch(Dimensions.get("window"), Dimensions.get("screen")) : undefined,
+        fastRelay: loadScreenRouteHint(computer.key) === "relay",
       });
       const initialChrome = route.current?.chrome ?? "{}";
       const viewer: Viewer = {
@@ -652,10 +658,15 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     }).catch((reason: unknown) => {
       if (lease.isCurrent(generation)) setFailure(describeActionError(reason));
     });
-  }, [snapshot.active, snapshot.resource, snapshot.generation, failure, foreground, status, path, playback, link, streams, computer.kind, platform, accountId, lease, advanceStage]);
+  }, [snapshot.active, snapshot.resource, snapshot.generation, failure, foreground, status, path, playback, link, streams, computer.kind, computer.key, platform, accountId, lease, advanceStage]);
 
   const viewer = snapshot.resource?.link === link && snapshot.resource.accountId === accountId ? snapshot.resource : null;
   const active = snapshot.active && foreground && status === "online";
+  useEffect(() => {
+    if (active && streams.path !== "direct") {
+      streams.connect(true);
+    }
+  }, [active, streams]);
   useEffect(() => {
     if (!liveActive || !active) {
       setLiveTalking(false);
@@ -793,6 +804,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     } else if (message.type === "videoPath") {
       const nextPath = message.path === "lan" || message.path === "direct" || message.path === "relay" ? message.path : null;
       setVideoPath((previous) => (previous === nextPath ? previous : nextPath));
+      if (nextPath) saveScreenRouteHint(computer.key, nextPath === "relay" ? "relay" : "direct");
     } else if (message.type === "screenLoading") {
       if (message.phase === "blocked" || message.phase === "error") {
         setPromptGeneration(current.generation);
@@ -817,7 +829,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
       }
     }
     if (owner.current && lease.getSnapshot().active && AppState.currentState !== "background") route.current?.onMessage(message, current.generation);
-  }, [lease, pauseWatchdog, unavailable, enableLegacy, reset, retry, sendChrome, sendSession, advanceStage, consumeAutoReconnect, applyMicStatus, setMicEnabled, promptInstallMic]);
+  }, [lease, pauseWatchdog, unavailable, enableLegacy, reset, retry, sendChrome, sendSession, advanceStage, consumeAutoReconnect, applyMicStatus, setMicEnabled, promptInstallMic, computer.key]);
 
   const onLoading = useCallback((_current: Viewer) => {}, []);
 
@@ -848,6 +860,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     if (state.path === "lan" || state.path === "direct" || state.path === "relay") {
       const nextPath = state.path;
       setNativePath((previous) => (previous === nextPath ? previous : nextPath));
+      saveScreenRouteHint(computer.key, nextPath === "relay" ? "relay" : "direct");
     }
     if (typeof state.micAvailable === "boolean") {
       setNativeMicAvailable(state.micAvailable);
@@ -867,7 +880,7 @@ export function ScreenSessionProvider({ children }: { children: ReactNode }) {
     } else if (state.state === "ready") {
       advanceStage(current.generation, "live");
     }
-  }, [lease, advanceStage, applyMicStatus, promptMicPermissionSettings, syncMicToWebView]);
+  }, [lease, advanceStage, applyMicStatus, promptMicPermissionSettings, syncMicToWebView, computer.key]);
 
   const viewport = presentation?.viewport ?? (presentation ? { x: origin.x, y: origin.y, width: rootSize.width, height: rootSize.height } : null);
   const clipTop = Math.min(viewport?.height ?? 0, Math.max(0, presentation?.clipInsets.top ?? 0));

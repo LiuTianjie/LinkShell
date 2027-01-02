@@ -78,19 +78,29 @@ export class UpdaterController {
       : this.macUpdate.checking || this.macUpdate.installing;
   }
 
-  private emitWindowsEvent(detail: { name: string; message?: string; version?: string }): void {
-    const { name, message, version } = detail;
+  private emitWindowsEvent(detail: { name: string; message?: string; version?: string; notes?: string; releaseDate?: string }): void {
+    const { name, message, version, notes, releaseDate } = detail;
     this.windowsUpdate = {
       ...this.windowsUpdate,
       ...(message === undefined ? {} : { message }),
       ...(version === undefined ? {} : { version }),
+      ...(notes === undefined ? {} : { notes }),
+      ...(releaseDate === undefined ? {} : { releaseDate }),
     };
     if (name === "checking") this.windowsUpdate.checking = true;
     if (name === "available" || name === "current") {
       this.windowsUpdate.available = name === "available";
       this.windowsUpdate.checkedAt = Date.now();
     }
-    if (name === "current") this.windowsUpdate.version = undefined;
+    if (name === "available") {
+      if (notes === undefined) this.windowsUpdate.notes = undefined;
+      if (releaseDate === undefined) this.windowsUpdate.releaseDate = undefined;
+    }
+    if (name === "current") {
+      this.windowsUpdate.version = undefined;
+      this.windowsUpdate.notes = undefined;
+      this.windowsUpdate.releaseDate = undefined;
+    }
     if (name === "installing") this.windowsUpdate.installing = true;
     if (name === "finished") {
       this.windowsUpdate.checking = false;
@@ -103,13 +113,29 @@ export class UpdaterController {
   private recordMacEvent(name: string, detail: Record<string, unknown>, message: unknown): void {
     const nextMessage = typeof message === "string" ? message : this.macUpdate.message;
     const nextVersion = typeof detail.version === "string" ? detail.version : this.macUpdate.version;
-    this.macUpdate = { ...this.macUpdate, message: nextMessage, version: nextVersion };
+    const nextNotes = typeof detail.notes === "string" ? detail.notes : undefined;
+    const nextReleaseDate = typeof detail.releaseDate === "string" ? detail.releaseDate : undefined;
+    this.macUpdate = {
+      ...this.macUpdate,
+      message: nextMessage,
+      version: nextVersion,
+      ...(nextNotes !== undefined ? { notes: nextNotes } : {}),
+      ...(nextReleaseDate !== undefined ? { releaseDate: nextReleaseDate } : {}),
+    };
     if (name === "checking") this.macUpdate.checking = true;
     if (name === "available" || name === "current") {
       this.macUpdate.available = name === "available";
       this.macUpdate.checkedAt = Date.now();
     }
-    if (name === "current") this.macUpdate.version = undefined;
+    if (name === "available") {
+      if (nextNotes === undefined) this.macUpdate.notes = undefined;
+      if (nextReleaseDate === undefined) this.macUpdate.releaseDate = undefined;
+    }
+    if (name === "current") {
+      this.macUpdate.version = undefined;
+      this.macUpdate.notes = undefined;
+      this.macUpdate.releaseDate = undefined;
+    }
     if (name === "installing") this.macUpdate.installing = true;
     if (name === "finished") {
       this.macUpdate.checking = false;
@@ -297,6 +323,8 @@ export class UpdaterController {
         this.emitWindowsEvent({
           name: "available",
           version: this.windowsInstaller.version,
+          ...(this.windowsInstaller.notes ? { notes: this.windowsInstaller.notes } : {}),
+          ...(this.windowsInstaller.releaseDate ? { releaseDate: this.windowsInstaller.releaseDate } : {}),
           message: t("win.available", { version: this.windowsInstaller.version }),
         });
       } else {

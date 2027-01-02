@@ -276,6 +276,8 @@ final class Service {
       if let answer = command["answer"] as? String { watchedNative(by: id)?.acceptAnswer(answer) }
     case "native.candidate":
       if let candidate = command["candidate"] as? String { watchedNative(by: id)?.addRemoteCandidate(candidate) }
+    case "native.reprobe":
+      watchedNative(by: id)?.reprobeDirect()
     case "native.configure":
       watchedNative(by: id)?.configure(command)
     case "native.audio":
@@ -302,6 +304,8 @@ final class Service {
       if let sdp = command["sdp"] as? String { watched(by: id)?.answer(sdp) }
     case "rtc.ice":
       watched(by: id)?.candidate(command)
+    case "rtc.reprobe":
+      watched(by: id)?.reprobeDirect()
     case "rtc.configure":
       watched(by: id)?.configure(command)
     case "rtc.audio":

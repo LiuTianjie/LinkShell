@@ -29,15 +29,22 @@ const displays = [{ index: 0, screen: 0, name: "A", w: 1920, h: 1080 }];
 
 class FakeHelper {
   routes = new Map<string, (message: Record<string, unknown>) => void>();
-  access = vi.fn(async () => ({ trusted: true, recording: true, app: "LinkShell", video: true, videoReconfigure: true, preview: false }));
+  access = vi.fn(async () => ({ trusted: true, recording: true, app: "LinkShell", video: true, videoReconfigure: true, nativeTransport: true, preview: false }));
   displays = vi.fn(async () => displays);
   offerVideo = vi.fn(async (id: string, _offer: Record<string, unknown>, route: (message: Record<string, unknown>) => void) => {
     this.routes.set(id, route);
     route({ t: "rtc.offer", v: id, sdp: "fake-screen-offer" });
   });
+  offerNativeVideo = vi.fn(async (id: string, _offer: Record<string, unknown>, route: (message: Record<string, unknown>) => void) => {
+    this.routes.set(id, route);
+    route({ t: "native.offer", v: id, offer: "{\"v\":2}" });
+  });
   configureVideo = vi.fn(async (_id: string, next: { screen: number; maxWidth: number; maxFps?: number; paused: boolean; inputGeneration?: number }) =>
     ({ screen: next.screen, width: 1920, height: 1080, maxFps: next.maxFps ?? 60, paused: next.paused, generation: next.inputGeneration }));
+  configureNativeVideo = vi.fn(async (_id: string, next: { screen: number; maxWidth: number; maxFps?: number; paused: boolean; inputGeneration?: number }) =>
+    ({ screen: next.screen, width: 1920, height: 1080, maxFps: next.maxFps ?? 60, paused: next.paused, generation: next.inputGeneration }));
   endVideo = vi.fn((id: string) => { this.routes.delete(id); });
+  endNativeVideo = vi.fn((id: string) => { this.routes.delete(id); });
   signal = vi.fn();
   /** What the app says of its track, as LinkShell.app does. */
   say(message: Record<string, unknown>) { for (const [id, route] of this.routes) route({ ...message, v: id }); }
@@ -77,7 +84,7 @@ type Internals = {
   displays: typeof displays;
   listDisplays(): Promise<typeof displays>;
   capture(...args: unknown[]): Promise<unknown>;
-  stream(socket: FakeSocket, display: number, relayed: boolean, video: boolean, width: number, maxFps: number, diagnostics: boolean, codec: undefined, turn: boolean): void;
+  stream(socket: FakeSocket, display: number, relayed: boolean, video: boolean, width: number, maxFps: number, diagnostics: boolean, codec: undefined, turn: boolean, match?: unknown, audio?: boolean, controlInit?: boolean, wantsNative?: boolean, chroma?: unknown, fastRelay?: boolean): void;
 };
 
 function share(relay: () => Promise<TurnCredentials | undefined> | undefined = () => Promise.resolve(TURN)) {
@@ -94,10 +101,10 @@ function share(relay: () => Promise<TurnCredentials | undefined> | undefined = (
     captures.push(running);
     return running;
   });
-  const open = async ({ relayed = false, video = true, turn = true } = {}) => {
+  const open = async ({ relayed = false, video = true, turn = true, wantsNative = false, fastRelay = false } = {}) => {
     const socket = new FakeSocket();
     sockets.push(socket);
-    internals.stream(socket, 0, relayed, video, 1920, 60, false, undefined, turn);
+    internals.stream(socket, 0, relayed, video, 1920, 60, false, undefined, turn, undefined, false, false, wantsNative, undefined, fastRelay);
     await settle();
     return socket;
   };
@@ -274,5 +281,43 @@ describe("a relayed picture no one uses", () => {
     off.helper.say({ t: "rtc.path", relayed: true });
     await vi.advanceTimersByTimeAsync(600_000);
     expect(ended(kept)).toBe(false);
+  });
+});
+
+describe("fastRelay route reuse and background direct reprobe signaling", () => {
+  it("forwards fastRelay hint into native.open, native.config, and native.offer, and reprobes on resume while relayed", async () => {
+    const { helper, open } = share();
+    const socket = await open({ wantsNative: true, fastRelay: true });
+
+    expect(helper.offerNativeVideo).toHaveBeenCalledTimes(1);
+    expect(helper.offerNativeVideo.mock.calls[0]![1].fastRelay).toBe(true);
+    const nativeConfig = socket.messages.find((m) => (m.native as Message | undefined)?.t === "config")?.native as Message | undefined;
+    const nativeOffer = socket.messages.find((m) => (m.native as Message | undefined)?.t === "offer")?.native as Message | undefined;
+    expect(nativeConfig?.fastRelay).toBe(true);
+    expect(nativeOffer?.fastRelay).toBe(true);
+
+    // Explicit viewer native.reprobe forwards cleanly to sender.
+    socket.receive({ t: "native.reprobe" });
+    await settle();
+    expect(helper.signal).toHaveBeenCalledWith(expect.any(String), { t: "native.reprobe" });
+
+    // Resuming from paused while relayed automatically triggers native.reprobe on sender.
+    helper.signal.mockClear();
+    helper.say({ t: "native.path", relayed: true });
+    socket.receive({ t: "screen.configure", requestId: 1, display: 0, width: 1920, maxFps: 60, paused: true });
+    await settle();
+    expect(helper.signal).not.toHaveBeenCalledWith(expect.any(String), { t: "native.reprobe" });
+    socket.receive({ t: "screen.configure", requestId: 2, display: 0, width: 1920, maxFps: 60, paused: false });
+    await settle();
+    expect(helper.signal).toHaveBeenCalledWith(expect.any(String), { t: "native.reprobe" });
+  });
+
+  it("forwards rtc.reprobe to the WebRTC video sender without interrupting the live session", async () => {
+    const { helper, open } = share();
+    const socket = await open({ wantsNative: false });
+    socket.receive({ t: "rtc.reprobe" });
+    await settle();
+    expect(helper.signal).toHaveBeenCalledWith(expect.any(String), { t: "rtc.reprobe" });
+    expect(socket.readyState).toBe(socket.OPEN);
   });
 });

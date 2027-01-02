@@ -101,7 +101,7 @@ function AgentRow({ agent, online }: { agent: AgentInfo; online: boolean }) {
           accessibilityLabel={ready ? pick({ zh: `${look.name}，新建会话`, en: `${look.name}, new session`, ja: `${look.name}、新規セッション` }) : look.name}
           onPress={() => {
             haptics.selection();
-            router.push({ pathname: "/new", params: { agent: agent.id } });
+            router.replace({ pathname: "/new", params: { agent: agent.id } });
           }}
           style={({ pressed }) => ({
             flex: 1,

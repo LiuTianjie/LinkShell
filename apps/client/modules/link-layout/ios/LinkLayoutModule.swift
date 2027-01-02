@@ -90,12 +90,19 @@ public class LinkLayoutModule: Module {
 
   public func definition() -> ModuleDefinition {
     Name("LinkLayout")
-    Events("onSpeechResult", "onSpeechLevel", "onSpeechError", "onLiveActivityAction", "onLiveActivityPushToken", "onLiveActivityPushToStartToken", "onNotificationAction", "onLanHosts", "onWatchCommand", "onWatchStatus")
+    Events("onSpeechResult", "onSpeechLevel", "onSpeechError", "onLiveActivityAction", "onLiveActivityPushToken", "onLiveActivityPushToStartToken", "onNotificationAction", "onLanHosts", "onWatchCommand", "onWatchStatus", "onComposerImagePaste")
     OnCreate { [weak self] in
       WatchSessionBridge.shared.start()
       Task { @MainActor [weak self] in
         LocalApprovalNotifications.shared.install()
         self?.observeExistingActivities()
+        ComposerPasteSupport.shared.onImagePaste = { [weak self] uri, mimeType, fileName in
+          self?.sendEvent("onComposerImagePaste", [
+            "uri": uri,
+            "mimeType": mimeType,
+            "fileName": fileName,
+          ])
+        }
       }
       self?.activityActionObserver = NotificationCenter.default.addObserver(forName: LiveActivityActionQueue.notification, object: nil, queue: .main) { [weak self] notification in
         if let id = notification.userInfo?["id"] as? String { self?.sendEvent("onLiveActivityAction", ["id": id]) }
@@ -129,6 +136,8 @@ public class LinkLayoutModule: Module {
       if let self {
         Task { @MainActor in
           self.releaseMicrophone()
+          ComposerPasteSupport.shared.enabled = false
+          ComposerPasteSupport.shared.onImagePaste = nil
           LiveActivityEarlyObserver.shared.detach()
           self.pushToStartTask?.cancel()
           self.pushToStartTask = nil
@@ -193,6 +202,12 @@ public class LinkLayoutModule: Module {
       AppLanguage.store(locale)
       if AppLanguage.current != before { LocalApprovalNotifications.shared.refreshCategory() }
     }
+
+    AsyncFunction("setComposerImagePasteEnabled") { (enabled: Bool) in
+      MainActor.assumeIsolated {
+        ComposerPasteSupport.shared.enabled = enabled
+      }
+    }.runOnQueue(.main)
 
     AsyncFunction("dictationAsset") { (name: String, action: Int, promise: Promise) in
       DispatchQueue.global(qos: .utility).async {

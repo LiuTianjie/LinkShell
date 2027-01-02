@@ -166,8 +166,10 @@ export function NativeMetalStage({
   pacingChoice,
   controlWanted,
   audioEnabled = false,
+  fastRelay = false,
   revision,
   onDisplayChange,
+  onRouteHintChange,
   onExitFullScreen,
   onHudAction,
   onStatusChange,
@@ -232,8 +234,12 @@ export function NativeMetalStage({
     paused: !active,
   };
 
+  const fastRelayRef = useRef(fastRelay);
+  fastRelayRef.current = fastRelay;
+
   const callbacksRef = useRef({
     onDisplayChange,
+    onRouteHintChange,
     onExitFullScreen,
     onHudAction,
     onTelemetryChange,
@@ -248,6 +254,7 @@ export function NativeMetalStage({
   });
   callbacksRef.current = {
     onDisplayChange,
+    onRouteHintChange,
     onExitFullScreen,
     onHudAction,
     onTelemetryChange,
@@ -659,6 +666,11 @@ export function NativeMetalStage({
           merged.path =
             lastLocalPath && lastLocalPath !== "relay" ? lastLocalPath : "direct";
         }
+        if (merged.path === "relay" || merged.path === "direct" || merged.path === "lan") {
+          callbacksRef.current.onRouteHintChange?.(
+            merged.path === "relay" ? "relay" : "direct",
+          );
+        }
       }
       liveStatus = merged;
       // Push 1 Hz numeric telemetry directly without forcing React to re-render NativeMetalStage
@@ -856,6 +868,9 @@ export function NativeMetalStage({
           }),
         30_000,
       );
+      if (streams.path !== "direct") {
+        streams.connect(true);
+      }
       void link
         .call("screen.start", {})
         .then(async (viewer) => {
@@ -886,7 +901,11 @@ export function NativeMetalStage({
               matchResolution ? viewerScreenMatch() : undefined,
               audioEnabledRef.current,
               callbacksRef.current.controlWanted,
-              { nativeTransport: true, chroma: chromaChoice },
+              {
+                nativeTransport: true,
+                chroma: chromaChoice,
+                fastRelay: fastRelayRef.current,
+              },
             ),
             {
               open: () => {
@@ -1030,6 +1049,13 @@ export function NativeMetalStage({
     revision,
     streams,
   ]);
+
+  // Wake direct bulk streams when resuming the retained native stage (zero cooldown).
+  useEffect(() => {
+    if (active && streams.path !== "direct") {
+      streams.connect(true);
+    }
+  }, [active, streams]);
 
   // Apply in-band display / width / fps / pause changes to the running session.
   useEffect(() => {

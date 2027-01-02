@@ -283,6 +283,20 @@ final class NativeTransportSessionIOS {
   }
 
   @discardableResult
+  func enableRelayFastStart() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    guard let handle else { return false }
+    return ls_transport_enable_relay_fast_start(handle) == 0
+  }
+
+  @discardableResult
+  func reprobeDirect() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    guard let handle else { return false }
+    return ls_transport_reprobe_direct(handle) == 0
+  }
+
+  @discardableResult
   func addRemoteCandidate(json: String) -> Bool {
     lock.lock(); defer { lock.unlock() }
     guard let handle, !json.isEmpty else { return false }

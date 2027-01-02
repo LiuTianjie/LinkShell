@@ -926,20 +926,47 @@ final class ScreenSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     restartTimer = timer
   }
 
+  /// Triggers an in-place ICE restart offer when the viewer verified a better direct route while
+  /// this WebRTC session was riding TURN, keeping the live media track running during renegotiation.
+  func reprobeDirect() {
+    guard !closed, !options.loopback, everConnected, remoteDescriptionSet, let connection,
+          connection.signalingState == .stable else { return }
+    remoteDescriptionSet = false
+    link.log("reprobing direct WebRTC path via ICE restart")
+    connection.restartIce()
+    offer()
+  }
+
   private func offer() {
     guard let connection else { return }
     offerSent = false
+    let isRenegotiation = everConnected
     scheduleRestart()
     let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
     connection.offer(for: constraints) { [weak self] description, error in
       guard let description else {
-        DispatchQueue.main.async { self?.fail("no offer: \(error?.localizedDescription ?? "unknown")") }
+        DispatchQueue.main.async {
+          guard let self, !self.closed else { return }
+          if isRenegotiation {
+            self.remoteDescriptionSet = true
+            self.link.log("ICE-restart offer skipped: \(error?.localizedDescription ?? "unknown")")
+            return
+          }
+          self.fail("no offer: \(error?.localizedDescription ?? "unknown")")
+        }
         return
       }
       connection.setLocalDescription(description) { error in
         DispatchQueue.main.async {
           guard let self, !self.closed else { return }
-          if let error { return self.fail("the offer was not set: \(error.localizedDescription)") }
+          if let error {
+            if isRenegotiation {
+              self.remoteDescriptionSet = true
+              self.link.log("ICE-restart local description skipped: \(error.localizedDescription)")
+              return
+            }
+            return self.fail("the offer was not set: \(error.localizedDescription)")
+          }
           self.link.emit(["t": "rtc.offer", "v": self.viewer, "sdp": description.sdp])
           self.offerSent = true
           if !self.pendingLocalCandidates.isEmpty {

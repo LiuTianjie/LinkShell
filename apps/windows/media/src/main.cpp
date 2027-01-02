@@ -444,6 +444,11 @@ int main(int argc, char** argv) {
               it->second->HandleCandidate(msg["candidate"].get<std::string>());
             }
           }
+        } else if (type == "native.reprobe") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = native_sessions.find(v); it != native_sessions.end()) {
+            it->second->HandleReprobe();
+          }
         } else if (type == "native.configure") {
           std::string v = msg.value("v", std::string{});
           if (auto it = native_sessions.find(v); it != native_sessions.end()) {
@@ -470,6 +475,11 @@ int main(int argc, char** argv) {
           std::string v = msg.value("v", std::string{});
           if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
             it->second->HandleIce(msg);
+          }
+        } else if (type == "rtc.reprobe") {
+          std::string v = msg.value("v", std::string{});
+          if (auto it = screen_sessions.find(v); it != screen_sessions.end()) {
+            it->second->HandleReprobe();
           }
         } else if (type == "rtc.configure") {
           std::string v = msg.value("v", std::string{});

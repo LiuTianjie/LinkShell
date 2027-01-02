@@ -107,7 +107,7 @@ async function startFixture() {
     if (request.url === '/releases') {
       const checksum = `${selected.hash}  ${installerName}\n`;
       response.setHeader('Content-Type', 'application/json');
-      response.end(JSON.stringify([{ tag_name: `desktop-v${nextVersion}`, draft: false, prerelease: false, assets: [
+      response.end(JSON.stringify([{ tag_name: `desktop-v${nextVersion}`, draft: false, prerelease: false, body: '## 更新内容\n- QA 自动更新验证版本', published_at: new Date().toISOString(), assets: [
         { name: installerName, browser_download_url: officialInstaller, size: selected.size },
         { name: installerName + '.sha256', browser_download_url: officialInstaller + '.sha256', size: Buffer.byteLength(checksum) },
       ] }]));
@@ -252,6 +252,7 @@ async function observeNative(pid, name) {
 async function confirm(name) {
   const prior = connection.pid;
   await clickControl('button', '更新并重启');
+  await clickControl('button', '立即更新并重启');
   const installerPID = await until('installer ready handshake', async () => {
     const cache = join(profile, 'windows-updates');
     for (const scope of await readdir(cache).catch(() => [])) for (const directory of await readdir(join(cache, scope)).catch(() => [])) {
@@ -307,7 +308,7 @@ try {
     return value;
   });
   await check('SHA-256 failure preserves running Host and never starts installer', async () => {
-    const before = await hostPID(); await available(); await clickControl('button', '更新并重启');
+    const before = await hostPID(); await available(); await clickControl('button', '更新并重启'); await clickControl('button', '立即更新并重启');
     const state = await until('checksum rejection', async () => { const state = await invoke('updateStatus'); return !state.installing && /SHA-256/.test(state.message) && state; });
     assert.equal(await hostPID(), before); assert.equal((await processList()).filter(item => basename(item.ExecutablePath).startsWith('LinkShell-Setup-')).length, 0);
     assert.deepEqual(await preservedState(), baseline); await snapshot(baseVersion);

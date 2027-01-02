@@ -550,6 +550,17 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
       installBtn!.click();
     });
     await flushAsync();
+    expect(invokeCalls.some((c) => c.method === "installUpdate")).toBe(false);
+
+    const confirmInstallBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("dialog button"),
+    ).find((btn) => btn.textContent?.trim() === "立即更新并重启");
+    expect(confirmInstallBtn).toBeDefined();
+
+    act(() => {
+      confirmInstallBtn!.click();
+    });
+    await flushAsync();
     expect(invokeCalls.some((c) => c.method === "installUpdate")).toBe(true);
   });
 
@@ -1857,6 +1868,82 @@ describe("Slice 2B-5: Non-Unmounting SystemHostModal, SignInPairModal & LocalPai
       resetCodeFontPreferences();
       resetComposerSendKeyForTests();
       resetSoundCueForTests();
+    }
+  });
+
+  it("shows a release notes confirmation modal before starting a standalone update", async () => {
+    const { SystemUpdatesPage } = await import("../src/features/system/SystemUpdatesPage");
+    const prevInvoke = window.linkshellDesktop?.invoke;
+    const invokeCalls: string[] = [];
+    window.linkshellDesktop = {
+      ...(window.linkshellDesktop ?? { shell: "electron", platform: "darwin", postMessage: () => {} }),
+      invoke: async (method: string, params?: Record<string, unknown>) => {
+        invokeCalls.push(method);
+        if (method === "installUpdate") return { started: true };
+        return prevInvoke ? prevInvoke(method, params) : {};
+      },
+    };
+    try {
+      managementStore.setState({
+        about: { version: "0.10.185", standalone: true, platform: "darwin" },
+        snapshot: makeBaseSnapshot({ cliVersion: "0.10.185" }),
+        update: {
+          checking: false,
+          installing: false,
+          available: true,
+          version: "0.10.186",
+          notes: "## 加速与体验\n- 桌面更新接入阿里云 OSS + ESA，国内免翻墙满速下载\n- macOS 支持 Sparkle 增量更新",
+          releaseDate: "2027-01-02T02:00:00Z",
+          message: "可更新至 LinkShell 0.10.186",
+          checkedAt: Date.now(),
+        },
+      });
+
+      act(() => {
+        root.render(
+          <I18nProvider>
+            <SystemUpdatesPage onRequestConfirm={() => {}} />
+          </I18nProvider>,
+        );
+      });
+      await flushAsync();
+
+      const triggerBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+        (b) => b.textContent?.trim() === "更新并重启",
+      )!;
+      expect(triggerBtn).toBeTruthy();
+
+      // Clicking "更新并重启" opens the release notes dialog instead of triggering install immediately.
+      act(() => triggerBtn.click());
+      await flushAsync();
+      expect(invokeCalls).not.toContain("installUpdate");
+      expect(container.textContent).toContain("LinkShell 0.10.186 软件更新");
+      expect(container.textContent).toContain("当前版本 0.10.185 → 新版本 0.10.186");
+      expect(container.textContent).toContain("桌面更新接入阿里云 OSS + ESA");
+      expect(container.textContent).toContain("macOS 支持 Sparkle 增量更新");
+
+      // Dismissing with "稍后" does not start installation.
+      const laterBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+        (b) => b.textContent?.trim() === "稍后",
+      )!;
+      act(() => laterBtn.click());
+      await flushAsync();
+      expect(invokeCalls).not.toContain("installUpdate");
+
+      // Re-opening and clicking "立即更新并重启" invokes installUpdate.
+      act(() => triggerBtn.click());
+      await flushAsync();
+      const confirmBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+        (b) => b.textContent?.trim() === "立即更新并重启",
+      )!;
+      expect(confirmBtn).toBeTruthy();
+      act(() => confirmBtn.click());
+      await flushAsync();
+      expect(invokeCalls).toContain("installUpdate");
+    } finally {
+      if (window.linkshellDesktop) {
+        window.linkshellDesktop.invoke = prevInvoke;
+      }
     }
   });
 });

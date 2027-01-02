@@ -339,6 +339,14 @@ int32_t ls_transport_active_peer_addr(
     char *out_buf,
     size_t out_cap);
 
+/* Hint that the previous session used TURN relay: punch TURN and direct in parallel from t=0
+ * for instant first-frame reuse while still letting direct paths race and upgrade if better. */
+int32_t ls_transport_enable_relay_fast_start(LsTransport *handle);
+
+/* Trigger an immediate zero-cooldown background direct-path reprobe (local LAN/IPv6 re-scan +
+ * fresh Dual-STUN reflexive discovery + PathTable probe burst) without disrupting active media. */
+int32_t ls_transport_reprobe_direct(LsTransport *handle);
+
 /* Ingest a trickled remote candidate JSON ({"ip":"...","port":12345,"relayed":true|false} or
  * {"endpoint":"ip:port","relayed":true|false}). Returns 0 on success or <0 on error. */
 int32_t ls_transport_add_remote_candidate_json(

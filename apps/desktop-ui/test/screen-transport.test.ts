@@ -1259,3 +1259,164 @@ describe("Round 2 desktop LAN racing, zero-RTT capabilities, physical keys, sust
     expect(created.key).toBe(`ws://192.168.10.30:8787#${offlinePeerId}`);
   });
 });
+
+describe("screen route hints and WebRTC background direct reprobe", () => {
+  it("encodes fastRelay=1 in nativeScreenQuery and persists per-computer route hints", async () => {
+    const { nativeScreenQuery, createScreenPreferencesStore } = await import("../src/core/screen-client");
+    expect(nativeScreenQuery("tok", 0, "1920", "120", true, undefined, false, true, { fastRelay: true }))
+      .toContain("fastRelay=1");
+    expect(nativeScreenQuery("tok", 0, "1920", "120", true, undefined, false, true, { fastRelay: false }))
+      .not.toContain("fastRelay=");
+
+    const store = createScreenPreferencesStore();
+    store.getState().setComputerRouteHint("comp-hotel", "relay");
+    expect(store.getState().byComputer["comp-hotel"]?.routeHint).toBe("relay");
+    store.getState().setComputerRouteHint("comp-hotel", "direct");
+    expect(store.getState().byComputer["comp-hotel"]?.routeHint).toBe("direct");
+  });
+
+  it("reprobes WebRTC direct on resume when relayed, renegotiates without dropping video, and skips reprobe when measured direct is slower than TURN", async () => {
+    const originalRtc = globalThis.RTCPeerConnection;
+    try {
+      let statsMode: "relay-only" | "relay-with-slow-direct" = "relay-only";
+      let pcInstance!: FakeReprobePeer;
+      class FakeReprobePeer {
+        connectionState: RTCPeerConnectionState = "connected";
+        iceConnectionState: RTCIceConnectionState = "connected";
+        iceGatheringState: RTCIceGatheringState = "complete";
+        localDescription: { sdp: string } | null = null;
+        onicecandidate: ((event: { candidate: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null } | null }) => void) | null = null;
+        ontrack: ((event: unknown) => void) | null = null;
+        ondatachannel: ((event: unknown) => void) | null = null;
+        onconnectionstatechange: (() => void) | null = null;
+        oniceconnectionstatechange: (() => void) | null = null;
+        constructor() {
+          // eslint-disable-next-line @typescript-eslint/no-this-alias
+          pcInstance = this;
+        }
+        async setRemoteDescription() {}
+        async createAnswer() {
+          return { type: "answer", sdp: "v=0\r\na=answer\r\n" };
+        }
+        async setLocalDescription(desc: { sdp: string }) {
+          this.localDescription = desc;
+        }
+        async addIceCandidate() {}
+        getTransceivers() {
+          return [];
+        }
+        async getStats() {
+          const entries: Record<string, unknown>[] = [
+            { id: "tr", type: "transport", selectedCandidatePairId: "pair-relay" },
+            { id: "lc-relay", type: "local-candidate", candidateType: "relay", address: "198.51.100.1" },
+            { id: "rc-relay", type: "remote-candidate", candidateType: "relay", address: "198.51.100.2" },
+            {
+              id: "pair-relay",
+              type: "candidate-pair",
+              localCandidateId: "lc-relay",
+              remoteCandidateId: "rc-relay",
+              nominated: true,
+              state: "succeeded",
+              currentRoundTripTime: 0.025,
+            },
+          ];
+          if (statsMode === "relay-with-slow-direct") {
+            entries.push(
+              { id: "lc-dir", type: "local-candidate", candidateType: "srflx", address: "203.0.113.1" },
+              { id: "rc-dir", type: "remote-candidate", candidateType: "srflx", address: "203.0.113.2" },
+              {
+                id: "pair-dir",
+                type: "candidate-pair",
+                localCandidateId: "lc-dir",
+                remoteCandidateId: "rc-dir",
+                nominated: false,
+                state: "succeeded",
+                currentRoundTripTime: 0.28,
+              },
+            );
+          }
+          return new Map(entries.map((entry) => [String(entry.id), entry]));
+        }
+        close() {}
+      }
+
+      globalThis.RTCPeerConnection = FakeReprobePeer as unknown as typeof RTCPeerConnection;
+      const { ScreenReceiver } = await import("../src/core/screen-client");
+      const sentSocket: Record<string, unknown>[] = [];
+      const streamsConnect = vi.fn();
+      const fakeVideo = {
+        muted: false,
+        playsInline: false,
+        videoWidth: 1920,
+        videoHeight: 1080,
+        readyState: 2,
+        srcObject: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        play: () => Promise.resolve(),
+      } as unknown as HTMLVideoElement;
+      const fakeCanvas = { width: 0, height: 0, getContext: () => null } as unknown as HTMLCanvasElement;
+
+      const receiver = new ScreenReceiver({
+        link: { call: () => new Promise(() => {}) } as never,
+        streams: { path: "relay", connect: streamsConnect } as never,
+        target: { display: 0, width: 1920, maxFps: 120 },
+        active: true,
+        control: true,
+        hevc: false,
+        pacing: "immediate",
+        relayed: true,
+        video: fakeVideo,
+        canvas: fakeCanvas,
+        onState: () => {},
+        onCursor: () => {},
+      });
+
+      const internal = receiver as unknown as {
+        socket: { send(text: string): void; close(): void };
+        socketOpen: boolean;
+        received(data: string): void;
+        measure(): Promise<void>;
+        connectedOnce: boolean;
+        state: { transport: string; stats?: { path?: string; rttMs?: number } };
+      };
+      internal.socket = { send: (text) => sentSocket.push(JSON.parse(text)), close: () => {} };
+      internal.socketOpen = true;
+
+      internal.received(JSON.stringify({ rtc: { t: "config", iceServers: [] } }));
+      internal.received(JSON.stringify({ rtc: { t: "offer", sdp: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n" } }));
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      pcInstance.onconnectionstatechange?.();
+      receiver.state.transport = "video";
+      await internal.measure();
+      expect(receiver.state.stats?.path).toBe("relay");
+
+      // 1. When a measured non-relay direct pair is slower than TURN (280ms vs 25ms), resuming must NOT emit rtc.reprobe.
+      statsMode = "relay-with-slow-direct";
+      sentSocket.length = 0;
+      receiver.setActive(false);
+      receiver.setActive(true);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      expect(streamsConnect).toHaveBeenCalledWith(true);
+      expect(sentSocket.some((m) => m.t === "rtc.reprobe")).toBe(false);
+
+      // 2. When no slower direct pair exists, resuming on relay emits rtc.reprobe and answers ICE restart cleanly.
+      statsMode = "relay-only";
+      sentSocket.length = 0;
+      receiver.setActive(false);
+      receiver.setActive(true);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      expect(sentSocket.some((m) => m.t === "rtc.reprobe")).toBe(true);
+
+      // Incoming ICE-restart offer renegotiates in place without dropping the stream.
+      sentSocket.length = 0;
+      internal.received(JSON.stringify({ rtc: { t: "offer", sdp: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n" } }));
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      expect(sentSocket.map((m) => m.t)).toEqual(["rtc.answer"]);
+      expect(receiver.state.phase).not.toBe("error");
+      receiver.stop();
+    } finally {
+      globalThis.RTCPeerConnection = originalRtc;
+    }
+  });
+});

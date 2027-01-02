@@ -100,6 +100,26 @@ export async function copyImageUriToClipboard(uri: string, mimeType?: string): P
   await Clipboard.setImageAsync(payload.base64);
 }
 
+/** Reads an image from the iOS / Android system clipboard and saves it into cache for attachment upload. */
+export async function readImageFromClipboard(): Promise<{ uri: string; name: string; mimeType: string } | null> {
+  const hasImage = await Clipboard.hasImageAsync().catch(() => false);
+  if (!hasImage) return null;
+  const clip = await Clipboard.getImageAsync({ format: "png" });
+  if (!clip?.data) return null;
+  const parsed = parseDataImageUri(clip.data);
+  const rawBase64 = parsed ? parsed.base64 : clip.data.replace(/\s+/g, "");
+  if (!rawBase64) return null;
+  const mimeType = parsed?.mimeType ?? imageMimeType(rawBase64, "image/png");
+  const ext = imageExtensionForMime(mimeType);
+  const directory = new Directory(Paths.cache, "linkshell-paste");
+  if (!directory.exists) directory.create();
+  const name = `pasted-image-${randomUUID().slice(0, 8)}.${ext}`;
+  const file = new File(directory, name);
+  file.create();
+  file.write(new Uint8Array(Buffer.from(rawBase64, "base64")));
+  return { uri: file.uri, name, mimeType };
+}
+
 async function withTempImageFile<T>(
   uri: string,
   mimeType: string | undefined,

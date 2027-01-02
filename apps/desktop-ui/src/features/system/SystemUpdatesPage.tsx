@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react";
 import { dateLocaleTag } from "@linkshell/client-core";
 import {
   checkUpdates,
@@ -8,9 +9,88 @@ import {
   useManagement,
 } from "../../core";
 import { DesktopIcon } from "../../icons";
-import { Badge, Button, Switch, Tab, TabList, Tabs } from "../../primitives";
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogBody,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Switch,
+  Tab,
+  TabList,
+  Tabs,
+} from "../../primitives";
 import type { SystemConfirmAction } from "./SystemOverviewPage";
 import { useSystemI18n } from "./system-i18n";
+import "./SystemUpdatesPage.css";
+
+type ReleaseNoteBlock =
+  | { kind: "heading"; text: string }
+  | { kind: "list"; items: string[] }
+  | { kind: "paragraph"; text: string };
+
+/** Parses plain-text or Markdown-like release notes into safe structured blocks (no raw HTML). */
+function parseReleaseNotes(raw: string | undefined): ReleaseNoteBlock[] {
+  if (!raw) return [];
+  const lines = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const blocks: ReleaseNoteBlock[] = [];
+  let pendingList: string[] = [];
+  let pendingParagraph: string[] = [];
+
+  const flushList = () => {
+    if (pendingList.length > 0) {
+      blocks.push({ kind: "list", items: pendingList });
+      pendingList = [];
+    }
+  };
+  const flushParagraph = () => {
+    if (pendingParagraph.length > 0) {
+      blocks.push({ kind: "paragraph", text: pendingParagraph.join("\n") });
+      pendingParagraph = [];
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      flushParagraph();
+      continue;
+    }
+    const heading = /^#{1,4}\s+(.+)$/.exec(line);
+    if (heading) {
+      flushList();
+      flushParagraph();
+      blocks.push({ kind: "heading", text: heading[1]!.trim() });
+      continue;
+    }
+    const bullet = /^(?:[-*•]|\d+[.)])\s+(.+)$/.exec(line);
+    if (bullet) {
+      flushParagraph();
+      pendingList.push(bullet[1]!.trim());
+      continue;
+    }
+    flushList();
+    pendingParagraph.push(line);
+  }
+  flushList();
+  flushParagraph();
+  return blocks;
+}
+
+function formatReleaseDate(value: string | undefined, localeTag: string): string | undefined {
+  if (!value) return undefined;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return undefined;
+  return new Date(parsed).toLocaleDateString(localeTag, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+}
 
 export function SystemUpdatesPage({
   onRequestConfirm,
@@ -22,11 +102,14 @@ export function SystemUpdatesPage({
   const standalone = isStandalone(state);
   const newVersion = hasNewVersion(state);
   const update = state.update;
+  const [notesOpen, setNotesOpen] = useState(false);
 
   const hostVer = state.snapshot?.machine?.hostVersion;
   const desktopVer = state.about?.version;
   const cliVer = state.snapshot?.cliVersion ?? (standalone ? desktopVer : undefined);
   const unified = Boolean(cliVer && cliVer === hostVer && cliVer === desktopVer);
+  const currentVer = desktopVer ?? cliVer ?? hostVer;
+  const nextVer = update.version ?? update.latest;
 
   const installSourceText = standalone
     ? ts("updates.sourceStandalone")
@@ -36,14 +119,36 @@ export function SystemUpdatesPage({
         ? ts("updates.sourceNpm")
         : ts("status.unknown");
 
+  const localeTag = dateLocaleTag(locale);
   const checkedSuffix = update.checkedAt
     ? ts("updates.lastChecked", {
-        time: new Date(update.checkedAt).toLocaleTimeString(
-          dateLocaleTag(locale),
-          { hour: "2-digit", minute: "2-digit" },
-        ),
+        time: new Date(update.checkedAt).toLocaleTimeString(localeTag, {
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
       })
     : "";
+
+  const noteBlocks = useMemo(() => parseReleaseNotes(update.notes), [update.notes]);
+  const formattedReleaseDate = useMemo(
+    () => formatReleaseDate(update.releaseDate, localeTag),
+    [update.releaseDate, localeTag],
+  );
+
+  const dialogTitle = nextVer
+    ? ts("updates.dialogTitle", { version: nextVer })
+    : ts("updates.dialogTitleGeneric");
+  const dialogSubtitle =
+    currentVer && nextVer
+      ? ts("updates.dialogSubtitle", { current: currentVer, next: nextVer })
+      : nextVer
+        ? ts("updates.dialogSubtitleNew", { next: nextVer })
+        : undefined;
+
+  const confirmAndInstall = () => {
+    setNotesOpen(false);
+    installUpdate();
+  };
 
   return (
     <div className="ls-system-stack">
@@ -194,7 +299,7 @@ export function SystemUpdatesPage({
                   variant="primary"
                   loading={update.installing}
                   disabled={state.busy || update.checking || update.installing}
-                  onClick={installUpdate}
+                  onClick={() => setNotesOpen(true)}
                 >
                   {update.installing
                     ? ts("updates.installingAppBtn")
@@ -232,6 +337,90 @@ export function SystemUpdatesPage({
           {standalone ? ts("updates.footStandalone") : ts("updates.footCli")}
         </p>
       </section>
+
+      <Dialog
+        open={notesOpen && newVersion && standalone && !update.installing}
+        onOpenChange={setNotesOpen}
+        size="md"
+        unmountWhenClosed
+      >
+        <DialogHeader>
+          <div className="ls-update-dialog-head">
+            <span className="ls-update-dialog-icon" aria-hidden="true">
+              <DesktopIcon name="download" size="md" />
+            </span>
+            <div className="ls-update-dialog-meta">
+              <DialogTitle>{dialogTitle}</DialogTitle>
+              {dialogSubtitle || formattedReleaseDate ? (
+                <DialogDescription className="ls-update-dialog-sub">
+                  {dialogSubtitle ? <span>{dialogSubtitle}</span> : null}
+                  {formattedReleaseDate ? (
+                    <Badge tone="neutral">{formattedReleaseDate}</Badge>
+                  ) : null}
+                </DialogDescription>
+              ) : null}
+            </div>
+          </div>
+        </DialogHeader>
+
+        <DialogBody>
+          <p className="ls-update-notes-label">
+            {ts("updates.dialogNotesHeading")}
+          </p>
+          <div className="ls-update-notes-box">
+            {noteBlocks.length > 0 ? (
+              noteBlocks.map((block, index) => {
+                if (block.kind === "heading") {
+                  return (
+                    <h4 key={index} className="ls-update-notes-heading">
+                      {block.text}
+                    </h4>
+                  );
+                }
+                if (block.kind === "list") {
+                  return (
+                    <ul key={index} className="ls-update-notes-list">
+                      {block.items.map((item, itemIdx) => (
+                        <li key={itemIdx}>{item}</li>
+                      ))}
+                    </ul>
+                  );
+                }
+                return (
+                  <p key={index} className="ls-update-notes-para">
+                    {block.text}
+                  </p>
+                );
+              })
+            ) : (
+              <p className="ls-update-notes-empty">
+                {ts("updates.dialogNotesFallback")}
+              </p>
+            )}
+          </div>
+          <p className="ls-update-dialog-notice">
+            {ts("updates.dialogRestartNotice")}
+          </p>
+        </DialogBody>
+
+        <DialogFooter>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setNotesOpen(false)}
+          >
+            {ts("updates.dialogLater")}
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={state.busy || update.checking || update.installing}
+            onClick={confirmAndInstall}
+          >
+            {ts("updates.dialogConfirm")}
+          </Button>
+        </DialogFooter>
+      </Dialog>
     </div>
   );
 }

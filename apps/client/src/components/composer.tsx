@@ -38,7 +38,9 @@ import { useActions, useClient, useConnection } from "@/lib/client";
 import { applyAtMention, extractAtMention } from "@/lib/coding-ux";
 import { commandDetail, commandQuery, matchCommands, normalizeCommandText, type Command } from "@/lib/commands";
 import { haptics } from "@/lib/haptics";
+import { readImageFromClipboard } from "@/lib/image-clipboard";
 import { isDraftImage, MAX_IMAGES, pickedAttachment } from "@/lib/picked-attachment";
+import { subscribeComposerImagePaste } from "../../modules/link-layout";
 import { formatComposerConfigSummary, isRisky, isToggle, optionLabel, valueHint, valueLabel } from "@/lib/labels";
 import { describeActionError, useLocale, type LocalizedTriplet } from "@/lib/locale";
 import { queuedSendAction } from "@/lib/queued-send-action";
@@ -400,6 +402,32 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     }
   };
   const inputDisabled = hardBlocked || desktopDriving;
+  const addPickedRef = useRef(addPicked);
+  addPickedRef.current = addPicked;
+  const pasteImageFromClipboard = async () => {
+    if (!imageRoom) return imageLimit();
+    try {
+      const pasted = await readImageFromClipboard();
+      if (!pasted) {
+        showFlash(pick({ zh: "剪贴板里没有图片", en: "No image on the clipboard", ja: "クリップボードに画像がありません" }));
+        return;
+      }
+      await addPicked([pasted], "image");
+    } catch (error) {
+      Alert.alert(pick({ zh: "没能粘贴图片", en: "Could not paste image", ja: "画像を貼り付けられませんでした" }), describeActionError(error));
+    }
+  };
+  useEffect(() => {
+    if (!focused || inputDisabled || !canAttachImages) return;
+    return subscribeComposerImagePaste((image) => {
+      void addPickedRef.current(
+        [{ uri: image.uri, name: image.fileName || "pasted-image.png", mimeType: image.mimeType || "image/png" }],
+        "image",
+      ).catch((error: unknown) => {
+        Alert.alert(pick({ zh: "没能粘贴图片", en: "Could not paste image", ja: "画像を貼り付けられませんでした" }), describeActionError(error));
+      });
+    });
+  }, [focused, inputDisabled, canAttachImages, pick]);
   const addDocument = async (audio: boolean) => {
     try {
       const result = await DocumentPicker.getDocumentAsync({ type: audio ? "audio/*" : "*/*", copyToCacheDirectory: true, multiple: true });
@@ -1166,6 +1194,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
                         disabled={sending || inputDisabled || (!canAttachImages && !canAttachAudio && !canAttachFiles && !hasCommands)}
                         onPickPhoto={() => void addImage(false)}
                         onTakePhoto={() => void addImage(true)}
+                        onPasteImage={() => void pasteImageFromClipboard()}
                         onPickAudio={() => void addDocument(true)}
                         onPickFile={() => void addDocument(false)}
                         onCommands={props.onCommands}

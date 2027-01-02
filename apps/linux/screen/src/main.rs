@@ -182,6 +182,12 @@ fn run_engine(emit: EmitFn) {
                     }
                 }
             }
+            "native.reprobe" => {
+                let vid = viewer_id.unwrap_or_else(|| "default".to_owned());
+                if let Some(sess) = native_sessions.get(&vid) {
+                    sess.handle_reprobe();
+                }
+            }
             "native.configure" => {
                 let vid = viewer_id.unwrap_or_else(|| "default".to_owned());
                 if let Some(sess) = native_sessions.get(&vid) {
@@ -346,6 +352,11 @@ fn main() {
                     "native.candidate" => {
                         if let (Some(ref s), Some(cand)) = (&session, msg["candidate"].as_str()) {
                             s.handle_candidate(cand);
+                        }
+                    }
+                    "native.reprobe" => {
+                        if let Some(ref s) = session {
+                            s.handle_reprobe();
                         }
                     }
                     "native.configure" => {

@@ -24,6 +24,7 @@ import { LiveHud, shouldShowLiveEntry } from "@/components/live-hud";
 import { useActions, useClient, useConnection, useConnectionStatus } from "@/lib/client";
 import { computerDisplayName, useComputerNames } from "@/lib/computer-names";
 import {
+  consumeDesktopJustUnlocked,
   detectDeviceAuthKind,
   unlockAndReadDesktopPassword,
   useDesktopUnlockStore,
@@ -392,14 +393,39 @@ export function ScreenScreen() {
     };
   }, [screenUnlockSupported, focused, appForeground, linkStatus, viewer, failure, osLockState?.locked, link]);
 
+  const computerKeyRef = useRef(computer.key);
+  computerKeyRef.current = computer.key;
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Consume "just unlocked" signal from DesktopUnlockScreen before auto-prompt evaluates stale lock state.
+  useEffect(() => {
+    if (!focused) return;
+    if (consumeDesktopJustUnlocked(computer.key)) {
+      prevOsLockedRef.current = false;
+      promptedForLockEpisodeRef.current = false;
+      setDismissedLockBanner(false);
+      setDesktopUnlockError(null);
+      setOsLockState((prev) => (prev ? { ...prev, locked: false } : prev));
+    }
+  }, [focused, computer.key]);
+
   const runDesktopUnlock = useCallback(async () => {
     if (unlockingDesktopRef.current || !osLockState?.locked || !osLockState.canUnlock || deviceAuthKind === "none") return;
+    const targetKey = computer.key;
     unlockingDesktopRef.current = true;
     promptedForLockEpisodeRef.current = true;
     setDesktopUnlockError(null);
     const authName = pick(deviceAuthKindLabel(deviceAuthKind));
     try {
-      const auth = await unlockAndReadDesktopPassword(computer.key, {
+      const auth = await unlockAndReadDesktopPassword(targetKey, {
         promptMessage: pick({
           zh: `使用${authName}解锁 ${computerName}`,
           en: `Unlock ${computerName} with ${authName}`,
@@ -408,6 +434,10 @@ export function ScreenScreen() {
         cancelLabel: t("common.cancel"),
         fallbackLabel: pick({ zh: "使用手机密码", en: "Use Passcode", ja: "パスコードを使う" }),
       });
+      // Re-verify the active target computer & screen focus after async biometric prompt.
+      if (!mountedRef.current || !focusedRef.current || computerKeyRef.current !== targetKey) {
+        return;
+      }
       if (!auth.ok) {
         if (auth.notConfigured) {
           setDeviceAuthKind("none");
@@ -427,6 +457,7 @@ export function ScreenScreen() {
 
       setUnlockingDesktop(true);
       const result = await link.call("screen.unlockDesktop", { password: auth.password }, 15_000);
+      if (!mountedRef.current || computerKeyRef.current !== targetKey) return;
       if (result.unlocked) {
         haptics.success();
         prevOsLockedRef.current = false;

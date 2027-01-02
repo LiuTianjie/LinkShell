@@ -1476,60 +1476,104 @@ export interface TranscriptParseState {
 }
 
 const BACKGROUND_STARTED = /^Tool is running as a background task with task id: (\S+)(?:\s*\nTask Description: ([\s\S]*?))?(?:\nTask logs are available at:|$)/;
-const BACKGROUND_ENDED = /content=Task id "([^"]+)" (finished|was canceled) with result:\n?([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/;
+const BACKGROUND_KILLED = /Task "([^"]+)" cancelled\./;
+const BACKGROUND_NONE_RUNNING = /No background tasks are currently running\./;
+const BACKGROUND_ENDED = /content=Task id "([^"]+)" (finished|was canceled) with result:\n?([\s\S]*?)(?=\n\[Message\] |<\/SYSTEM_MESSAGE>|$)/g;
 const BACKGROUND_RESTART = /All your (?:subagents and )?background tasks have been stopped due to server restart/;
 
 /**
- * A `run_command` that went to the background returns at once, so its call is complete while the
- * command still runs: the command is a task of its own, which ends with a system notice later.
+ * Tracks background shell tasks from tool outputs:
+ * - `run_command` going async starts a task;
+ * - `manage_task(Action="kill")` stops it immediately instead of waiting for a low-priority
+ *   `SYSTEM_MESSAGE` that Antigravity may hold until the next turn;
+ * - `manage_task(Action="list")` reporting none running reconciles any missed end notice.
  */
-function backgroundTaskStarted(call: TranscriptToolCall, toolCallId: string, step: TranscriptStep, text: string, state: TranscriptParseState): SessionUpdate | undefined {
-  if (step.status !== "RUNNING" || call.name !== "run_command") return undefined;
-  const match = BACKGROUND_STARTED.exec(text);
-  if (!match) return undefined;
-  const args = parseToolArgs(call.args);
-  const command = (match[2] ?? str(args.CommandLine) ?? "").trim();
-  const startedAt = Date.parse(step.created_at ?? "");
-  const task: BackgroundTask = {
-    id: match[1]!,
-    kind: "shell",
-    toolCallId,
-    title: str(args.toolSummary)?.trim() || command.split("\n")[0]!.slice(0, 120) || "Background command",
-    ...(command ? { command: command.slice(0, 2000) } : {}),
-    state: "running",
-    startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
-  };
-  (state.tasks ??= {})[task.id] = task;
-  return { sessionUpdate: "ls_task", task };
+function backgroundTasksFromToolOutput(
+  call: TranscriptToolCall,
+  toolCallId: string,
+  step: TranscriptStep,
+  text: string,
+  failed: boolean,
+  state: TranscriptParseState,
+): SessionUpdate[] {
+  if (call.name === "run_command" && step.status === "RUNNING") {
+    const match = BACKGROUND_STARTED.exec(text);
+    if (!match) return [];
+    const args = parseToolArgs(call.args);
+    const command = (match[2] ?? str(args.CommandLine) ?? "").trim();
+    const startedAt = Date.parse(step.created_at ?? "");
+    const task: BackgroundTask = {
+      id: match[1]!,
+      kind: "shell",
+      toolCallId,
+      title: str(args.toolSummary)?.trim() || command.split("\n")[0]!.slice(0, 120) || "Background command",
+      ...(command ? { command: command.slice(0, 2000) } : {}),
+      state: "running",
+      startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
+    };
+    (state.tasks ??= {})[task.id] = task;
+    return [{ sessionUpdate: "ls_task", task }];
+  }
+  if (call.name === "manage_task" && !failed && state.tasks) {
+    const args = parseToolArgs(call.args);
+    const action = str(args.Action)?.trim();
+    const at = Date.parse(step.created_at ?? "");
+    const endedAt = Number.isFinite(at) ? at : Date.now();
+    if (action === "kill" || BACKGROUND_KILLED.test(text)) {
+      const taskId = BACKGROUND_KILLED.exec(text)?.[1] ?? str(args.TaskId)?.trim();
+      const task = taskId ? state.tasks[taskId] : undefined;
+      if (task && task.state === "running") {
+        const stopped: BackgroundTask = { ...task, state: "stopped", endedAt };
+        state.tasks[task.id] = stopped;
+        return [{ sessionUpdate: "ls_task", task: stopped }];
+      }
+    } else if (action === "list" && BACKGROUND_NONE_RUNNING.test(text)) {
+      const stopped: BackgroundTask[] = [];
+      for (const task of Object.values(state.tasks)) {
+        if (task.state === "running") {
+          const next: BackgroundTask = { ...task, state: "stopped", endedAt };
+          state.tasks[task.id] = next;
+          stopped.push(next);
+        }
+      }
+      return stopped.map((task) => ({ sessionUpdate: "ls_task", task }));
+    }
+  }
+  return [];
 }
 
-/** What a system notice says about background tasks: one that ended, or all of them stopped by a restart. */
+/** What a system notice says about background tasks: one or more that ended, or all stopped by a restart. */
 function backgroundTasksEnded(content: string | undefined, at: number, state: TranscriptParseState): SessionUpdate[] {
   if (!content || !state.tasks) return [];
   const stamped = Date.parse(MESSAGE_TIMESTAMP.exec(content)?.[1] ?? "");
   const endedAt = Number.isFinite(stamped) ? stamped : at || Date.now();
   const ended: BackgroundTask[] = [];
-  const match = BACKGROUND_ENDED.exec(content);
-  if (match) {
+  for (const match of content.matchAll(BACKGROUND_ENDED)) {
     const task = state.tasks[match[1]!];
     if (task && task.state === "running") {
       const result = match[3]!.trim();
       const code = /Command exited with code (-?\d+)/.exec(result)?.[1];
       const exitCode = code === undefined ? undefined : Number(code);
-      ended.push({
+      const next: BackgroundTask = {
         ...task,
         state: match[2] === "was canceled" ? "stopped" : exitCode !== undefined && exitCode !== 0 ? "failed" : "completed",
         endedAt,
         ...(result ? { summary: result.split("\n").filter((line) => line.trim()).slice(0, 3).join("\n").slice(0, 500) } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
-      });
-    }
-  } else if (BACKGROUND_RESTART.test(content)) {
-    for (const task of Object.values(state.tasks)) {
-      if (task.state === "running") ended.push({ ...task, state: "stopped", endedAt });
+      };
+      state.tasks[task.id] = next;
+      ended.push(next);
     }
   }
-  for (const task of ended) state.tasks[task.id] = task;
+  if (ended.length === 0 && BACKGROUND_RESTART.test(content)) {
+    for (const task of Object.values(state.tasks)) {
+      if (task.state === "running") {
+        const next: BackgroundTask = { ...task, state: "stopped", endedAt };
+        state.tasks[task.id] = next;
+        ended.push(next);
+      }
+    }
+  }
   return ended.map((task) => ({ sessionUpdate: "ls_task", task }));
 }
 
@@ -1660,7 +1704,7 @@ function parseTranscriptSteps(
             },
             ...extraSpawns(call, toolCallId, text),
             ...(plan ? [plan] : []),
-            ...[backgroundTaskStarted(call, toolCallId, step, text, state)].filter((task) => task !== undefined),
+            ...backgroundTasksFromToolOutput(call, toolCallId, step, text, failed, state),
           ],
         });
       }
@@ -1773,8 +1817,9 @@ function parseTranscriptSteps(
           const plan = planUpdateFromExitPlanMode(call, toolCallId, output);
           if (plan) updates.push(plan);
           if (outputs[callIdx]) trackPlanMode(call, outputs[callIdx]!.failed, state);
-          const task = outputs[callIdx] ? backgroundTaskStarted(call, toolCallId, outputs[callIdx]!.step, outputs[callIdx]!.text, state) : undefined;
-          if (task) updates.push(task);
+          if (outputs[callIdx]) {
+            updates.push(...backgroundTasksFromToolOutput(call, toolCallId, outputs[callIdx]!.step, outputs[callIdx]!.text, outputs[callIdx]!.failed, state));
+          }
           if (call.name === "ask_question" && !output && atTail) {
             const args = parseToolArgs(call.args);
             const askEntries = parseAskQuestionEntries(args);
