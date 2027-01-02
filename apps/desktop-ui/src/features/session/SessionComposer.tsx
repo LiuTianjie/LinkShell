@@ -575,9 +575,10 @@ export const SessionComposer = memo(function SessionComposer({
   const refreshModelsAndQuotas = useCallback(
     (forceRefresh = false) => {
       if (!online) return;
+      const state = connection.store.getState();
+      if (typeof state.agentModels !== "function") return;
       const scopeAtStart = currentModelScope;
       if (forceRefresh) setModelsRefreshing(true);
-      const state = connection.store.getState();
       const req = forceRefresh
         ? state.agentModels(session.agent, session.cwd, undefined, true)
         : state.agentModels(session.agent, session.cwd);
