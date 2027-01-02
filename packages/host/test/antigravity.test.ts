@@ -1271,4 +1271,143 @@ describe("Antigravity sub-session leak prevention and Swarm / Teamwork / Boost /
       await driver.stop();
     }
   });
+
+  it("persists models and quotas across cold host restarts, serves cache passively when desktop is closed, and auto-launches only on explicit refresh", async () => {
+    const persisted = new Map<string, string>();
+    const makeMockHost = () => ({
+      log: vi.fn(),
+      sessionSeen: vi.fn(),
+      update: vi.fn(),
+      follow: vi.fn(async () => {}),
+      detached: vi.fn(),
+      queue: vi.fn(),
+      removed: vi.fn(),
+      tasks: vi.fn(() => []),
+      desktop: vi.fn(() => undefined),
+      state: vi.fn(() => ({ get: () => undefined, set: () => {} })),
+      agentState: vi.fn((agent: string) => ({
+        get: (key: string) => persisted.get(`${agent}:${key}`),
+        set: (key: string, value: string) => {
+          persisted.set(`${agent}:${key}`, value);
+        },
+      })),
+    });
+
+    let liveFetchCount = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/GetCascadeModelConfigData")) {
+        liveFetchCount += 1;
+        const remaining = liveFetchCount === 1 ? 0.65 : 0.91;
+        return new Response(
+          JSON.stringify({
+            clientModelConfigs: [
+              {
+                label: "Gemini Neon (XHigh)",
+                modelOrAlias: { model: "MODEL_NEON_XHIGH" },
+                tagTitle: "New",
+                contextWindow: 1_000_000,
+                quotaInfo: {
+                  weeklyRemainingFraction: remaining,
+                  weeklyResetTime: "2027-01-05T07:00:00Z",
+                },
+              },
+            ],
+            defaultOverrideModelConfig: { modelOrAlias: { model: "MODEL_NEON_XHIGH" } },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/GetUserStatus")) {
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    });
+
+    const fakeDesktop = {
+      dataDir: "/tmp/fake-antigravity",
+      appPath: "/Applications/Antigravity.app",
+      version: "2.43.1",
+    };
+
+    const driver1 = new AntigravityDriver({ hostVersion: "test" });
+    (driver1 as unknown as { host: unknown }).host = makeMockHost();
+    (driver1 as unknown as { desktopMode: boolean }).desktopMode = true;
+    (driver1 as unknown as { desktop: () => unknown }).desktop = () => fakeDesktop;
+    (driver1 as unknown as { languageServer: () => Promise<unknown> }).languageServer = async () => ({
+      httpPort: 58373,
+      csrfToken: "csrf-1",
+    });
+
+    const driver2 = new AntigravityDriver({ hostVersion: "test" });
+    const driver3 = new AntigravityDriver({ hostVersion: "test" });
+    try {
+      // 1. Live fetch populates memory cache and persists to agent_state.
+      const live1 = await driver1.listModels();
+      expect(live1.cached).toBeUndefined();
+      expect(live1.models).toHaveLength(1);
+      expect(live1.quotas?.[0]?.windows[0]?.remainingFraction).toBe(0.65);
+      expect(persisted.get("antigravity:desktop-models-v1")).toBeTruthy();
+
+      // 2. Normal in-process caching: immediate passive call reuses fresh cache with zero extra fetch.
+      const liveCached = await driver1.listModels();
+      expect(liveCached.cached).toBeUndefined();
+      expect(liveFetchCount).toBe(1);
+
+      // 3. Cold-started host (fresh driver instance) with Antigravity Desktop closed:
+      //    passive listModels() serves persisted models + quotas without auto-launching.
+      (driver2 as unknown as { host: unknown }).host = makeMockHost();
+      (driver2 as unknown as { desktopMode: boolean }).desktopMode = true;
+      (driver2 as unknown as { desktop: () => unknown }).desktop = () => fakeDesktop;
+      const launchSpy = vi.fn(async () => ({ httpPort: 58374, csrfToken: "csrf-2" }));
+      (driver2 as unknown as { languageServer: () => Promise<unknown> }).languageServer = async () => undefined;
+      (driver2 as unknown as { launchLanguageServer: () => Promise<unknown> }).launchLanguageServer = launchSpy;
+
+      const coldPassive = await driver2.listModels();
+      expect(launchSpy).not.toHaveBeenCalled();
+      expect(coldPassive.cached).toBe(true);
+      expect(coldPassive.canLaunch).toBe(true);
+      expect(typeof coldPassive.cachedAt).toBe("number");
+      expect(coldPassive.models).toEqual(live1.models);
+      expect(coldPassive.current).toBe("MODEL_NEON_XHIGH");
+      expect(coldPassive.quotas?.[0]?.windows[0]?.remainingFraction).toBe(0.65);
+
+      // 4. Explicit refresh (`refresh: true`) triggers auto-launch and refreshes live models + quotas.
+      const refreshed = await driver2.listModels(undefined, undefined, true);
+      expect(launchSpy).toHaveBeenCalledTimes(1);
+      expect(refreshed.cached).toBeUndefined();
+      expect(refreshed.quotas?.[0]?.windows[0]?.remainingFraction).toBe(0.91);
+      expect(liveFetchCount).toBe(2);
+
+      // 5. Cold start with empty agent_state and Antigravity Desktop closed:
+      //    returns empty list + cached/canLaunch flags so UI renders inline fetch chip instead of toast.
+      const emptyState = new Map<string, string>();
+      const emptyHost = {
+        ...makeMockHost(),
+        agentState: vi.fn((agent: string) => ({
+          get: (key: string) => emptyState.get(`${agent}:${key}`),
+          set: (key: string, value: string) => {
+            emptyState.set(`${agent}:${key}`, value);
+          },
+        })),
+      };
+      (driver3 as unknown as { host: unknown }).host = emptyHost;
+      (driver3 as unknown as { desktopMode: boolean }).desktopMode = true;
+      (driver3 as unknown as { desktop: () => unknown }).desktop = () => fakeDesktop;
+      const emptyLaunchSpy = vi.fn(async () => undefined);
+      (driver3 as unknown as { languageServer: () => Promise<unknown> }).languageServer = async () => undefined;
+      (driver3 as unknown as { launchLanguageServer: () => Promise<unknown> }).launchLanguageServer = emptyLaunchSpy;
+
+      const coldEmpty = await driver3.listModels();
+      expect(emptyLaunchSpy).not.toHaveBeenCalled();
+      expect(coldEmpty.models).toEqual([]);
+      expect(coldEmpty.cached).toBe(true);
+      expect(coldEmpty.canLaunch).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+      await driver1.stop();
+      await driver2.stop();
+      await driver3.stop();
+    }
+  });
 });

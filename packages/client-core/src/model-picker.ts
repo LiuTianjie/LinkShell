@@ -438,3 +438,34 @@ export function formatCompactQuotaSummary(
   if (parts.length === 0) return undefined;
   return parts.join(locale === "zh" ? " · " : " · ");
 }
+
+/** Concise relative age label for a cached model/quota snapshot (e.g. `"5 分钟前"` / `"5m ago"` / `"5分前"`). */
+export function formatCachedSnapshotAge(
+  cachedAt: number | undefined,
+  locale: Locale = "zh",
+  nowMs = Date.now(),
+): string | undefined {
+  if (typeof cachedAt !== "number" || !Number.isFinite(cachedAt) || cachedAt <= 0) return undefined;
+  const diffMs = Math.max(0, nowMs - cachedAt);
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 1) {
+    if (locale === "zh") return "刚刚";
+    if (locale === "ja") return "たった今";
+    return "just now";
+  }
+  if (minutes < 60) {
+    if (locale === "zh") return `${minutes} 分钟前`;
+    if (locale === "ja") return `${minutes}分前`;
+    return `${minutes}m ago`;
+  }
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    if (locale === "zh") return `${hours} 小时前`;
+    if (locale === "ja") return `${hours}時間前`;
+    return `${hours}h ago`;
+  }
+  const days = Math.floor(hours / 24);
+  if (locale === "zh") return `${days} 天前`;
+  if (locale === "ja") return `${days}日前`;
+  return `${days}d ago`;
+}

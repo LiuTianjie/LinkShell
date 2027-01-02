@@ -363,6 +363,12 @@ const coreMethods = {
       quotas: z.array(modelQuotaGroupSchema).optional(),
       /** Opaque hash of the agent's active provider/config state; clients invalidate remembered models when this changes. */
       configEpoch: z.string().optional(),
+      /** True when models/quotas come from cache because the agent's local desktop runtime is not running. */
+      cached: z.boolean().optional(),
+      /** Epoch ms when the cached models/quotas snapshot was last fetched live from the agent. */
+      cachedAt: z.number().int().positive().optional(),
+      /** True when an explicit manual refresh (`refresh: true`) can launch the local desktop app in the background. */
+      canLaunch: z.boolean().optional(),
     }),
   },
   "sessions.create": {

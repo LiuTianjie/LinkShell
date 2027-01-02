@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   extractModelBadgeAndInfo,
+  formatCachedSnapshotAge,
   formatCompactQuotaSummary,
   formatModelTriggerDisplay,
   formatQuotaRemaining,
@@ -169,5 +170,13 @@ describe("model-picker grouping, vendors, badges, and quotas", () => {
         "zh",
       ),
     ).toBe("Gemini 65% · Claude 3%");
+
+    expect(formatCachedSnapshotAge(now - 20_000, "zh", now)).toBe("刚刚");
+    expect(formatCachedSnapshotAge(now - 5 * 60_000, "zh", now)).toBe("5 分钟前");
+    expect(formatCachedSnapshotAge(now - 2 * 3_600_000, "zh", now)).toBe("2 小时前");
+    expect(formatCachedSnapshotAge(now - 3 * 86_400_000, "zh", now)).toBe("3 天前");
+    expect(formatCachedSnapshotAge(now - 5 * 60_000, "en", now)).toBe("5m ago");
+    expect(formatCachedSnapshotAge(now - 5 * 60_000, "ja", now)).toBe("5分前");
+    expect(formatCachedSnapshotAge(undefined, "zh", now)).toBeUndefined();
   });
 });

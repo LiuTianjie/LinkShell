@@ -1326,12 +1326,15 @@ export function createClientStore(link: HostLink, options: ClientStoreOptions = 
 
       async agentModels(agent, cwd, model, refresh) {
         try {
-          return await link.call("agents.models", {
+          const params = {
             agent,
             cwd,
             ...(model ? { model } : {}),
             ...(refresh ? { refresh: true } : {}),
-          });
+          };
+          return refresh
+            ? await link.call("agents.models", params, 35_000)
+            : await link.call("agents.models", params);
         } catch (error) {
           // Only an older host is a missing feature. Connection or agent errors need a visible retry.
           if (error instanceof RpcError && (error.code === RPC_METHOD_NOT_FOUND || error.appCode === "host_outdated")) return { models: [] };

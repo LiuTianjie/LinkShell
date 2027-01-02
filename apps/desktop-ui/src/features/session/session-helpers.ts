@@ -577,8 +577,13 @@ export interface SessionCopy {
   worktreeHintClean: string;
   worktreeHintDirty: string;
   loadingModels: string;
+  fetchingModels: string;
   defaultModel: string;
   refreshModels: string;
+  modelsNotRunningAction: string;
+  cachedModelsChip: string;
+  modelsOfflineLaunchHint: string;
+  modelsCachedRefreshHint: string;
   startingSession: string;
   directoryPlaceholder: string;
   newFolder: string;
@@ -786,8 +791,13 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     worktreeHintClean: "将在独立 Git Worktree 分支中隔离运行，不改动当前工作区。",
     worktreeHintDirty: "注意：新 Worktree 从最近一次提交检出，不包含当前未提交修改。",
     loadingModels: "加载模型",
+    fetchingModels: "获取模型中",
     defaultModel: "默认模型",
     refreshModels: "刷新模型列表",
+    modelsNotRunningAction: "未运行 · 获取模型",
+    cachedModelsChip: "缓存",
+    modelsOfflineLaunchHint: "桌面端未运行，点击启动并拉取最新模型与额度",
+    modelsCachedRefreshHint: "当前显示缓存的模型与额度，点击重新拉取",
     startingSession: "正在启动",
     directoryPlaceholder: "输入或选择项目路径",
     newFolder: "新建文件夹",
@@ -991,8 +1001,13 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     worktreeHintClean: "Runs in an isolated Git worktree branch without touching your working tree.",
     worktreeHintDirty: "Note: New worktrees check out HEAD and omit uncommitted local changes.",
     loadingModels: "Loading models",
+    fetchingModels: "Fetching models",
     defaultModel: "Default Model",
     refreshModels: "Refresh models",
+    modelsNotRunningAction: "Not running · Fetch",
+    cachedModelsChip: "Cached",
+    modelsOfflineLaunchHint: "Desktop app is not running. Click to launch and fetch live models & usage.",
+    modelsCachedRefreshHint: "Showing cached models & usage. Click to refresh.",
     startingSession: "Starting",
     directoryPlaceholder: "Enter or browse directory path",
     newFolder: "New Folder",
@@ -1196,8 +1211,13 @@ const COPY_BY_LOCALE: Record<Locale, SessionCopy> = {
     worktreeHintClean: "独立した Git Worktree ブランチで実行し、現在の作業ツリーを汚しません。",
     worktreeHintDirty: "注意：新しい Worktree は最新コミットから作成され、未コミットの変更は含まれません。",
     loadingModels: "モデル読込中",
+    fetchingModels: "モデル取得中",
     defaultModel: "デフォルトモデル",
     refreshModels: "モデルを再取得",
+    modelsNotRunningAction: "未起動 · モデル取得",
+    cachedModelsChip: "キャッシュ",
+    modelsOfflineLaunchHint: "デスクトップアプリが未起動です。クリックして起動し最新のモデルと使用量を取得",
+    modelsCachedRefreshHint: "キャッシュ済みのモデルと使用量を表示中。クリックして再取得",
     startingSession: "起動中",
     directoryPlaceholder: "パスを入力または選択",
     newFolder: "新規フォルダ",

@@ -74,6 +74,46 @@
     animation: ls-spin 560ms var(--ls-ease-out) 1;
   }
 
+  .ls-picker-header__refresh {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    block-size: 22px;
+    padding-inline: 6px;
+    border: 0;
+    border-radius: var(--ls-radius-xs);
+    background: transparent;
+    color: var(--ls-fg-3);
+    font-family: var(--font-sans);
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color var(--ls-dur-fast) var(--ls-ease-out),
+      color var(--ls-dur-fast) var(--ls-ease-out);
+  }
+
+  .ls-picker-header__refresh:hover:not(:disabled) {
+    background-color: var(--ls-hover);
+    color: var(--ls-fg);
+  }
+
+  .ls-picker-header__refresh:focus-visible {
+    outline: none;
+    box-shadow: var(--ls-focus-ring);
+  }
+
+  .ls-picker-header__refresh:disabled {
+    opacity: 0.7;
+    cursor: default;
+  }
+
+  .ls-picker-header__refresh[data-spinning="true"] svg {
+    animation: ls-spin 560ms var(--ls-ease-out) 1;
+  }
+
   .ls-picker-list {
     display: flex;
     flex-direction: column;
@@ -308,12 +348,35 @@
     padding: 12px 14px 14px;
   }
 
+  .ls-quota-flyout__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-block-end: 12px;
+  }
+
+  .ls-quota-flyout__lead {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
   .ls-quota-flyout__title {
     font-size: var(--ls-text-sm);
     line-height: var(--ls-leading-sm);
     font-weight: 500;
     color: var(--ls-fg-3);
-    margin-block-end: 12px;
+  }
+
+  .ls-quota-flyout__meta {
+    font-size: var(--ls-text-xs);
+    line-height: var(--ls-leading-xs);
+    font-weight: 400;
+    color: var(--ls-fg-3);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .ls-quota-flyout__groups {
@@ -785,6 +848,19 @@
   .ls-composer-chip__fast {
     flex-shrink: 0;
     color: var(--ls-accent);
+  }
+
+  .ls-composer-chip.ls-composer-chip--cached {
+    color: var(--ls-fg-3);
+  }
+
+  .ls-composer-chip.ls-composer-chip--cached:hover:not(:disabled) {
+    color: var(--ls-fg);
+  }
+
+  .ls-composer-chip__refresh-icon {
+    flex-shrink: 0;
+    color: var(--ls-fg-3);
   }
 
   /* Smooth width + directional cross-fade for inline effort labels (e.g. 高 <-> 极高) */

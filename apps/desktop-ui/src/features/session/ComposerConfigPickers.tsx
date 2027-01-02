@@ -8,6 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
+  formatCachedSnapshotAge,
   formatConfigOptionDescription,
   formatModelTriggerDisplay,
   formatQuotaRemaining,
@@ -545,6 +546,10 @@ interface ModelListPanelProps {
   currentValue: string;
   entries: readonly ModelPickerEntry[];
   quotas?: readonly ModelQuotaGroup[];
+  cached?: boolean;
+  cachedAt?: number;
+  canLaunch?: boolean;
+  refreshing?: boolean;
   defaultBadgeLabel: string;
   refreshLabel?: string;
   onBack?: () => void;
@@ -566,6 +571,10 @@ function ModelListPanel({
   currentValue,
   entries,
   quotas,
+  cached = false,
+  cachedAt,
+  canLaunch = false,
+  refreshing = false,
   defaultBadgeLabel,
   refreshLabel,
   onBack,
@@ -735,6 +744,32 @@ function ModelListPanel({
   const usageLabel =
     locale === "zh" ? "查看用量" : locale === "ja" ? "使用量を表示" : "View usage";
   const usageHeading = locale === "zh" ? "用量" : locale === "ja" ? "使用量" : "Usage";
+  const cachedAge = cached ? formatCachedSnapshotAge(cachedAt, locale) : undefined;
+  const cachedWord =
+    locale === "zh" ? "缓存" : locale === "ja" ? "キャッシュ" : "Cached";
+  const cachedHeaderActionLabel = refreshing
+    ? locale === "zh"
+      ? "拉取中"
+      : locale === "ja"
+        ? "取得中"
+        : "Fetching"
+    : locale === "zh"
+      ? "缓存 · 刷新"
+      : locale === "ja"
+        ? "キャッシュ · 更新"
+        : "Cached · Refresh";
+  const cachedRefreshTitle = canLaunch
+    ? locale === "zh"
+      ? "桌面端未运行，当前显示缓存。点击启动并重新拉取"
+      : locale === "ja"
+        ? "デスクトップ未起動のためキャッシュ表示中。クリックで起動して再取得"
+        : "Desktop app is not running (showing cached data). Click to launch and refresh."
+    : locale === "zh"
+      ? "当前显示缓存数据，点击重新拉取"
+      : locale === "ja"
+        ? "キャッシュを表示中。クリックして再取得"
+        : "Showing cached data. Click to refresh.";
+  const cachedQuotaMeta = cachedAge ? `${cachedWord} · ${cachedAge}` : cachedWord;
 
   return (
     <div
@@ -759,19 +794,38 @@ function ModelListPanel({
           <span className="ls-picker-header__title">{heading}</span>
         </div>
         {onRefresh ? (
-          <button
-            type="button"
-            className="ls-picker-header__action"
-            data-spinning={refreshSpin ? "true" : undefined}
-            aria-label={refreshLabel ?? heading}
-            title={refreshLabel ?? heading}
-            onClick={() => {
-              setRefreshSpin(true);
-              onRefresh();
-            }}
-          >
-            <DesktopIcon name="refresh" size="xs" />
-          </button>
+          cached ? (
+            <button
+              type="button"
+              className="ls-picker-header__refresh"
+              data-spinning={refreshSpin && !refreshing ? "true" : undefined}
+              disabled={refreshing}
+              aria-label={cachedRefreshTitle}
+              title={cachedRefreshTitle}
+              onClick={() => {
+                setRefreshSpin(true);
+                onRefresh();
+              }}
+            >
+              <DesktopIcon name={refreshing ? "spinner" : "refresh"} size="xs" />
+              <span>{cachedHeaderActionLabel}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ls-picker-header__action"
+              data-spinning={refreshSpin && !refreshing ? "true" : undefined}
+              disabled={refreshing}
+              aria-label={refreshLabel ?? heading}
+              title={refreshLabel ?? heading}
+              onClick={() => {
+                setRefreshSpin(true);
+                onRefresh();
+              }}
+            >
+              <DesktopIcon name={refreshing ? "spinner" : "refresh"} size="xs" />
+            </button>
+          )
         ) : null}
       </div>
 
@@ -949,7 +1003,27 @@ function ModelListPanel({
           className="ls-picker-flyout ls-quota-flyout"
           data-side={flyoutSide}
         >
-          <div className="ls-quota-flyout__title">{usageHeading}</div>
+          <div className="ls-quota-flyout__head">
+            <div className="ls-quota-flyout__lead">
+              <span className="ls-quota-flyout__title">{usageHeading}</span>
+              {cached ? <span className="ls-quota-flyout__meta">{cachedQuotaMeta}</span> : null}
+            </div>
+            {cached && onRefresh ? (
+              <button
+                type="button"
+                className="ls-picker-header__action"
+                disabled={refreshing}
+                aria-label={cachedRefreshTitle}
+                title={cachedRefreshTitle}
+                onClick={() => {
+                  setRefreshSpin(true);
+                  onRefresh();
+                }}
+              >
+                <DesktopIcon name={refreshing ? "spinner" : "refresh"} size="xs" />
+              </button>
+            ) : null}
+          </div>
           <div className="ls-quota-flyout__groups">
             {quotas.map((group) => (
               <section key={group.label} className="ls-quota-group">
@@ -1007,6 +1081,10 @@ interface ComposerModelPickerProps {
   currentLabel: string;
   entries: readonly ModelPickerEntry[];
   quotas?: readonly ModelQuotaGroup[];
+  cached?: boolean;
+  cachedAt?: number;
+  canLaunch?: boolean;
+  refreshing?: boolean;
   disabled?: boolean;
   defaultBadgeLabel: string;
   refreshLabel?: string;
@@ -1048,6 +1126,10 @@ export function ComposerModelPicker({
   currentLabel,
   entries,
   quotas,
+  cached = false,
+  cachedAt,
+  canLaunch = false,
+  refreshing = false,
   disabled = false,
   defaultBadgeLabel,
   refreshLabel,
@@ -1140,6 +1222,10 @@ export function ComposerModelPicker({
           currentValue={currentValue}
           entries={entries}
           quotas={quotas}
+          cached={cached}
+          cachedAt={cachedAt}
+          canLaunch={canLaunch}
+          refreshing={refreshing}
           defaultBadgeLabel={defaultBadgeLabel}
           refreshLabel={refreshLabel}
           onRefresh={onRefresh}
@@ -1204,6 +1290,41 @@ export function ComposerModelPicker({
         ) : null}
       </PopoverContent>
     </Popover>
+  );
+}
+
+/**
+ * Quiet inline chip placed right beside the model picker when models/quotas come from cache
+ * because the agent's local desktop app is not running. Never uses a toast or alert; one click
+ * launches the desktop app in the background (when supported) and re-fetches live models & quotas.
+ */
+export function CachedModelsRefreshChip({
+  label,
+  fetchingLabel,
+  title,
+  refreshing = false,
+  disabled = false,
+  onRefresh,
+}: {
+  label: string;
+  fetchingLabel: string;
+  title: string;
+  refreshing?: boolean;
+  disabled?: boolean;
+  onRefresh: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="ls-composer-chip ls-composer-chip--cached"
+      disabled={disabled || refreshing}
+      aria-label={title}
+      title={title}
+      onClick={onRefresh}
+    >
+      <DesktopIcon name={refreshing ? "spinner" : "refresh"} size="xs" />
+      <span>{refreshing ? fetchingLabel : label}</span>
+    </button>
   );
 }
 

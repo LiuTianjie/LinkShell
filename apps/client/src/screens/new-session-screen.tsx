@@ -398,6 +398,7 @@ export function NewSessionScreen() {
   const [pickedConfig, setPickedConfig] = useState<PickedAgentConfig>();
   const [modelsRevision, setModelsRevision] = useState(0);
   const [forceRefreshRevision, setForceRefreshRevision] = useState(0);
+  const [refreshingModelsScope, setRefreshingModelsScope] = useState<string | undefined>();
   const lastForceRefreshRef = useRef(0);
 
   const agentKey = !terminal && selectedAgent && usable(selectedAgent) ? selectedAgent.id : undefined;
@@ -418,13 +419,18 @@ export function NewSessionScreen() {
   );
 
   useEffect(() => {
-    if (!online || !agentKey) return;
+    if (!online || !agentKey) {
+      setRefreshingModelsScope(undefined);
+      return;
+    }
     let alive = true;
     const force = forceRefreshRevision > lastForceRefreshRef.current;
     lastForceRefreshRef.current = forceRefreshRevision;
+    if (force) setRefreshingModelsScope(scope);
     void agentModels(agentKey, cwd || undefined, queryModel, force || undefined).then(
       (result) => {
         if (!alive) return;
+        if (force) setRefreshingModelsScope(undefined);
         setListed({
           scope,
           requestKey,
@@ -437,6 +443,7 @@ export function NewSessionScreen() {
       },
       (reason: unknown) => {
         if (!alive) return;
+        if (force) setRefreshingModelsScope(undefined);
         setListed((prev) => {
           // If we already have models for this scope, keep them visible rather than wiping the menu.
           if (prev && prev.scope === scope && prev.computerKey === computer.key && prev.models.models.length > 0) {
@@ -1529,12 +1536,29 @@ export function NewSessionScreen() {
                 </AppMenu>
               ) : models && !listing?.error && models.models.length === 0 ? (
                 <ComposerControlItem
-                  icon={<Icon sf="cpu" md="memory" size={13.5} color={colors.secondaryLabel} />}
-                  primary={pick({ zh: "默认模型", en: "Default model", ja: "デフォルト" })}
+                  loading={refreshingModelsScope === scope}
+                  icon={
+                    models.cached ? (
+                      <Icon sf="arrow.clockwise" md="refresh" size={13.5} color={colors.secondaryLabel} />
+                    ) : (
+                      <Icon sf="cpu" md="memory" size={13.5} color={colors.secondaryLabel} />
+                    )
+                  }
+                  primary={
+                    refreshingModelsScope === scope
+                      ? pick({ zh: "获取模型中…", en: "Fetching models…", ja: "モデル取得中…" })
+                      : models.cached
+                        ? pick({ zh: "未运行 · 获取模型", en: "Not running · Fetch", ja: "未起動 · モデル取得" })
+                        : pick({ zh: "默认模型", en: "Default model", ja: "デフォルト" })
+                  }
                   shrink
                   showChevron={false}
-                  disabled={busy}
-                  accessibilityLabel={pick({ zh: "刷新默认模型", en: "Refresh models", ja: "モデルを更新" })}
+                  disabled={busy || refreshingModelsScope === scope}
+                  accessibilityLabel={
+                    models.cached
+                      ? pick({ zh: "启动并获取模型与额度", en: "Launch and fetch models", ja: "起動してモデルを取得" })
+                      : pick({ zh: "刷新默认模型", en: "Refresh models", ja: "モデルを更新" })
+                  }
                   onPress={() => {
                     haptics.selection();
                     refreshModels(true);

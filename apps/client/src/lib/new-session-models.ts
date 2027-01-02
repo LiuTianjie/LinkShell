@@ -1,4 +1,5 @@
 import {
+  formatCachedSnapshotAge,
   formatQuotaRemaining,
   formatQuotaResetCountdown,
   groupModelPickerEntries,
@@ -244,9 +245,24 @@ export function buildNewSessionModelMenu(params: {
   }
 
   if (models.quotas && models.quotas.length > 0) {
+    const cachedAge = models.cached ? formatCachedSnapshotAge(models.cachedAt, locale) : undefined;
+    const cachedLabel = models.cached
+      ? locale === "zh"
+        ? cachedAge
+          ? `缓存 · ${cachedAge}`
+          : "缓存"
+        : locale === "ja"
+          ? cachedAge
+            ? `キャッシュ · ${cachedAge}`
+            : "キャッシュ"
+          : cachedAge
+            ? `Cached · ${cachedAge}`
+            : "Cached"
+      : undefined;
     actions.push({
       id: "__quotas__",
       title: labels.viewUsage,
+      ...(cachedLabel ? { subtitle: cachedLabel } : {}),
       image: "gauge.medium",
       subactions: models.quotas.flatMap((group, gIdx) =>
         group.windows.map((win, wIdx) => ({
@@ -262,9 +278,24 @@ export function buildNewSessionModelMenu(params: {
   if (onRefresh) {
     const refreshId = "__refresh_models__";
     handlers.set(refreshId, onRefresh);
+    const refreshSubtitle =
+      models.cached && models.canLaunch
+        ? locale === "zh"
+          ? "启动桌面端并拉取最新数据"
+          : locale === "ja"
+            ? "デスクトップを起動して再取得"
+            : "Launch desktop app & refresh"
+        : models.cached
+          ? locale === "zh"
+            ? "当前为缓存数据"
+            : locale === "ja"
+              ? "キャッシュを表示中"
+              : "Showing cached data"
+          : undefined;
     actions.push({
       id: refreshId,
       title: labels.refreshModels,
+      ...(refreshSubtitle ? { subtitle: refreshSubtitle } : {}),
       image: "arrow.clockwise",
       attributes: { disabled: busy },
     });

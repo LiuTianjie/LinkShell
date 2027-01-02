@@ -1794,4 +1794,231 @@ describe("session conversation & composer UX redesign", () => {
     expect(onSelectModel).toHaveBeenCalledWith("MODEL_CLAUDE_OPUS_HIGH");
     expect(document.querySelector('.composer-chip-menu[data-state="open"]')).toBeNull();
   });
+
+  it("shows inline cached and not-running refresh chips right at the model position with zero toasts or alerts", async () => {
+    const now = Date.now();
+    const cachedModelsPayload: MethodResult<"agents.models"> = {
+      current: "MODEL_NEON_XHIGH",
+      models: [
+        { value: "MODEL_NEON_XHIGH", name: "Gemini Neon (XHigh)", badge: "New" },
+        { value: "MODEL_NEON_HIGH", name: "Gemini Neon (High)", badge: "New" },
+      ],
+      quotas: [
+        {
+          label: "Gemini Models",
+          windows: [{ label: "Weekly limit", remainingFraction: 0.65, resetAt: now + 3 * 86_400_000 }],
+        },
+      ],
+      cached: true,
+      cachedAt: now - 5 * 60_000,
+      canLaunch: true,
+    };
+    const liveModelsPayload: MethodResult<"agents.models"> = {
+      ...cachedModelsPayload,
+      cached: undefined,
+      cachedAt: undefined,
+      canLaunch: undefined,
+    };
+
+    let resolveRefresh: ((value: MethodResult<"agents.models">) => void) | undefined;
+    const agentModelsSpy = vi.fn(
+      (_agent: string, _cwd?: string, _model?: string, refresh?: boolean) => {
+        if (refresh) {
+          return new Promise<MethodResult<"agents.models">>((resolve) => {
+            resolveRefresh = resolve;
+          });
+        }
+        return Promise.resolve<MethodResult<"agents.models">>({
+          models: [],
+          cached: true,
+          canLaunch: true,
+        });
+      },
+    );
+
+    makeMockConnection({
+      state: {
+        machine: {
+          machineId: "machine-agy-1",
+          name: "MacBook Pro",
+          platform: "darwin",
+          home: "/Users/dev",
+          agents: [
+            { id: "antigravity", label: "Antigravity", installed: true, tier: "remote" },
+          ],
+        } as ClientState["machine"],
+      },
+      actions: {
+        agentModels: agentModelsSpy,
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <NewSessionWorkspace computerKey={DESKTOP_LOCAL} initialCwd="/Users/dev/claude-remote" />
+        </DialogProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 1. Cold start without cache: inline chip appears right at the model position (no toast, no alert).
+    expect(toastStore.getState().toasts).toHaveLength(0);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    const coldBtn = container.querySelector<HTMLButtonElement>(".ls-composer-chip--cached")!;
+    expect(coldBtn).not.toBeNull();
+    expect(coldBtn.textContent).toContain("Not running · Fetch");
+
+    // 2. Clicking the inline chip triggers explicit `refresh: true` and shows inline fetching state.
+    act(() => {
+      coldBtn.click();
+    });
+    expect(agentModelsSpy).toHaveBeenLastCalledWith(
+      "antigravity",
+      "/Users/dev/claude-remote",
+      undefined,
+      true,
+    );
+    expect(container.querySelector(".ls-composer-chip--cached")?.textContent).toContain("Fetching models");
+
+    // 3. Resolving with cached models + quotas renders the model picker AND inline `Cached` chip.
+    await act(async () => {
+      resolveRefresh?.(cachedModelsPayload);
+      await Promise.resolve();
+    });
+    expect(toastStore.getState().toasts).toHaveLength(0);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    const modelTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="选择模型"]')!;
+    expect(modelTrigger).not.toBeNull();
+    const cachedChip = container.querySelector<HTMLButtonElement>(".ls-composer-chip--cached")!;
+    expect(cachedChip).not.toBeNull();
+    expect(cachedChip.textContent).toContain("Cached");
+
+    // 4. Opening the model picker displays inline cached refresh in header & cached age in quota flyout.
+    act(() => {
+      modelTrigger.click();
+    });
+    const popover = document.querySelector<HTMLElement>('.new-session-menu[data-state="open"]')!;
+    expect(popover.querySelector(".ls-picker-header__refresh")?.textContent).toContain("Cached · Refresh");
+    act(() => {
+      popover.querySelector<HTMLButtonElement>(".ls-picker-quota-trigger")!.click();
+    });
+    expect(popover.querySelector(".ls-quota-flyout__meta")?.textContent).toContain("Cached · 5m ago");
+
+    // 5. Clicking the inline `Cached` chip re-fetches with `refresh: true`; live response clears the chip.
+    act(() => {
+      cachedChip.click();
+    });
+    await act(async () => {
+      resolveRefresh?.(liveModelsPayload);
+      await Promise.resolve();
+    });
+    expect(container.querySelector(".ls-composer-chip--cached")).toBeNull();
+    expect(toastStore.getState().toasts).toHaveLength(0);
+  });
+
+  it("shows inline cached refresh chip in SessionComposer for Antigravity sessions and clears it after live refresh", async () => {
+    const now = Date.now();
+    let callCount = 0;
+    const agentModelsSpy = vi.fn(
+      async (
+        _agent: string,
+        _cwd?: string,
+        _model?: string,
+        refresh?: boolean,
+      ): Promise<MethodResult<"agents.models">> => {
+        callCount += 1;
+        if (refresh) {
+          return {
+            current: "MODEL_NEON_XHIGH",
+            models: [
+              { value: "MODEL_NEON_XHIGH", name: "Gemini Neon (XHigh)" },
+              { value: "MODEL_NEON_HIGH", name: "Gemini Neon (High)" },
+            ],
+            quotas: [
+              {
+                label: "Gemini Models",
+                windows: [{ label: "Weekly limit", remainingFraction: 0.9 }],
+              },
+            ],
+          };
+        }
+        return {
+          current: "MODEL_NEON_XHIGH",
+          models: [
+            { value: "MODEL_NEON_XHIGH", name: "Gemini Neon (XHigh)" },
+            { value: "MODEL_NEON_HIGH", name: "Gemini Neon (High)" },
+          ],
+          quotas: [
+            {
+              label: "Gemini Models",
+              windows: [{ label: "Weekly limit", remainingFraction: 0.65 }],
+            },
+          ],
+          cached: true,
+          cachedAt: now - 3 * 60_000,
+          canLaunch: true,
+        };
+      },
+    );
+
+    const agySession: SessionSummary = {
+      id: "antigravity:s1",
+      agent: "antigravity",
+      nativeId: "s1",
+      cwd: "/Users/dev/claude-remote",
+      title: "Antigravity Session",
+      model: "Gemini Neon (XHigh)",
+      state: "idle",
+      pendingPermissions: 0,
+      createdAt: 1000,
+      updatedAt: 2000,
+      lastSeq: 1,
+      archived: false,
+    };
+
+    const { connection } = makeMockConnection({
+      state: {
+        sessions: { [agySession.id]: agySession },
+        views: { [agySession.id]: emptyView(agySession.id) },
+      },
+      actions: {
+        agentModels: agentModelsSpy,
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <DialogProvider>
+          <SessionComposer connection={connection} session={agySession} />
+        </DialogProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(callCount).toBeGreaterThanOrEqual(1);
+    expect(toastStore.getState().toasts).toHaveLength(0);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    const cachedChip = container.querySelector<HTMLButtonElement>(".ls-composer-chip--cached")!;
+    expect(cachedChip).not.toBeNull();
+    expect(cachedChip.textContent).toContain("Cached");
+
+    await act(async () => {
+      cachedChip.click();
+      await Promise.resolve();
+    });
+    expect(agentModelsSpy).toHaveBeenLastCalledWith(
+      "antigravity",
+      "/Users/dev/claude-remote",
+      undefined,
+      true,
+    );
+    expect(container.querySelector(".ls-composer-chip--cached")).toBeNull();
+    expect(toastStore.getState().toasts).toHaveLength(0);
+  });
 });

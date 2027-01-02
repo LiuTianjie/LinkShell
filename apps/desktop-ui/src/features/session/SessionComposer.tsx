@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   formatConfigOptionDescription,
   computeSubmissionFingerprint,
@@ -23,6 +23,7 @@ import {
   RpcError,
   displayModelName,
   type AppErrorCode,
+  type MethodResult,
   type ModelQuotaGroup,
   type SessionConfigOption,
   type SessionSummary,
@@ -50,7 +51,7 @@ import {
   type Locale,
   type PastedTextBlock,
 } from "@/core";
-import { DesktopIcon } from "@/icons";
+import { AgentMark, DesktopIcon } from "@/icons";
 import {
   Button,
   IconButton,
@@ -60,6 +61,7 @@ import {
 } from "@/primitives";
 import { ComposerBox } from "./ComposerBox";
 import {
+  CachedModelsRefreshChip,
   ComposerEffortPicker,
   ComposerModePicker,
   ComposerModelPicker,
@@ -560,26 +562,57 @@ export const SessionComposer = memo(function SessionComposer({
     multiClientDesktop && externalLockFallback?.sessionId === session.id;
   const [confirmingSend, setConfirmingSend] = useState(false);
   const [modelQuotas, setModelQuotas] = useState<ModelQuotaGroup[] | undefined>(undefined);
+  const [modelSnapshot, setModelSnapshot] = useState<{
+    cached?: boolean;
+    cachedAt?: number;
+    canLaunch?: boolean;
+    models?: MethodResult<"agents.models">["models"];
+  }>({});
+  const [modelsRefreshing, setModelsRefreshing] = useState(false);
+  const modelScopeRef = useRef("");
+  const currentModelScope = `${connection.computer.key}\n${session.agent}\n${session.cwd}`;
+  modelScopeRef.current = currentModelScope;
   const refreshModelsAndQuotas = useCallback(
     (forceRefresh = false) => {
       if (!online) return;
+      const scopeAtStart = currentModelScope;
+      if (forceRefresh) setModelsRefreshing(true);
       const state = connection.store.getState();
       const req = forceRefresh
         ? state.agentModels(session.agent, session.cwd, undefined, true)
         : state.agentModels(session.agent, session.cwd);
       void req
         .then((res) => {
+          if (modelScopeRef.current !== scopeAtStart) return;
           if (Array.isArray(res?.quotas)) {
             setModelQuotas(res.quotas.length > 0 ? res.quotas : undefined);
+          } else {
+            setModelQuotas(undefined);
           }
+          setModelSnapshot({
+            cached: Boolean(res?.cached),
+            cachedAt: res?.cachedAt,
+            canLaunch: Boolean(res?.canLaunch),
+            models: Array.isArray(res?.models) && res.models.length > 0 ? res.models : undefined,
+          });
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (forceRefresh && modelScopeRef.current === scopeAtStart) {
+            setModelsRefreshing(false);
+          }
+        });
     },
-    [online, connection, session.agent, session.cwd],
+    [online, connection, session.agent, session.cwd, currentModelScope],
   );
   useEffect(() => {
     setModelQuotas(undefined);
-  }, [connection, session.agent, session.cwd]);
+    setModelSnapshot({});
+    setModelsRefreshing(false);
+    if (online && session.agent === "antigravity") {
+      refreshModelsAndQuotas(false);
+    }
+  }, [connection, session.agent, session.cwd, online, refreshModelsAndQuotas]);
   const [forking, setForking] = useState(false);
   const [rechecking, setRechecking] = useState(false);
 
@@ -677,18 +710,53 @@ export const SessionComposer = memo(function SessionComposer({
       other: 4,
     };
     const next = [...(viewConfig ?? [])].filter((opt) => opt.values.length > 0);
-    if (!next.some((opt) => opt.category === "model") && session.model?.trim()) {
-      const model = session.model.trim();
-      next.push({
-        id: "model",
-        name: "Model",
-        category: "model",
-        current: model,
-        values: [{ value: model, name: displayModelName(model) }],
-      });
+    const existingModelIdx = next.findIndex((opt) => opt.category === "model");
+    const matchSnapshotModel = (raw: string | undefined) => {
+      const trimmed = raw?.trim();
+      if (!trimmed || !modelSnapshot.models?.length) return undefined;
+      return modelSnapshot.models.find(
+        (m) => m.value === trimmed || m.name === trimmed,
+      )?.value;
+    };
+    if (existingModelIdx < 0) {
+      if (modelSnapshot.models && modelSnapshot.models.length > 0) {
+        const current =
+          matchSnapshotModel(session.model) ??
+          session.model?.trim() ??
+          modelSnapshot.models[0]!.value;
+        next.push({
+          id: "model",
+          name: "Model",
+          category: "model",
+          current,
+          values: modelSnapshot.models,
+        });
+      } else if (session.model?.trim()) {
+        const model = session.model.trim();
+        next.push({
+          id: "model",
+          name: "Model",
+          category: "model",
+          current: model,
+          values: [{ value: model, name: displayModelName(model) }],
+        });
+      }
+    } else if (
+      next[existingModelIdx]!.values.length <= 1 &&
+      modelSnapshot.models &&
+      modelSnapshot.models.length > 1
+    ) {
+      const current =
+        matchSnapshotModel(next[existingModelIdx]!.current) ??
+        next[existingModelIdx]!.current;
+      next[existingModelIdx] = {
+        ...next[existingModelIdx]!,
+        current,
+        values: modelSnapshot.models,
+      };
     }
     return next.sort((a, b) => (rank[a.category] ?? 9) - (rank[b.category] ?? 9));
-  }, [session.model, viewConfig]);
+  }, [modelSnapshot.models, session.model, viewConfig]);
 
   const modeOption = useMemo(
     () => orderedConfigs.find((opt) => opt.category === "mode" && !isToggleConfigOption(opt)),
@@ -1754,6 +1822,36 @@ export const SessionComposer = memo(function SessionComposer({
             onCancel={isRunning && online ? handleCancel : undefined}
             leftControls={
               <>
+                {!modelOption && modelSnapshot.cached && online ? (
+                  <button
+                    type="button"
+                    className="ls-composer-chip ls-composer-chip--cached"
+                    disabled={modelsRefreshing}
+                    title={
+                      modelSnapshot.canLaunch
+                        ? copy.modelsOfflineLaunchHint
+                        : copy.modelsCachedRefreshHint
+                    }
+                    onClick={() => refreshModelsAndQuotas(true)}
+                  >
+                    {modelsRefreshing ? (
+                      <DesktopIcon name="spinner" size="xs" />
+                    ) : (
+                      <AgentMark agent={session.agent} size={13} />
+                    )}
+                    <span>
+                      {modelsRefreshing ? copy.fetchingModels : copy.modelsNotRunningAction}
+                    </span>
+                    {!modelsRefreshing ? (
+                      <DesktopIcon
+                        name="refresh"
+                        size="xs"
+                        className="ls-composer-chip__refresh-icon"
+                      />
+                    ) : null}
+                  </button>
+                ) : null}
+
                 {primaryConfigs.map((option) =>
                   isToggleConfigOption(option) ? (
                     <SessionConfigToggleChip
@@ -1764,58 +1862,80 @@ export const SessionComposer = memo(function SessionComposer({
                       onToggle={(nextOn) => void handleSetConfig(option, nextOn ? "on" : "off")}
                     />
                   ) : (
-                    <SessionConfigChipMenu
-                      key={option.id}
-                      agent={session.agent}
-                      modelLabel={activeModelLabel}
-                      modelSwitch={inlineModelSwitch}
-                      combinedEffort={
-                        option.category === "model" && combinedEffortOption
-                          ? {
-                              option: combinedEffortOption,
-                              locale,
-                              fastToggle: fastToggleOption,
-                              onSelectFastValue: fastToggleOption
-                                ? (nextVal) => void handleSetConfig(fastToggleOption, nextVal)
-                                : undefined,
-                              onSelect: (nextVal) =>
-                                void handleSetConfig(combinedEffortOption, nextVal),
-                            }
-                          : undefined
-                      }
-                      fastToggle={fastToggleOption}
-                      onSelectFastValue={
-                        fastToggleOption
-                          ? (nextVal) => void handleSetConfig(fastToggleOption, nextVal)
-                          : undefined
-                      }
-                      option={option}
-                      toggles={option.id === modeOption?.id ? foldedToggles : undefined}
-                      togglesLabel={t("desktop.composer.modeToggles")}
-                      refreshLabel={copy.refreshModels}
-                      quotas={option.category === "model" ? modelQuotas : undefined}
-                      locale={locale}
-                      disabled={
-                        !online ||
-                        (option.values.length <= 1 &&
-                          !(option.category === "model" && combinedEffortOption) &&
-                          !(option.id === modeOption?.id && foldedToggles.length > 0))
-                      }
-                      onOpen={
-                        option.category === "model" && online
-                          ? () => refreshModelsAndQuotas(false)
-                          : undefined
-                      }
-                      onRefresh={
-                        option.category === "model" && online
-                          ? () => refreshModelsAndQuotas(true)
-                          : undefined
-                      }
-                      onSelect={(val) => void handleSetConfig(option, val)}
-                      onToggleOption={(toggleOpt, nextOn) =>
-                        void handleSetConfig(toggleOpt, nextOn ? "on" : "off")
-                      }
-                    />
+                    <Fragment key={option.id}>
+                      <SessionConfigChipMenu
+                        agent={session.agent}
+                        modelLabel={activeModelLabel}
+                        modelSwitch={inlineModelSwitch}
+                        combinedEffort={
+                          option.category === "model" && combinedEffortOption
+                            ? {
+                                option: combinedEffortOption,
+                                locale,
+                                fastToggle: fastToggleOption,
+                                onSelectFastValue: fastToggleOption
+                                  ? (nextVal) => void handleSetConfig(fastToggleOption, nextVal)
+                                  : undefined,
+                                onSelect: (nextVal) =>
+                                  void handleSetConfig(combinedEffortOption, nextVal),
+                              }
+                            : undefined
+                        }
+                        fastToggle={fastToggleOption}
+                        onSelectFastValue={
+                          fastToggleOption
+                            ? (nextVal) => void handleSetConfig(fastToggleOption, nextVal)
+                            : undefined
+                        }
+                        option={option}
+                        toggles={option.id === modeOption?.id ? foldedToggles : undefined}
+                        togglesLabel={t("desktop.composer.modeToggles")}
+                        refreshLabel={copy.refreshModels}
+                        quotas={option.category === "model" ? modelQuotas : undefined}
+                        cached={option.category === "model" ? modelSnapshot.cached : undefined}
+                        cachedAt={option.category === "model" ? modelSnapshot.cachedAt : undefined}
+                        canLaunch={option.category === "model" ? modelSnapshot.canLaunch : undefined}
+                        refreshing={option.category === "model" ? modelsRefreshing : undefined}
+                        locale={locale}
+                        disabled={
+                          !online ||
+                          (option.values.length <= 1 &&
+                            !(option.category === "model" && combinedEffortOption) &&
+                            !(option.id === modeOption?.id && foldedToggles.length > 0))
+                        }
+                        onOpen={
+                          option.category === "model" && online
+                            ? () => refreshModelsAndQuotas(false)
+                            : undefined
+                        }
+                        onRefresh={
+                          option.category === "model" && online
+                            ? () => refreshModelsAndQuotas(true)
+                            : undefined
+                        }
+                        onSelect={(val) => void handleSetConfig(option, val)}
+                        onToggleOption={(toggleOpt, nextOn) =>
+                          void handleSetConfig(toggleOpt, nextOn ? "on" : "off")
+                        }
+                      />
+                      {option.category === "model" && modelSnapshot.cached && online ? (
+                        <CachedModelsRefreshChip
+                          label={
+                            option.values.length <= 1
+                              ? copy.modelsNotRunningAction
+                              : copy.cachedModelsChip
+                          }
+                          fetchingLabel={copy.fetchingModels}
+                          title={
+                            modelSnapshot.canLaunch
+                              ? copy.modelsOfflineLaunchHint
+                              : copy.modelsCachedRefreshHint
+                          }
+                          refreshing={modelsRefreshing}
+                          onRefresh={() => refreshModelsAndQuotas(true)}
+                        />
+                      ) : null}
+                    </Fragment>
                   ),
                 )}
               </>
@@ -1902,6 +2022,10 @@ function SessionConfigChipMenu({
   togglesLabel,
   refreshLabel,
   quotas,
+  cached,
+  cachedAt,
+  canLaunch,
+  refreshing,
   locale,
   disabled,
   onOpen,
@@ -1920,6 +2044,10 @@ function SessionConfigChipMenu({
   togglesLabel?: string;
   refreshLabel?: string;
   quotas?: readonly ModelQuotaGroup[];
+  cached?: boolean;
+  cachedAt?: number;
+  canLaunch?: boolean;
+  refreshing?: boolean;
   locale: Locale;
   disabled: boolean;
   onOpen?: () => void;
@@ -1952,6 +2080,10 @@ function SessionConfigChipMenu({
         currentLabel={configOptionDisplayLabel(option, locale)}
         entries={entries}
         quotas={quotas}
+        cached={cached}
+        cachedAt={cachedAt}
+        canLaunch={canLaunch}
+        refreshing={refreshing}
         disabled={disabled}
         defaultBadgeLabel={defaultBadgeLabel}
         refreshLabel={refreshLabel}

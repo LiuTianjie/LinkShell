@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
 import {
+  modelQuotaGroupSchema,
   RpcError,
   type AgentAuth,
   type BackgroundTask,
@@ -51,9 +52,26 @@ import { isExecutable } from "../binary-fingerprint.js";
 const execFileAsync = promisify(execFile);
 
 const ANTIGRAVITY_DESKTOP_INTEGRATION = "antigravity-desktop";
+const DESKTOP_MODELS_STATE_KEY = "desktop-models-v1";
 /** Hard response cap for local Antigravity LanguageServer ConnectRPC JSON payloads. */
 export const MAX_ANTIGRAVITY_HTTP_BYTES = 16 * 1024 * 1024;
 const MAX_ANTIGRAVITY_ERROR_BYTES = 64 * 1024;
+
+const persistedDesktopModelsSchema = z.object({
+  at: z.number().int().positive(),
+  models: z.array(
+    z.object({
+      value: z.string().min(1),
+      name: z.string().min(1),
+      description: z.string().optional(),
+      badge: z.string().optional(),
+    }),
+  ),
+  quotas: z.array(modelQuotaGroupSchema).optional(),
+  quotasAt: z.number().int().positive().optional(),
+  defaultModel: z.string().optional(),
+  contextWindows: z.record(z.string(), z.number().int().positive()).optional(),
+});
 
 const CONVERSATION_SUMMARIES_COLUMNS = [
   "conversation_id",
@@ -2922,6 +2940,21 @@ export class AntigravityDriver extends AcpDriver {
     models: { value: string; name: string; description?: string; badge?: string }[];
   };
   private desktopQuotasCache?: { at: number; quotas: ModelQuotaGroup[] };
+  /** True once this host process has hydrated persisted desktop models/quotas from `agent_state`. */
+  private desktopModelsHydrated = false;
+  /** True once this host process has fetched live desktop models/quotas from a running language server. */
+  private desktopModelsLiveInSession = false;
+  private lastPersistedDesktopModelsJson?: string;
+  private desktopModelsInflight?: {
+    launch: boolean;
+    promise: Promise<{
+      models: { value: string; name: string; description?: string; badge?: string }[];
+      quotas: ModelQuotaGroup[];
+      cached: boolean;
+      cachedAt?: number;
+      canLaunch: boolean;
+    }>;
+  };
   private readonly desktopModelContextWindows = new Map<string, number>();
   private desktopDefaultModel?: string;
   private desktopRowsCache?: { at: number; rows: Map<string, DesktopRow>; parentById: Map<string, string> };
@@ -2995,8 +3028,98 @@ export class AntigravityDriver extends AcpDriver {
     return resolveAntigravityDesktop(this.options.env ?? process.env);
   }
 
-  private async languageServer(): Promise<LanguageServerConnection | undefined> {
-    return findRunningLanguageServer(this.desktop());
+  private async languageServer(force = false): Promise<LanguageServerConnection | undefined> {
+    return findRunningLanguageServer(this.desktop(), force ? { force: true } : undefined);
+  }
+
+  private canAutoLaunchDesktop(): boolean {
+    if (antigravityDesktopBreaker.isOpen()) return false;
+    const env = this.options.env ?? process.env;
+    if (env.LINKSHELL_NO_AUTO_LAUNCH_ANTIGRAVITY === "1") return false;
+    return Boolean(this.desktop()?.appPath);
+  }
+
+  private async launchLanguageServer(): Promise<LanguageServerConnection | undefined> {
+    if (antigravityDesktopBreaker.isOpen()) return undefined;
+    const env = this.options.env ?? process.env;
+    const { conn } = await ensureDesktopLanguageServer(
+      this.desktop(),
+      env,
+      (message) => this.host?.log(message),
+    );
+    return conn;
+  }
+
+  private hydrateDesktopModelsCache(): void {
+    if (this.desktopModelsHydrated) return;
+    this.desktopModelsHydrated = true;
+    try {
+      const raw = this.host?.agentState?.(this.id).get(DESKTOP_MODELS_STATE_KEY);
+      if (!raw) return;
+      const parsed = persistedDesktopModelsSchema.safeParse(JSON.parse(raw));
+      if (!parsed.success) return;
+      const data = parsed.data;
+      if (!this.desktopModelsCache && data.models.length > 0) {
+        this.desktopModelsCache = { at: data.at, models: data.models };
+      }
+      if (!this.desktopQuotasCache && data.quotas && data.quotas.length > 0) {
+        this.desktopQuotasCache = { at: data.quotasAt ?? data.at, quotas: data.quotas };
+      }
+      if (!this.desktopDefaultModel && data.defaultModel) {
+        this.desktopDefaultModel = data.defaultModel;
+      }
+      if (data.contextWindows) {
+        for (const [key, tokens] of Object.entries(data.contextWindows)) {
+          this.desktopModelContextWindows.set(key, tokens);
+          this.desktopModelContextWindows.set(key.toLowerCase(), tokens);
+        }
+        for (const entry of data.models) {
+          const tokens = data.contextWindows[entry.value];
+          if (tokens) {
+            this.desktopModelContextWindows.set(entry.name, tokens);
+            this.desktopModelContextWindows.set(entry.name.toLowerCase(), tokens);
+          }
+        }
+      }
+      this.lastPersistedDesktopModelsJson = raw;
+    } catch {
+      // Corrupt or unreadable cache: ignore and overwrite on next live fetch.
+    }
+  }
+
+  private persistDesktopModelsCache(): void {
+    const modelsEntry = this.desktopModelsCache;
+    if (!modelsEntry?.models.length) return;
+    const contextWindows: Record<string, number> = {};
+    for (const model of modelsEntry.models) {
+      const tokens = this.desktopModelContextWindows.get(model.value);
+      if (typeof tokens === "number" && Number.isFinite(tokens) && tokens > 0) {
+        contextWindows[model.value] = Math.trunc(tokens);
+      }
+    }
+    const payload = {
+      at: modelsEntry.at,
+      models: modelsEntry.models,
+      ...(this.desktopQuotasCache?.quotas.length
+        ? { quotas: this.desktopQuotasCache.quotas, quotasAt: this.desktopQuotasCache.at }
+        : {}),
+      ...(this.desktopDefaultModel ? { defaultModel: this.desktopDefaultModel } : {}),
+      ...(Object.keys(contextWindows).length > 0 ? { contextWindows } : {}),
+    };
+    try {
+      const serialized = JSON.stringify(payload);
+      if (serialized === this.lastPersistedDesktopModelsJson) return;
+      this.host?.agentState?.(this.id).set(DESKTOP_MODELS_STATE_KEY, serialized);
+      this.lastPersistedDesktopModelsJson = serialized;
+    } catch {
+      // Persistence failure never blocks model listing.
+    }
+  }
+
+  private refreshWatchedDesktopConfigs(): void {
+    for (const [nativeId, watcher] of this.desktopWatchers) {
+      void this.emitDesktopConfig(nativeId, watcher.selectedModel, watcher.selectedMode).catch(() => {});
+    }
   }
 
   private async requireConnection(action = "继续"): Promise<LanguageServerConnection> {
@@ -3307,7 +3430,17 @@ export class AntigravityDriver extends AcpDriver {
     if (antigravityDesktopBreaker.isOpen()) return;
     // Keeps languageServerSeen() and live trajectory parent/hidden metadata current.
     void this.languageServer().then((conn) => {
-      if (conn) void this.refreshTrajectoryMeta(conn, 15_000);
+      if (!conn) return;
+      void this.refreshTrajectoryMeta(conn, 15_000);
+      this.hydrateDesktopModelsCache();
+      if (
+        !this.desktopModelsInflight &&
+        (!this.desktopModelsLiveInSession ||
+          !this.desktopModelsCache?.models.length ||
+          Date.now() - this.desktopModelsCache.at >= 10 * 60_000)
+      ) {
+        void this.loadDesktopModelsAndQuotas({ forceRefresh: false, launchIfNeeded: false }).catch(() => {});
+      }
     });
     const rows = this.desktopRows();
     // Stop following a tracked session that turns out to be a child, hidden workflow agent, or CLI row.
@@ -3357,6 +3490,7 @@ export class AntigravityDriver extends AcpDriver {
     const desktop = antigravityDesktopBreaker.isOpen() ? undefined : resolveAntigravityDesktop(env);
     if (desktop) {
       this.desktopMode = true;
+      this.hydrateDesktopModelsCache();
       this.capabilityState = {
         ...this.capabilityState,
         permissions: true,
@@ -3665,23 +3799,36 @@ export class AntigravityDriver extends AcpDriver {
    * server, cached) and the model a new conversation gets, chosen as
    * createSession chooses it. Through ACP: what the latest session was told.
    */
-  override async listModels(_cwd?: string, _model?: string, refresh?: boolean): Promise<{
-    models: { value: string; name: string; description?: string; badge?: string }[];
-    current?: string;
-    config?: SessionConfigOption[];
-    quotas?: ModelQuotaGroup[];
-  }> {
+  override async listModels(_cwd?: string, _model?: string, refresh?: boolean): Promise<MethodResult<"agents.models">> {
     if (!this.desktopMode) return super.listModels();
-    const { models, quotas } = await this.loadDesktopModelsAndQuotas(Boolean(refresh));
-    const conn = await this.languageServer();
-    const mode = await this.resolveSessionMode("", conn);
+    const { models, quotas, cached, cachedAt, canLaunch } = await this.loadDesktopModelsAndQuotas({
+      forceRefresh: Boolean(refresh),
+      launchIfNeeded: Boolean(refresh),
+    });
+    const conn = cached ? undefined : await this.languageServer();
+    const mode = await this.resolveSessionMode("", conn, undefined, cached);
     const config: SessionConfigOption[] = [this.desktopModeOption(mode)];
-    if (models.length === 0) return { models: [], config, ...(quotas.length > 0 ? { quotas } : {}) };
+    const cacheMeta = cached
+      ? {
+          cached: true,
+          ...(cachedAt ? { cachedAt } : {}),
+          ...(canLaunch ? { canLaunch: true } : {}),
+        }
+      : {};
+    if (models.length === 0) {
+      return {
+        models: [],
+        config,
+        ...(quotas.length > 0 ? { quotas } : {}),
+        ...cacheMeta,
+      };
+    }
     return {
       models,
       current: (await this.resolveSessionModel("", models))?.value,
       config,
       ...(quotas.length > 0 ? { quotas } : {}),
+      ...cacheMeta,
     };
   }
 
@@ -3706,11 +3853,12 @@ export class AntigravityDriver extends AcpDriver {
     nativeId: string,
     conn?: LanguageServerConnection,
     explicitMode?: AntigravityDesktopMode,
+    skipLookup = false,
   ): Promise<AntigravityDesktopMode> {
     if (explicitMode) return explicitMode;
     const saved = this.persistedDesktopMode(nativeId);
     if (saved) return saved;
-    const activeConn = conn ?? (await this.languageServer());
+    const activeConn = conn ?? (skipLookup ? undefined : await this.languageServer());
     if (activeConn) {
       const inherited = await this.inheritedSettings(activeConn, nativeId);
       if (inherited.autoExecutionPolicy) {
@@ -3723,109 +3871,159 @@ export class AntigravityDriver extends AcpDriver {
   private async loadDesktopModels(
     forceRefresh = false,
   ): Promise<{ value: string; name: string; description?: string; badge?: string }[]> {
-    return (await this.loadDesktopModelsAndQuotas(forceRefresh)).models;
+    return (await this.loadDesktopModelsAndQuotas({ forceRefresh, launchIfNeeded: false })).models;
   }
 
-  private async loadDesktopModelsAndQuotas(forceRefresh = false): Promise<{
+  private cachedDesktopModelsResult(): {
     models: { value: string; name: string; description?: string; badge?: string }[];
     quotas: ModelQuotaGroup[];
+    cached: boolean;
+    cachedAt?: number;
+    canLaunch: boolean;
+  } {
+    const cachedAt = this.desktopQuotasCache?.at ?? this.desktopModelsCache?.at;
+    return {
+      models: this.desktopModelsCache?.models ?? [],
+      quotas: this.desktopQuotasCache?.quotas ?? [],
+      cached: true,
+      ...(cachedAt ? { cachedAt } : {}),
+      canLaunch: this.canAutoLaunchDesktop(),
+    };
+  }
+
+  private async loadDesktopModelsAndQuotas(options?: {
+    forceRefresh?: boolean;
+    launchIfNeeded?: boolean;
+  }): Promise<{
+    models: { value: string; name: string; description?: string; badge?: string }[];
+    quotas: ModelQuotaGroup[];
+    cached: boolean;
+    cachedAt?: number;
+    canLaunch: boolean;
   }> {
+    this.hydrateDesktopModelsCache();
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const launchIfNeeded = Boolean(options?.launchIfNeeded);
     const now = Date.now();
     const modelsFresh =
       !forceRefresh &&
+      this.desktopModelsLiveInSession &&
       Boolean(this.desktopModelsCache?.models.length) &&
       now - (this.desktopModelsCache?.at ?? 0) < 10 * 60_000;
     const quotasFresh =
       !forceRefresh &&
+      this.desktopModelsLiveInSession &&
       Boolean(this.desktopQuotasCache) &&
       now - (this.desktopQuotasCache?.at ?? 0) < 30_000;
     if (modelsFresh && quotasFresh) {
       return {
         models: this.desktopModelsCache!.models,
         quotas: this.desktopQuotasCache!.quotas,
+        cached: false,
+        canLaunch: false,
       };
     }
-    const conn = await this.languageServer();
-    if (!conn) {
-      return {
-        models: this.desktopModelsCache?.models ?? [],
-        quotas: this.desktopQuotasCache?.quotas ?? [],
-      };
+
+    if (this.desktopModelsInflight && (!launchIfNeeded || this.desktopModelsInflight.launch)) {
+      return this.desktopModelsInflight.promise;
     }
-    try {
-      const [configData, userStatusData] = await Promise.all([
-        callLanguageServer<AntigravityModelConfigPayload>(conn, "GetCascadeModelConfigData", {}),
-        callLanguageServer<Record<string, unknown>>(conn, "GetUserStatus", {}).catch(() => undefined),
-      ]);
 
-      const defaultOverride =
-        configData.defaultOverrideModelConfig?.modelOrAlias?.model ??
-        configData.defaultOverrideModelConfig?.modelOrAlias?.alias;
-      if (defaultOverride) this.desktopDefaultModel = defaultOverride;
-
-      const sortOrder = new Map<string, number>();
-      const sortedLabels = configData.clientModelSorts?.[0]?.groups?.flatMap((g) => g.modelLabels ?? []) ?? [];
-      sortedLabels.forEach((label, idx) => {
-        if (!sortOrder.has(label)) sortOrder.set(label, idx);
-      });
-
-      const models = (configData.clientModelConfigs ?? [])
-        .map((entry) => {
-          const value = entry.modelOrAlias?.model ?? entry.modelOrAlias?.alias;
-          const name = entry.label?.trim();
-          if (!value || !name) return undefined;
-          const reportedWindow =
-            entry.contextWindow ??
-            entry.maxInputTokens ??
-            entry.maxContextTokens ??
-            entry.maxContextLength ??
-            entry.tokenLimit;
-          if (typeof reportedWindow === "number" && Number.isFinite(reportedWindow) && reportedWindow > 0) {
-            const tokens = Math.trunc(reportedWindow);
-            this.desktopModelContextWindows.set(value, tokens);
-            this.desktopModelContextWindows.set(value.toLowerCase(), tokens);
-            this.desktopModelContextWindows.set(name, tokens);
-            this.desktopModelContextWindows.set(name.toLowerCase(), tokens);
-          }
-          const badge = entry.tagTitle?.trim() || undefined;
-          const description =
-            entry.description?.trim() ||
-            entry.tooltip?.trim() ||
-            entry.infoText?.trim() ||
-            undefined;
-          return {
-            value,
-            name,
-            ...(badge ? { badge } : {}),
-            ...(description ? { description } : {}),
-          };
-        })
-        .filter(
-          (entry): entry is { value: string; name: string; description?: string; badge?: string } =>
-            Boolean(entry),
-        );
-
-      if (sortOrder.size > 0) {
-        models.sort((a, b) => {
-          const rankA = sortOrder.get(a.name) ?? 9999;
-          const rankB = sortOrder.get(b.name) ?? 9999;
-          return rankA - rankB;
-        });
+    const run = (async () => {
+      const hadNoModels = !this.desktopModelsCache?.models.length;
+      let conn = await this.languageServer(forceRefresh);
+      if (!conn && launchIfNeeded) {
+        conn = await this.launchLanguageServer();
       }
+      if (!conn) {
+        return this.cachedDesktopModelsResult();
+      }
+      try {
+        const [configData, userStatusData] = await Promise.all([
+          callLanguageServer<AntigravityModelConfigPayload>(conn, "GetCascadeModelConfigData", {}),
+          callLanguageServer<Record<string, unknown>>(conn, "GetUserStatus", {}).catch(() => undefined),
+        ]);
 
-      const quotas = extractAntigravityQuotas(configData, userStatusData);
-      const stamp = Date.now();
-      if (models.length > 0) this.desktopModelsCache = { at: stamp, models };
-      this.desktopQuotasCache = { at: stamp, quotas };
-      return {
-        models: models.length > 0 ? models : this.desktopModelsCache?.models ?? [],
-        quotas,
-      };
-    } catch {
-      return {
-        models: this.desktopModelsCache?.models ?? [],
-        quotas: this.desktopQuotasCache?.quotas ?? [],
-      };
+        const defaultOverride =
+          configData.defaultOverrideModelConfig?.modelOrAlias?.model ??
+          configData.defaultOverrideModelConfig?.modelOrAlias?.alias;
+        if (defaultOverride) this.desktopDefaultModel = defaultOverride;
+
+        const sortOrder = new Map<string, number>();
+        const sortedLabels = configData.clientModelSorts?.[0]?.groups?.flatMap((g) => g.modelLabels ?? []) ?? [];
+        sortedLabels.forEach((label, idx) => {
+          if (!sortOrder.has(label)) sortOrder.set(label, idx);
+        });
+
+        const models = (configData.clientModelConfigs ?? [])
+          .map((entry) => {
+            const value = entry.modelOrAlias?.model ?? entry.modelOrAlias?.alias;
+            const name = entry.label?.trim();
+            if (!value || !name) return undefined;
+            const reportedWindow =
+              entry.contextWindow ??
+              entry.maxInputTokens ??
+              entry.maxContextTokens ??
+              entry.maxContextLength ??
+              entry.tokenLimit;
+            if (typeof reportedWindow === "number" && Number.isFinite(reportedWindow) && reportedWindow > 0) {
+              const tokens = Math.trunc(reportedWindow);
+              this.desktopModelContextWindows.set(value, tokens);
+              this.desktopModelContextWindows.set(value.toLowerCase(), tokens);
+              this.desktopModelContextWindows.set(name, tokens);
+              this.desktopModelContextWindows.set(name.toLowerCase(), tokens);
+            }
+            const badge = entry.tagTitle?.trim() || undefined;
+            const description =
+              entry.description?.trim() ||
+              entry.tooltip?.trim() ||
+              entry.infoText?.trim() ||
+              undefined;
+            return {
+              value,
+              name,
+              ...(badge ? { badge } : {}),
+              ...(description ? { description } : {}),
+            };
+          })
+          .filter(
+            (entry): entry is { value: string; name: string; description?: string; badge?: string } =>
+              Boolean(entry),
+          );
+
+        if (sortOrder.size > 0) {
+          models.sort((a, b) => {
+            const rankA = sortOrder.get(a.name) ?? 9999;
+            const rankB = sortOrder.get(b.name) ?? 9999;
+            return rankA - rankB;
+          });
+        }
+
+        const quotas = extractAntigravityQuotas(configData, userStatusData);
+        const stamp = Date.now();
+        if (models.length > 0) this.desktopModelsCache = { at: stamp, models };
+        this.desktopQuotasCache = { at: stamp, quotas };
+        this.desktopModelsLiveInSession = true;
+        this.persistDesktopModelsCache();
+        if (models.length > 0 && (hadNoModels || forceRefresh) && this.desktopWatchers.size > 0) {
+          this.refreshWatchedDesktopConfigs();
+        }
+        return {
+          models: models.length > 0 ? models : this.desktopModelsCache?.models ?? [],
+          quotas,
+          cached: false,
+          canLaunch: false,
+        };
+      } catch {
+        return this.cachedDesktopModelsResult();
+      }
+    })();
+
+    const entry = { launch: launchIfNeeded, promise: run };
+    this.desktopModelsInflight = entry;
+    try {
+      return await run;
+    } finally {
+      if (this.desktopModelsInflight === entry) this.desktopModelsInflight = undefined;
     }
   }
 

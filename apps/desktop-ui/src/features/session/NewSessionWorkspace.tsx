@@ -44,6 +44,7 @@ import { LocalHostRecovery } from "../shell/LocalHostRecovery";
 import { ApprovalCard } from "./ApprovalQuestionCards";
 import { ComposerBox } from "./ComposerBox";
 import {
+  CachedModelsRefreshChip,
   ComposerEffortPicker,
   ComposerModePicker,
   ComposerModelPicker,
@@ -881,80 +882,129 @@ export function NewSessionWorkspace({
                 <button
                   type="button"
                   className="ls-composer-chip"
-                  disabled={creating}
-                  onClick={() => setModelsRevision((v) => v + 1)}
+                  disabled={creating || Boolean(listedModels.refreshing)}
+                  onClick={() => setModelsForceRefresh((v) => v + 1)}
                 >
-                  <DesktopIcon name="refresh" size="xs" />
-                  <span>{copy.retryModels}</span>
+                  <DesktopIcon name={listedModels.refreshing ? "spinner" : "refresh"} size="xs" />
+                  <span>{listedModels.refreshing ? copy.fetchingModels : copy.retryModels}</span>
                 </button>
               )}
 
               {listedModels && listedModels.models.length === 0 && !listedModels.error && (
                 <button
                   type="button"
-                  className="ls-composer-chip"
-                  disabled={creating}
-                  title={copy.refreshModels}
-                  onClick={() => setModelsRevision((v) => v + 1)}
+                  className={
+                    listedModels.cached
+                      ? "ls-composer-chip ls-composer-chip--cached"
+                      : "ls-composer-chip"
+                  }
+                  disabled={creating || Boolean(listedModels.refreshing)}
+                  title={
+                    listedModels.cached
+                      ? listedModels.canLaunch
+                        ? copy.modelsOfflineLaunchHint
+                        : copy.modelsCachedRefreshHint
+                      : copy.refreshModels
+                  }
+                  onClick={() => setModelsForceRefresh((v) => v + 1)}
                 >
-                  {agentId ? <AgentMark agent={agentId} size={13} /> : <DesktopIcon name="cpu" size="xs" />}
-                  <span>{copy.defaultModel}</span>
+                  {listedModels.refreshing ? (
+                    <DesktopIcon name="spinner" size="xs" />
+                  ) : agentId ? (
+                    <AgentMark agent={agentId} size={13} />
+                  ) : (
+                    <DesktopIcon name="cpu" size="xs" />
+                  )}
+                  <span>
+                    {listedModels.refreshing
+                      ? copy.fetchingModels
+                      : listedModels.cached
+                        ? copy.modelsNotRunningAction
+                        : copy.defaultModel}
+                  </span>
+                  {listedModels.cached && !listedModels.refreshing ? (
+                    <DesktopIcon
+                      name="refresh"
+                      size="xs"
+                      className="ls-composer-chip__refresh-icon"
+                    />
+                  ) : null}
                 </button>
               )}
 
               {Boolean(listedModels && listedModels.models.length > 0) && (
-                <ComposerModelPicker
-                  agent={agentId}
-                  locale={locale}
-                  menuClassName="new-session-menu"
-                  optionClassName="new-session-option"
-                  triggerClassName="ls-composer-chip"
-                  triggerAriaLabel="选择模型"
-                  heading={t("desktop.composer.model")}
-                  currentValue={shownModel?.value ?? ""}
-                  currentLabel={
-                    shownModel ? formatModelOptionLabel(shownModel, locale) : copy.defaultModel
-                  }
-                  defaultBadgeLabel={formatOptionValueName("default", locale)}
-                  refreshLabel={copy.refreshModels}
-                  quotas={listedModels?.quotas}
-                  disabled={creating}
-                  effort={
-                    combinedEffortOption
-                      ? {
-                          option: combinedEffortOption,
-                          locale,
-                          fastToggle: fastToggleOption,
-                          onSelectFastValue: fastToggleOption
-                            ? (nextVal) => updateConfigOption(fastToggleOption.id, nextVal)
-                            : undefined,
-                          onSelect: (val) => updateConfigOption(combinedEffortOption.id, val),
-                        }
-                      : undefined
-                  }
-                  entries={listedModels!.models.map((entry) => {
-                    const label = formatModelOptionLabel(entry, locale);
-                    const defaultTag = formatOptionValueName("default", locale);
-                    return {
-                      value: entry.value,
-                      label,
-                      description: entry.description,
-                      badge: entry.badge,
-                      group: entry.group,
-                      isDefault:
-                        entry.value === listedModels!.current && !label.startsWith(defaultTag),
-                    };
-                  })}
-                  onRefresh={online ? () => setModelsForceRefresh((v) => v + 1) : undefined}
-                  onOpen={online ? () => setModelsRevision((v) => v + 1) : undefined}
-                  onSelect={(value) => {
-                    setPickedModelState({ agent: agentId, model: value });
-                    sessionPreferences.remember(machine?.machineId, agentId, {
-                      model: value,
-                      ...(listedModels?.configEpoch ? { configEpoch: listedModels.configEpoch } : {}),
-                    });
-                  }}
-                />
+                <>
+                  <ComposerModelPicker
+                    agent={agentId}
+                    locale={locale}
+                    menuClassName="new-session-menu"
+                    optionClassName="new-session-option"
+                    triggerClassName="ls-composer-chip"
+                    triggerAriaLabel="选择模型"
+                    heading={t("desktop.composer.model")}
+                    currentValue={shownModel?.value ?? ""}
+                    currentLabel={
+                      shownModel ? formatModelOptionLabel(shownModel, locale) : copy.defaultModel
+                    }
+                    defaultBadgeLabel={formatOptionValueName("default", locale)}
+                    refreshLabel={copy.refreshModels}
+                    quotas={listedModels?.quotas}
+                    cached={listedModels?.cached}
+                    cachedAt={listedModels?.cachedAt}
+                    canLaunch={listedModels?.canLaunch}
+                    refreshing={listedModels?.refreshing}
+                    disabled={creating}
+                    effort={
+                      combinedEffortOption
+                        ? {
+                            option: combinedEffortOption,
+                            locale,
+                            fastToggle: fastToggleOption,
+                            onSelectFastValue: fastToggleOption
+                              ? (nextVal) => updateConfigOption(fastToggleOption.id, nextVal)
+                              : undefined,
+                            onSelect: (val) => updateConfigOption(combinedEffortOption.id, val),
+                          }
+                        : undefined
+                    }
+                    entries={listedModels!.models.map((entry) => {
+                      const label = formatModelOptionLabel(entry, locale);
+                      const defaultTag = formatOptionValueName("default", locale);
+                      return {
+                        value: entry.value,
+                        label,
+                        description: entry.description,
+                        badge: entry.badge,
+                        group: entry.group,
+                        isDefault:
+                          entry.value === listedModels!.current && !label.startsWith(defaultTag),
+                      };
+                    })}
+                    onRefresh={online ? () => setModelsForceRefresh((v) => v + 1) : undefined}
+                    onOpen={online ? () => setModelsRevision((v) => v + 1) : undefined}
+                    onSelect={(value) => {
+                      setPickedModelState({ agent: agentId, model: value });
+                      sessionPreferences.remember(machine?.machineId, agentId, {
+                        model: value,
+                        ...(listedModels?.configEpoch ? { configEpoch: listedModels.configEpoch } : {}),
+                      });
+                    }}
+                  />
+                  {listedModels?.cached && online ? (
+                    <CachedModelsRefreshChip
+                      label={copy.cachedModelsChip}
+                      fetchingLabel={copy.fetchingModels}
+                      title={
+                        listedModels.canLaunch
+                          ? copy.modelsOfflineLaunchHint
+                          : copy.modelsCachedRefreshHint
+                      }
+                      refreshing={listedModels.refreshing}
+                      disabled={creating}
+                      onRefresh={() => setModelsForceRefresh((v) => v + 1)}
+                    />
+                  ) : null}
+                </>
               )}
 
               {/* Pre-session Mode & Reasoning Effort pickers */}
